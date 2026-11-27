@@ -82,6 +82,21 @@
         </div>
       </div>
 
+      <div class="sync-panel hidden" id="syncPanel">
+        <div class="sync-panel-head">
+          <div class="sync-panel-left">
+            <span class="badge amber" id="syncPanelBadge">采集中</span>
+            <strong id="syncPanelStep">正在准备采集...</strong>
+            <span class="card-sub" id="syncPanelCount"></span>
+          </div>
+          <button class="btn btn-ghost" id="syncPanelCloseBtn">收起</button>
+        </div>
+        <div class="sync-progress-track">
+          <div class="sync-progress-fill" id="syncProgressFill" style="width:0%"></div>
+        </div>
+        <pre class="sync-log-box" id="syncLogBox"></pre>
+      </div>
+
       <main class="content" id="viewRoot">
         <div class="empty-state">正在读取喵助理本地数据库...</div>
       </main>

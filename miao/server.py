@@ -26,7 +26,16 @@ from .schema import ensure_miao_schema
 WEB_DIR = ROOT / "web"
 
 _SYNC_LOCK = threading.Lock()
-_ACTIVE_SYNC: dict[str, object] = {"running": False, "job_id": None, "last_result": None}
+_ACTIVE_SYNC: dict[str, object] = {
+    "running": False,
+    "job_id": None,
+    "job_name": None,
+    "step_done": 0,
+    "step_total": 0,
+    "current_step": "",
+    "logs": [],
+    "last_result": None,
+}
 
 
 def _first(qs: dict[str, list[str]], key: str, default: str | None = None) -> str | None:
@@ -51,22 +60,41 @@ def _trigger_async_sync(db_path: Path, job_id: str) -> dict:
     with _SYNC_LOCK:
         if _ACTIVE_SYNC["running"]:
             return {"accepted": False, "running": True, "job_id": _ACTIVE_SYNC["job_id"], "message": "已有采集任务在运行中，请稍候..."}
-        _ACTIVE_SYNC["running"] = True
-        _ACTIVE_SYNC["job_id"] = job_id
+        _ACTIVE_SYNC.update({
+            "running": True,
+            "job_id": job_id,
+            "job_name": job_id,
+            "step_done": 0,
+            "step_total": 0,
+            "current_step": "正在准备采集任务...",
+            "logs": [],
+        })
+
+    def on_progress(ev: dict) -> None:
+        with _SYNC_LOCK:
+            _ACTIVE_SYNC["job_name"] = ev.get("job_name") or job_id
+            _ACTIVE_SYNC["step_done"] = ev.get("step_done", 0)
+            _ACTIVE_SYNC["step_total"] = ev.get("step_total", 0)
+            _ACTIVE_SYNC["current_step"] = ev.get("current_step", "")
+            _ACTIVE_SYNC["logs"] = ev.get("logs", [])
 
     def worker() -> None:
         try:
-            res = collector.run_sync_job(db_path, job_id, trigger="ui")
-            _ACTIVE_SYNC["last_result"] = res
+            res = collector.run_sync_job(db_path, job_id, trigger="ui", progress_cb=on_progress)
+            with _SYNC_LOCK:
+                _ACTIVE_SYNC["last_result"] = res
+                _ACTIVE_SYNC["logs"] = res.get("logs", [])[-30:]
         except Exception as exc:
-            _ACTIVE_SYNC["last_result"] = {"job_id": job_id, "status": "error", "summary": str(exc)}
+            with _SYNC_LOCK:
+                _ACTIVE_SYNC["last_result"] = {"job_id": job_id, "status": "error", "summary": str(exc)}
         finally:
             with _SYNC_LOCK:
                 _ACTIVE_SYNC["running"] = False
                 _ACTIVE_SYNC["job_id"] = None
+                _ACTIVE_SYNC["current_step"] = ""
 
     threading.Thread(target=worker, daemon=True).start()
-    return {"accepted": True, "running": True, "job_id": job_id, "message": "已开始采集，完成后自动刷新"}
+    return {"accepted": True, "running": True, "job_id": job_id, "message": "已开始采集，实时进度同步中..."}
 
 
 def make_handler(

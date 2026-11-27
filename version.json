@@ -1,7 +1,7 @@
 {
-  "version": "1.0.5",
+  "version": "1.0.6",
   "released_at": "2026-11-27",
-  "notes": "下线左侧菜单「经营总览」与「商品与广告」入口",
+  "notes": "采集增加网络/DNS瞬断自动重试，手动抓取实时展示进度条与日志",
   "repo": "01dmt/miao-assistant",
   "branch": "main",
   "mirrors": [

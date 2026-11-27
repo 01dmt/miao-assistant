@@ -161,6 +161,13 @@
     try {
       const res = await postJson("/api/sync/trigger", { job_id: jobId });
       updateSyncPill(true, res.message || "采集中...");
+      renderSyncPanel({
+        running: true,
+        step_done: 0,
+        step_total: 0,
+        current_step: res.message || "正在启动采集任务...",
+        logs: [],
+      });
       startSyncPolling();
     } catch (err) {
       alert("触发采集失败：" + err.message);
@@ -182,12 +189,54 @@
     }
   }
 
+  function renderSyncPanel(st) {
+    const panel = $("syncPanel");
+    if (!panel) return;
+    panel.classList.remove("hidden");
+    const badge = $("syncPanelBadge");
+    const stepEl = $("syncPanelStep");
+    const countEl = $("syncPanelCount");
+    const fill = $("syncProgressFill");
+    const logBox = $("syncLogBox");
+    const done = Number(st.step_done || 0);
+    const total = Number(st.step_total || 0);
+    const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : (st.running ? 12 : 100);
+
+    if (st.running) {
+      badge.textContent = "采集中";
+      badge.className = "badge amber";
+      stepEl.textContent = st.current_step || "正在抓取数据...";
+      countEl.textContent = total > 0 ? `${done} / ${total} (${pct}%)` : "";
+      fill.className = "sync-progress-fill";
+      fill.style.width = `${pct}%`;
+    } else {
+      const lr = st.last_result || {};
+      const stCode = lr.status || "ok";
+      badge.textContent = stCode === "ok" ? "采集完成" : stCode === "partial" ? "部分失败" : "采集失败";
+      badge.className = `badge ${stCode === "ok" ? "green" : stCode === "partial" ? "amber" : "red"}`;
+      stepEl.textContent = lr.summary || "采集任务已结束";
+      countEl.textContent = total > 0 ? `${total} / ${total} (100%)` : "";
+      fill.className = `sync-progress-fill ${stCode}`;
+      fill.style.width = "100%";
+    }
+
+    const lines = st.logs || (st.last_result && st.last_result.logs) || [];
+    logBox.textContent = lines.length ? lines.join("\n") : "等待采集日志...";
+    logBox.scrollTop = logBox.scrollHeight;
+  }
+
   function startSyncPolling() {
     if (state.syncPollTimer) clearInterval(state.syncPollTimer);
-    state.syncPollTimer = setInterval(async () => {
+    const poll = async () => {
       try {
         const st = await api("/api/sync/status");
-        if (!st.running) {
+        renderSyncPanel(st);
+        if (st.running) {
+          const total = Number(st.step_total || 0);
+          const done = Number(st.step_done || 0);
+          const pillText = total > 0 ? `采集中 ${done}/${total}` : (st.current_step || "采集中...");
+          updateSyncPill(true, pillText);
+        } else {
           clearInterval(state.syncPollTimer);
           state.syncPollTimer = null;
           updateSyncPill(false);
@@ -199,7 +248,9 @@
         state.syncPollTimer = null;
         updateSyncPill(false);
       }
-    }, 2000);
+    };
+    poll();
+    state.syncPollTimer = setInterval(poll, 800);
   }
 
   async function renderWatched() {
@@ -1543,6 +1594,13 @@
     $("endDate").addEventListener("change", (e) => { state.end = e.target.value; renderActiveTab(); });
     $("refreshBtn").addEventListener("click", async () => { await loadMeta(false); await renderActiveTab(); });
     $("syncNowBtn").addEventListener("click", () => triggerSync("watched_hourly"));
+    $("syncPanelCloseBtn")?.addEventListener("click", () => $("syncPanel")?.classList.add("hidden"));
+    api("/api/sync/status").then((st) => {
+      if (st && st.running) {
+        renderSyncPanel(st);
+        startSyncPolling();
+      }
+    }).catch(() => {});
     const closeDrawer = () => { $("drawerBackdrop").classList.add("hidden"); $("detailDrawer").classList.add("hidden"); };
     $("drawerClose").addEventListener("click", closeDrawer);
     $("drawerBackdrop").addEventListener("click", closeDrawer);
