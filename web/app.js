@@ -1218,11 +1218,12 @@
     const platLabel = sys.platform === "windows" ? "Windows" : sys.platform === "macos" ? "macOS" : (sys.platform || "未知");
     const fmtMin = (v) => (v === null || v === undefined ? "未知" : Number(v) === 0 ? "从不休眠" : `${v} 分钟`);
     const isWin = sys.platform === "windows";
+    const isMac = sys.platform === "macos";
     const activeMode = ka.mode || "off";
 
     const autoBadge = auto.enabled
       ? (auto.matches_current_dir ? `<span class="badge green">已开启</span>` : `<span class="badge amber">指向旧目录</span>`)
-      : (auto.supported ? `<span class="badge amber">未开启</span>` : `<span class="badge">仅限 Windows</span>`);
+      : `<span class="badge amber">未开启</span>`;
 
     const riskBadge = ka.risk_level === "safe"
       ? `<span class="badge green">已保活</span>`
@@ -1232,12 +1233,10 @@
 
     const modeCards = (ka.modes || []).map((m) => {
       const isActive = activeMode === m.id;
-      const disabledByPlatform = m.windows_only && !isWin;
       const statusBadge = isActive
         ? `<span class="badge green">已启用</span>`
-        : disabledByPlatform
-          ? `<span class="badge">仅 Windows 可用</span>`
-          : `<span class="badge blue">${esc(m.badge)}</span>`;
+        : `<span class="badge blue">${esc(m.badge)}</span>`;
+      const btnText = isActive ? "当前已启用" : (isWin ? `一键启用方案 ${esc(m.code)}` : "一键开启保活");
       return `<div class="mode-card ${isActive ? "active" : ""}">
         <div class="mode-card-head">
           <div class="mode-card-title">${esc(m.name)}</div>
@@ -1247,15 +1246,15 @@
         <div class="mode-card-meta"><strong>特点：</strong>${esc(m.pros)}</div>
         <div class="mode-card-warn"><strong>提示：</strong>${esc(m.warning)}</div>
         <div class="mode-card-footer">
-          <span class="card-sub">${isActive ? "当前正在生效" : (disabledByPlatform ? "需在 Windows 电脑启用" : "点击立即生效")}</span>
-          <button class="btn ${isActive ? "" : "btn-primary"} keep-awake-mode-btn" data-mode="${esc(m.id)}" ${isActive || disabledByPlatform ? "disabled" : ""}>
-            ${isActive ? "当前已启用" : `一键启用方案 ${esc(m.code)}`}
+          <span class="card-sub">${isActive ? "当前正在生效" : "点击立即生效"}</span>
+          <button class="btn ${isActive ? "" : "btn-primary"} keep-awake-mode-btn" data-mode="${esc(m.id)}" ${isActive ? "disabled" : ""}>
+            ${btnText}
           </button>
         </div>
       </div>`;
     }).join("");
 
-    $("viewRoot").innerHTML = `
+    const autostartCard = isWin ? `
       <div class="card">
         <div class="card-header">
           <div>
@@ -1271,38 +1270,57 @@
             ` : ""}
           </div>
         </div>
-        <div class="status-strip ${auto.enabled && auto.matches_current_dir ? "safe" : (auto.supported ? "warning" : "")}">
+        <div class="status-strip ${auto.enabled && auto.matches_current_dir ? "safe" : "warning"}">
           <span>${esc(auto.note || "")}</span>
+        </div>
+        <div class="settings-kv">
+          <span>当前系统：<strong>Windows</strong></span>
+          <span>服务进程 PID：<strong>${esc(sys.pid)}</strong></span>
+          ${auto.path ? `<span>启动脚本：<code>${esc(auto.path)}</code></span>` : ""}
+        </div>
+      </div>` : `
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <div class="card-title">运行环境（${esc(platLabel)}）</div>
+            <div class="card-sub">${isMac ? "macOS 后台定时采集通过 launchd 管理；Windows 专属的开机自启与电源计划选项仅在 Windows 电脑显示" : "当前系统运行信息"}</div>
+          </div>
+          <button class="btn" id="recheckSysBtn">刷新状态</button>
         </div>
         <div class="settings-kv">
           <span>当前系统：<strong>${esc(platLabel)}</strong></span>
           <span>服务进程 PID：<strong>${esc(sys.pid)}</strong></span>
-          ${auto.path ? `<span>启动脚本：<code>${esc(auto.path)}</code></span>` : ""}
+          ${isMac ? `<span>定时采集管理：<code>./scripts/miao.sh schedule status</code></span>` : ""}
         </div>
-      </div>
+      </div>`;
 
+    const keepAwakeCard = (ka.modes || []).length ? `
       <div class="card">
         <div class="card-header">
           <div>
-            <div class="card-title">系统保活 · 防自动休眠 ${riskBadge}</div>
+            <div class="card-title">系统保活 · 防自动休眠（${esc(platLabel)}） ${riskBadge}</div>
             <div class="card-sub">防止电脑长时间无人操作后自动休眠导致定时采集与小时监控中断</div>
           </div>
           <div class="toolbar">
             <button class="btn" id="recheckSleepBtn">检测休眠状态</button>
-            ${activeMode !== "off" ? `<button class="btn" id="disableKeepAwakeBtn">关闭保活并恢复原设置</button>` : ""}
+            ${activeMode !== "off" ? `<button class="btn" id="disableKeepAwakeBtn">${isWin ? "关闭保活并恢复原设置" : "关闭保活"}</button>` : ""}
           </div>
         </div>
         <div class="status-strip ${ka.risk_level === "safe" ? "safe" : (ka.risk_level === "warning" ? "warning" : "")}">
           <span>${esc(ka.summary || "")}</span>
         </div>
         <div class="settings-kv">
-          <span>插电自动睡眠：<strong>${esc(fmtMin(ka.standby_ac_minutes))}</strong></span>
+          <span>${isWin ? "插电自动睡眠" : "系统空闲休眠"}：<strong>${esc(fmtMin(ka.standby_ac_minutes))}</strong></span>
           ${isWin ? `<span>插电自动休眠：<strong>${esc(fmtMin(ka.hibernate_ac_minutes))}</strong></span>` : ""}
           <span>进程级保活：<strong>${ka.process_active ? "运行中" : "未运行"}</strong></span>
-          <span>当前方案：<strong>${activeMode === "off" ? "未开启" : activeMode === "process" ? "方案 A（进程级）" : activeMode === "power_plan" ? "方案 B（系统电源）" : "方案 C（双保险）"}</strong></span>
+          ${isWin ? `<span>当前方案：<strong>${activeMode === "off" ? "未开启" : activeMode === "process" ? "方案 A（进程级）" : activeMode === "power_plan" ? "方案 B（系统电源）" : "方案 C（双保险）"}</strong></span>` : ""}
         </div>
         <div class="mode-grid">${modeCards}</div>
-      </div>
+      </div>` : "";
+
+    $("viewRoot").innerHTML = `
+      ${autostartCard}
+      ${keepAwakeCard}
 
       <div class="card">
         <div class="card-header">

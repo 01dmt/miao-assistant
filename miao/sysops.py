@@ -58,6 +58,19 @@ KEEP_AWAKE_MODES: list[dict[str, Any]] = [
     },
 ]
 
+MACOS_KEEP_AWAKE_MODES: list[dict[str, Any]] = [
+    {
+        "id": "process",
+        "code": "A",
+        "name": "macOS 进程级保活（caffeinate）",
+        "badge": "免权限 · 不改系统设置",
+        "summary": "使用 macOS 原生 caffeinate -i 命令在喵助理运行期间阻止系统进入空闲休眠，允许屏幕正常熄屏省电。",
+        "pros": "无需管理员权限，不修改系统偏好设置；关闭保活或退出喵助理后自动结束。",
+        "warning": "MacBook 合上盖子时系统仍会进入休眠；如需持续定时采集，建议保持开盖并接通电源。",
+        "windows_only": False,
+    },
+]
+
 
 def _platform_name() -> str:
     sys_name = platform.system().lower()
@@ -506,6 +519,8 @@ def get_system_status(
         risk_level = "unknown"
         summary = policy["error"] or "未能读取系统电源超时设置，建议直接开启【方案 A · 进程级保活】。"
 
+    plat_modes = KEEP_AWAKE_MODES if policy["platform"] == "windows" else (MACOS_KEEP_AWAKE_MODES if policy["platform"] == "macos" else [])
+
     return {
         "platform": policy["platform"],
         "pid": os.getpid(),
@@ -522,7 +537,7 @@ def get_system_status(
             "effective_awake": effective_awake,
             "risk_level": risk_level,
             "summary": summary,
-            "modes": KEEP_AWAKE_MODES,
+            "modes": plat_modes,
         },
     }
 

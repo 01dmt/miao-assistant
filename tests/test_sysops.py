@@ -82,10 +82,11 @@ class TestMiaoSysops(unittest.TestCase):
             t = threading.Thread(target=srv.serve_forever, daemon=True)
             t.start()
             try:
-                # 1. Status endpoint
+                # 1. Status endpoint (returns OS-appropriate modes: 3 on Windows, 1 on macOS)
                 with urlopen(f"http://127.0.0.1:{port}/api/system/status") as r:
                     st = json.loads(r.read().decode("utf-8"))
-                self.assertEqual(len(st["keep_awake"]["modes"]), 3)
+                expected_modes = 3 if st["platform"] == "windows" else (1 if st["platform"] == "macos" else 0)
+                self.assertEqual(len(st["keep_awake"]["modes"]), expected_modes)
                 self.assertFalse(st["autostart"]["enabled"])
 
                 # 2. Enable autostart via API

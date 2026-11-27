@@ -1,7 +1,7 @@
 {
-  "version": "1.0.2",
+  "version": "1.0.3",
   "released_at": "2026-11-27",
-  "notes": "新增设置页：Windows开机自启、A/B/C系统保活与一键关闭全部进程",
+  "notes": "设置页按操作系统自动适配：Windows显示自启与A/B/C保活，macOS显示专属保活与环境信息",
   "repo": "01dmt/miao-assistant",
   "branch": "main",
   "mirrors": [
