@@ -7,6 +7,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -111,15 +112,17 @@ class TestMiaoSysops(unittest.TestCase):
                 self.assertEqual(ctx.exception.code, 400)
                 self.assertEqual(shutdown_called["count"], 0)
 
-                # 4. Shutdown with confirm=true triggers callback
+                # 4. Shutdown with confirm=true triggers callback (mock process cleanup so tests never kill real server)
                 req_ok = Request(
                     f"http://127.0.0.1:{port}/api/system/shutdown",
                     data=json.dumps({"confirm": True}).encode("utf-8"),
                     headers={"Content-Type": "application/json"},
                     method="POST",
                 )
-                with urlopen(req_ok) as r:
-                    sres = json.loads(r.read().decode("utf-8"))
+                with patch.object(sysops, "cleanup_other_miao_processes", return_value=0) as mock_clean:
+                    with urlopen(req_ok) as r:
+                        sres = json.loads(r.read().decode("utf-8"))
+                    mock_clean.assert_called_once()
                 self.assertTrue(sres["ok"])
                 self.assertTrue(sres["shutting_down"])
                 self.assertEqual(shutdown_called["count"], 1)
