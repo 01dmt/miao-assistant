@@ -1,0 +1,354 @@
+"""喵助理本地 Web 服务（127.0.0.1，零外部依赖）。"""
+from __future__ import annotations
+
+import argparse
+import csv
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
+import json
+import mimetypes
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+from typing import Callable
+from urllib.parse import parse_qs, urlparse
+import webbrowser
+
+from . import auth, collector, notify, query as mq, updater
+from .config import ALIMAMA_ROOT, DEFAULT_DB, ROOT
+from .schema import ensure_miao_schema
+
+WEB_DIR = ROOT / "web"
+
+_SYNC_LOCK = threading.Lock()
+_ACTIVE_SYNC: dict[str, object] = {"running": False, "job_id": None, "last_result": None}
+
+
+def _first(qs: dict[str, list[str]], key: str, default: str | None = None) -> str | None:
+    vals = qs.get(key)
+    if not vals:
+        return default
+    v = vals[0].strip()
+    return v if v else default
+
+
+def _int_param(qs: dict[str, list[str]], key: str, default: int) -> int:
+    raw = _first(qs, key)
+    if raw is None:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+def _trigger_async_sync(db_path: Path, job_id: str) -> dict:
+    with _SYNC_LOCK:
+        if _ACTIVE_SYNC["running"]:
+            return {"accepted": False, "running": True, "job_id": _ACTIVE_SYNC["job_id"], "message": "已有采集任务在运行中，请稍候..."}
+        _ACTIVE_SYNC["running"] = True
+        _ACTIVE_SYNC["job_id"] = job_id
+
+    def worker() -> None:
+        try:
+            res = collector.run_sync_job(db_path, job_id, trigger="ui")
+            _ACTIVE_SYNC["last_result"] = res
+        except Exception as exc:
+            _ACTIVE_SYNC["last_result"] = {"job_id": job_id, "status": "error", "summary": str(exc)}
+        finally:
+            with _SYNC_LOCK:
+                _ACTIVE_SYNC["running"] = False
+                _ACTIVE_SYNC["job_id"] = None
+
+    threading.Thread(target=worker, daemon=True).start()
+    return {"accepted": True, "running": True, "job_id": job_id, "message": "已开始采集，完成后自动刷新"}
+
+
+def make_handler(
+    db_path: Path,
+    web_dir: Path = WEB_DIR,
+    repo_root: Path = ROOT,
+    on_restart: Callable[[], None] | None = None,
+):
+    # Ensure Miao database & schema exist on fresh install
+    db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with sqlite3.connect(db_path) as conn:
+        ensure_miao_schema(conn)
+
+    class MiaoHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args) -> None:
+            if args and str(args[1]).startswith(("4", "5")):
+                super().log_message(fmt, *args)
+
+        def _send_json(self, payload: object, status: int = HTTPStatus.OK) -> None:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _read_json(self) -> dict:
+            length = int(self.headers.get("Content-Length") or "0")
+            raw = self.rfile.read(min(length, 131072)).decode("utf-8") if length > 0 else "{}"
+            return json.loads(raw)
+
+        def _send_csv(self, filename: str, columns: list[dict], rows: list[dict]) -> None:
+            buf = io.StringIO()
+            buf.write("\ufeff")
+            writer = csv.writer(buf)
+            writer.writerow([f"{c['label']} ({c['key']})" if c["label"] != c["key"] else c["key"] for c in columns])
+            for r in rows:
+                writer.writerow(["" if r.get(c["key"]) is None else r.get(c["key"]) for c in columns])
+            body = buf.getvalue().encode("utf-8")
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/csv; charset=utf-8")
+            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _serve_static(self, rel_path: str) -> None:
+            target = (web_dir / (rel_path or "index.html")).resolve()
+            if not str(target).startswith(str(web_dir.resolve())) or not target.is_file():
+                self.send_error(HTTPStatus.NOT_FOUND, "Not Found")
+                return
+            ctype, _ = mimetypes.guess_type(str(target))
+            ctype = ctype or "application/octet-stream"
+            if ctype.startswith("text/") or ctype in ("application/javascript", "application/json", "image/svg+xml"):
+                ctype = f"{ctype}; charset=utf-8"
+            body = target.read_bytes()
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:
+            parsed = urlparse(self.path)
+            path = parsed.path
+            qs = parse_qs(parsed.query)
+            if not path.startswith("/api/"):
+                self._serve_static(path.lstrip("/") or "index.html")
+                return
+            try:
+                if path == "/api/update/status":
+                    if (_first(qs, "check") or "").lower() in ("1", "true", "yes"):
+                        self._send_json(updater.check_update(repo_root))
+                    else:
+                        local = updater.load_local_version(repo_root)
+                        self._send_json({
+                            "configured": bool(local.get("repo") or local.get("version_url")),
+                            "has_update": False,
+                            "local_version": str(local.get("version") or "0.0.0"),
+                            "local_released_at": str(local.get("released_at") or ""),
+                            "repo": local.get("repo") or "",
+                            "branch": local.get("branch") or "main",
+                        })
+                    return
+                if path == "/api/capabilities":
+                    self._send_json({"capabilities": collector.list_capabilities()})
+                    return
+                if path == "/api/auth/config":
+                    self._send_json({
+                        "config": auth.get_auth_config(db_path),
+                        "last_check": auth.get_last_auth_check(db_path),
+                        "extension_path": str(ALIMAMA_ROOT / "extension" / "unpacked"),
+                    })
+                    return
+                if path == "/api/notify/config":
+                    self._send_json({
+                        "config": notify.get_notify_config(db_path),
+                        "last_result": notify.get_last_notify_result(db_path),
+                        "channels_meta": notify.CHANNELS_META,
+                    })
+                    return
+                if path == "/api/sync/status":
+                    with sq_ro(db_path) as conn:
+                        runs = mq.list_sync_runs(conn, limit=15)
+                    self._send_json({**_ACTIVE_SYNC, "runs": runs})
+                    return
+
+                with sq_ro(db_path) as conn:
+                    shop = _first(qs, "shop")
+                    start = _first(qs, "start")
+                    end = _first(qs, "end")
+                    if path == "/api/meta":
+                        self._send_json(mq.get_meta(conn, shop))
+                    elif path == "/api/hourly":
+                        all_snap = (_first(qs, "all_snapshots") or "").lower() in ("1", "true", "yes")
+                        self._send_json(mq.get_hourly_live(conn, shop, _first(qs, "date"), all_snapshots=all_snap))
+                    elif path == "/api/watched":
+                        self._send_json(mq.list_watched_items(conn, shop))
+                    elif path == "/api/jobs":
+                        self._send_json({"jobs": mq.list_sync_jobs(conn), "capabilities": collector.list_capabilities()})
+                    elif path == "/api/overview":
+                        self._send_json(mq.get_overview(conn, shop, start, end))
+                    elif path == "/api/products":
+                        self._send_json(mq.get_products(conn, shop, start, end))
+                    elif path == "/api/product_detail":
+                        iid = _first(qs, "item_id")
+                        if not iid:
+                            self._send_json({"error": "缺少 item_id"}, HTTPStatus.BAD_REQUEST)
+                            return
+                        self._send_json(mq.get_product_detail(conn, iid, shop, start, end))
+                    elif path == "/api/campaigns":
+                        self._send_json(mq.get_campaigns(conn, shop, start, end))
+                    elif path == "/api/dataset":
+                        ds = _first(qs, "dataset")
+                        if not ds:
+                            self._send_json({"error": "缺少 dataset"}, HTTPStatus.BAD_REQUEST)
+                            return
+                        self._send_json(mq.get_dataset_explorer(
+                            conn, ds, shop=shop, start_date=start, end_date=end,
+                            scope=_first(qs, "scope"), search=_first(qs, "q"),
+                            limit=_int_param(qs, "limit", 200), offset=_int_param(qs, "offset", 0),
+                        ))
+                    elif path == "/api/dataset.csv":
+                        ds = _first(qs, "dataset")
+                        if not ds:
+                            self.send_error(HTTPStatus.BAD_REQUEST, "Missing dataset")
+                            return
+                        data = mq.get_dataset_explorer(
+                            conn, ds, shop=shop, start_date=start, end_date=end,
+                            scope=_first(qs, "scope"), search=_first(qs, "q"), limit=2000, offset=0,
+                        )
+                        self._send_csv(ds.replace("/", "_") + ".csv", data["columns"], data["rows"])
+                    elif path == "/api/health":
+                        self._send_json(mq.get_data_health(conn, shop))
+                    else:
+                        self._send_json({"error": f"未知接口：{path}"}, HTTPStatus.NOT_FOUND)
+            except FileNotFoundError as exc:
+                self._send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+
+        def do_POST(self) -> None:
+            path = urlparse(self.path).path
+            try:
+                body = self._read_json()
+                if path == "/api/watched":
+                    action = str(body.get("action") or "").strip()
+                    shop = str(body.get("shop") or "").strip() or None
+                    iid = str(body.get("item_id") or "").strip()
+                    if action == "add":
+                        rec = collector.watch_add(db_path, shop, iid, str(body.get("alias") or ""))
+                        with sq_ro(db_path) as conn:
+                            out = mq.list_watched_items(conn, shop)
+                        out["added"] = rec
+                        self._send_json(out)
+                    elif action == "remove":
+                        collector.watch_remove(db_path, shop, iid)
+                        with sq_ro(db_path) as conn:
+                            self._send_json(mq.list_watched_items(conn, shop))
+                    elif action == "update_alias":
+                        collector.watch_update_alias(db_path, shop, iid, str(body.get("alias") or ""))
+                        with sq_ro(db_path) as conn:
+                            self._send_json(mq.list_watched_items(conn, shop))
+                    else:
+                        self._send_json({"error": "action 仅支持 add / remove / update_alias"}, HTTPStatus.BAD_REQUEST)
+                elif path == "/api/jobs":
+                    action = str(body.get("action") or "save").strip()
+                    if action == "delete":
+                        collector.delete_sync_job(db_path, str(body.get("job_id") or ""))
+                    else:
+                        collector.save_sync_job(db_path, body)
+                    with sq_ro(db_path) as conn:
+                        self._send_json({"jobs": mq.list_sync_jobs(conn)})
+                elif path == "/api/sync/trigger":
+                    job_id = str(body.get("job_id") or "watched_hourly").strip()
+                    self._send_json(_trigger_async_sync(db_path, job_id))
+                elif path == "/api/alerts/thresholds":
+                    saved = collector.save_alert_thresholds(db_path, body.get("thresholds") or body)
+                    self._send_json({"thresholds": saved})
+                elif path == "/api/auth/config":
+                    saved = auth.save_auth_config(db_path, body)
+                    self._send_json({"config": saved})
+                elif path == "/api/auth/check":
+                    self._send_json(auth.check_auth_status(db_path))
+                elif path == "/api/auth/account":
+                    self._send_json(auth.manage_account(db_path, str(body.get("action") or ""), str(body.get("name") or "")))
+                elif path == "/api/notify/config":
+                    saved = notify.save_notify_config(db_path, body)
+                    self._send_json({"config": saved})
+                elif path == "/api/notify/test":
+                    mode = str(body.get("mode") or "ping").strip()
+                    self._send_json(notify.send_test_notification(db_path, mode=mode))
+                elif path == "/api/update/apply":
+                    should_restart = bool(body.get("restart", True))
+                    result = updater.apply_update(repo_root)
+                    status = HTTPStatus.OK if result.get("ok") else HTTPStatus.BAD_REQUEST
+                    result["restarting"] = bool(result.get("ok") and should_restart and on_restart is not None)
+                    self._send_json(result, status)
+                    if result["restarting"] and on_restart is not None:
+                        on_restart()
+                else:
+                    self._send_json({"error": f"未知接口：{path}"}, HTTPStatus.NOT_FOUND)
+            except ValueError as exc:
+                self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+
+    return MiaoHandler
+
+
+def sq_ro(db_path: Path) -> sqlite3.Connection:
+    return mq.connect_ro(db_path)
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    p = argparse.ArgumentParser(description="启动喵助理本地数据看板服务（仅监听 127.0.0.1）。")
+    p.add_argument("--db", type=Path, default=DEFAULT_DB)
+    p.add_argument("--port", type=int, default=4320)
+    p.add_argument("--open", action="store_true")
+    args = p.parse_args(raw_argv)
+
+    restart_state = {"requested": False}
+    server_holder: list[ThreadingHTTPServer] = []
+
+    def request_restart() -> None:
+        if restart_state["requested"]:
+            return
+        restart_state["requested"] = True
+
+        def _shutdown() -> None:
+            time.sleep(0.5)
+            if server_holder:
+                server_holder[0].shutdown()
+
+        threading.Thread(target=_shutdown, daemon=True).start()
+
+    server = ThreadingHTTPServer(
+        ("127.0.0.1", args.port),
+        make_handler(args.db, on_restart=request_restart),
+    )
+    server_holder.append(server)
+    url = f"http://127.0.0.1:{args.port}/"
+    print(f"🐱 喵助理已启动：{url}")
+    print(f"数据源：{args.db}")
+    if args.open:
+        webbrowser.open(url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n喵助理服务已停止。")
+    finally:
+        server.server_close()
+
+    if restart_state["requested"]:
+        restart_cmd = [sys.executable, "-m", "miao.server", *[a for a in raw_argv if a != "--open"]]
+        print(f"更新完成，正在重启喵助理：{' '.join(restart_cmd)}")
+        subprocess.Popen(restart_cmd, cwd=str(ROOT))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

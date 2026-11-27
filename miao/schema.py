@@ -1,0 +1,257 @@
+"""SQLite schema extensions for 喵助理 (fully compatible with migrated shop_data.sqlite3)."""
+from __future__ import annotations
+
+from datetime import datetime
+import json
+import sqlite3
+
+from .config import CN
+
+BASE_WAREHOUSE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS dataset_catalog (
+    dataset TEXT PRIMARY KEY,
+    source TEXT NOT NULL,
+    grain TEXT NOT NULL,
+    boundary TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS metric_dictionary (
+    metric_code TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    unit TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS live_item_batch (
+    shop_id TEXT NOT NULL,
+    shop_name TEXT NOT NULL,
+    snapshot_at TEXT NOT NULL,
+    fetched_at TEXT,
+    report_date TEXT NOT NULL,
+    declared_count INTEGER NOT NULL,
+    row_count INTEGER NOT NULL,
+    PRIMARY KEY (shop_id, snapshot_at)
+);
+CREATE TABLE IF NOT EXISTS live_item (
+    shop_id TEXT NOT NULL,
+    snapshot_at TEXT NOT NULL,
+    item_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    PRIMARY KEY (shop_id, snapshot_at, item_id)
+);
+CREATE TABLE IF NOT EXISTS live_item_metric (
+    shop_id TEXT NOT NULL,
+    snapshot_at TEXT NOT NULL,
+    item_id TEXT NOT NULL,
+    metric_code TEXT NOT NULL,
+    value NUMERIC NOT NULL,
+    comparison_raw NUMERIC,
+    PRIMARY KEY (shop_id, snapshot_at, item_id, metric_code)
+);
+CREATE TABLE IF NOT EXISTS warehouse_batch (
+    shop TEXT NOT NULL,
+    dataset TEXT NOT NULL,
+    report_date TEXT NOT NULL,
+    observed_at TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    row_count INTEGER NOT NULL CHECK(row_count>=0),
+    source_count INTEGER,
+    status TEXT NOT NULL CHECK(status IN ('matched_count','returned','empty','partial','missing','error')),
+    note TEXT NOT NULL,
+    PRIMARY KEY(shop, dataset, report_date, scope)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS warehouse_row (
+    shop TEXT NOT NULL,
+    dataset TEXT NOT NULL,
+    report_date TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    title TEXT,
+    attrs TEXT NOT NULL CHECK(json_valid(attrs)),
+    PRIMARY KEY(shop, dataset, report_date, scope, entity_id),
+    FOREIGN KEY(shop, dataset, report_date, scope) REFERENCES warehouse_batch(shop, dataset, report_date, scope) ON DELETE CASCADE
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS warehouse_metric (
+    shop TEXT NOT NULL,
+    dataset TEXT NOT NULL,
+    report_date TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    metric TEXT NOT NULL,
+    value NUMERIC NOT NULL,
+    cycle_raw NUMERIC,
+    sync_raw NUMERIC,
+    year_sync_raw NUMERIC,
+    PRIMARY KEY(shop, dataset, report_date, scope, entity_id, metric),
+    FOREIGN KEY(shop, dataset, report_date, scope, entity_id) REFERENCES warehouse_row(shop, dataset, report_date, scope, entity_id) ON DELETE CASCADE
+) WITHOUT ROWID;
+CREATE VIEW IF NOT EXISTS warehouse_entities AS
+    SELECT r.*, b.observed_at, b.status AS coverage_status
+    FROM warehouse_row r JOIN warehouse_batch b USING(shop, dataset, report_date, scope);
+CREATE VIEW IF NOT EXISTS warehouse_values AS
+    SELECT m.*, r.title, b.observed_at
+    FROM warehouse_metric m
+    JOIN warehouse_row r USING(shop, dataset, report_date, scope, entity_id)
+    JOIN warehouse_batch b USING(shop, dataset, report_date, scope);
+CREATE VIEW IF NOT EXISTS live_item_snapshot AS
+    SELECT b.shop_name, b.shop_id, b.report_date, b.snapshot_at, b.fetched_at,
+           b.declared_count, b.row_count, (b.row_count = b.declared_count) AS covers_returned_rank,
+           i.position, i.item_id, i.title,
+           MAX(CASE WHEN m.metric_code = 'itmUv' THEN m.value END) AS itmUv,
+           MAX(CASE WHEN m.metric_code = 'itmPv' THEN m.value END) AS itmPv,
+           MAX(CASE WHEN m.metric_code = 'payAmt' THEN m.value END) AS payAmt,
+           MAX(CASE WHEN m.metric_code = 'payByrCnt' THEN m.value END) AS payByrCnt,
+           MAX(CASE WHEN m.metric_code = 'payItmCnt' THEN m.value END) AS payItmCnt,
+           MAX(CASE WHEN m.metric_code = 'payRate' THEN m.value END) AS payRate,
+           MAX(CASE WHEN m.metric_code = 'itemCartCnt' THEN m.value END) AS itemCartCnt,
+           MAX(CASE WHEN m.metric_code = 'itemCartByrCnt' THEN m.value END) AS itemCartByrCnt,
+           MAX(CASE WHEN m.metric_code = 'itemCltByrCnt' THEN m.value END) AS itemCltByrCnt,
+           MAX(CASE WHEN m.metric_code = 'payPct' THEN m.value END) AS payPct,
+           MAX(CASE WHEN m.metric_code = 'visitCartRate' THEN m.value END) AS visitCartRate,
+           MAX(CASE WHEN m.metric_code = 'visitCltRate' THEN m.value END) AS visitCltRate,
+           MAX(CASE WHEN m.metric_code = 'taoSeUv' THEN m.value END) AS taoSeUv,
+           MAX(CASE WHEN m.metric_code = 'taoRecUv' THEN m.value END) AS taoRecUv
+    FROM live_item AS i JOIN live_item_batch AS b USING (shop_id, snapshot_at)
+    LEFT JOIN live_item_metric AS m USING (shop_id, snapshot_at, item_id)
+    GROUP BY i.shop_id, i.snapshot_at, i.item_id;
+CREATE VIEW IF NOT EXISTS latest_qn_catalog AS
+    SELECT e.shop, e.observed_at, e.entity_id AS item_id, e.title,
+           json_extract(e.attrs, '$.state') AS state,
+           json_extract(e.attrs, '$.price') AS price,
+           json_extract(e.attrs, '$.stock') AS stock,
+           json_extract(e.attrs, '$.sales_30d') AS sales_30d,
+           e.attrs
+    FROM warehouse_entities e
+    WHERE e.dataset = 'qn.item_catalog' AND e.scope = (
+      SELECT MAX(b.scope) FROM warehouse_batch b
+      WHERE b.shop = e.shop AND b.dataset = e.dataset AND instr(b.scope, '/') = 0 AND b.status IN ('matched_count', 'empty')
+    );
+CREATE VIEW IF NOT EXISTS latest_ad_campaign_live AS
+    SELECT e.shop, e.report_date, e.observed_at, e.entity_id AS campaign_id, e.title,
+           json_extract(e.attrs, '$.originalSceneName') AS scene,
+           MAX(CASE WHEN v.metric = 'charge' THEN v.value END) AS spend,
+           MAX(CASE WHEN v.metric = 'adPv' THEN v.value END) AS impressions,
+           MAX(CASE WHEN v.metric = 'click' THEN v.value END) AS clicks,
+           MAX(CASE WHEN v.metric = 'alipayInshopAmt' THEN v.value END) AS attributed_amount
+    FROM warehouse_entities e LEFT JOIN warehouse_metric v USING(shop, dataset, report_date, scope, entity_id)
+    WHERE e.dataset = 'alimama.live_campaigns' AND e.scope = (
+      SELECT MAX(b.scope) FROM warehouse_batch b
+      WHERE b.shop = e.shop AND b.dataset = e.dataset AND b.status = 'matched_count'
+    )
+    GROUP BY e.shop, e.report_date, e.observed_at, e.entity_id, e.title, e.attrs;
+CREATE VIEW IF NOT EXISTS warehouse_coverage AS
+    SELECT c.dataset, c.source, c.grain, c.boundary,
+           MIN(CASE WHEN b.row_count > 0 THEN b.report_date END) AS first_date,
+           MAX(CASE WHEN b.row_count > 0 THEN b.report_date END) AS last_date,
+           COALESCE(SUM(b.row_count), 0) AS row_count,
+           COUNT(CASE WHEN b.status = 'matched_count' THEN 1 END) AS counted_batches,
+           COUNT(CASE WHEN b.status = 'returned' THEN 1 END) AS reported_batches,
+           COUNT(CASE WHEN b.status = 'empty' THEN 1 END) AS empty_batches,
+           COUNT(CASE WHEN b.status IN ('partial', 'missing', 'error') THEN 1 END) AS gap_batches
+    FROM dataset_catalog c LEFT JOIN warehouse_batch b USING(dataset)
+    WHERE c.dataset != 'sycm.live_item_rank' GROUP BY c.dataset
+    UNION ALL
+    SELECT c.dataset, c.source, c.grain, c.boundary, MIN(b.report_date), MAX(b.report_date),
+           COALESCE(SUM(b.row_count), 0),
+           COUNT(CASE WHEN b.row_count = b.declared_count THEN 1 END), 0, 0,
+           COUNT(CASE WHEN b.row_count < b.declared_count THEN 1 END)
+    FROM dataset_catalog c LEFT JOIN live_item_batch b ON c.dataset = 'sycm.live_item_rank'
+    WHERE c.dataset = 'sycm.live_item_rank' GROUP BY c.dataset;
+"""
+
+EXTRA_DATASETS = (
+    ("alimama.live_campaigns", "万相台 / 实时报表 / 计划维度", "账户 × 采集时点 × 计划", "账户当天计划明细（直通车、人群、全站）"),
+    ("alimama.promo_units", "万相台 / 推广商品单元", "账户 × 采集时点 × 单元 × 商品", "关联计划与商品 ID"),
+    ("sycm.live_item_overview", "生意参谋 / 单品实时总览", "店铺 × 采集时点 × 商品", "单条链接当日累计实时总览（直调 API，含较昨日同时段对比）"),
+    ("sycm.live_item_flow", "生意参谋 / 单品实时流量来源", "店铺 × 采集时点 × 商品 × 流量来源", "无线端当日累计三级流量来源树（含手淘搜索-商品及其他、短视频等）"),
+    ("sycm.live_item_trend", "生意参谋 / 单品官方分时趋势", "店铺 × 日期 × 商品 × 小时", "官方 24 小时真分时数据（含每小时去重 UV 与昨日同小时对比）"),
+    ("sycm.live_item_sku", "生意参谋 / 单品 SKU 实时快照", "店铺 × 采集时点 × 商品 × SKU", "SKU 实时加购、支付与当前库存快照"),
+)
+
+MIAO_SCHEMA = """
+CREATE TABLE IF NOT EXISTS watched_items (
+    shop TEXT NOT NULL,
+    item_id TEXT NOT NULL,
+    alias TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    pict_url TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    added_at TEXT NOT NULL,
+    PRIMARY KEY (shop, item_id)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS sync_jobs (
+    job_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    capabilities_json TEXT NOT NULL CHECK(json_valid(capabilities_json)),
+    target_mode TEXT NOT NULL DEFAULT 'watched' CHECK(target_mode IN ('watched', 'custom', 'shop')),
+    custom_items TEXT NOT NULL DEFAULT '',
+    schedule_hourly INTEGER NOT NULL DEFAULT 0,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS sync_runs (
+    run_id TEXT PRIMARY KEY,
+    job_id TEXT NOT NULL,
+    trigger TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    status TEXT NOT NULL CHECK(status IN ('running', 'ok', 'partial', 'error')),
+    summary TEXT NOT NULL DEFAULT '',
+    log_text TEXT NOT NULL DEFAULT ''
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS miao_settings (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL CHECK(json_valid(value_json)),
+    updated_at TEXT NOT NULL
+) WITHOUT ROWID;
+"""
+
+DEFAULT_JOBS = [
+    (
+        "watched_hourly",
+        "关注商品整点核心监控",
+        "每整点自动采集全部关注商品的单品总览、无线端实时流量来源与万相台计划实时（3 个纯 API，不开浏览器）。",
+        ["sycm.item_overview", "sycm.item_flow", "alimama.live_campaigns"],
+        "watched",
+        "",
+        1,
+        1,
+    ),
+    (
+        "watched_deep_snapshot",
+        "关注商品深度快照（含官方分时 + SKU库存）",
+        "手动按需采集关注商品的官方 24 小时真分时趋势与 SKU 实时库存，并刷新万相台计划-商品映射。",
+        ["sycm.item_trend", "sycm.item_sku_live", "alimama.promo_units"],
+        "watched",
+        "",
+        0,
+        1,
+    ),
+]
+
+
+def ensure_miao_schema(conn: sqlite3.Connection) -> None:
+    """Create base warehouse + 喵助理 tables and seed default datasets/jobs if absent."""
+    conn.executescript(BASE_WAREHOUSE_SCHEMA)
+    conn.executescript(MIAO_SCHEMA)
+    # Lightweight column migration for existing databases
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(watched_items)").fetchall()}
+    if "pict_url" not in cols:
+        conn.execute("ALTER TABLE watched_items ADD COLUMN pict_url TEXT NOT NULL DEFAULT ''")
+    now = datetime.now(CN).isoformat(timespec="seconds")
+    with conn:
+        try:
+            conn.executemany("INSERT OR IGNORE INTO dataset_catalog VALUES(?,?,?,?)", EXTRA_DATASETS)
+        except sqlite3.OperationalError:
+            pass
+        for job_id, name, desc, caps, tmode, citems, sched, enabled in DEFAULT_JOBS:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO sync_jobs
+                (job_id, name, description, capabilities_json, target_mode, custom_items, schedule_hourly, enabled, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (job_id, name, desc, json.dumps(caps, ensure_ascii=False), tmode, citems, sched, enabled, now),
+            )

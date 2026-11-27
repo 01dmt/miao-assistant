@@ -1,0 +1,1471 @@
+(() => {
+  const state = {
+    meta: null,
+    tab: "watched",
+    analysisSub: "products",
+    shop: "",
+    start: "",
+    end: "",
+    hourlyDate: "",
+    hourlyMode: "cumulative",
+    hourlyAllSnapshots: false,
+    hourlyFocusItemId: "",
+    hourlySelectedFlow: "",
+    hourlyPaidHour: "",
+    showWatchManager: false,
+    showThresholdEditor: false,
+    explorerDataset: "",
+    explorerScope: "",
+    explorerSearch: "",
+    explorerOffset: 0,
+    explorerLimit: 200,
+    syncPollTimer: null,
+    sort: {},
+  };
+
+  const TAB_TITLES = {
+    watched: "关注商品 · 小时监控",
+    sync: "采集中心 · 自定义任务与能力边界",
+    auth: "账号与 Cookies 连接检测",
+    notify: "通知渠道 · Bark 与小时报推送",
+    overview: "经营总览",
+    analysis: "商品与广告复盘",
+    explorer: "全量数据浏览器",
+  };
+
+  const $ = (id) => document.getElementById(id);
+  const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const isNum = (v) => v !== null && v !== undefined && v !== "" && Number.isFinite(Number(v));
+  const fmtCny = (v, d = 0) => isNum(v) ? "¥" + Number(v).toLocaleString("zh-CN", { minimumFractionDigits: d, maximumFractionDigits: d }) : "—";
+  const fmtInt = (v) => isNum(v) ? Math.round(Number(v)).toLocaleString("zh-CN") : "—";
+  const fmtNum = (v, d = 2) => isNum(v) ? Number(v).toLocaleString("zh-CN", { minimumFractionDigits: d, maximumFractionDigits: d }) : "—";
+  const fmtPct = (v, d = 1) => isNum(v) ? (Number(v) * 100).toFixed(d) + "%" : "—";
+  const fmtRate = (num, den, d = 1) => (isNum(num) && isNum(den) && Number(den) > 0 && Number(num) >= 0) ? ((Number(num) / Number(den)) * 100).toFixed(d) + "%" : "—";
+  const fmtCntRate = (num, den) => isNum(num) ? `<strong>${fmtInt(num)}</strong><span class="sub-code">${fmtRate(num, den, 1)}</span>` : "—";
+  const shortTs = (ts) => ts ? String(ts).replace("T", " ").replace("+08:00", "") : "—";
+  const fmtCell = (v, fmt) => {
+    if (v === null || v === undefined || v === "") return "—";
+    if (fmt === "amt") return fmtCny(v, 2);
+    if (fmt === "pct") return fmtPct(v, 2);
+    if (fmt === "int") return fmtInt(v);
+    if (fmt === "num") return fmtNum(v, 2);
+    return esc(v);
+  };
+  const fmtDelta = (cur, prev) => {
+    if (!isNum(cur) || !isNum(prev) || Number(prev) === 0) return "";
+    const diff = Number(cur) / Number(prev) - 1;
+    return `<span class="${diff >= 0 ? "delta-up" : "delta-down"}">${diff >= 0 ? "+" : ""}${(diff * 100).toFixed(1)}%</span>`;
+  };
+
+  async function api(path, params = {}) {
+    const usp = new URLSearchParams();
+    Object.entries(params).forEach(([k, v]) => { if (v !== undefined && v !== null && v !== "") usp.set(k, v); });
+    const res = await fetch(usp.toString() ? `${path}?${usp}` : path);
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    return data;
+  }
+
+  async function postJson(path, body) {
+    const res = await fetch(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    return data;
+  }
+
+  function renderDonutChart(slices) {
+    const total = slices.reduce((s, x) => s + Math.max(0, Number(x.value) || 0), 0);
+    const R = 22, C = 2 * Math.PI * R;
+    let offset = 0;
+    const arcs = total > 0
+      ? slices.filter((s) => (Number(s.value) || 0) > 0).map((s) => {
+          const val = Number(s.value) || 0;
+          const len = (val / total) * C;
+          const seg = `<circle cx="30" cy="30" r="${R}" fill="none" stroke="${s.color}" stroke-width="11"
+            stroke-dasharray="${len.toFixed(2)} ${(C - len).toFixed(2)}"
+            stroke-dashoffset="${(-offset).toFixed(2)}" transform="rotate(-90 30 30)">
+            <title>${esc(s.label)}: ${fmtCny(val, 2)} (${((val / total) * 100).toFixed(1)}%)</title></circle>`;
+          offset += len;
+          return seg;
+        }).join("")
+      : `<circle cx="30" cy="30" r="${R}" fill="none" stroke="var(--border)" stroke-width="11" />`;
+
+    const legend = slices.map((s) => {
+      const val = Math.max(0, Number(s.value) || 0);
+      const pct = total > 0 ? ((val / total) * 100).toFixed(1) + "%" : "0.0%";
+      return `<div class="pie-legend-row">
+        <span class="pie-legend-left"><i class="pie-swatch" style="background:${s.color}"></i>${esc(s.label)}</span>
+        <span style="font-variant-numeric:tabular-nums;"><strong>${fmtCny(val, 0)}</strong> <span style="color:var(--muted);">${pct}</span></span>
+      </div>`;
+    }).join("");
+
+    return `
+      <div class="pie-inline">
+        <svg viewBox="0 0 60 60" style="width:58px;height:58px;flex-shrink:0;">${arcs}</svg>
+        <div class="pie-legend">${legend}</div>
+      </div>`;
+  }
+
+  function renderSimpleBarChart(rows, xKey, yKey, label, color = "var(--chart-2)") {
+    if (!rows.length) return `<div class="empty-state">暂无数据</div>`;
+    const W = Math.max(460, rows.length * 36), H = 175, padL = 42, padR = 12, padT = 16, padB = 28;
+    const innerW = W - padL - padR, innerH = H - padT - padB;
+    const maxV = Math.max(...rows.map((r) => Number(r[yKey]) || 0), 1);
+    const step = innerW / rows.length;
+    const barW = Math.max(10, Math.min(24, step * 0.58));
+    const bars = rows.map((r, i) => {
+      const v = Number(r[yKey]) || 0;
+      const h = (v / maxV) * innerH;
+      const x = padL + i * step + (step - barW) / 2;
+      const y = padT + innerH - h;
+      return `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" rx="3" fill="${color}"><title>${esc(r.title || r[xKey])} ${label}: ${v}</title></rect>
+              <text x="${(x + barW / 2).toFixed(1)}" y="${H - 8}" text-anchor="middle" font-size="10" fill="var(--muted)">${esc(r[xKey])}时</text>`;
+    }).join("");
+    return `<div class="chart-box"><svg viewBox="0 0 ${W} ${H}" style="width:100%;height:175px;">${bars}</svg></div>`;
+  }
+
+  function renderComboChart(rows, xKey, barKey, lineKey, barLabel, lineLabel) {
+    if (!rows.length) return `<div class="empty-state">当前区间暂无趋势数据</div>`;
+    const W = Math.max(660, rows.length * 26), H = 230, padL = 54, padR = 54, padT = 16, padB = 30;
+    const innerW = W - padL - padR, innerH = H - padT - padB;
+    const maxBar = Math.max(...rows.map((r) => Number(r[barKey]) || 0), 1);
+    const maxLine = Math.max(...rows.map((r) => Number(r[lineKey]) || 0), 1);
+    const step = innerW / rows.length;
+    const barW = Math.max(6, Math.min(18, step * 0.55));
+    const bars = rows.map((r, i) => {
+      const v = Number(r[barKey]) || 0;
+      const h = (v / maxBar) * innerH;
+      const x = padL + i * step + (step - barW) / 2;
+      const y = padT + innerH - h;
+      return `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" rx="2" fill="var(--chart-1)" opacity="0.78"><title>${esc(r[xKey])} ${barLabel}: ${fmtCny(v, 2)} | ${lineLabel}: ${fmtCny(r[lineKey], 2)}</title></rect>`;
+    }).join("");
+    const pts = rows.map((r, i) => ({ x: padL + i * step + step / 2, y: padT + innerH - ((Number(r[lineKey]) || 0) / maxLine) * innerH, r }));
+    const poly = pts.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ");
+    const every = Math.max(1, Math.ceil(rows.length / 10));
+    const xTicks = rows.map((r, i) => (i % every === 0 || i === rows.length - 1)
+      ? `<text x="${(padL + i * step + step / 2).toFixed(1)}" y="${H - 8}" text-anchor="middle" font-size="10" fill="var(--muted)">${esc(String(r[xKey]).slice(5))}</text>` : "").join("");
+    return `
+      <div class="chart-legend">
+        <span><i class="legend-dot" style="background:var(--chart-1)"></i>${esc(barLabel)}</span>
+        <span><i class="legend-dot" style="background:var(--chart-2)"></i>${esc(lineLabel)}</span>
+      </div>
+      <div class="chart-box"><svg viewBox="0 0 ${W} ${H}" style="width:100%;height:230px;">${bars}<polyline fill="none" stroke="var(--chart-2)" stroke-width="2" points="${poly}" />${xTicks}</svg></div>`;
+  }
+
+  async function triggerSync(jobId = "watched_hourly") {
+    try {
+      const res = await postJson("/api/sync/trigger", { job_id: jobId });
+      updateSyncPill(true, res.message || "采集中...");
+      startSyncPolling();
+    } catch (err) {
+      alert("触发采集失败：" + err.message);
+    }
+  }
+
+  function updateSyncPill(running, text) {
+    const pill = $("syncStatusPill");
+    const btn = $("syncNowBtn");
+    if (running) {
+      pill.textContent = text || "采集中...";
+      pill.classList.remove("hidden");
+      btn.disabled = true;
+      btn.textContent = "采集中...";
+    } else {
+      pill.classList.add("hidden");
+      btn.disabled = false;
+      btn.textContent = "立即采集";
+    }
+  }
+
+  function startSyncPolling() {
+    if (state.syncPollTimer) clearInterval(state.syncPollTimer);
+    state.syncPollTimer = setInterval(async () => {
+      try {
+        const st = await api("/api/sync/status");
+        if (!st.running) {
+          clearInterval(state.syncPollTimer);
+          state.syncPollTimer = null;
+          updateSyncPill(false);
+          await loadMeta(false);
+          await renderActiveTab();
+        }
+      } catch {
+        clearInterval(state.syncPollTimer);
+        state.syncPollTimer = null;
+        updateSyncPill(false);
+      }
+    }, 2000);
+  }
+
+  async function renderWatched() {
+    const [data, watchData] = await Promise.all([
+      api("/api/hourly", { shop: state.shop, date: state.hourlyDate, all_snapshots: state.hourlyAllSnapshots ? "1" : "0" }),
+      api("/api/watched", { shop: state.shop }),
+    ]);
+    state.hourlyDate = data.report_date || "";
+    const board = data.link_hourly_board || [];
+    const alerts = data.alerts || [];
+    const thresholds = data.thresholds || {};
+    const watchedList = watchData.items || [];
+    const candidates = watchData.candidates || [];
+    const flowRows = data.flow_hourly || [];
+    const dates = data.available_dates || [];
+    const isDelta = state.hourlyMode === "delta";
+    const modeLabel = isDelta ? "小时增量" : "当日累计";
+
+    if (!state.hourlyFocusItemId || !board.some((b) => b.item_id === state.hourlyFocusItemId)) {
+      state.hourlyFocusItemId = board.length ? board[0].item_id : "";
+    }
+    const activeLink = board.find((b) => b.item_id === state.hourlyFocusItemId) || null;
+    const linkRows = activeLink ? activeLink.rows : [];
+
+    const validPaidRows = linkRows.filter((r) => !r.missing);
+    if (!state.hourlyPaidHour || !linkRows.some((r) => r.hour === state.hourlyPaidHour)) {
+      state.hourlyPaidHour = validPaidRows.length
+        ? validPaidRows[validPaidRows.length - 1].hour
+        : (linkRows.length ? linkRows[linkRows.length - 1].hour : "");
+    }
+    const paidRow = linkRows.find((r) => r.hour === state.hourlyPaidHour)
+      || (validPaidRows.length ? validPaidRows[validPaidRows.length - 1] : null);
+    const pm = paidRow ? (isDelta ? paidRow.delta : paidRow.cumulative) : {};
+    const ztcSp = Math.max(0, Number(pm.ztc_spend) || 0);
+    const crwSp = Math.max(0, Number(pm.crowd_spend) || 0);
+    const sitSp = Math.max(0, Number(pm.site_spend) || 0);
+    const totalPaidSpend = ztcSp + crwSp + sitSp;
+    const linkPayAmt = isNum(pm.pay_amt) ? Number(pm.pay_amt) : null;
+    const totalFeeRatio = (linkPayAmt !== null && linkPayAmt > 0 && totalPaidSpend > 0) ? totalPaidSpend / linkPayAmt : null;
+    const totalRoi = (linkPayAmt !== null && totalPaidSpend > 0) ? linkPayAmt / totalPaidSpend : null;
+    const paidSlices = [
+      { label: "直通车", value: ztcSp, color: "#2563eb" },
+      { label: "人群推广", value: crwSp, color: "#f97316" },
+      { label: "全站推广", value: sitSp, color: "#10b981" },
+    ];
+
+    if (!state.hourlySelectedFlow || !flowRows.some((r) => r.hour === state.hourlySelectedFlow)) {
+      state.hourlySelectedFlow = flowRows.length ? flowRows[flowRows.length - 1].hour : "";
+    }
+    const focusFlowSeries = activeLink
+      ? flowRows.filter((s) => s.items && s.items[activeLink.item_id]).map((s) => ({ ...s, ...s.items[activeLink.item_id] }))
+      : [];
+    const selFocusFlow = focusFlowSeries.find((r) => r.hour === state.hourlySelectedFlow)
+      || (focusFlowSeries.length ? focusFlowSeries[focusFlowSeries.length - 1] : null);
+
+    const uvChartRows = linkRows.filter((r) => isNum(isDelta ? r.delta.uv : r.cumulative.uv)).map((r) => ({
+      hour: r.hour.slice(0, 2), title: `${r.hour}`, val: Math.max(0, Number(isDelta ? r.delta.uv : r.cumulative.uv) || 0),
+    }));
+    const spendChartRows = linkRows.filter((r) => isNum(isDelta ? r.delta.ztc_spend : r.cumulative.ztc_spend)).map((r) => ({
+      hour: r.hour.slice(0, 2), title: `${r.hour}`, val: Math.max(0, Number(isDelta ? r.delta.ztc_spend : r.cumulative.ztc_spend) || 0),
+    }));
+
+    const alertsHtml = alerts.length
+      ? `<div class="alerts-strip">${alerts.map((a) => `
+          <div class="alert-card ${esc(a.level)}">
+            <div class="alert-title">${a.level === "danger" ? "🔴" : a.level === "warn" ? "🟡" : "🟢"} ${esc(a.title)}</div>
+            <div class="alert-detail">${esc(a.detail)}</div>
+          </div>`).join("")}</div>`
+      : `<div class="card" style="padding:10px 14px;"><span class="card-sub">✅ 今日关注商品最新整点无触发异动预警（高花费零成交阈值 ¥${thresholds.high_spend_zero_dir_orders ?? 80}）</span></div>`;
+
+    const watchManagerHtml = "";
+
+    const thresholdHtml = state.showThresholdEditor ? `
+      <div class="card" style="border-color:var(--accent-2);">
+        <div class="card-header">
+          <div class="card-title">小时异动预警阈值配置</div>
+          <button class="btn btn-ghost" id="closeThBtn">收起</button>
+        </div>
+        <div class="toolbar">
+          <label class="card-sub">高花费零成交(元) <input class="input" id="thHighSpend" type="number" style="width:80px;" value="${thresholds.high_spend_zero_dir_orders ?? 80}" /></label>
+          <label class="card-sub">花费突增比例 <input class="input" id="thSpikeRatio" type="number" step="0.1" style="width:70px;" value="${thresholds.spend_spike_ratio ?? 0.8}" /></label>
+          <label class="card-sub">搜索起量UV <input class="input" id="thSearchUv" type="number" style="width:70px;" value="${thresholds.search_uv_spike ?? 2}" /></label>
+          <label class="card-sub">高访客零支付UV <input class="input" id="thLowCvrUv" type="number" style="width:70px;" value="${thresholds.low_cvr_min_uv ?? 50}" /></label>
+          <button class="btn btn-primary" id="saveThBtn">保存阈值</button>
+        </div>
+      </div>` : "";
+
+    $("viewRoot").innerHTML = `
+      ${alertsHtml}
+      ${watchManagerHtml}
+      ${thresholdHtml}
+
+      <div class="card">
+        <div class="card-header">
+          <div class="item-head">
+            ${activeLink?.pict_url ? `<img class="item-thumb item-thumb-lg" src="${esc(activeLink.pict_url)}" referrerpolicy="no-referrer" alt="" />` : ""}
+            <div>
+              <div class="card-title">关注商品 · 小时经营表 <span class="badge ${isDelta ? "amber" : "blue"}">${modeLabel}</span> <span class="badge ${state.hourlyAllSnapshots ? "amber" : ""}">${state.hourlyAllSnapshots ? "全量时间粒度" : "严格整点 ≤5m"}</span></div>
+              <div class="card-sub">${activeLink ? `${activeLink.watched ? "★ 关注中 · " : ""}${activeLink.alias ? `[${esc(activeLink.alias)}] ` : ""}${esc(activeLink.title)}（${esc(activeLink.item_id)}）` : "暂无关注商品数据"}</div>
+            </div>
+          </div>
+          <div class="toolbar">
+            ${board.length ? `<select class="select" id="focusLinkSelect" style="max-width:260px;">
+              ${board.map((b) => `<option value="${esc(b.item_id)}" ${b.item_id === state.hourlyFocusItemId ? "selected" : ""}>${b.watched ? "★ " : ""}${esc((b.alias || b.title).slice(0, 20))} (${esc(b.item_id)})</option>`).join("")}
+            </select>` : ""}
+            ${activeLink?.watched ? `<button class="btn" id="editFocusAliasBtn">改备注</button>` : ""}
+            <button class="btn" id="gotoSyncWatchBtn">配置关注商品 (${watchedList.length})</button>
+            <button class="btn" id="toggleThBtn">预警阈值</button>
+            <label class="toggle-chip ${state.hourlyAllSnapshots ? "active" : ""}" title="关闭时仅显示整点后 5 分钟内（:00~:05）采集的严格整点快照；开启后显示全部时间粒度的采集快照">
+              <input type="checkbox" id="hourlyAllSnapToggle" ${state.hourlyAllSnapshots ? "checked" : ""} />
+              <span>全量数据</span>
+            </label>
+            <div class="preset-group" id="hourlyModeToggle">
+              <button class="pill ${!isDelta ? "active" : ""}" data-mode="cumulative">累计数据</button>
+              <button class="pill ${isDelta ? "active" : ""}" data-mode="delta">增量模式</button>
+            </div>
+            <select class="select" id="hourlyDateSelect">
+              ${dates.map((d) => `<option value="${esc(d)}" ${d === data.report_date ? "selected" : ""}>${esc(d)}</option>`).join("")}
+            </select>
+            ${activeLink ? `<button class="btn" id="focusLinkDrawerBtn">30天/SKU</button>` : ""}
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table class="hourly-main-table">
+            <thead><tr>
+              <th>${state.hourlyAllSnapshots ? "采集时间" : "整点"}</th>
+              <th class="num col-group-start">成交金额</th>
+              <th class="num">访客</th>
+              <th class="num col-group-start">支付件数</th>
+              <th class="num">支付人数</th><th class="num col-rate">支付率</th>
+              <th class="num col-group-start">加购</th><th class="num col-rate">加购率</th>
+              <th class="num col-group-start">收藏</th><th class="num col-rate">收藏率</th>
+              <th class="num col-group-start">搜索访客<span class="sub-code">商品及其他</span></th>
+              <th class="num">搜索成交</th><th class="num col-rate">搜索转化率</th>
+            </tr></thead>
+            <tbody>
+              ${[...linkRows].reverse().map((r) => {
+                const m = isDelta ? r.delta : r.cumulative;
+                return `<tr${r.missing ? ` style="opacity:0.55;"` : ""}>
+                  <td><strong>${esc(r.hour)}</strong>${!r.missing && isDelta && r.span_hours && r.span_hours > 1.35 ? `<span class="span-tag" title="距上一有效快照 ${r.span_hours.toFixed(1)} 小时">${r.span_hours.toFixed(1)}h</span>` : ""}</td>
+                  <td class="num col-group-start"><strong>${fmtCny(m.pay_amt, 2)}</strong></td>
+                  <td class="num"><strong>${fmtInt(m.uv)}</strong></td>
+                  <td class="num col-group-start"><strong>${fmtInt(m.pay_units)}</strong></td>
+                  <td class="num"><strong>${fmtInt(m.pay_buyers)}</strong></td>
+                  <td class="num col-rate">${fmtRate(m.pay_buyers, m.uv)}</td>
+                  <td class="num col-group-start">${fmtInt(m.cart_cnt)}</td>
+                  <td class="num col-rate">${fmtRate(m.cart_cnt, m.uv)}</td>
+                  <td class="num col-group-start">${fmtInt(m.collect_cnt)}</td>
+                  <td class="num col-rate">${fmtRate(m.collect_cnt, m.uv)}</td>
+                  <td class="num col-group-start"><strong>${fmtInt(m.search_item_uv)}</strong></td>
+                  <td class="num"><strong>${fmtInt(m.search_item_pay_buyers)}</strong></td>
+                  <td class="num col-rate">${fmtRate(m.search_item_pay_buyers, m.search_item_uv)}</td>
+                </tr>`;
+              }).join("") || `<tr><td colspan="13" class="empty-state">${state.hourlyAllSnapshots ? "该商品当日暂无采集数据，可点右上角「立即采集」抓取" : "当日暂无严格整点快照（仅显示 :00~:05 内采集的数据），可打开上方「全量数据」开关查看全部采集记录"}</td></tr>`}
+            </tbody>
+          </table>
+        </div>
+
+        <div style="margin-top:16px;">
+          <div class="paid-header-bar">
+            <div>
+              <div class="card-title">付费统计 · ${esc(paidRow?.hour || "—")} <span class="badge ${isDelta ? "amber" : "blue"}">${modeLabel}</span></div>
+              <div class="card-sub" style="margin-top:3px;">直通车 · 人群推广 · 全站推广（万相台口径 · 直接成交笔数 · 点击下方任意整点行切换时段）</div>
+              <div class="card-sub" style="margin-top:2px;">付费合计 <strong>${fmtCny(totalPaidSpend, 2)}</strong> ｜ 单品成交 <strong>${fmtCny(linkPayAmt, 2)}</strong></div>
+            </div>
+            <div class="paid-header-metrics">
+              <div class="mini-kpi">
+                <div class="mini-kpi-label">总费比</div>
+                <div class="mini-kpi-val">${fmtPct(totalFeeRatio, 1)}</div>
+              </div>
+              <div class="mini-kpi">
+                <div class="mini-kpi-label">综合 ROI</div>
+                <div class="mini-kpi-val">${isNum(totalRoi) ? fmtNum(totalRoi, 2) + "x" : "—"}</div>
+              </div>
+              ${renderDonutChart(paidSlices)}
+            </div>
+          </div>
+
+          <div class="table-wrap">
+            <table>
+              <thead><tr>
+                <th>整点</th>
+                <th class="num">直通车花费</th><th class="num">直通车点击</th>
+                <th class="num">直通车成交</th><th class="num">直通车转化率</th>
+                <th class="num">直通车加购</th><th class="num">直通车加购率</th>
+                <th class="num">直通车收藏</th><th class="num">直通车收藏率</th>
+                <th class="num">人群花费</th><th class="num">人群点击</th>
+                <th class="num">人群成交</th><th class="num">人群转化率</th>
+                <th class="num">人群加购</th><th class="num">人群加购率</th>
+                <th class="num">人群收藏</th><th class="num">人群收藏率</th>
+                <th class="num">全站花费</th><th class="num">全站点击</th>
+                <th class="num">全站成交</th><th class="num">全站转化率</th>
+                <th class="num">全站加购</th><th class="num">全站加购率</th>
+                <th class="num">全站收藏</th><th class="num">全站收藏率</th>
+              </tr></thead>
+              <tbody>
+                ${[...linkRows].reverse().map((r) => {
+                  const m = isDelta ? r.delta : r.cumulative;
+                  const active = paidRow && r.hour === paidRow.hour;
+                  const badZtc = isDelta && isNum(m.ztc_spend) && m.ztc_spend >= (thresholds.high_spend_zero_dir_orders ?? 80) && (!m.ztc_dir_orders);
+                  const badCrw = isDelta && isNum(m.crowd_spend) && m.crowd_spend >= (thresholds.high_spend_zero_dir_orders ?? 80) && (!m.crowd_dir_orders);
+                  return `<tr class="clickable" data-paid-hour="${esc(r.hour)}" style="${active ? "background:var(--accent-soft);" : ""}">
+                    <td><strong>${esc(r.hour)}</strong></td>
+                    <td class="num" style="${badZtc ? "color:var(--red);font-weight:800;" : ""}"><strong>${fmtCny(m.ztc_spend, 2)}</strong></td>
+                    <td class="num"><strong>${fmtInt(m.ztc_clicks)}</strong></td>
+                    <td class="num"><strong>${fmtInt(m.ztc_dir_orders)}</strong></td>
+                    <td class="num" style="color:var(--muted);">${fmtRate(m.ztc_dir_orders, m.ztc_clicks)}</td>
+                    <td class="num"><strong>${fmtInt(m.ztc_carts)}</strong></td>
+                    <td class="num" style="color:var(--muted);">${fmtRate(m.ztc_carts, m.ztc_clicks)}</td>
+                    <td class="num"><strong>${fmtInt(m.ztc_collects)}</strong></td>
+                    <td class="num" style="color:var(--muted);">${fmtRate(m.ztc_collects, m.ztc_clicks)}</td>
+                    <td class="num" style="${badCrw ? "color:var(--red);font-weight:800;" : ""}"><strong>${fmtCny(m.crowd_spend, 2)}</strong></td>
+                    <td class="num"><strong>${fmtInt(m.crowd_clicks)}</strong></td>
+                    <td class="num"><strong>${fmtInt(m.crowd_dir_orders)}</strong></td>
+                    <td class="num" style="color:var(--muted);">${fmtRate(m.crowd_dir_orders, m.crowd_clicks)}</td>
+                    <td class="num"><strong>${fmtInt(m.crowd_carts)}</strong></td>
+                    <td class="num" style="color:var(--muted);">${fmtRate(m.crowd_carts, m.crowd_clicks)}</td>
+                    <td class="num"><strong>${fmtInt(m.crowd_collects)}</strong></td>
+                    <td class="num" style="color:var(--muted);">${fmtRate(m.crowd_collects, m.crowd_clicks)}</td>
+                    <td class="num">${fmtCny(m.site_spend, 2)}</td>
+                    <td class="num">${fmtInt(m.site_clicks)}</td>
+                    <td class="num">${fmtInt(m.site_dir_orders)}</td>
+                    <td class="num" style="color:var(--muted);">${fmtRate(m.site_dir_orders, m.site_clicks)}</td>
+                    <td class="num">${fmtInt(m.site_carts)}</td>
+                    <td class="num" style="color:var(--muted);">${fmtRate(m.site_carts, m.site_clicks)}</td>
+                    <td class="num">${fmtInt(m.site_collects)}</td>
+                    <td class="num" style="color:var(--muted);">${fmtRate(m.site_collects, m.site_clicks)}</td>
+                  </tr>`;
+                }).join("") || `<tr><td colspan="25" class="empty-state">暂无数据</td></tr>`}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="grid-2" style="margin-top:14px;">
+          <div>
+            <div class="card-sub" style="margin-bottom:6px;">每整点${modeLabel}访客</div>
+            ${renderSimpleBarChart(uvChartRows, "hour", "val", `${modeLabel}访客`, "var(--chart-1)")}
+          </div>
+          <div>
+            <div class="card-sub" style="margin-bottom:6px;">每整点${modeLabel}直通车花费</div>
+            ${renderSimpleBarChart(spendChartRows, "hour", "val", `${modeLabel}直通车花费`, "var(--chart-2)")}
+          </div>
+        </div>
+      </div>
+
+      ${selFocusFlow ? `<details class="card">
+        <summary style="cursor:pointer;font-weight:700;font-size:13px;">展开三级流量来源明细（${esc(selFocusFlow.hour)} · ${modeLabel}）</summary>
+        <div style="margin-top:10px;" class="table-wrap">
+          <table>
+            <thead><tr><th>流量来源</th><th class="num">层级</th><th class="num">${isDelta ? "小时UV" : "访客UV"}</th><th class="num">占比</th><th class="num">${isDelta ? "小时成交人数" : "成交人数"}</th><th class="num">支付金额</th></tr></thead>
+            <tbody>
+              ${(selFocusFlow.channels || []).map((ch) => {
+                const indent = Math.max(0, (Number(ch.pageLevel) || 1) - 1) * 16;
+                return `<tr>
+                  <td style="padding-left:${10 + indent}px;">${esc(ch.pageName)}<span class="sub-code">${esc(ch.path)}</span></td>
+                  <td class="num">L${esc(ch.pageLevel || "")}</td>
+                  <td class="num"><strong>${fmtInt(isDelta ? ch.delta_uv : ch.cum_uv)}</strong></td>
+                  <td class="num">${fmtPct(ch.cum_uvRatio, 2)}</td>
+                  <td class="num"><strong>${fmtInt(isDelta ? ch.delta_payByrCnt : ch.cum_payByrCnt)}</strong></td>
+                  <td class="num">${fmtCny(isDelta ? ch.delta_payAmt : ch.cum_payAmt, 2)}</td>
+                </tr>`;
+              }).join("")}
+            </tbody>
+          </table>
+        </div>
+      </details>` : ""}`;
+
+    $("hourlyModeToggle").querySelectorAll("button[data-mode]").forEach((btn) => btn.addEventListener("click", () => { state.hourlyMode = btn.dataset.mode; renderWatched(); }));
+    $("hourlyAllSnapToggle")?.addEventListener("change", (e) => { state.hourlyAllSnapshots = !!e.target.checked; state.hourlyPaidHour = ""; state.hourlySelectedFlow = ""; renderWatched(); });
+    $("hourlyDateSelect")?.addEventListener("change", (e) => { state.hourlyDate = e.target.value; state.hourlyFocusItemId = ""; renderWatched(); });
+    $("focusLinkSelect")?.addEventListener("change", (e) => { state.hourlyFocusItemId = e.target.value; state.hourlyPaidHour = ""; renderWatched(); });
+    document.querySelectorAll("tr[data-paid-hour]").forEach((tr) => tr.addEventListener("click", () => { state.hourlyPaidHour = tr.dataset.paidHour; renderWatched(); }));
+    $("focusLinkDrawerBtn")?.addEventListener("click", () => activeLink && openProductDrawer(activeLink.item_id, activeLink.title));
+    $("editFocusAliasBtn")?.addEventListener("click", async () => {
+      if (!activeLink) return;
+      const next = prompt(`修改商品 ${activeLink.item_id} 的备注（留空可清除备注）：`, activeLink.alias || "");
+      if (next === null) return;
+      try {
+        await postJson("/api/watched", { action: "update_alias", shop: state.shop, item_id: activeLink.item_id, alias: next.trim() });
+        renderWatched();
+      } catch (err) { alert(err.message); }
+    });
+    $("gotoSyncWatchBtn")?.addEventListener("click", () => {
+      state.tab = "sync";
+      $("mainNav").querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.tab === "sync"));
+      renderActiveTab();
+    });
+    $("toggleThBtn")?.addEventListener("click", () => { state.showThresholdEditor = !state.showThresholdEditor; renderWatched(); });
+    $("closeThBtn")?.addEventListener("click", () => { state.showThresholdEditor = false; renderWatched(); });
+    $("saveThBtn")?.addEventListener("click", async () => {
+      await postJson("/api/alerts/thresholds", {
+        high_spend_zero_dir_orders: Number($("thHighSpend").value),
+        spend_spike_ratio: Number($("thSpikeRatio").value),
+        search_uv_spike: Number($("thSearchUv").value),
+        low_cvr_min_uv: Number($("thLowCvrUv").value),
+      });
+      state.showThresholdEditor = false;
+      renderWatched();
+    });
+  }
+
+  async function renderSyncCenter() {
+    const [jobsData, statusData, watchData] = await Promise.all([
+      api("/api/jobs"),
+      api("/api/sync/status"),
+      api("/api/watched", { shop: state.shop }),
+    ]);
+    const jobs = jobsData.jobs || [];
+    const caps = jobsData.capabilities || [];
+    const runs = statusData.runs || [];
+    const watchedList = watchData.items || [];
+    const candidates = watchData.candidates || [];
+
+    $("viewRoot").innerHTML = `
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <div class="card-title">关注商品配置（当前 ${watchedList.length} 款）</div>
+            <div class="card-sub">加入列表的商品都会按「关注商品整点核心监控」每整点自动采集，也可点右侧按钮立即采集</div>
+          </div>
+          <button class="btn btn-primary" id="syncWatchedNowBtn">立即采集关注商品</button>
+        </div>
+        <div class="toolbar" style="margin-bottom:12px;">
+          <select class="select" id="watchCandidateSel" style="max-width:280px;">
+            <option value="">从本店商品快速选择...</option>
+            ${candidates.map((c) => `<option value="${esc(c.item_id)}">[${esc(c.state || "")}] ${esc((c.title || c.item_id).slice(0, 24))} (${esc(c.item_id)})</option>`).join("")}
+          </select>
+          <input class="input" id="watchItemIdInput" placeholder="或手动输入商品 ID" style="width:170px;" />
+          <input class="input" id="watchAliasInput" placeholder="备注（可选，如 188主推）" style="width:170px;" />
+          <button class="btn btn-primary" id="watchAddBtn">添加关注商品</button>
+        </div>
+        <div class="table-wrap" style="max-height:240px;">
+          <table>
+            <thead><tr><th>主图</th><th>商品 ID</th><th>备注</th><th>商品标题</th><th>主档状态</th><th>添加时间</th><th class="num">操作</th></tr></thead>
+            <tbody>
+              ${watchedList.map((w) => `<tr>
+                <td>${w.pict_url ? `<img class="item-thumb" src="${esc(w.pict_url)}" referrerpolicy="no-referrer" alt="" />` : `<span class="badge">无图</span>`}</td>
+                <td><strong>${esc(w.item_id)}</strong></td>
+                <td>
+                  <div style="display:flex;align-items:center;gap:6px;">
+                    <input class="input" data-alias-input="${esc(w.item_id)}" value="${esc(w.alias || "")}" placeholder="填写备注" style="width:130px;padding:4px 8px;" />
+                    <button class="btn" data-save-alias="${esc(w.item_id)}" style="padding:4px 8px;">保存</button>
+                  </div>
+                </td>
+                <td><span class="cell-title" title="${esc(w.title)}">${esc(w.title)}</span></td>
+                <td><span class="badge ${w.qn_state === "出售中" ? "green" : ""}">${esc(w.qn_state || "—")}</span></td>
+                <td>${esc(shortTs(w.added_at))}</td>
+                <td class="num"><button class="btn" data-remove-watch="${esc(w.item_id)}">移除</button></td>
+              </tr>`).join("") || `<tr><td colspan="7" class="empty-state">暂无关注商品，请在上方添加</td></tr>`}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <div class="card-title">已配置的自定义采集任务（${jobs.length} 个）</div>
+            <div class="card-sub">勾选「整点自动调度」的任务会在每天 01:00–23:00 整点自动运行；随时可点「立即执行」</div>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>任务名称</th><th>包含能力</th><th>目标范围</th><th>整点自动</th><th class="num">操作</th></tr></thead>
+            <tbody>
+              ${jobs.map((j) => `<tr>
+                <td><strong>${esc(j.name)}</strong><span class="sub-code">${esc(j.job_id)} · ${esc(j.description)}</span></td>
+                <td>${(j.capabilities || []).map((c) => `<span class="badge blue" style="margin-right:4px;">${esc(c)}</span>`).join("")}</td>
+                <td>${j.target_mode === "watched" ? "全部关注商品" : (j.target_mode === "custom" ? `指定: ${esc(j.custom_items)}` : "全店")}</td>
+                <td>${j.schedule_hourly ? `<span class="badge green">已开启</span>` : `<span class="badge">仅手动</span>`}</td>
+                <td class="num">
+                  <button class="btn btn-primary" data-run-job="${esc(j.job_id)}">立即执行</button>
+                  <button class="btn" data-edit-job="${esc(j.job_id)}">编辑</button>
+                  ${j.job_id !== "watched_hourly" ? `<button class="btn" data-del-job="${esc(j.job_id)}">删除</button>` : ""}
+                </td>
+              </tr>`).join("")}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <div class="card-title" id="jobFormTitle">新建 / 编辑自定义采集任务</div>
+            <div class="card-sub">自由组合下方已探明边界的原子采集能力（全部为只读纯 API 直调）</div>
+          </div>
+        </div>
+        <div class="toolbar" style="margin-bottom:12px;">
+          <input type="hidden" id="jobIdInput" value="" />
+          <input class="input" id="jobNameInput" placeholder="任务名称（如：早晚SKU与分时核对）" style="width:240px;" />
+          <select class="select" id="jobTargetMode">
+            <option value="watched">目标：全部关注商品</option>
+            <option value="custom">目标：自定义商品 ID</option>
+          </select>
+          <input class="input" id="jobCustomItems" placeholder="自定义商品ID，逗号分隔" style="width:200px;" />
+          <label class="card-sub"><input type="checkbox" id="jobSchedCheck" /> 参与整点自动调度</label>
+          <button class="btn btn-primary" id="saveJobBtn">保存任务</button>
+        </div>
+        <div class="grid-caps" id="capCheckboxGrid">
+          ${caps.map((c) => `
+            <label class="cap-card cap-check">
+              <input type="checkbox" value="${esc(c.id)}" />
+              <div>
+                <div><strong>${esc(c.name)}</strong> <span class="badge">${esc(c.platform)} · ${esc(c.channel)} · ~${c.est_seconds}s</span></div>
+                <div class="card-sub" style="margin-top:3px;">字段：${esc(c.fields)}</div>
+                <div class="card-sub" style="margin-top:2px;">边界：${esc(c.boundary)}</div>
+              </div>
+            </label>`).join("")}
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div class="card-title">最近采集运行记录（${runs.length} 条）</div>
+          <button class="btn" id="reloadRunsBtn">刷新日志</button>
+        </div>
+        <div class="table-wrap" style="max-height:320px;">
+          <table>
+            <thead><tr><th>开始时间</th><th>任务</th><th>触发方式</th><th>状态</th><th>结果摘要</th></tr></thead>
+            <tbody>
+              ${runs.map((r) => `<tr>
+                <td>${esc(shortTs(r.started_at))}</td>
+                <td>${esc(r.job_id)}</td>
+                <td>${esc(r.trigger)}</td>
+                <td><span class="badge ${r.status === "ok" ? "green" : (r.status === "running" ? "blue" : (r.status === "partial" ? "amber" : "red"))}">${esc(r.status)}</span></td>
+                <td>${esc(r.summary)}</td>
+              </tr>`).join("") || `<tr><td colspan="5" class="empty-state">暂无运行记录</td></tr>`}
+            </tbody>
+          </table>
+        </div>
+        ${runs.length && runs[0].log_text ? `<div style="margin-top:10px;"><div class="card-sub" style="margin-bottom:4px;">最近一次详细日志（${esc(runs[0].run_id)}）：</div><div class="code-block">${esc(runs[0].log_text)}</div></div>` : ""}
+      </div>`;
+
+    $("syncWatchedNowBtn")?.addEventListener("click", () => triggerSync("watched_hourly"));
+    $("watchCandidateSel")?.addEventListener("change", (e) => { if (e.target.value && $("watchItemIdInput")) $("watchItemIdInput").value = e.target.value; });
+    $("watchAddBtn")?.addEventListener("click", async () => {
+      const btn = $("watchAddBtn");
+      const iid = ($("watchItemIdInput")?.value || "").trim();
+      const alias = ($("watchAliasInput")?.value || "").trim();
+      if (!iid) return alert("请输入或选择商品 ID");
+      btn.disabled = true;
+      btn.textContent = "校验商品ID中...";
+      try {
+        await postJson("/api/watched", { action: "add", shop: state.shop, item_id: iid, alias });
+        state.hourlyFocusItemId = iid;
+        renderSyncCenter();
+      } catch (err) {
+        alert(err.message);
+        btn.disabled = false;
+        btn.textContent = "添加关注商品";
+      }
+    });
+    document.querySelectorAll("button[data-save-alias]").forEach((btn) => btn.addEventListener("click", async () => {
+      const iid = btn.dataset.saveAlias;
+      const input = document.querySelector(`input[data-alias-input="${iid}"]`);
+      const alias = (input?.value || "").trim();
+      btn.disabled = true;
+      btn.textContent = "保存中...";
+      try {
+        await postJson("/api/watched", { action: "update_alias", shop: state.shop, item_id: iid, alias });
+        renderSyncCenter();
+      } catch (err) {
+        alert(err.message);
+        btn.disabled = false;
+        btn.textContent = "保存";
+      }
+    }));
+    document.querySelectorAll("input[data-alias-input]").forEach((inp) => inp.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        document.querySelector(`button[data-save-alias="${inp.dataset.aliasInput}"]`)?.click();
+      }
+    }));
+    document.querySelectorAll("button[data-remove-watch]").forEach((btn) => btn.addEventListener("click", async () => {
+      await postJson("/api/watched", { action: "remove", shop: state.shop, item_id: btn.dataset.removeWatch });
+      renderSyncCenter();
+    }));
+
+    document.querySelectorAll("button[data-run-job]").forEach((btn) => btn.addEventListener("click", () => triggerSync(btn.dataset.runJob)));
+    document.querySelectorAll("button[data-del-job]").forEach((btn) => btn.addEventListener("click", async () => {
+      if (!confirm("确认删除该采集任务？")) return;
+      await postJson("/api/jobs", { action: "delete", job_id: btn.dataset.delJob });
+      renderSyncCenter();
+    }));
+    document.querySelectorAll("button[data-edit-job]").forEach((btn) => btn.addEventListener("click", () => {
+      const j = jobs.find((x) => x.job_id === btn.dataset.editJob);
+      if (!j) return;
+      $("jobFormTitle").textContent = `正在编辑：${j.name} (${j.job_id})`;
+      $("jobIdInput").value = j.job_id;
+      $("jobNameInput").value = j.name;
+      $("jobTargetMode").value = j.target_mode;
+      $("jobCustomItems").value = j.custom_items || "";
+      $("jobSchedCheck").checked = !!j.schedule_hourly;
+      $("capCheckboxGrid").querySelectorAll("input[type=checkbox]").forEach((cb) => { cb.checked = (j.capabilities || []).includes(cb.value); });
+      $("jobFormTitle").scrollIntoView({ behavior: "smooth" });
+    }));
+    $("saveJobBtn").addEventListener("click", async () => {
+      const selectedCaps = [...$("capCheckboxGrid").querySelectorAll("input[type=checkbox]:checked")].map((cb) => cb.value);
+      try {
+        await postJson("/api/jobs", {
+          job_id: $("jobIdInput").value.trim() || undefined,
+          name: $("jobNameInput").value.trim(),
+          target_mode: $("jobTargetMode").value,
+          custom_items: $("jobCustomItems").value.trim(),
+          schedule_hourly: $("jobSchedCheck").checked,
+          capabilities: selectedCaps,
+        });
+        renderSyncCenter();
+      } catch (err) { alert(err.message); }
+    });
+    $("reloadRunsBtn").addEventListener("click", renderSyncCenter);
+  }
+
+  async function renderOverview() {
+    const data = await api("/api/overview", { shop: state.shop, start: state.start, end: state.end });
+    const s = data.summary || {}, p = data.previous_summary || {};
+    const maxChan = Math.max(...(data.channels || []).map((c) => Number(c.spend) || 0), 1);
+    $("viewRoot").innerHTML = `
+      <div class="kpi-grid">
+        <div class="kpi-card"><div class="kpi-label"><span>全店支付额</span>${fmtDelta(s.revenue, p.revenue)}</div><div class="kpi-value">${fmtCny(s.revenue, 0)}</div><div class="kpi-sub">${s.days || 0} 天</div></div>
+        <div class="kpi-card"><div class="kpi-label"><span>万相台总花费</span>${fmtDelta(s.ad_spend, p.ad_spend)}</div><div class="kpi-value">${fmtCny(s.ad_spend, 0)}</div><div class="kpi-sub">费比 ${fmtPct(s.ad_ratio, 1)}</div></div>
+        <div class="kpi-card"><div class="kpi-label"><span>综合 ROAS</span>${fmtDelta(s.roas, p.roas)}</div><div class="kpi-value">${isNum(s.roas) ? fmtNum(s.roas, 2) + "x" : "—"}</div><div class="kpi-sub">全店支付 ÷ 总花费</div></div>
+        <div class="kpi-card"><div class="kpi-label"><span>成交订单 / 件数</span>${fmtDelta(s.orders, p.orders)}</div><div class="kpi-value">${fmtInt(s.orders)} / ${fmtInt(s.units)}</div><div class="kpi-sub">客单 ${fmtCny(s.avg_order_value, 1)}</div></div>
+        <div class="kpi-card"><div class="kpi-label"><span>成功退款额</span>${fmtDelta(s.refund_amt, p.refund_amt)}</div><div class="kpi-value">${fmtCny(s.refund_amt, 0)}</div><div class="kpi-sub">退款占比 ${fmtPct(s.refund_ratio, 1)}</div></div>
+      </div>
+      <div class="grid-2" style="grid-template-columns:2fr 1fr;">
+        <div class="card"><div class="card-header"><div class="card-title">每日支付额 vs 万相台花费</div><div class="card-sub">${esc(data.period.start_date)} ~ ${esc(data.period.end_date)}</div></div>${renderComboChart(data.daily, "report_date", "revenue", "ad_spend", "全店支付额", "万相台花费")}</div>
+        <div class="card"><div class="card-header"><div class="card-title">万相台渠道花费</div></div><div class="bar-list">${(data.channels || []).map((c) => `<div class="bar-row"><div class="bar-row-top"><span>${esc(c.label)}</span><strong>${fmtCny(c.spend, 2)}</strong></div><div class="bar-track"><div class="bar-fill" style="width:${(c.spend / maxChan * 100).toFixed(1)}%"></div></div></div>`).join("")}</div></div>
+      </div>`;
+  }
+
+  async function renderAnalysis() {
+    const isProd = state.analysisSub === "products";
+    if (isProd) {
+      const data = await api("/api/products", { shop: state.shop, start: state.start, end: state.end });
+      $("viewRoot").innerHTML = `
+        <div class="card">
+          <div class="card-header">
+            <div class="preset-group" id="anaSubToggle">
+              <button class="pill active" data-sub="products">商品全览 (${data.count})</button>
+              <button class="pill" data-sub="campaigns">广告计划</button>
+            </div>
+            <div class="card-sub">点击任意商品查看 30 天趋势与 SKU</div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>商品</th><th>状态</th><th class="num">库存</th><th class="num">区间支付额</th><th class="num">件数</th><th class="num">推广花费</th><th class="num">归因成交</th><th class="num">广告ROI</th><th class="num">退款额</th></tr></thead>
+              <tbody>${data.rows.map((r) => `<tr class="clickable" data-item-id="${esc(r.item_id)}" data-item-title="${esc(r.title)}">
+                <td><span class="cell-title" title="${esc(r.title)}">${esc(r.title)}</span><span class="sub-code">${esc(r.item_id)}</span></td>
+                <td><span class="badge ${r.state === "出售中" ? "green" : ""}">${esc(r.state)}</span></td>
+                <td class="num">${fmtInt(r.stock)}</td>
+                <td class="num"><strong>${fmtCny(r.revenue, 2)}</strong></td>
+                <td class="num">${fmtInt(r.units)}</td>
+                <td class="num">${fmtCny(r.ad_spend, 2)}</td>
+                <td class="num">${fmtCny(r.ad_revenue, 2)}</td>
+                <td class="num">${isNum(r.ad_roi) ? fmtNum(r.ad_roi, 2) : "—"}</td>
+                <td class="num">${fmtCny(r.refund_amt, 2)}</td>
+              </tr>`).join("")}</tbody>
+            </table>
+          </div>
+        </div>`;
+      document.querySelectorAll("tr[data-item-id]").forEach((tr) => tr.addEventListener("click", () => openProductDrawer(tr.dataset.itemId, tr.dataset.itemTitle)));
+    } else {
+      const data = await api("/api/campaigns", { shop: state.shop, start: state.start, end: state.end });
+      $("viewRoot").innerHTML = `
+        <div class="card">
+          <div class="card-header">
+            <div class="preset-group" id="anaSubToggle">
+              <button class="pill" data-sub="products">商品全览</button>
+              <button class="pill active" data-sub="campaigns">广告计划 (${data.count})</button>
+            </div>
+            <div class="card-sub">历史 15 天归因 + 今日实时花费</div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>计划名称</th><th>场景</th><th>状态</th><th class="num">区间花费</th><th class="num">点击</th><th class="num">CPC</th><th class="num">归因成交</th><th class="num">ROI</th><th class="num">今日实时花费</th></tr></thead>
+              <tbody>${data.rows.map((r) => `<tr>
+                <td><span class="cell-title" title="${esc(r.title)}">${esc(r.title)}</span><span class="sub-code">${esc(r.campaign_id)}</span></td>
+                <td>${esc(r.scene || "—")}</td>
+                <td><span class="badge ${r.display_status === "start" ? "green" : ""}">${esc(r.display_status || "—")}</span></td>
+                <td class="num"><strong>${fmtCny(r.spend, 2)}</strong></td>
+                <td class="num">${fmtInt(r.clicks)}</td>
+                <td class="num">${fmtCny(r.cpc, 2)}</td>
+                <td class="num">${fmtCny(r.attributed_amount, 2)}</td>
+                <td class="num">${isNum(r.roi) ? fmtNum(r.roi, 2) : "—"}</td>
+                <td class="num">${fmtCny(r.live_spend, 2)}</td>
+              </tr>`).join("")}</tbody>
+            </table>
+          </div>
+        </div>`;
+    }
+    $("anaSubToggle").querySelectorAll("button[data-sub]").forEach((b) => b.addEventListener("click", () => { state.analysisSub = b.dataset.sub; renderAnalysis(); }));
+  }
+
+  async function renderExplorer() {
+    const datasets = state.meta?.datasets || [];
+    if (!state.explorerDataset && datasets.length) {
+      state.explorerDataset = (datasets.find((d) => d.row_count > 0) || datasets[0]).dataset;
+    }
+    $("viewRoot").innerHTML = `
+      <div class="explorer-layout">
+        <div class="card"><div class="card-header"><div class="card-title">全部数据集 (${datasets.length})</div></div>
+          <div class="dataset-list" id="dsList">${datasets.map((d) => `
+            <button class="dataset-item ${d.dataset === state.explorerDataset ? "active" : ""}" data-ds="${esc(d.dataset)}">
+              <span class="dataset-name">${esc(d.dataset)}</span>
+              <span class="dataset-meta"><span>${esc(d.source || "")}</span><strong>${fmtInt(d.row_count)} 行</strong></span>
+            </button>`).join("")}</div>
+        </div>
+        <div class="card" id="dsDetail"><div class="empty-state">加载中...</div></div>
+      </div>`;
+    $("dsList").querySelectorAll("button[data-ds]").forEach((btn) => btn.addEventListener("click", () => {
+      state.explorerDataset = btn.dataset.ds; state.explorerScope = ""; state.explorerOffset = 0; renderExplorer();
+    }));
+    const ds = state.explorerDataset;
+    const isHist = ds.includes("daily") || ds === "alimama.campaigns";
+    const data = await api("/api/dataset", { dataset: ds, shop: state.shop, start: isHist ? state.start : "", end: isHist ? state.end : "", scope: state.explorerScope, q: state.explorerSearch, limit: state.explorerLimit, offset: state.explorerOffset });
+    const cols = data.columns || [], rows = data.rows || [];
+    const csvQs = new URLSearchParams({ dataset: ds, shop: state.shop, ...(state.explorerScope ? { scope: state.explorerScope } : {}), ...(state.explorerSearch ? { q: state.explorerSearch } : {}) });
+    $("dsDetail").innerHTML = `
+      <div class="card-header">
+        <div><div class="card-title">${esc(ds)}</div><div class="card-sub">共 ${fmtInt(data.total)} 行 · ${cols.length} 列</div></div>
+        <div class="toolbar">
+          <input class="input" id="expSearch" value="${esc(state.explorerSearch)}" placeholder="回车搜索..." />
+          <a class="btn btn-primary" href="/api/dataset.csv?${csvQs}" download>导出 CSV</a>
+        </div>
+      </div>
+      <div class="table-wrap"><table>
+        <thead><tr>${cols.map((c) => `<th class="${c.kind === "metric" || c.fmt === "int" ? "num" : ""}">${esc(c.label)}</th>`).join("")}</tr></thead>
+        <tbody>${rows.map((r) => `<tr>${cols.map((c) => `<td class="${c.kind === "metric" || c.fmt === "int" ? "num" : ""}">${fmtCell(r[c.key], c.fmt)}</td>`).join("")}</tr>`).join("") || `<tr><td colspan="${Math.max(cols.length, 1)}" class="empty-state">无数据</td></tr>`}</tbody>
+      </table></div>`;
+    $("expSearch").addEventListener("keydown", (e) => { if (e.key === "Enter") { state.explorerSearch = e.target.value.trim(); state.explorerOffset = 0; renderExplorer(); } });
+  }
+
+  async function openProductDrawer(itemId, title) {
+    $("drawerTitle").textContent = title || itemId;
+    $("drawerSub").textContent = `商品 ID: ${itemId} · ${state.start} ~ ${state.end}`;
+    $("drawerBody").innerHTML = `<div class="empty-state">加载中...</div>`;
+    $("drawerBackdrop").classList.remove("hidden");
+    $("detailDrawer").classList.remove("hidden");
+    const d = await api("/api/product_detail", { shop: state.shop, item_id: itemId, start: state.start, end: state.end });
+    $("drawerBody").innerHTML = `
+      <div class="card"><div class="card-title" style="margin-bottom:8px;">每日支付额 vs 单品广告花费</div>${renderComboChart(d.daily, "report_date", "revenue", "ad_spend", "商品支付额", "单品广告花费")}</div>
+      <div class="card"><div class="card-title" style="margin-bottom:8px;">关联 SKU（${d.skus.length}）</div>${d.skus.length ? `<div class="table-wrap" style="max-height:220px;"><table><thead><tr><th>SKU ID</th><th>标题</th></tr></thead><tbody>${d.skus.map((s) => `<tr><td>${esc(s.sku_id)}</td><td>${esc(s.title)}</td></tr>`).join("")}</tbody></table></div>` : `<div class="card-sub">无 SKU 记录</div>`}</div>`;
+  }
+
+  async function renderAuth() {
+    const info = await api("/api/auth/config");
+    const cfg = info.config || {};
+    const last = info.last_check || null;
+
+    const statusBadge = (ok) => ok ? `<span class="badge green">已连通</span>` : `<span class="badge red">未就绪</span>`;
+
+    $("viewRoot").innerHTML = `
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <div class="card-title">一键账号 &amp; Cookies 连接检测</div>
+            <div class="card-sub">只检测万相台与生意参谋登录态是否有效，绝不存储或回显任何 Cookie / Token 原文${last ? ` · 上次检测：${esc(shortTs(last.checked_at))}` : " · 尚未检测"}</div>
+          </div>
+          <div class="toolbar">
+            <a class="btn" href="https://one.alimama.com" target="_blank" rel="noreferrer">打开万相台登录</a>
+            <a class="btn" href="https://sycm.taobao.com" target="_blank" rel="noreferrer">打开生意参谋登录</a>
+            <button class="btn btn-primary" id="runAuthCheckBtn">一键检测登录态 / Cookies</button>
+          </div>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <div class="kpi-label"><span>当前浏览器登录账号</span>${last?.current_account ? `<span class="badge green">已识别</span>` : `<span class="badge">待检测</span>`}</div>
+            <div class="kpi-value" style="font-size:17px;">${esc(last?.current_account || "点击右上角一键检测")}</div>
+            <div class="kpi-sub">取数模式：${esc(cfg.mode || "extension")}</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label"><span>万相台 (alimama)</span>${last ? statusBadge(last.alimama?.ok) : `<span class="badge">未检测</span>`}</div>
+            <div class="kpi-value" style="font-size:16px;">${esc(last?.alimama?.summary || "尚未检测")}</div>
+            <div class="kpi-sub">用于直通车 / 人群 / 全站实时采集</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label"><span>生意参谋 (sycm)</span>${last ? statusBadge(last.sycm?.ok) : `<span class="badge">未检测</span>`}</div>
+            <div class="kpi-value" style="font-size:16px;">${esc(last?.sycm?.summary || "尚未检测")}</div>
+            <div class="kpi-sub">用于单品实时总览与搜索流量来源</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <div class="card-title">快捷读取 / 配置取数通道</div>
+              <div class="card-sub">保存后立即作用于「立即采集」和整点自动调度</div>
+            </div>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:10px;">
+            <label class="card-sub">取数方式
+              <select class="select" id="authModeSel" style="width:100%;margin-top:4px;">
+                <option value="extension" ${cfg.mode === "extension" ? "selected" : ""}>取数桥插件（推荐 · 最稳，支持 Ego Lite / Chrome / Windows）</option>
+                <option value="cookies" ${cfg.mode === "cookies" ? "selected" : ""}>Mac 直读系统 Chrome Cookies（无需插件，需在 Chrome 登录）</option>
+                <option value="auto" ${cfg.mode === "auto" ? "selected" : ""}>自动模式（优先插件，未连接时回退 Chrome Cookies）</option>
+              </select>
+            </label>
+            <label class="card-sub">取数桥扩展 ID（留空则自动连当前活跃插件）
+              <input class="input" id="authExtInput" style="width:100%;margin-top:4px;" value="${esc(cfg.extension_id || "")}" placeholder="32位小写扩展 ID，留空则自动匹配" />
+            </label>
+            <label class="card-sub">默认账号名（多账号切换时填写，单账号可留空）
+              <input class="input" id="authAccInput" style="width:100%;margin-top:4px;" value="${esc(cfg.account || "")}" placeholder="可选，如 店铺主号" />
+            </label>
+            <div class="toolbar">
+              <button class="btn btn-primary" id="saveAuthCfgBtn">保存配置</button>
+              <button class="btn" id="saveAndCheckBtn">保存并立即检测</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <div class="card-title">快捷账号保存 / 切换（取数桥插件）</div>
+              <div class="card-sub">首次使用可把当前浏览器已登录账号存一个名字，方便后续多店切换</div>
+            </div>
+          </div>
+          <div class="toolbar" style="margin-bottom:10px;">
+            <input class="input" id="saveAccNameInput" placeholder="给当前登录账号起个名字" style="flex:1;" />
+            <button class="btn btn-primary" id="saveCurrentAccBtn">保存当前登录账号</button>
+          </div>
+          ${(last?.saved_accounts || []).length ? `
+            <div class="table-wrap" style="max-height:150px;">
+              <table>
+                <thead><tr><th>已存账号名</th><th class="num">操作</th></tr></thead>
+                <tbody>${last.saved_accounts.map((a) => `<tr><td><strong>${esc(a.name)}</strong><span class="sub-code">${esc(a.raw)}</span></td><td class="num"><button class="btn" data-use-acc="${esc(a.name)}">切换使用</button></td></tr>`).join("")}</tbody>
+              </table>
+            </div>` : `<div class="card-sub" style="margin-bottom:10px;">插件中暂未保存命名账号（单店使用直接保持当前登录即可）。</div>`}
+          <div class="code-block" style="margin-top:10px;">首次使用 3 步引导：
+1. 在 Chrome / Ego Lite 打开扩展页加载取数桥目录：
+   ${esc(info.extension_path || "")}
+2. 在同一浏览器登录万相台 (one.alimama.com) 和生意参谋 (sycm.taobao.com)
+3. 点击上方「一键检测登录态 / Cookies」，两项变绿即可开始整点采集！</div>
+        </div>
+      </div>
+
+      ${last ? `<details class="card">
+        <summary style="cursor:pointer;font-weight:600;font-size:13px;">查看最近一次检测详情（已脱敏）</summary>
+        <div class="grid-2" style="margin-top:10px;">
+          <div><div class="card-sub" style="margin-bottom:4px;">万相台检测日志</div><div class="code-block">${esc(last.alimama?.detail || "—")}</div></div>
+          <div><div class="card-sub" style="margin-bottom:4px;">生意参谋检测日志</div><div class="code-block">${esc(last.sycm?.detail || "—")}</div></div>
+        </div>
+      </details>` : ""}`;
+
+    const doCheck = async () => {
+      const btn = $("runAuthCheckBtn");
+      if (btn) { btn.disabled = true; btn.textContent = "检测中（约5~15秒）..."; }
+      try {
+        await postJson("/api/auth/check", {});
+        await renderAuth();
+      } catch (err) {
+        alert("检测失败：" + err.message);
+        if (btn) { btn.disabled = false; btn.textContent = "一键检测登录态 / Cookies"; }
+      }
+    };
+    const doSave = async () => {
+      await postJson("/api/auth/config", {
+        mode: $("authModeSel").value,
+        extension_id: $("authExtInput").value.trim(),
+        account: $("authAccInput").value.trim(),
+      });
+    };
+    $("runAuthCheckBtn").addEventListener("click", doCheck);
+    $("saveAuthCfgBtn").addEventListener("click", async () => { await doSave(); alert("取数通道配置已保存"); renderAuth(); });
+    $("saveAndCheckBtn").addEventListener("click", async () => { await doSave(); await doCheck(); });
+    $("saveCurrentAccBtn").addEventListener("click", async () => {
+      const name = $("saveAccNameInput").value.trim();
+      if (!name) return alert("请先输入账号名称");
+      const r = await postJson("/api/auth/account", { action: "save", name });
+      alert(r.ok ? `已保存账号：${name}` : `保存失败：${r.output}`);
+      await doCheck();
+    });
+    document.querySelectorAll("button[data-use-acc]").forEach((btn) => btn.addEventListener("click", async () => {
+      const name = btn.dataset.useAcc;
+      const r = await postJson("/api/auth/account", { action: "use", name });
+      alert(r.ok ? `已切换到账号：${name}` : `切换失败：${r.output}`);
+      await doCheck();
+    }));
+  }
+
+  async function renderNotify() {
+    const info = await api("/api/notify/config");
+    const cfg = info.config || {};
+    const hr = cfg.hourly_report || {};
+    const bark = (cfg.channels && cfg.channels.bark) || {};
+    const last = info.last_result;
+    const channels = info.channels_meta || [];
+
+    const lastBadge = !last
+      ? `<span class="badge">尚未推送</span>`
+      : last.skipped
+        ? `<span class="badge amber">已跳过</span>`
+        : last.ok
+          ? `<span class="badge green">推送成功</span>`
+          : `<span class="badge red">推送失败</span>`;
+
+    $("viewRoot").innerHTML = `
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <div class="card-title">通知总控与推送状态</div>
+            <div class="card-sub">支持配置外部推送渠道；首版聚焦「小时报抓取通知」：失败立即告知原因，成功推送关注商品小时数据简报</div>
+          </div>
+          <div class="toolbar">
+            <button class="btn" id="testNotifyPingBtn">发送测试通知</button>
+            <button class="btn btn-primary" id="testHourlyPreviewBtn">立即推送当前小时简报</button>
+          </div>
+        </div>
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <div class="kpi-label"><span>全局通知总开关</span>${cfg.enabled ? `<span class="badge green">已开启</span>` : `<span class="badge">未开启</span>`}</div>
+            <div class="kpi-value" style="font-size:16px;">${cfg.enabled ? "自动推送生效中" : "已关闭（仅支持手动测试）"}</div>
+            <div class="kpi-sub">可在下方随时启停所有自动推送</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label"><span>Bark 推送渠道</span>${bark.enabled && bark.device_key ? `<span class="badge green">已启用</span>` : `<span class="badge amber">待配置</span>`}</div>
+            <div class="kpi-value" style="font-size:16px;">${esc(bark.device_key ? `${bark.server_url || "https://api.day.app"}` : "未填写 Device Key")}</div>
+            <div class="kpi-sub">分组：${esc(bark.group || "喵助理")} · 级别：${esc(bark.level || "active")}</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label"><span>最近一次推送</span>${lastBadge}</div>
+            <div class="kpi-value" style="font-size:15px;">${esc(last ? shortTs(last.sent_at) : "暂无记录")}</div>
+            <div class="kpi-sub">${esc(last ? (last.title || last.reason || "—") : "点击右上角可立即测试连通性")}</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <div class="card-title">Bark 推送配置（iOS / macOS）</div>
+              <div class="card-sub">打开手机 Bark App 复制推送链接或 Device Key 粘贴到下方即可（支持直接粘贴完整链接自动识别）</div>
+            </div>
+            <label style="display:flex;align-items:center;gap:6px;font-size:13px;font-weight:600;cursor:pointer;">
+              <input type="checkbox" id="barkEnabledChk" ${bark.enabled ? "checked" : ""} /> 启用 Bark
+            </label>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:10px;">
+            <label class="card-sub">Device Key（或直接粘贴完整 Bark 推送链接，如 https://api.day.app/你的Key/）
+              <input class="input" id="barkKeyInput" style="width:100%;margin-top:4px;" value="${esc(bark.device_key || "")}" placeholder="粘贴 Bark Device Key 或完整推送 URL" />
+            </label>
+            <label class="card-sub">Bark 服务器地址（默认官方 api.day.app，自建可改）
+              <input class="input" id="barkServerInput" style="width:100%;margin-top:4px;" value="${esc(bark.server_url || "https://api.day.app")}" placeholder="https://api.day.app" />
+            </label>
+            <div class="grid-2" style="gap:10px;">
+              <label class="card-sub">消息分组（group）
+                <input class="input" id="barkGroupInput" style="width:100%;margin-top:4px;" value="${esc(bark.group || "喵助理")}" placeholder="喵助理" />
+              </label>
+              <label class="card-sub">默认提醒级别（失败将自动提权为时效性提醒）
+                <select class="select" id="barkLevelSel" style="width:100%;margin-top:4px;">
+                  <option value="active" ${(bark.level || "active") === "active" ? "selected" : ""}>active（标准亮屏提醒）</option>
+                  <option value="timeSensitive" ${bark.level === "timeSensitive" ? "selected" : ""}>timeSensitive（时效性通知，可穿透专注模式）</option>
+                  <option value="passive" ${bark.level === "passive" ? "selected" : ""}>passive（静默写入通知中心）</option>
+                </select>
+              </label>
+            </div>
+            <div class="grid-2" style="gap:10px;">
+              <label class="card-sub">提示音（可选，如 minuet / bell / glass）
+                <input class="input" id="barkSoundInput" style="width:100%;margin-top:4px;" value="${esc(bark.sound || "")}" placeholder="留空使用默认铃声" />
+              </label>
+              <label class="card-sub">点击通知跳转链接（可选）
+                <input class="input" id="barkUrlInput" style="width:100%;margin-top:4px;" value="${esc(bark.url || "")}" placeholder="http://127.0.0.1:4320/" />
+              </label>
+            </div>
+            <label class="card-sub">通知图标 URL（Bark <code>icon</code>，需手机可访问的公网 HTTPS 图片链接）
+              <div style="display:flex;align-items:center;gap:8px;margin-top:4px;">
+                <img src="${esc(bark.icon || "/icon.png")}" alt="图标预览" style="width:32px;height:32px;border-radius:8px;object-fit:cover;border:1px solid var(--border);background:#fff;flex-shrink:0;" />
+                <input class="input" id="barkIconInput" style="flex:1;" value="${esc(bark.icon || "")}" placeholder="将项目 web/icon.png 上传图床 / GitHub 后粘贴 https://... 链接" />
+              </div>
+            </label>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <div class="card-title">小时报抓取通知规则（v1）</div>
+              <div class="card-sub">控制整点关注商品抓取完成后的推送时机与简报内容</div>
+            </div>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:12px;">
+            <label style="display:flex;align-items:center;gap:8px;font-size:13.5px;font-weight:600;cursor:pointer;">
+              <input type="checkbox" id="notifyGlobalChk" ${cfg.enabled ? "checked" : ""} /> 开启全局自动通知
+            </label>
+            <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
+              <input type="checkbox" id="hrEnabledChk" ${hr.enabled !== false ? "checked" : ""} /> 启用「小时报抓取通知」
+            </label>
+            <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
+              <input type="checkbox" id="hrSuccessChk" ${hr.notify_on_success !== false ? "checked" : ""} /> 抓取成功 → 推送关注商品数据简报（本时增量 + 日累计 + 付费/费比/ROI）
+            </label>
+            <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
+              <input type="checkbox" id="hrFailureChk" ${hr.notify_on_failure !== false ? "checked" : ""} /> 抓取失败 / 部分失败 → 立即推送失败原因（自动使用 timeSensitive 提醒）
+            </label>
+            <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
+              <input type="checkbox" id="hrAlertsChk" ${hr.include_alerts !== false ? "checked" : ""} /> 简报底部附带当前小时异动提醒
+            </label>
+            <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
+              <input type="checkbox" id="hrOnlySchedChk" ${hr.only_scheduled ? "checked" : ""} /> 仅在整点自动定时采集时推送（勾选后手动点「立即采集」不推送）
+            </label>
+            <div class="toolbar" style="margin-top:6px;">
+              <button class="btn btn-primary" id="saveNotifyCfgBtn">保存通知配置</button>
+              <button class="btn" id="saveAndTestNotifyBtn">保存并发送测试通知</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <div class="card-title">支持的通知渠道</div>
+              <div class="card-sub">统一通知调度架构，后续可平滑扩展更多企业 IM 渠道</div>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>渠道</th><th>状态</th><th>说明</th></tr></thead>
+              <tbody>
+                ${channels.map((ch) => `<tr>
+                  <td><strong>${esc(ch.name)}</strong></td>
+                  <td>${ch.status === "supported" ? `<span class="badge green">已支持</span>` : `<span class="badge">规划中</span>`}</td>
+                  <td style="color:var(--muted);">${esc(ch.description)}</td>
+                </tr>`).join("")}
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <div class="card-title">最近一次推送详情</div>
+              <div class="card-sub">${last ? `${shortTs(last.sent_at)} · 事件：${esc(last.event || "—")}` : "尚未产生推送记录"}</div>
+            </div>
+            ${lastBadge}
+          </div>
+          ${last ? `
+            <div style="font-weight:700;margin-bottom:2px;">${esc(last.title || "—")}</div>
+            ${last.subtitle ? `<div style="font-size:12.5px;font-weight:600;color:var(--accent);margin-bottom:6px;">${esc(last.subtitle)}</div>` : ""}
+            <div class="code-block" style="max-height:220px;overflow:auto;">${esc(last.body || last.reason || "—")}</div>
+            ${(last.results || []).length ? `<div class="card-sub" style="margin-top:8px;">渠道回执：${last.results.map((r) => `${r.channel}: ${r.ok ? "成功" : "失败(" + (r.error || "未知错误") + ")"}`).join(" | ")}</div>` : ""}
+          ` : `<div class="empty-state" style="padding:24px;">填写 Bark Device Key 后，点击上方「发送测试通知」或「立即推送当前小时简报」即可看到推送预览与回执。</div>`}
+        </div>
+      </div>`;
+
+    const collectPayload = () => ({
+      enabled: $("notifyGlobalChk").checked,
+      hourly_report: {
+        enabled: $("hrEnabledChk").checked,
+        notify_on_success: $("hrSuccessChk").checked,
+        notify_on_failure: $("hrFailureChk").checked,
+        include_alerts: $("hrAlertsChk").checked,
+        only_scheduled: $("hrOnlySchedChk").checked,
+      },
+      channels: {
+        bark: {
+          enabled: $("barkEnabledChk").checked,
+          server_url: $("barkServerInput").value.trim() || "https://api.day.app",
+          device_key: $("barkKeyInput").value.trim(),
+          group: $("barkGroupInput").value.trim() || "喵助理",
+          level: $("barkLevelSel").value,
+          sound: $("barkSoundInput").value.trim(),
+          url: $("barkUrlInput").value.trim(),
+          icon: $("barkIconInput").value.trim(),
+        },
+      },
+    });
+
+    const saveCfg = async () => {
+      const payload = collectPayload();
+      // Convenience: if user filled device_key and enabled Bark, auto-enable global switch if they click save & test? Keep explicit user toggle, only auto-save cleanly.
+      return postJson("/api/notify/config", payload);
+    };
+
+    const runTest = async (mode, btnId) => {
+      const btn = $(btnId);
+      const oldText = btn ? btn.textContent : "";
+      if (btn) { btn.disabled = true; btn.textContent = "推送中..."; }
+      try {
+        await saveCfg();
+        const r = await postJson("/api/notify/test", { mode });
+        if (r.ok) alert("推送成功！请查看手机 Bark 通知。");
+        else alert("推送未成功：" + (r.reason || (r.results && r.results[0] && r.results[0].error) || "请检查 Bark 配置"));
+        await renderNotify();
+      } catch (err) {
+        alert("推送失败：" + err.message);
+        if (btn) { btn.disabled = false; btn.textContent = oldText; }
+      }
+    };
+
+    $("saveNotifyCfgBtn").addEventListener("click", async () => {
+      await saveCfg();
+      alert("通知配置已保存");
+      await renderNotify();
+    });
+    $("saveAndTestNotifyBtn").addEventListener("click", () => runTest("ping", "saveAndTestNotifyBtn"));
+    $("testNotifyPingBtn").addEventListener("click", () => runTest("ping", "testNotifyPingBtn"));
+    $("testHourlyPreviewBtn").addEventListener("click", () => runTest("hourly_preview", "testHourlyPreviewBtn"));
+  }
+
+  async function renderActiveTab() {
+    $("pageTitle").textContent = TAB_TITLES[state.tab] || "喵助理";
+    $("historyDateControls").classList.toggle("hidden", !["overview", "analysis", "explorer"].includes(state.tab));
+    $("viewRoot").innerHTML = `<div class="empty-state">加载中...</div>`;
+    try {
+      if (state.tab === "watched") await renderWatched();
+      else if (state.tab === "sync") await renderSyncCenter();
+      else if (state.tab === "auth") await renderAuth();
+      else if (state.tab === "notify") await renderNotify();
+      else if (state.tab === "overview") await renderOverview();
+      else if (state.tab === "analysis") await renderAnalysis();
+      else if (state.tab === "explorer") await renderExplorer();
+    } catch (err) {
+      $("viewRoot").innerHTML = `<div class="card"><div class="empty-state">加载失败：${esc(err.message)}</div></div>`;
+    }
+  }
+
+  function applyDatePreset(days) {
+    const maxD = state.meta?.history_range?.max_date, minD = state.meta?.history_range?.min_date;
+    if (!maxD || !minD) return;
+    if (days === "all") { state.start = minD; state.end = maxD; }
+    else {
+      const end = new Date(maxD + "T00:00:00");
+      const start = new Date(end);
+      start.setDate(end.getDate() - (Number(days) - 1));
+      const iso = start.toISOString().slice(0, 10);
+      state.start = iso < minD ? minD : iso; state.end = maxD;
+    }
+    $("startDate").value = state.start; $("endDate").value = state.end;
+  }
+
+  async function loadMeta(resetDates) {
+    state.meta = await api("/api/meta", { shop: state.shop });
+    state.shop = state.meta.active_shop || "";
+    $("shopTitle").textContent = state.shop || "本地实时看板";
+    $("shopBadge").textContent = state.shop || "喵助理";
+    $("latestTs").textContent = shortTs(state.meta.latest_observed_at).slice(5);
+    const hr = state.meta.history_range || {};
+    $("historyRange").textContent = hr.min_date && hr.max_date ? `${hr.min_date.slice(5)} ~ ${hr.max_date.slice(5)}` : "—";
+    if (resetDates) applyDatePreset("all");
+  }
+
+  async function init() {
+    if (localStorage.getItem("miao_theme") === "dark") document.documentElement.setAttribute("data-theme", "dark");
+    $("themeToggle").addEventListener("click", () => {
+      const dark = document.documentElement.getAttribute("data-theme") === "dark";
+      document.documentElement.setAttribute("data-theme", dark ? "light" : "dark");
+      localStorage.setItem("miao_theme", dark ? "light" : "dark");
+    });
+    $("mainNav").querySelectorAll(".nav-item").forEach((btn) => btn.addEventListener("click", () => {
+      $("mainNav").querySelectorAll(".nav-item").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active"); state.tab = btn.dataset.tab; renderActiveTab();
+    }));
+    $("datePresets").querySelectorAll(".pill").forEach((btn) => btn.addEventListener("click", () => {
+      $("datePresets").querySelectorAll(".pill").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active"); applyDatePreset(btn.dataset.days); renderActiveTab();
+    }));
+    $("startDate").addEventListener("change", (e) => { state.start = e.target.value; renderActiveTab(); });
+    $("endDate").addEventListener("change", (e) => { state.end = e.target.value; renderActiveTab(); });
+    $("refreshBtn").addEventListener("click", async () => { await loadMeta(false); await renderActiveTab(); });
+    $("syncNowBtn").addEventListener("click", () => triggerSync("watched_hourly"));
+    const closeDrawer = () => { $("drawerBackdrop").classList.add("hidden"); $("detailDrawer").classList.add("hidden"); };
+    $("drawerClose").addEventListener("click", closeDrawer);
+    $("drawerBackdrop").addEventListener("click", closeDrawer);
+
+    initUpdater();
+
+    await loadMeta(true);
+    await renderActiveTab();
+  }
+
+  function showUpdateBanner({ variant = "info", badge = "新版本", badgeClass = "blue", message = "", showApply = false, dismissText = "关闭" }) {
+    const banner = $("updateBanner");
+    banner.className = "update-banner" + (variant === "success" ? " success" : variant === "error" ? " error" : "");
+    const badgeEl = $("updateBadge");
+    badgeEl.textContent = badge;
+    badgeEl.className = `badge ${badgeClass}`;
+    $("updateMessage").textContent = message;
+    const applyBtn = $("applyUpdateBtn");
+    applyBtn.classList.toggle("hidden", !showApply);
+    applyBtn.disabled = false;
+    applyBtn.textContent = "一键更新";
+    $("dismissUpdateBtn").textContent = dismissText;
+    banner.classList.remove("hidden");
+  }
+
+  function hideUpdateBanner() {
+    $("updateBanner").classList.add("hidden");
+  }
+
+  async function waitForRestartAndReload(expectedVersion) {
+    const deadline = Date.now() + 30000;
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 600));
+      try {
+        const res = await fetch("/api/update/status", { cache: "no-store" });
+        if (res.ok) {
+          const data = await res.json();
+          if (!expectedVersion || data.local_version === expectedVersion || data.local_version) {
+            window.location.reload();
+            return;
+          }
+        }
+      } catch (_) {}
+    }
+    showUpdateBanner({
+      variant: "error",
+      badge: "需手动刷新",
+      badgeClass: "amber",
+      message: "更新已完成，但自动重连超时。请手动刷新页面或重新打开喵助理。",
+      showApply: false,
+      dismissText: "知道了",
+    });
+  }
+
+  async function checkForUpdates(manual = false) {
+    const btn = $("checkUpdateBtn");
+    if (manual && btn) {
+      btn.disabled = true;
+      btn.textContent = "检查中...";
+    }
+    try {
+      const data = await api("/api/update/status", { check: "1" });
+      if (data.local_version) $("appVersion").textContent = `v${data.local_version}`;
+      if (!data.configured) {
+        if (manual) {
+          showUpdateBanner({
+            variant: "info",
+            badge: "未配置",
+            badgeClass: "amber",
+            message: data.error || "尚未配置更新仓库地址（version.json 中的 repo 字段）",
+            showApply: false,
+          });
+        }
+        return;
+      }
+      if (data.error) {
+        if (manual) {
+          showUpdateBanner({
+            variant: "error",
+            badge: "检查失败",
+            badgeClass: "red",
+            message: `无法连接更新源：${data.error}`,
+            showApply: false,
+          });
+        }
+        return;
+      }
+      if (data.has_update) {
+        const notes = data.notes ? ` · ${data.notes}` : "";
+        showUpdateBanner({
+          variant: "info",
+          badge: "发现新版本",
+          badgeClass: "blue",
+          message: `v${data.remote_version}（当前 v${data.local_version}）${notes}`,
+          showApply: true,
+          dismissText: "稍后",
+        });
+      } else if (manual) {
+        showUpdateBanner({
+          variant: "success",
+          badge: "已是最新",
+          badgeClass: "green",
+          message: `当前已是最新版本 v${data.local_version}`,
+          showApply: false,
+          dismissText: "知道了",
+        });
+      }
+    } catch (err) {
+      if (manual) {
+        showUpdateBanner({
+          variant: "error",
+          badge: "检查失败",
+          badgeClass: "red",
+          message: `检查更新出错：${err.message}`,
+          showApply: false,
+        });
+      }
+    } finally {
+      if (manual && btn) {
+        btn.disabled = false;
+        btn.textContent = "检查更新";
+      }
+    }
+  }
+
+  async function applyRemoteUpdate() {
+    const applyBtn = $("applyUpdateBtn");
+    const dismissBtn = $("dismissUpdateBtn");
+    applyBtn.disabled = true;
+    applyBtn.textContent = "正在更新...";
+    dismissBtn.disabled = true;
+    $("updateMessage").textContent = "正在下载喵助理最新代码并替换文件（本地 data/ 数据不会被改动），请稍候...";
+    try {
+      const res = await fetch("/api/update/apply", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ restart: true }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
+      sessionStorage.setItem(
+        "miao_just_updated",
+        JSON.stringify({
+          to_version: data.to_version,
+          updated_files: data.updated_files,
+        })
+      );
+      if (data.restarting) {
+        $("updateBadge").textContent = "重启中";
+        $("updateBadge").className = "badge green";
+        $("updateMessage").textContent = `已更新至 v${data.to_version}（共 ${data.updated_files} 个文件），正在重启喵助理并自动刷新...`;
+        await waitForRestartAndReload(data.to_version);
+      } else {
+        window.location.reload();
+      }
+    } catch (err) {
+      dismissBtn.disabled = false;
+      showUpdateBanner({
+        variant: "error",
+        badge: "更新失败",
+        badgeClass: "red",
+        message: `更新未完成：${err.message}`,
+        showApply: true,
+        dismissText: "关闭",
+      });
+    }
+  }
+
+  function initUpdater() {
+    const saved = sessionStorage.getItem("miao_just_updated");
+    if (saved) {
+      sessionStorage.removeItem("miao_just_updated");
+      try {
+        const info = JSON.parse(saved);
+        showUpdateBanner({
+          variant: "success",
+          badge: "更新完成",
+          badgeClass: "green",
+          message: `喵助理已成功更新到 v${info.to_version}（共更新 ${info.updated_files} 个文件）`,
+          showApply: false,
+          dismissText: "知道了",
+        });
+      } catch (_) {}
+    }
+
+    $("checkUpdateBtn")?.addEventListener("click", () => checkForUpdates(true));
+    $("applyUpdateBtn")?.addEventListener("click", () => applyRemoteUpdate());
+    $("dismissUpdateBtn")?.addEventListener("click", () => hideUpdateBanner());
+
+    api("/api/update/status")
+      .then((d) => {
+        if (d.local_version) $("appVersion").textContent = `v${d.local_version}`;
+      })
+      .catch(() => {});
+    checkForUpdates(false);
+  }
+
+  init();
+})();

@@ -1,0 +1,212 @@
+import http.client
+import json
+from pathlib import Path
+import sqlite3
+from tempfile import TemporaryDirectory
+import threading
+import unittest
+from unittest import mock
+
+from miao import collector, notify, query as mq, server as mserver
+from miao.schema import ensure_miao_schema
+
+
+class MiaoAssistantTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.db_path = Path(self.tmp.name) / "miao.sqlite3"
+        with sqlite3.connect(self.db_path) as conn:
+            ensure_miao_schema(conn)
+
+    def test_watched_jobs_alerts_and_readonly_sql(self):
+        with mq.connect_ro(self.db_path) as conn:
+            hourly = mq.get_hourly_live(conn)
+            self.assertIn("link_hourly_board", hourly)
+            self.assertIn("alerts", hourly)
+            self.assertIn("thresholds", hourly)
+
+            jobs = mq.list_sync_jobs(conn)
+            self.assertTrue(any(j["job_id"] == "watched_hourly" for j in jobs))
+
+            sql_res = mq.execute_readonly_sql(conn, "SELECT COUNT(*) AS c FROM watched_items")
+            self.assertEqual(sql_res["row_count"], 1)
+            with self.assertRaises(ValueError):
+                mq.execute_readonly_sql(conn, "DELETE FROM watched_items")
+
+        # Save custom job & thresholds
+        saved = collector.save_sync_job(self.db_path, {
+            "job_id": "custom_test",
+            "name": "测试自定义任务",
+            "capabilities": ["sycm.item_overview", "alimama.live_campaigns"],
+            "target_mode": "watched",
+            "schedule_hourly": False,
+        })
+        self.assertEqual(saved["job_id"], "custom_test")
+        dry = collector.run_sync_job(self.db_path, "custom_test", dry_run=True)
+        self.assertEqual(dry["status"], "ok")
+        self.assertTrue(collector.delete_sync_job(self.db_path, "custom_test"))
+
+        # Unknown item_id is rejected when not in local catalog (and live verify off)
+        with self.assertRaises(ValueError):
+            collector.watch_add(self.db_path, None, "999999999999", verify_live=False)
+
+        # Updating alias for an existing watched item works
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                "INSERT INTO watched_items(shop, item_id, alias, title, enabled, added_at) VALUES('测试店', '100001', '旧备注', '测试品', 1, '2026-11-26T10:00:00+08:00')"
+            )
+        upd = collector.watch_update_alias(self.db_path, "测试店", "100001", "新备注A")
+        self.assertEqual(upd["alias"], "新备注A")
+        with mq.connect_ro(self.db_path) as conn:
+            items = mq.list_watched_items(conn, "测试店")["items"]
+            self.assertEqual(items[0]["alias"], "新备注A")
+
+    def test_fresh_empty_db_http_server_bootstrap(self):
+        fresh_db = Path(self.tmp.name) / "fresh_subdir" / "miao.sqlite3"
+        self.assertFalse(fresh_db.exists())
+
+        srv = mserver.ThreadingHTTPServer(("127.0.0.1", 0), mserver.make_handler(fresh_db))
+        self.assertTrue(fresh_db.exists())
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        self.addCleanup(srv.server_close)
+
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        self.addCleanup(c.close)
+
+        c.request("GET", "/")
+        r = c.getresponse()
+        body = r.read().decode("utf-8")
+        self.assertEqual(r.status, 200)
+        self.assertIn("喵助理", body)
+
+        for ep in (
+            "/api/meta",
+            "/api/hourly",
+            "/api/watched",
+            "/api/jobs",
+            "/api/capabilities",
+            "/api/sync/status",
+            "/api/auth/config",
+            "/api/notify/config",
+            "/api/overview",
+            "/api/products",
+            "/api/campaigns",
+        ):
+            c.request("GET", ep)
+            r = c.getresponse()
+            data = json.loads(r.read().decode("utf-8"))
+            self.assertEqual(r.status, 200, ep)
+            self.assertIsInstance(data, dict)
+
+        c.request(
+            "POST",
+            "/api/auth/config",
+            body=json.dumps({"mode": "auto", "extension_id": ""}),
+            headers={"Content-Type": "application/json"},
+        )
+        r = c.getresponse()
+        data = json.loads(r.read().decode("utf-8"))
+        self.assertEqual(r.status, 200)
+        self.assertEqual(data["config"]["mode"], "auto")
+
+        # Save Bark notification config with full URL auto-parsing
+        c.request(
+            "POST",
+            "/api/notify/config",
+            body=json.dumps({
+                "enabled": True,
+                "hourly_report": {"enabled": True, "notify_on_success": True, "notify_on_failure": True, "only_scheduled": False},
+                "channels": {"bark": {"enabled": True, "device_key": "https://bark.example.com/TestKey123/", "group": "喵助理"}},
+            }),
+            headers={"Content-Type": "application/json"},
+        )
+        r = c.getresponse()
+        ndata = json.loads(r.read().decode("utf-8"))
+        self.assertEqual(r.status, 200)
+        self.assertEqual(ndata["config"]["channels"]["bark"]["server_url"], "https://bark.example.com")
+        self.assertEqual(ndata["config"]["channels"]["bark"]["device_key"], "TestKey123")
+
+    def test_bark_hourly_notification_success_and_failure(self):
+        notify.save_notify_config(self.db_path, {
+            "enabled": True,
+            "hourly_report": {
+                "enabled": True,
+                "notify_on_success": True,
+                "notify_on_failure": True,
+                "only_scheduled": False,
+                "include_alerts": True,
+            },
+            "channels": {
+                "bark": {
+                    "enabled": True,
+                    "server_url": "https://api.day.app",
+                    "device_key": "MockKey123",
+                    "group": "喵助理",
+                }
+            },
+        })
+
+        sent: list[dict] = []
+
+        def fake_send_bark(bark_cfg, title, body, *, subtitle=None, level=None, timeout=10):
+            sent.append({"title": title, "subtitle": subtitle, "body": body, "level": level, "key": bark_cfg["device_key"]})
+            return {"channel": "bark", "ok": True, "http_status": 200, "message": "success", "error": None}
+
+        with mock.patch.object(notify, "send_bark", side_effect=fake_send_bark):
+            # 1. Failure notification includes reason + timeSensitive level
+            fail_res = notify.notify_hourly_sync_result(
+                self.db_path,
+                {
+                    "job_id": "watched_hourly",
+                    "status": "error",
+                    "summary": "失败(1): alimama.live_campaigns",
+                    "logs": ["[16:00:01] [万相台计划实时] 失败：取数桥扩展未连接"],
+                },
+                trigger="schedule",
+                is_hourly_job=True,
+            )
+            self.assertTrue(fail_res["ok"])
+            self.assertIn("失败", sent[-1]["title"])
+            self.assertIn("取数桥扩展未连接", sent[-1]["body"])
+            self.assertEqual(sent[-1]["level"], "timeSensitive")
+
+            # 2. Success notification sends hourly briefing
+            ok_res = notify.notify_hourly_sync_result(
+                self.db_path,
+                {
+                    "job_id": "watched_hourly",
+                    "status": "ok",
+                    "summary": "单品总览 2条；万相台计划 5条",
+                    "logs": [],
+                },
+                trigger="schedule",
+                is_hourly_job=True,
+            )
+            self.assertTrue(ok_res["ok"])
+            self.assertIn("小时报", sent[-1]["title"])
+            self.assertIsNone(sent[-1]["level"])
+
+    def test_hourly_5min_delay_filter_and_all_snapshots_mode(self):
+        from miao import _base_query as bq
+
+        ts_list = [
+            "2026-11-26T15:00:12+08:00",  # on-time (12s) -> kept for 15:00
+            "2026-11-26T15:03:00+08:00",  # same hour, later -> deduped in strict mode
+            "2026-11-26T16:05:00+08:00",  # boundary exact 5m00s -> kept for 16:00
+            "2026-11-26T17:05:01+08:00",  # 5m01s -> rejected in strict mode!
+            "2026-11-26T17:32:10+08:00",  # mid-hour manual sync -> rejected in strict mode!
+        ]
+        strict = bq._pick_hourly_slots(ts_list, all_snapshots=False, max_delay_minutes=5)
+        self.assertEqual([h for h, _ in strict], ["15:00", "16:00"])
+        self.assertEqual(strict[0][1], "2026-11-26T15:00:12+08:00")
+
+        full = bq._pick_hourly_slots(ts_list, all_snapshots=True, max_delay_minutes=5)
+        self.assertEqual(len(full), 5)
+        self.assertEqual([h for h, _ in full], ["15:00", "15:03", "16:05", "17:05", "17:32"])
+
+
+if __name__ == "__main__":
+    unittest.main()

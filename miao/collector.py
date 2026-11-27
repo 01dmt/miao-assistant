@@ -1,0 +1,720 @@
+"""喵助理模块化数据采集引擎与能力边界注册表（严格只读平台，零浏览器弹窗优先）。"""
+from __future__ import annotations
+
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import time
+from typing import Any
+import uuid
+
+from .auth import build_tb_env
+from .config import ALIMAMA_ROOT, CN, DEFAULT_DB, DEFAULT_EXTENSION_ID, SYCM_ROOT
+from .schema import ensure_miao_schema
+
+STOP_RE = re.compile(
+    r"滑块|验证码|操作过于频繁|请重新登录|异常请求|风控|captcha|risk control|not logged in|登录失效|未登录",
+    re.I,
+)
+
+# 探明边界的原子采集能力注册表
+CAPABILITIES: dict[str, dict[str, Any]] = {
+    "sycm.item_overview": {
+        "id": "sycm.item_overview",
+        "name": "单品实时总览",
+        "platform": "sycm",
+        "channel": "纯 API 直调",
+        "scope": "per_item",
+        "est_seconds": 1.5,
+        "dataset": "sycm.live_item_overview",
+        "fields": "访客(itmUv)、支付人数(payByrCnt)、加购(itemCartCnt)、收藏(itemCltByrCnt)、支付额、浏览PV、转化率、较昨日同时段对比",
+        "boundary": "当日累计快照；无需打开浏览器页面；支持任意在售/仓库中单品 ID。",
+    },
+    "sycm.item_flow": {
+        "id": "sycm.item_flow",
+        "name": "单品实时流量来源树（含手淘搜索-商品及其他）",
+        "platform": "sycm",
+        "channel": "纯 API 直调",
+        "scope": "per_item",
+        "est_seconds": 1.5,
+        "dataset": "sycm.live_item_flow",
+        "fields": "一/二/三级无线端来源（手淘搜索-商品及其他、短视频、手淘推荐、人群推广、关键词推广等）的 UV、占比、成交人数、支付额、转化率",
+        "boundary": "仅无线端 (device=2) 当日累计；对应旧版商品360流量来源实时接口 /flow/v6/live/item/source/v3.json。",
+    },
+    "sycm.item_trend": {
+        "id": "sycm.item_trend",
+        "name": "单品官方 24 小时真分时趋势",
+        "platform": "sycm",
+        "channel": "纯 API 直调",
+        "scope": "per_item",
+        "est_seconds": 1.5,
+        "dataset": "sycm.live_item_trend",
+        "fields": "今日 0~23 时与昨日同小时官方真分时数据（每小时真实去重 UV、PV、支付额、支付人数、加购、收藏、转化率）",
+        "boundary": "接口 /cc/live/item/sale/trend.json，当前未结束小时为实时滚动值。",
+    },
+    "sycm.item_sku_live": {
+        "id": "sycm.item_sku_live",
+        "name": "单品 SKU 实时销量与库存",
+        "platform": "sycm",
+        "channel": "纯 API 直调",
+        "scope": "per_item",
+        "est_seconds": 1.5,
+        "dataset": "sycm.live_item_sku",
+        "fields": "各 SKU 加购件数、支付金额、支付件数、支付买家数、现有库存、售罄率、可售天数",
+        "boundary": "对应 /cc/live/v2/item/sale/sku/list.json，实时库存快照。",
+    },
+    "alimama.live_campaigns": {
+        "id": "alimama.live_campaigns",
+        "name": "万相台当日计划实时表现",
+        "platform": "alimama",
+        "channel": "纯 API 直调",
+        "scope": "shop",
+        "est_seconds": 2.0,
+        "dataset": "alimama.live_campaigns",
+        "fields": "全店直通车(关键词推广)、人群推广、全站推广的花费、展现、点击、直接成交笔数(alipayDirNum)、加购(cartInshopNum)、宝贝收藏(itemColInshopNum)、归因成交/ROI",
+        "boundary": "全店仅需 1 次请求；通过 promo_units 映射到单条关注链接；未开启的全站推广无行不填 0。",
+    },
+    "alimama.promo_units": {
+        "id": "alimama.promo_units",
+        "name": "万相台推广单元与商品映射刷新",
+        "platform": "alimama",
+        "channel": "纯 API 直调",
+        "scope": "shop",
+        "est_seconds": 2.5,
+        "dataset": "alimama.promo_units",
+        "fields": "计划 ID ↔ 单元 ID ↔ 商品 ID 关联关系（支持直通车/人群/全站新开计划自动归属到单条链接）",
+        "boundary": "新建推广计划后运行一次即可更新映射；无需每小时重复采集。",
+    },
+}
+
+
+def list_capabilities() -> list[dict[str, Any]]:
+    return list(CAPABILITIES.values())
+
+
+def _tb_launcher(platform: str) -> Path:
+    base = SYCM_ROOT if platform == "sycm" else ALIMAMA_ROOT
+    script = base / "scripts" / ("tb.cmd" if os.name == "nt" else "tb.sh")
+    if not script.is_file():
+        raise FileNotFoundError(f"未找到 {platform} 底层取数入口：{script}")
+    return script
+
+
+def _tb_env(db_path: Path = DEFAULT_DB) -> dict[str, str]:
+    return build_tb_env(db_path)
+
+
+def _platform_message(payload: dict) -> str:
+    info = payload.get("info") or {}
+    return " ".join(str(x) for x in (payload.get("message"), payload.get("msg"), info.get("message")) if x)
+
+
+def _num(v: Any) -> float | None:
+    if isinstance(v, dict):
+        v = v.get("value")
+    if v is None or isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        return float(v)
+    try:
+        return float(str(v).strip())
+    except ValueError:
+        return None
+
+
+def _save_wh_batch(
+    conn: sqlite3.Connection,
+    shop: str,
+    dataset: str,
+    report_date: str,
+    scope: str,
+    observed_at: str,
+    rows: list[tuple[str, str, dict, dict[str, Any]]],
+    *,
+    status: str = "matched_count",
+    note: str = "",
+) -> None:
+    with conn:
+        conn.execute(
+            "DELETE FROM warehouse_batch WHERE shop=? AND dataset=? AND report_date=? AND scope=?",
+            (shop, dataset, report_date, scope),
+        )
+        conn.execute(
+            """
+            INSERT INTO warehouse_batch(shop, dataset, report_date, observed_at, scope, row_count, source_count, status, note)
+            VALUES(?,?,?,?,?,?,?,?,?)
+            """,
+            (shop, dataset, report_date, observed_at, scope, len(rows), len(rows), status, note),
+        )
+        for entity_id, title, attrs, metrics in rows:
+            conn.execute(
+                "INSERT INTO warehouse_row VALUES(?,?,?,?,?,?,?)",
+                (shop, dataset, report_date, scope, entity_id, title, json.dumps(attrs, ensure_ascii=False)),
+            )
+            for mk, mv in metrics.items():
+                nv = _num(mv)
+                if nv is None:
+                    continue
+                crc = mv.get("cycleCrc") if isinstance(mv, dict) else None
+                conn.execute(
+                    "INSERT INTO warehouse_metric VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (shop, dataset, report_date, scope, entity_id, mk, nv, _num(crc), None, None),
+                )
+
+
+def _call_json_cli(platform: str, argv_tail: list[str], *, timeout: int = 60, out_file: Path | None = None) -> dict | list:
+    launcher = _tb_launcher(platform)
+    base = SYCM_ROOT if platform == "sycm" else ALIMAMA_ROOT
+    argv = [str(launcher), platform, *argv_tail]
+    if out_file is not None:
+        argv.extend(["--out", str(out_file)])
+    proc = subprocess.run(
+        argv, cwd=str(base), env=_tb_env(), capture_output=True, text=True, timeout=timeout, check=False
+    )
+    combined = f"{proc.stdout}\n{proc.stderr}"
+    if STOP_RE.search(combined):
+        raise RuntimeError(f"[{platform}] 命中登录或风控提示，已停止。")
+    if proc.returncode != 0:
+        tail = (proc.stderr or proc.stdout).strip().splitlines()[-2:]
+        raise RuntimeError(f"[{platform}] 命令失败 (code={proc.returncode}): {' | '.join(tail)}")
+    if out_file is not None:
+        if not out_file.is_file():
+            raise RuntimeError(f"[{platform}] 未生成输出文件")
+        payload = json.loads(out_file.read_text(encoding="utf-8"))
+    else:
+        raw = proc.stdout
+        idx = min([i for i in (raw.find("{"), raw.find("[")) if i >= 0], default=-1)
+        if idx < 0:
+            raise RuntimeError(f"[{platform}] 输出不含 JSON")
+        payload = json.loads(raw[idx:])
+    if isinstance(payload, dict) and STOP_RE.search(_platform_message(payload)):
+        raise RuntimeError(f"[{platform}] 平台返回登录/风控提示，已停止。")
+    return payload
+
+
+def _infer_shop(db_path: Path, explicit: str | None = None) -> str:
+    if explicit:
+        return explicit
+    if db_path.is_file():
+        with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as conn:
+            for sql in ("SELECT shop FROM watched_items LIMIT 1", "SELECT shop FROM warehouse_batch LIMIT 1", "SELECT shop_name FROM live_item_batch LIMIT 1"):
+                try:
+                    r = conn.execute(sql).fetchone()
+                    if r and r[0]:
+                        return str(r[0])
+                except sqlite3.OperationalError:
+                    continue
+    return "默认店铺"
+
+
+def _normalize_img_url(url: str | None) -> str:
+    u = str(url or "").strip()
+    if u.startswith("//"):
+        return "https:" + u
+    return u
+
+
+def _verify_item_via_sycm(item_id: str) -> dict[str, Any] | None:
+    """Call /cc/common/item/search.json to verify item_id and fetch title + main image URL."""
+    payload = _call_json_cli("sycm", ["api", "/cc/common/item/search.json", "--param", f"keyword={item_id}"], timeout=25)
+    rows = payload if isinstance(payload, list) else (payload.get("data") if isinstance(payload, dict) else [])
+    for r in rows or []:
+        rid = str(r.get("itemId") or r.get("id") or "").strip()
+        if rid == item_id:
+            return {
+                "item_id": rid,
+                "title": str(r.get("title") or "").strip(),
+                "pict_url": _normalize_img_url(r.get("pictUrl") or r.get("pict_url")),
+                "price": r.get("price"),
+                "stock": r.get("stockCnt"),
+            }
+    return None
+
+
+def watch_add(
+    db_path: Path,
+    shop: str | None,
+    item_id: str,
+    alias: str = "",
+    *,
+    verify_live: bool = True,
+) -> dict[str, str]:
+    iid = item_id.strip()
+    if not iid.isascii() or not iid.isdigit():
+        raise ValueError(f"商品 ID 必须为纯数字：{item_id}")
+    active_shop = _infer_shop(db_path, shop)
+    now = datetime.now(CN).isoformat(timespec="seconds")
+    title = ""
+    pict_url = ""
+    verified_by = "local_catalog"
+
+    with sqlite3.connect(db_path) as conn:
+        ensure_miao_schema(conn)
+        try:
+            r = conn.execute("SELECT title FROM latest_qn_catalog WHERE shop=? AND item_id=?", (active_shop, iid)).fetchone()
+            if r and r[0]:
+                title = str(r[0])
+        except sqlite3.OperationalError:
+            pass
+        try:
+            wr = conn.execute("SELECT pict_url FROM watched_items WHERE shop=? AND item_id=?", (active_shop, iid)).fetchone()
+            if wr and wr[0]:
+                pict_url = str(wr[0])
+        except sqlite3.OperationalError:
+            pass
+
+    if verify_live and (not title or not pict_url):
+        try:
+            found = _verify_item_via_sycm(iid)
+        except Exception as exc:
+            if not title:
+                raise ValueError(f"本地主档未找到商品 {iid}，现场校验接口调用失败：{exc}") from None
+            found = None
+        if not title and not found:
+            raise ValueError(f"未在当前店铺找到商品 ID：{iid}，请核对商品 ID 是否正确。")
+        if found:
+            if found["title"]:
+                title = found["title"]
+            if found["pict_url"]:
+                pict_url = found["pict_url"]
+            verified_by = "sycm_live_api"
+    elif not title:
+        raise ValueError(f"本地商品主档中未找到商品 ID：{iid}")
+
+    with sqlite3.connect(db_path) as conn:
+        ensure_miao_schema(conn)
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO watched_items(shop, item_id, alias, title, pict_url, enabled, added_at)
+                VALUES(?, ?, ?, ?, ?, 1, ?)
+                ON CONFLICT(shop, item_id) DO UPDATE SET
+                  alias = CASE WHEN excluded.alias != '' THEN excluded.alias ELSE watched_items.alias END,
+                  title = CASE WHEN excluded.title != '' THEN excluded.title ELSE watched_items.title END,
+                  pict_url = CASE WHEN excluded.pict_url != '' THEN excluded.pict_url ELSE watched_items.pict_url END,
+                  enabled = 1
+                """,
+                (active_shop, iid, alias.strip(), title, pict_url, now),
+            )
+    return {
+        "shop": active_shop,
+        "item_id": iid,
+        "alias": alias.strip(),
+        "title": title or iid,
+        "pict_url": pict_url,
+        "verified_by": verified_by,
+        "added_at": now,
+    }
+
+
+def watch_remove(db_path: Path, shop: str | None, item_id: str) -> bool:
+    active_shop = _infer_shop(db_path, shop)
+    with sqlite3.connect(db_path) as conn:
+        ensure_miao_schema(conn)
+        with conn:
+            cur = conn.execute("DELETE FROM watched_items WHERE shop=? AND item_id=?", (active_shop, item_id.strip()))
+            return cur.rowcount > 0
+
+
+def watch_update_alias(db_path: Path, shop: str | None, item_id: str, alias: str) -> dict[str, str]:
+    iid = item_id.strip()
+    if not iid:
+        raise ValueError("缺少商品 ID")
+    active_shop = _infer_shop(db_path, shop)
+    clean_alias = alias.strip()
+    with sqlite3.connect(db_path) as conn:
+        ensure_miao_schema(conn)
+        with conn:
+            cur = conn.execute(
+                "UPDATE watched_items SET alias=? WHERE shop=? AND item_id=? AND enabled=1",
+                (clean_alias, active_shop, iid),
+            )
+            if cur.rowcount == 0:
+                raise ValueError(f"关注列表中未找到商品 ID：{iid}")
+    return {"shop": active_shop, "item_id": iid, "alias": clean_alias}
+
+
+def save_sync_job(db_path: Path, payload: dict[str, Any]) -> dict[str, Any]:
+    job_id = re.sub(r"[^a-zA-Z0-9_-]+", "_", str(payload.get("job_id") or f"job_{uuid.uuid4().hex[:6]}")).strip("_")
+    name = str(payload.get("name") or "").strip()
+    if not name:
+        raise ValueError("任务名称不能为空")
+    caps = [c for c in (payload.get("capabilities") or []) if c in CAPABILITIES]
+    if not caps:
+        raise ValueError("请至少勾选 1 项采集能力")
+    target_mode = str(payload.get("target_mode") or "watched")
+    if target_mode not in ("watched", "custom", "shop"):
+        raise ValueError("target_mode 只能是 watched / custom / shop")
+    custom_items = ",".join(x.strip() for x in str(payload.get("custom_items") or "").split(",") if x.strip())
+    schedule_hourly = 1 if payload.get("schedule_hourly") else 0
+    enabled = 1 if payload.get("enabled", True) else 0
+    desc = str(payload.get("description") or "").strip()
+    now = datetime.now(CN).isoformat(timespec="seconds")
+
+    with sqlite3.connect(db_path) as conn:
+        ensure_miao_schema(conn)
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO sync_jobs(job_id, name, description, capabilities_json, target_mode, custom_items, schedule_hourly, enabled, updated_at)
+                VALUES(?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(job_id) DO UPDATE SET
+                  name=excluded.name, description=excluded.description,
+                  capabilities_json=excluded.capabilities_json, target_mode=excluded.target_mode,
+                  custom_items=excluded.custom_items, schedule_hourly=excluded.schedule_hourly,
+                  enabled=excluded.enabled, updated_at=excluded.updated_at
+                """,
+                (job_id, name, desc, json.dumps(caps, ensure_ascii=False), target_mode, custom_items, schedule_hourly, enabled, now),
+            )
+    return {
+        "job_id": job_id, "name": name, "description": desc, "capabilities": caps,
+        "target_mode": target_mode, "custom_items": custom_items,
+        "schedule_hourly": bool(schedule_hourly), "enabled": bool(enabled), "updated_at": now,
+    }
+
+
+def delete_sync_job(db_path: Path, job_id: str) -> bool:
+    if job_id == "watched_hourly":
+        raise ValueError("内置整点监控任务不可删除，可编辑其采集能力或取消勾选整点调度。")
+    with sqlite3.connect(db_path) as conn:
+        ensure_miao_schema(conn)
+        with conn:
+            cur = conn.execute("DELETE FROM sync_jobs WHERE job_id=?", (job_id,))
+            return cur.rowcount > 0
+
+
+def save_alert_thresholds(db_path: Path, thresholds: dict[str, Any]) -> dict[str, float]:
+    now = datetime.now(CN).isoformat(timespec="seconds")
+    clean = {k: float(v) for k, v in thresholds.items() if v is not None and v != ""}
+    with sqlite3.connect(db_path) as conn:
+        ensure_miao_schema(conn)
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO miao_settings(key, value_json, updated_at) VALUES('alert_thresholds', ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at
+                """,
+                (json.dumps(clean, ensure_ascii=False), now),
+            )
+    return clean
+
+
+def _resolve_targets(conn: sqlite3.Connection, shop: str, target_mode: str, custom_items: str) -> list[tuple[str, str]]:
+    if target_mode == "custom":
+        ids = [x.strip() for x in custom_items.split(",") if x.strip()]
+        titles = {}
+        try:
+            for r in conn.execute("SELECT item_id, title FROM latest_qn_catalog WHERE shop=?", (shop,)):
+                titles[r[0]] = r[1]
+        except sqlite3.OperationalError:
+            pass
+        return [(iid, titles.get(iid, iid)) for iid in ids]
+    rows = conn.execute(
+        """
+        SELECT w.item_id, COALESCE(NULLIF(w.alias, ''), NULLIF(w.title, ''), c.title, w.item_id)
+        FROM watched_items w
+        LEFT JOIN latest_qn_catalog c ON c.shop = w.shop AND c.item_id = w.item_id
+        WHERE w.shop = ? AND w.enabled = 1
+        ORDER BY w.added_at ASC, w.item_id ASC
+        """,
+        (shop,),
+    ).fetchall()
+    return [(str(r[0]), str(r[1])) for r in rows]
+
+
+def _flatten_flow_rows(item_id: str, item_title: str, payload: dict) -> list[tuple[str, str, dict, dict[str, Any]]]:
+    if payload.get("code") != 0:
+        raise RuntimeError(f"流量来源返回 code={payload.get('code')}")
+    data_obj = payload.get("data")
+    update_time = data_obj.get("updateTime") if isinstance(data_obj, dict) else ""
+    nodes = data_obj if isinstance(data_obj, list) else (data_obj.get("data") if isinstance(data_obj, dict) else [])
+
+    def _val(obj, key):
+        v = obj.get(key)
+        return v.get("value") if isinstance(v, dict) else v
+
+    out: list[tuple[str, str, dict, dict[str, Any]]] = []
+
+    def walk(children: list, path_parts: list[str]) -> None:
+        for n in children or []:
+            pid = str(_val(n, "pageId") or "").strip()
+            pname = str(_val(n, "pageName") or pid).strip()
+            if not pid:
+                continue
+            cur_path = [*path_parts, pname]
+            uv_obj = n.get("uv") if isinstance(n.get("uv"), dict) else {}
+            metrics = {
+                "uv": _val(n, "uv"),
+                "uvRatio": uv_obj.get("ratio"),
+                "payByrCnt": _val(n, "payByrCnt"),
+                "payAmt": _val(n, "payAmt"),
+                "payRate": _val(n, "payRate"),
+                "orderByrCnt": _val(n, "orderByrCnt"),
+                "orderAmt": _val(n, "orderAmt"),
+                "crtRate": _val(n, "crtRate"),
+            }
+            attrs = {
+                "item_id": item_id, "item_title": item_title,
+                "pageId": pid, "pPageId": str(_val(n, "pPageId") or ""),
+                "pageLevel": _val(n, "pageLevel"), "pageName": pname,
+                "path": " > ".join(cur_path), "device": "mobile", "updateTime": update_time,
+            }
+            out.append((f"{item_id}:{pid}", f"{item_title} | {pname}", attrs, metrics))
+            walk(n.get("children") or [], cur_path)
+
+    walk(nodes, [])
+    return out
+
+
+def run_sync_job(
+    db_path: Path = DEFAULT_DB,
+    job_id: str = "watched_hourly",
+    *,
+    trigger: str = "manual",
+    shop: str | None = None,
+    delay: float = 1.2,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Execute a configured sync job and persist run log into sync_runs."""
+    active_shop = _infer_shop(db_path, shop)
+    day = datetime.now(CN).date().isoformat()
+    run_id = f"run_{datetime.now(CN).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:4]}"
+    started_at = datetime.now(CN).isoformat(timespec="seconds")
+    logs: list[str] = []
+
+    def log(msg: str) -> None:
+        line = f"[{datetime.now(CN).strftime('%H:%M:%S')}] {msg}"
+        logs.append(line)
+        print(line, flush=True)
+
+    with sqlite3.connect(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        ensure_miao_schema(conn)
+        jrow = conn.execute("SELECT * FROM sync_jobs WHERE job_id=?", (job_id,)).fetchone()
+        if not jrow:
+            raise ValueError(f"未找到采集任务：{job_id}")
+        caps = json.loads(jrow["capabilities_json"])
+        targets = _resolve_targets(conn, active_shop, jrow["target_mode"], jrow["custom_items"])
+        if not dry_run:
+            with conn:
+                conn.execute(
+                    "INSERT INTO sync_runs(run_id, job_id, trigger, started_at, status, summary, log_text) VALUES(?,?,?,?,?,?,?)",
+                    (run_id, job_id, trigger, started_at, "running", f"开始执行：{jrow['name']}", ""),
+                )
+
+    log(f"任务：{jrow['name']} ({job_id}) | 能力={caps} | 目标商品={[t[0] for t in targets]}")
+    ok_parts: list[str] = []
+    err_parts: list[str] = []
+
+    if dry_run:
+        return {"run_id": run_id, "job_id": job_id, "status": "ok", "summary": f"[DRY-RUN] {caps} on {[t[0] for t in targets]}", "logs": logs}
+
+    with TemporaryDirectory(prefix="miao-sync-") as tmp:
+        stage = Path(tmp).resolve()
+        stamp = datetime.now(CN).isoformat(timespec="seconds")
+
+        with sqlite3.connect(db_path) as conn:
+            ensure_miao_schema(conn)
+
+            # 1. sycm.item_overview
+            if "sycm.item_overview" in caps and targets:
+                ov_rows = []
+                for iid, title in targets:
+                    try:
+                        payload = _call_json_cli(
+                            "sycm",
+                            ["api", "/cc/live/item/sale/overview.json", "--param", f"itemId={iid}", "--param", "device=0", "--param", "dateType=today", "--param", f"dateRange={day}|{day}"],
+                        )
+                        if not isinstance(payload, dict) or payload.get("code") != 0:
+                            raise RuntimeError(f"code={payload.get('code') if isinstance(payload, dict) else 'bad'}")
+                        dobj = payload.get("data") or {}
+                        ov_rows.append((iid, title, {"item_id": iid, "updateTime": dobj.get("updateTime", "")}, dobj.get("data") or {}))
+                        log(f"[单品实时总览] {iid} 成功")
+                    except Exception as exc:
+                        err_parts.append(f"overview:{iid}")
+                        log(f"[单品实时总览] {iid} 失败：{exc}")
+                    time.sleep(delay)
+                if ov_rows:
+                    _save_wh_batch(conn, active_shop, "sycm.live_item_overview", day, stamp, stamp, ov_rows, note=f"喵助理任务 {job_id}")
+                    ok_parts.append(f"单品总览 {len(ov_rows)}条")
+
+            # 2. sycm.item_flow
+            if "sycm.item_flow" in caps and targets:
+                fl_rows = []
+                for iid, title in targets:
+                    try:
+                        payload = _call_json_cli(
+                            "sycm",
+                            [
+                                "api", "/flow/v6/live/item/source/v3.json",
+                                "--param", f"itemId={iid}", "--param", "device=2", "--param", "dateType=today",
+                                "--param", f"dateRange={day}|{day}", "--param", "page=1", "--param", "pageSize=50",
+                                "--param", "order=desc", "--param", "orderBy=uv",
+                                "--param", "indexCode=uv,orderByrCnt,orderAmt,crtRate,payByrCnt,payAmt,payRate",
+                            ],
+                        )
+                        fl_rows.extend(_flatten_flow_rows(iid, title, payload))
+                        log(f"[实时流量来源] {iid} 成功")
+                    except Exception as exc:
+                        err_parts.append(f"flow:{iid}")
+                        log(f"[实时流量来源] {iid} 失败：{exc}")
+                    time.sleep(delay)
+                if fl_rows:
+                    _save_wh_batch(conn, active_shop, "sycm.live_item_flow", day, stamp, stamp, fl_rows, note=f"喵助理任务 {job_id}")
+                    ok_parts.append(f"流量来源 {len(fl_rows)}行")
+
+            # 3. sycm.item_trend
+            if "sycm.item_trend" in caps and targets:
+                tr_rows = []
+                for iid, title in targets:
+                    try:
+                        payload = _call_json_cli(
+                            "sycm",
+                            ["api", "/cc/live/item/sale/trend.json", "--param", "type=1", "--param", "dateType=today", "--param", f"dateRange={day}|{day}", "--param", "indexCode=payAmt", "--param", "device=0", "--param", f"itemId={iid}"],
+                        )
+                        dobj = (payload.get("data") or {}) if isinstance(payload, dict) else {}
+                        today_obj = (dobj.get("data") or {}).get("today") or {}
+                        dates = today_obj.get("statDate") or []
+                        for i, ts_ms in enumerate(dates):
+                            hh = datetime.fromtimestamp(ts_ms / 1000, CN).strftime("%H:00")
+                            metrics = {k: today_obj[k][i] for k in today_obj if k != "statDate" and i < len(today_obj[k]) and today_obj[k][i] is not None}
+                            if metrics:
+                                tr_rows.append((f"{iid}:{hh}", f"{title} ({hh})", {"item_id": iid, "hour": hh, "updateTime": dobj.get("updateTime", "")}, metrics))
+                        log(f"[官方24h分时] {iid} 成功")
+                    except Exception as exc:
+                        err_parts.append(f"trend:{iid}")
+                        log(f"[官方24h分时] {iid} 失败：{exc}")
+                    time.sleep(delay)
+                if tr_rows:
+                    _save_wh_batch(conn, active_shop, "sycm.live_item_trend", day, stamp, stamp, tr_rows, note=f"喵助理任务 {job_id}")
+                    ok_parts.append(f"官方分时 {len(tr_rows)}行")
+
+            # 4. sycm.item_sku_live
+            if "sycm.item_sku_live" in caps and targets:
+                sku_rows = []
+                for iid, title in targets:
+                    try:
+                        out_p = stage / f"sku-{iid}.json"
+                        payload = _call_json_cli("sycm", ["item-sku-list", "--live", "--item-id", iid, "--limit", "50", "--raw"], out_file=out_p)
+                        entries = (((payload.get("data") or {}).get("data") or {}).get("data")) or []
+                        for idx, r in enumerate(entries):
+                            skuid = str((r.get("skuId") or {}).get("value") if isinstance(r.get("skuId"), dict) else (r.get("skuId") or idx))
+                            skuname = str((r.get("skuName") or {}).get("value") if isinstance(r.get("skuName"), dict) else (r.get("skuName") or skuid))
+                            metrics = {k: r.get(k) for k in ("cartCnt", "payAmt", "payItmCnt", "payByrCnt", "currentStockCnt", "sellRate", "stockDays") if k in r}
+                            sku_rows.append((f"{iid}:{skuid}", f"{title} | {skuname}", {"item_id": iid, "sku_id": skuid, "sku_name": skuname}, metrics))
+                        log(f"[SKU实时库存] {iid} 成功 ({len(entries)} SKU)")
+                    except Exception as exc:
+                        err_parts.append(f"sku:{iid}")
+                        log(f"[SKU实时库存] {iid} 失败：{exc}")
+                    time.sleep(delay)
+                if sku_rows:
+                    _save_wh_batch(conn, active_shop, "sycm.live_item_sku", day, stamp, stamp, sku_rows, note=f"喵助理任务 {job_id}")
+                    ok_parts.append(f"SKU实时 {len(sku_rows)}行")
+
+            # 5. alimama.live_campaigns
+            if "alimama.live_campaigns" in caps:
+                try:
+                    out_p = stage / "adliveplan.json"
+                    payload = _call_json_cli(
+                        "alimama",
+                        ["report-realtime", "--date", day, "--dim", "campaign", "--limit", "100", "--all-fields"],
+                        out_file=out_p,
+                    )
+                    data = payload.get("data") if isinstance(payload, dict) else {}
+                    entries = data.get("list") or []
+                    ad_stamp = datetime.now(CN).isoformat(timespec="seconds")
+                    ad_rows = []
+                    attr_keys = ("sceneId", "bizCode", "originalSceneId", "originalSceneName", "scene1Name", "displayStatus", "onlineStatus", "gmtModified", "dayBudget", "totalBudget")
+                    metric_keys = ("charge", "adPv", "click", "ctr", "ecpc", "cartInshopNum", "cartDirNum", "cartIndirNum", "itemColInshopNum", "shopColDirNum", "colCartNum", "alipayInshopAmt", "alipayInshopNum", "alipayDirAmt", "alipayDirNum", "alipayIndirAmt", "alipayIndirNum", "roi", "cvr", "cartRate", "cartCost")
+                    for r in entries:
+                        cid = str(r["campaignId"])
+                        attrs = {k: r[k] for k in attr_keys if k in r and r[k] is not None}
+                        metrics = {k: r[k] for k in metric_keys if k in r}
+                        ad_rows.append((cid, str(r.get("campaignName") or cid), attrs, metrics))
+                    _save_wh_batch(conn, active_shop, "alimama.live_campaigns", day, ad_stamp, ad_stamp, ad_rows, note=f"喵助理任务 {job_id}")
+                    ok_parts.append(f"万相台计划 {len(ad_rows)}条")
+                    log(f"[万相台计划实时] 成功 ({len(ad_rows)} 条)")
+                except Exception as exc:
+                    err_parts.append("alimama.live_campaigns")
+                    log(f"[万相台计划实时] 失败：{exc}")
+                time.sleep(delay)
+
+            # 6. alimama.promo_units
+            if "alimama.promo_units" in caps:
+                try:
+                    out_p = stage / "promo_units.json"
+                    payload = _call_json_cli("alimama", ["promo-units", "--status", "start", "pause", "end"], out_file=out_p)
+                    items = payload if isinstance(payload, list) else (payload.get("data") or payload.get("list") or [])
+                    pu_rows = []
+                    for idx, r in enumerate(items):
+                        if not isinstance(r, dict):
+                            continue
+                        biz = str(r.get("biz") or r.get("scene") or "unit")
+                        agid = str(r.get("adgroup_id") or r.get("adgroupId") or idx)
+                        iid = str(r.get("item_id") or r.get("itemId") or "")
+                        cid = str(r.get("campaign_id") or r.get("campaignId") or "")
+                        eid = f"{biz}:{agid}:{iid}"
+                        attrs = {"item_id": iid, "campaign_id": cid, "adgroup_id": agid, "campaignName": r.get("campaignName") or "", "biz": biz}
+                        pu_rows.append((eid, str(r.get("title") or r.get("itemName") or iid), attrs, {}))
+                    if pu_rows:
+                        _save_wh_batch(conn, active_shop, "alimama.promo_units", day, stamp, stamp, pu_rows, status="returned", note=f"喵助理任务 {job_id}")
+                        ok_parts.append(f"推广单元映射 {len(pu_rows)}条")
+                        log(f"[万相台单元映射] 成功 ({len(pu_rows)} 条)")
+                except Exception as exc:
+                    err_parts.append("alimama.promo_units")
+                    log(f"[万相台单元映射] 失败：{exc}")
+
+            status = "ok" if not err_parts else ("partial" if ok_parts else "error")
+            summary = "；".join([*ok_parts, *([f"失败({len(err_parts)}): {', '.join(err_parts)}"] if err_parts else [])]) or "无数据写入"
+            finished_at = datetime.now(CN).isoformat(timespec="seconds")
+            with conn:
+                conn.execute(
+                    "UPDATE sync_runs SET finished_at=?, status=?, summary=?, log_text=? WHERE run_id=?",
+                    (finished_at, status, summary, "\n".join(logs), run_id),
+                )
+
+    result = {"run_id": run_id, "job_id": job_id, "status": status, "summary": summary, "logs": logs}
+
+    # Dispatch hourly report notification if configured (never fails the sync job itself)
+    try:
+        from . import notify as _notify
+
+        is_hourly = (job_id == "watched_hourly") or bool(jrow["schedule_hourly"])
+        nres = _notify.notify_hourly_sync_result(
+            db_path,
+            result,
+            trigger=trigger,
+            is_hourly_job=is_hourly,
+        )
+        if nres and not nres.get("skipped"):
+            result["notify"] = nres
+            log(f"[通知推送] {'成功' if nres.get('ok') else '失败'} ({nres.get('title', '')})")
+    except Exception as exc:
+        log(f"[通知推送] 异常：{exc}")
+
+    return result
+
+
+def run_scheduled_jobs(db_path: Path = DEFAULT_DB) -> int:
+    """Run all enabled hourly-scheduled sync jobs."""
+    with sqlite3.connect(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        ensure_miao_schema(conn)
+        jobs = conn.execute(
+            "SELECT job_id FROM sync_jobs WHERE enabled=1 AND schedule_hourly=1 ORDER BY job_id"
+        ).fetchall()
+    if not jobs:
+        print("没有启用的整点调度任务。", flush=True)
+        return 0
+    rc = 0
+    for j in jobs:
+        res = run_sync_job(db_path, j["job_id"], trigger="schedule")
+        if res["status"] == "error":
+            rc = 2
+    return rc

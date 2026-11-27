@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>喵助理 · 店铺实时经营看板</title>
+  <link rel="icon" type="image/png" href="/icon.png" />
+  <link rel="apple-touch-icon" href="/icon.png" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <img class="brand-mark-img" src="/icon.png" alt="喵助理" />
+        <div>
+          <div class="brand-title">喵助理</div>
+          <div class="brand-sub" id="shopTitle">店铺本地实时看板</div>
+        </div>
+      </div>
+
+      <nav class="nav" id="mainNav">
+        <button class="nav-item active" data-tab="watched">
+          <span class="nav-dot"></span>关注商品（小时）
+        </button>
+        <button class="nav-item" data-tab="sync">
+          <span class="nav-dot"></span>采集中心
+        </button>
+        <button class="nav-item" data-tab="auth">
+          <span class="nav-dot"></span>账号与连接
+        </button>
+        <button class="nav-item" data-tab="notify">
+          <span class="nav-dot"></span>通知渠道
+        </button>
+        <button class="nav-item" data-tab="overview">
+          <span class="nav-dot"></span>经营总览
+        </button>
+        <button class="nav-item" data-tab="analysis">
+          <span class="nav-dot"></span>商品与广告
+        </button>
+        <button class="nav-item" data-tab="explorer">
+          <span class="nav-dot"></span>全量数据浏览器
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="meta-line"><span>最新入库</span><strong id="latestTs">—</strong></div>
+        <div class="meta-line"><span>历史范围</span><strong id="historyRange">—</strong></div>
+        <div class="meta-line"><span>当前版本</span><strong id="appVersion">—</strong></div>
+        <button class="btn btn-ghost full" id="checkUpdateBtn">检查更新</button>
+        <button class="btn btn-ghost full" id="themeToggle">切换深色 / 浅色</button>
+      </div>
+    </aside>
+
+    <div class="main-area">
+      <header class="topbar">
+        <div class="topbar-left">
+          <h1 id="pageTitle">关注商品 · 小时监控</h1>
+          <span class="badge blue" id="shopBadge">加载中...</span>
+          <span class="badge amber hidden" id="syncStatusPill">采集中...</span>
+        </div>
+        <div class="topbar-controls">
+          <div id="historyDateControls" class="toolbar hidden">
+            <div class="preset-group" id="datePresets">
+              <button class="pill" data-days="7">近 7 天</button>
+              <button class="pill" data-days="14">近 14 天</button>
+              <button class="pill active" data-days="all">全部历史</button>
+            </div>
+            <label class="date-input"><span>起</span><input type="date" id="startDate" /></label>
+            <label class="date-input"><span>止</span><input type="date" id="endDate" /></label>
+          </div>
+          <button class="btn btn-primary" id="syncNowBtn">立即采集</button>
+          <button class="btn" id="refreshBtn">刷新</button>
+        </div>
+      </header>
+
+      <div class="update-banner hidden" id="updateBanner">
+        <div class="update-banner-text">
+          <span class="badge blue" id="updateBadge">新版本</span>
+          <span id="updateMessage"></span>
+        </div>
+        <div class="update-banner-actions">
+          <button class="btn btn-primary" id="applyUpdateBtn">一键更新</button>
+          <button class="btn btn-ghost" id="dismissUpdateBtn">稍后</button>
+        </div>
+      </div>
+
+      <main class="content" id="viewRoot">
+        <div class="empty-state">正在读取喵助理本地数据库...</div>
+      </main>
+    </div>
+  </div>
+
+  <!-- Product Detail Drawer -->
+  <div class="drawer-backdrop hidden" id="drawerBackdrop"></div>
+  <aside class="drawer hidden" id="detailDrawer">
+    <div class="drawer-header">
+      <div>
+        <div class="drawer-title" id="drawerTitle">商品详情</div>
+        <div class="drawer-sub" id="drawerSub"></div>
+      </div>
+      <button class="btn btn-ghost" id="drawerClose">关闭</button>
+    </div>
+    <div class="drawer-body" id="drawerBody"></div>
+  </aside>
+
+  <script src="/app.js"></script>
+</body>
+</html>
