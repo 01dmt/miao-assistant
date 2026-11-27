@@ -16,6 +16,7 @@ import threading
 import time
 from typing import Callable
 from urllib.parse import parse_qs, urlparse
+from urllib.request import urlopen
 import webbrowser
 
 from . import auth, collector, notify, query as mq, updater
@@ -303,6 +304,14 @@ def sq_ro(db_path: Path) -> sqlite3.Connection:
     return mq.connect_ro(db_path)
 
 
+def _is_miao_running(port: int) -> bool:
+    try:
+        with urlopen(f"http://127.0.0.1:{port}/api/update/status", timeout=1.5) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     p = argparse.ArgumentParser(description="启动喵助理本地数据看板服务（仅监听 127.0.0.1）。")
@@ -326,12 +335,21 @@ def main(argv: list[str] | None = None) -> int:
 
         threading.Thread(target=_shutdown, daemon=True).start()
 
-    server = ThreadingHTTPServer(
-        ("127.0.0.1", args.port),
-        make_handler(args.db, on_restart=request_restart),
-    )
-    server_holder.append(server)
     url = f"http://127.0.0.1:{args.port}/"
+    try:
+        server = ThreadingHTTPServer(
+            ("127.0.0.1", args.port),
+            make_handler(args.db, on_restart=request_restart),
+        )
+    except OSError:
+        if _is_miao_running(args.port):
+            print(f"🐱 喵助理已在后台运行：{url}")
+            if args.open:
+                webbrowser.open(url)
+            return 0
+        raise
+
+    server_holder.append(server)
     print(f"🐱 喵助理已启动：{url}")
     print(f"数据源：{args.db}")
     if args.open:

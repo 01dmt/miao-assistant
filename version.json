@@ -1,7 +1,7 @@
 {
-  "version": "1.0.0",
+  "version": "1.0.1",
   "released_at": "2026-11-27",
-  "notes": "初始化版本：支持喵助理网页看板自动检测更新与一键更新",
+  "notes": "新增 Windows 开机无感自启脚本，重复双击自动打开看板",
   "repo": "01dmt/miao-assistant",
   "branch": "main",
   "mirrors": [
