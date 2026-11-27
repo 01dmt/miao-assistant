@@ -19,7 +19,7 @@ from urllib.parse import parse_qs, urlparse
 from urllib.request import urlopen
 import webbrowser
 
-from . import auth, collector, notify, query as mq, updater
+from . import auth, collector, notify, query as mq, sysops, updater
 from .config import ALIMAMA_ROOT, DEFAULT_DB, ROOT
 from .schema import ensure_miao_schema
 
@@ -74,7 +74,11 @@ def make_handler(
     web_dir: Path = WEB_DIR,
     repo_root: Path = ROOT,
     on_restart: Callable[[], None] | None = None,
+    on_shutdown: Callable[[], None] | None = None,
+    port: int = 4320,
+    startup_dir: Path | None = None,
 ):
+    data_dir = db_path.parent
     # Ensure Miao database & schema exist on fresh install
     db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with sqlite3.connect(db_path) as conn:
@@ -153,6 +157,9 @@ def make_handler(
                             "repo": local.get("repo") or "",
                             "branch": local.get("branch") or "main",
                         })
+                    return
+                if path == "/api/system/status":
+                    self._send_json(sysops.get_system_status(root=repo_root, data_dir=data_dir, startup_dir=startup_dir))
                     return
                 if path == "/api/capabilities":
                     self._send_json({"capabilities": collector.list_capabilities()})
@@ -290,6 +297,27 @@ def make_handler(
                     self._send_json(result, status)
                     if result["restarting"] and on_restart is not None:
                         on_restart()
+                elif path == "/api/system/autostart":
+                    enabled = bool(body.get("enabled", True))
+                    result = sysops.set_autostart(enabled, root=repo_root, port=port, startup_dir=startup_dir)
+                    self._send_json(result, HTTPStatus.OK if result.get("ok") else HTTPStatus.BAD_REQUEST)
+                elif path == "/api/system/keep_awake":
+                    mode = str(body.get("mode") or "off").strip()
+                    result = sysops.set_keep_awake_mode(mode, data_dir=data_dir)
+                    self._send_json(result, HTTPStatus.OK if result.get("ok") else HTTPStatus.BAD_REQUEST)
+                elif path == "/api/system/shutdown":
+                    if not body.get("confirm"):
+                        self._send_json({"ok": False, "error": "缺少确认参数 confirm=true"}, HTTPStatus.BAD_REQUEST)
+                        return
+                    killed_others = sysops.cleanup_other_miao_processes()
+                    self._send_json({
+                        "ok": True,
+                        "killed_others": killed_others,
+                        "shutting_down": on_shutdown is not None,
+                        "message": "喵助理正在关闭全部进程...",
+                    })
+                    if on_shutdown is not None:
+                        on_shutdown()
                 else:
                     self._send_json({"error": f"未知接口：{path}"}, HTTPStatus.NOT_FOUND)
             except ValueError as exc:
@@ -335,11 +363,19 @@ def main(argv: list[str] | None = None) -> int:
 
         threading.Thread(target=_shutdown, daemon=True).start()
 
+    def request_shutdown() -> None:
+        def _shutdown() -> None:
+            time.sleep(0.4)
+            if server_holder:
+                server_holder[0].shutdown()
+
+        threading.Thread(target=_shutdown, daemon=True).start()
+
     url = f"http://127.0.0.1:{args.port}/"
     try:
         server = ThreadingHTTPServer(
             ("127.0.0.1", args.port),
-            make_handler(args.db, on_restart=request_restart),
+            make_handler(args.db, on_restart=request_restart, on_shutdown=request_shutdown, port=args.port),
         )
     except OSError:
         if _is_miao_running(args.port):
@@ -350,6 +386,7 @@ def main(argv: list[str] | None = None) -> int:
         raise
 
     server_holder.append(server)
+    sysops.restore_keep_awake_on_startup(args.db.parent)
     print(f"🐱 喵助理已启动：{url}")
     print(f"数据源：{args.db}")
     if args.open:
@@ -359,6 +396,7 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         print("\n喵助理服务已停止。")
     finally:
+        sysops._KEEP_AWAKE_MGR.stop()
         server.server_close()
 
     if restart_state["requested"]:

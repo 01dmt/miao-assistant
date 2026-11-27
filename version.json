@@ -1,7 +1,7 @@
 {
-  "version": "1.0.1",
+  "version": "1.0.2",
   "released_at": "2026-11-27",
-  "notes": "新增 Windows 开机无感自启脚本，重复双击自动打开看板",
+  "notes": "新增设置页：Windows开机自启、A/B/C系统保活与一键关闭全部进程",
   "repo": "01dmt/miao-assistant",
   "branch": "main",
   "mirrors": [

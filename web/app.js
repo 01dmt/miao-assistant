@@ -31,6 +31,7 @@
     overview: "经营总览",
     analysis: "商品与广告复盘",
     explorer: "全量数据浏览器",
+    settings: "系统设置 · 自启、保活与控制",
   };
 
   const $ = (id) => document.getElementById(id);
@@ -1207,6 +1208,216 @@
     $("testHourlyPreviewBtn").addEventListener("click", () => runTest("hourly_preview", "testHourlyPreviewBtn"));
   }
 
+  async function renderSettings() {
+    const [sys, upd] = await Promise.all([
+      api("/api/system/status"),
+      api("/api/update/status"),
+    ]);
+    const auto = sys.autostart || {};
+    const ka = sys.keep_awake || {};
+    const platLabel = sys.platform === "windows" ? "Windows" : sys.platform === "macos" ? "macOS" : (sys.platform || "未知");
+    const fmtMin = (v) => (v === null || v === undefined ? "未知" : Number(v) === 0 ? "从不休眠" : `${v} 分钟`);
+    const isWin = sys.platform === "windows";
+    const activeMode = ka.mode || "off";
+
+    const autoBadge = auto.enabled
+      ? (auto.matches_current_dir ? `<span class="badge green">已开启</span>` : `<span class="badge amber">指向旧目录</span>`)
+      : (auto.supported ? `<span class="badge amber">未开启</span>` : `<span class="badge">仅限 Windows</span>`);
+
+    const riskBadge = ka.risk_level === "safe"
+      ? `<span class="badge green">已保活</span>`
+      : ka.risk_level === "warning"
+        ? `<span class="badge amber">存在休眠断采风险</span>`
+        : `<span class="badge">状态未知</span>`;
+
+    const modeCards = (ka.modes || []).map((m) => {
+      const isActive = activeMode === m.id;
+      const disabledByPlatform = m.windows_only && !isWin;
+      const statusBadge = isActive
+        ? `<span class="badge green">已启用</span>`
+        : disabledByPlatform
+          ? `<span class="badge">仅 Windows 可用</span>`
+          : `<span class="badge blue">${esc(m.badge)}</span>`;
+      return `<div class="mode-card ${isActive ? "active" : ""}">
+        <div class="mode-card-head">
+          <div class="mode-card-title">${esc(m.name)}</div>
+          ${statusBadge}
+        </div>
+        <div class="mode-card-desc">${esc(m.summary)}</div>
+        <div class="mode-card-meta"><strong>特点：</strong>${esc(m.pros)}</div>
+        <div class="mode-card-warn"><strong>提示：</strong>${esc(m.warning)}</div>
+        <div class="mode-card-footer">
+          <span class="card-sub">${isActive ? "当前正在生效" : (disabledByPlatform ? "需在 Windows 电脑启用" : "点击立即生效")}</span>
+          <button class="btn ${isActive ? "" : "btn-primary"} keep-awake-mode-btn" data-mode="${esc(m.id)}" ${isActive || disabledByPlatform ? "disabled" : ""}>
+            ${isActive ? "当前已启用" : `一键启用方案 ${esc(m.code)}`}
+          </button>
+        </div>
+      </div>`;
+    }).join("");
+
+    $("viewRoot").innerHTML = `
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <div class="card-title">开机自启检测（Windows） ${autoBadge}</div>
+            <div class="card-sub">电脑重启登录后自动在后台静默拉起喵助理（无黑框，无需管理员权限）</div>
+          </div>
+          <div class="toolbar">
+            <button class="btn" id="recheckSysBtn">重新检测</button>
+            ${auto.supported ? `
+              ${auto.enabled && auto.matches_current_dir
+                ? `<button class="btn" id="disableAutostartBtn">关闭开机自启</button>`
+                : `<button class="btn btn-primary" id="enableAutostartBtn">${auto.enabled ? "重新写入开机自启" : "一键添加开机自启"}</button>`}
+            ` : ""}
+          </div>
+        </div>
+        <div class="status-strip ${auto.enabled && auto.matches_current_dir ? "safe" : (auto.supported ? "warning" : "")}">
+          <span>${esc(auto.note || "")}</span>
+        </div>
+        <div class="settings-kv">
+          <span>当前系统：<strong>${esc(platLabel)}</strong></span>
+          <span>服务进程 PID：<strong>${esc(sys.pid)}</strong></span>
+          ${auto.path ? `<span>启动脚本：<code>${esc(auto.path)}</code></span>` : ""}
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <div class="card-title">系统保活 · 防自动休眠 ${riskBadge}</div>
+            <div class="card-sub">防止电脑长时间无人操作后自动休眠导致定时采集与小时监控中断</div>
+          </div>
+          <div class="toolbar">
+            <button class="btn" id="recheckSleepBtn">检测休眠状态</button>
+            ${activeMode !== "off" ? `<button class="btn" id="disableKeepAwakeBtn">关闭保活并恢复原设置</button>` : ""}
+          </div>
+        </div>
+        <div class="status-strip ${ka.risk_level === "safe" ? "safe" : (ka.risk_level === "warning" ? "warning" : "")}">
+          <span>${esc(ka.summary || "")}</span>
+        </div>
+        <div class="settings-kv">
+          <span>插电自动睡眠：<strong>${esc(fmtMin(ka.standby_ac_minutes))}</strong></span>
+          ${isWin ? `<span>插电自动休眠：<strong>${esc(fmtMin(ka.hibernate_ac_minutes))}</strong></span>` : ""}
+          <span>进程级保活：<strong>${ka.process_active ? "运行中" : "未运行"}</strong></span>
+          <span>当前方案：<strong>${activeMode === "off" ? "未开启" : activeMode === "process" ? "方案 A（进程级）" : activeMode === "power_plan" ? "方案 B（系统电源）" : "方案 C（双保险）"}</strong></span>
+        </div>
+        <div class="mode-grid">${modeCards}</div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <div class="card-title">版本与自动更新</div>
+            <div class="card-sub">自动更新仅替换代码文件，绝不覆盖本地 data/ 数据库与配置</div>
+          </div>
+          <div class="toolbar">
+            <button class="btn btn-primary" id="settingsCheckUpdateBtn">立即检查更新</button>
+          </div>
+        </div>
+        <div class="settings-kv">
+          <span>当前版本：<strong>v${esc(upd.local_version || "0.0.0")}</strong></span>
+          <span>更新仓库：<strong>${esc(upd.repo || "未配置")}</strong>（分支 ${esc(upd.branch || "main")}）</span>
+        </div>
+      </div>
+
+      <div class="card danger-card">
+        <div class="card-header">
+          <div>
+            <div class="card-title">关闭喵助理</div>
+            <div class="card-sub">彻底停止喵助理的本地 Web 服务、保活进程及全部关联后台进程</div>
+          </div>
+          <button class="btn btn-danger" id="shutdownMiaoBtn">关闭喵助理</button>
+        </div>
+        <div class="mode-card-warn">
+          <strong>注意：</strong>点击后将弹出二次确认。关闭后当前网页会断开连接，定时采集与系统保活也会停止；如需再次使用，请双击 <code>scripts\\miao.cmd</code>（Mac 运行 <code>./scripts/miao.sh start --open</code>）重新启动。
+        </div>
+      </div>`;
+
+    $("recheckSysBtn")?.addEventListener("click", () => renderSettings());
+    $("recheckSleepBtn")?.addEventListener("click", () => renderSettings());
+    $("settingsCheckUpdateBtn")?.addEventListener("click", () => checkForUpdates(true));
+
+    $("enableAutostartBtn")?.addEventListener("click", async (e) => {
+      e.target.disabled = true;
+      try {
+        const res = await postJson("/api/system/autostart", { enabled: true });
+        showUpdateBanner({ variant: "success", badge: "开机自启", badgeClass: "green", message: res.message || "已开启开机自启", showApply: false, dismissText: "知道了" });
+        await renderSettings();
+      } catch (err) {
+        alert("开启开机自启失败：" + err.message);
+        e.target.disabled = false;
+      }
+    });
+
+    $("disableAutostartBtn")?.addEventListener("click", async (e) => {
+      e.target.disabled = true;
+      try {
+        const res = await postJson("/api/system/autostart", { enabled: false });
+        showUpdateBanner({ variant: "info", badge: "开机自启", badgeClass: "blue", message: res.message || "已关闭开机自启", showApply: false, dismissText: "知道了" });
+        await renderSettings();
+      } catch (err) {
+        alert("关闭开机自启失败：" + err.message);
+        e.target.disabled = false;
+      }
+    });
+
+    document.querySelectorAll(".keep-awake-mode-btn").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const mode = btn.dataset.mode;
+        btn.disabled = true;
+        btn.textContent = "正在启用...";
+        try {
+          const res = await postJson("/api/system/keep_awake", { mode });
+          showUpdateBanner({ variant: "success", badge: "系统保活", badgeClass: "green", message: res.message || "已启用保活", showApply: false, dismissText: "知道了" });
+          await renderSettings();
+        } catch (err) {
+          alert("启用保活失败：" + err.message);
+          await renderSettings();
+        }
+      });
+    });
+
+    $("disableKeepAwakeBtn")?.addEventListener("click", async (e) => {
+      e.target.disabled = true;
+      try {
+        const res = await postJson("/api/system/keep_awake", { mode: "off" });
+        showUpdateBanner({ variant: "info", badge: "系统保活", badgeClass: "blue", message: res.message || "已关闭保活", showApply: false, dismissText: "知道了" });
+        await renderSettings();
+      } catch (err) {
+        alert("关闭保活失败：" + err.message);
+        await renderSettings();
+      }
+    });
+
+    $("shutdownMiaoBtn")?.addEventListener("click", async (e) => {
+      const ok = window.confirm(
+        "⚠️ 确认关闭喵助理吗？\n\n" +
+        "这将会：\n" +
+        "1. 停止喵助理本地 Web 服务与全部关联进程\n" +
+        "2. 释放进程级防休眠保活\n" +
+        "3. 断开当前浏览器页面连接\n\n" +
+        "（已采集的本地数据不会丢失，之后可重新双击 scripts\\miao.cmd 启动）"
+      );
+      if (!ok) return;
+      e.target.disabled = true;
+      e.target.textContent = "正在关闭...";
+      try {
+        await postJson("/api/system/shutdown", { confirm: true });
+      } catch (_) {
+        // Server may close connection immediately
+      }
+      $("viewRoot").innerHTML = `
+        <div class="card">
+          <div class="empty-state">
+            <h2 style="margin:0 0 8px">🐱 喵助理已安全关闭</h2>
+            <p style="margin:0 0 6px">所有喵助理后台服务与进程级保活均已停止，本地数据已安全保留。</p>
+            <p style="margin:0">你可以直接关闭此浏览器标签页。如需再次使用，请重新运行 <code>scripts\\miao.cmd</code>（Mac 运行 <code>./scripts/miao.sh start --open</code>）。</p>
+          </div>
+        </div>`;
+      hideUpdateBanner();
+    });
+  }
+
   async function renderActiveTab() {
     $("pageTitle").textContent = TAB_TITLES[state.tab] || "喵助理";
     $("historyDateControls").classList.toggle("hidden", !["overview", "analysis", "explorer"].includes(state.tab));
@@ -1219,6 +1430,7 @@
       else if (state.tab === "overview") await renderOverview();
       else if (state.tab === "analysis") await renderAnalysis();
       else if (state.tab === "explorer") await renderExplorer();
+      else if (state.tab === "settings") await renderSettings();
     } catch (err) {
       $("viewRoot").innerHTML = `<div class="card"><div class="empty-state">加载失败：${esc(err.message)}</div></div>`;
     }

@@ -1,0 +1,134 @@
+from __future__ import annotations
+
+from http.server import ThreadingHTTPServer
+import json
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import unittest
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from miao import server as miao_server, sysops
+
+
+class TestMiaoSysops(unittest.TestCase):
+    def test_parse_powercfg_cn_and_en(self) -> None:
+        en_out = """
+        Power Setting GUID: 29f6c1db-86da-48c5-9fdb-f2b67b1f44da  (Sleep after)
+          Current AC Power Setting Index: 0x00000708
+          Current DC Power Setting Index: 0x00000384
+        """
+        cn_out = """
+        电源设置 GUID: 29f6c1db-86da-48c5-9fdb-f2b67b1f44da  (在此时间后睡眠)
+          当前交流电源设置索引: 0x00000000
+          当前直流电源设置索引: 0x00000384
+        """
+        self.assertEqual(sysops.parse_powercfg_ac_seconds(en_out), 1800)
+        self.assertEqual(sysops.parse_powercfg_ac_seconds(cn_out), 0)
+
+    def test_parse_pmset_sleep(self) -> None:
+        sample = "System-wide power settings:\n sleep                15\n displaysleep         10\n"
+        self.assertEqual(sysops.parse_pmset_sleep_minutes(sample), 15)
+
+    def test_windows_autostart_toggle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "miao-assistant"
+            startup = Path(tmp) / "Startup"
+            root.mkdir()
+            startup.mkdir()
+
+            st0 = sysops.get_autostart_status(root=root, startup_dir=startup)
+            self.assertTrue(st0["supported"])
+            self.assertFalse(st0["enabled"])
+
+            r1 = sysops.set_autostart(True, root=root, port=4320, startup_dir=startup)
+            self.assertTrue(r1["ok"], r1)
+            self.assertTrue(r1["autostart"]["enabled"])
+            self.assertTrue(r1["autostart"]["matches_current_dir"])
+            vbs = startup / sysops.VBS_NAME
+            self.assertTrue(vbs.is_file())
+            self.assertIn("--port 4320", vbs.read_text(encoding="utf-8"))
+
+            r2 = sysops.set_autostart(False, root=root, startup_dir=startup)
+            self.assertTrue(r2["ok"])
+            self.assertFalse(r2["autostart"]["enabled"])
+            self.assertFalse(vbs.exists())
+
+    def test_settings_http_endpoints(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "miao"
+            startup = Path(tmp) / "Startup"
+            data_dir = root / "data"
+            data_dir.mkdir(parents=True)
+            startup.mkdir()
+            (root / "version.json").write_text(json.dumps({"version": "1.0.2"}), encoding="utf-8")
+
+            shutdown_called = {"count": 0}
+            handler = miao_server.make_handler(
+                data_dir / "miao.sqlite3",
+                repo_root=root,
+                startup_dir=startup,
+                on_shutdown=lambda: shutdown_called.__setitem__("count", shutdown_called["count"] + 1),
+            )
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                # 1. Status endpoint
+                with urlopen(f"http://127.0.0.1:{port}/api/system/status") as r:
+                    st = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(len(st["keep_awake"]["modes"]), 3)
+                self.assertFalse(st["autostart"]["enabled"])
+
+                # 2. Enable autostart via API
+                req = Request(
+                    f"http://127.0.0.1:{port}/api/system/autostart",
+                    data=json.dumps({"enabled": True}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urlopen(req) as r:
+                    ares = json.loads(r.read().decode("utf-8"))
+                self.assertTrue(ares["ok"])
+                self.assertTrue(ares["autostart"]["enabled"])
+
+                # 3. Shutdown without confirm=true must fail with 400
+                req_bad = Request(
+                    f"http://127.0.0.1:{port}/api/system/shutdown",
+                    data=json.dumps({}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(HTTPError) as ctx:
+                    urlopen(req_bad)
+                self.assertEqual(ctx.exception.code, 400)
+                self.assertEqual(shutdown_called["count"], 0)
+
+                # 4. Shutdown with confirm=true triggers callback
+                req_ok = Request(
+                    f"http://127.0.0.1:{port}/api/system/shutdown",
+                    data=json.dumps({"confirm": True}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urlopen(req_ok) as r:
+                    sres = json.loads(r.read().decode("utf-8"))
+                self.assertTrue(sres["ok"])
+                self.assertTrue(sres["shutting_down"])
+                self.assertEqual(shutdown_called["count"], 1)
+            finally:
+                sysops._KEEP_AWAKE_MGR.stop()
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=2)
+
+
+if __name__ == "__main__":
+    unittest.main()

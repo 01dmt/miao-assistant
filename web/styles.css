@@ -342,3 +342,106 @@ table.hourly-main-table td.col-group-start {
   opacity: 0.55;
   cursor: not-allowed;
 }
+
+/* Settings Page */
+.btn-danger {
+  background: var(--red);
+  border-color: var(--red);
+  color: #fff;
+}
+.btn-danger:hover {
+  filter: brightness(1.06);
+  background: var(--red);
+}
+.mode-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 12px;
+  margin-top: 12px;
+}
+.mode-card {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 14px;
+  background: var(--bg);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  transition: border-color .15s, box-shadow .15s;
+}
+.mode-card.active {
+  border-color: var(--green);
+  background: var(--green-soft);
+  box-shadow: 0 0 0 1px rgba(5, 150, 105, 0.25);
+}
+.mode-card-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 8px;
+}
+.mode-card-title {
+  font-weight: 700;
+  font-size: 13px;
+  color: var(--text);
+}
+.mode-card-desc {
+  font-size: 12px;
+  color: var(--text);
+  line-height: 1.5;
+}
+.mode-card-meta {
+  font-size: 11.5px;
+  color: var(--muted);
+  line-height: 1.45;
+}
+.mode-card-warn {
+  font-size: 11.5px;
+  color: var(--amber);
+  background: var(--amber-soft);
+  border-radius: 6px;
+  padding: 6px 8px;
+  line-height: 1.45;
+}
+.mode-card-footer {
+  margin-top: auto;
+  padding-top: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.status-strip {
+  padding: 10px 12px;
+  border-radius: 8px;
+  font-size: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.status-strip.safe {
+  background: var(--green-soft);
+  border-color: rgba(5, 150, 105, 0.3);
+}
+.status-strip.warning {
+  background: var(--amber-soft);
+  border-color: rgba(217, 119, 6, 0.3);
+}
+.danger-card {
+  border-color: rgba(220, 38, 38, 0.35);
+}
+.settings-kv {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  font-size: 12px;
+  color: var(--muted);
+  margin-top: 8px;
+}
+.settings-kv strong {
+  color: var(--text);
+}
