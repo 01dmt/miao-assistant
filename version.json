@@ -1,7 +1,7 @@
 {
-  "version": "1.0.3",
+  "version": "1.0.4",
   "released_at": "2026-11-27",
-  "notes": "设置页按操作系统自动适配：Windows显示自启与A/B/C保活，macOS显示专属保活与环境信息",
+  "notes": "设置页新增一键生成桌面快捷图标（Windows .lnk + macOS .app，已启动则直接打开网页）",
   "repo": "01dmt/miao-assistant",
   "branch": "main",
   "mirrors": [

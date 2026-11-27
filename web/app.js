@@ -1214,6 +1214,7 @@
       api("/api/update/status"),
     ]);
     const auto = sys.autostart || {};
+    const desk = sys.desktop_shortcut || {};
     const ka = sys.keep_awake || {};
     const platLabel = sys.platform === "windows" ? "Windows" : sys.platform === "macos" ? "macOS" : (sys.platform || "未知");
     const fmtMin = (v) => (v === null || v === undefined ? "未知" : Number(v) === 0 ? "从不休眠" : `${v} 分钟`);
@@ -1318,7 +1319,26 @@
         <div class="mode-grid">${modeCards}</div>
       </div>` : "";
 
+    const desktopCard = desk.supported ? `
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <div class="card-title">桌面快捷图标 ${desk.exists ? `<span class="badge green">已生成</span>` : `<span class="badge">未生成</span>`}</div>
+            <div class="card-sub">在桌面生成带猫猫图标的一键启动入口：未启动时自动拉起服务并打开网页，已启动时直接打开网页</div>
+          </div>
+          <div class="toolbar">
+            <button class="btn btn-primary" id="createDesktopShortcutBtn">${desk.exists ? "重新生成桌面图标" : "一键生成桌面图标"}</button>
+            ${desk.exists ? `<button class="btn" id="removeDesktopShortcutBtn">移除桌面图标</button>` : ""}
+          </div>
+        </div>
+        <div class="status-strip ${desk.exists ? "safe" : ""}">
+          <span>${esc(desk.note || "")}</span>
+        </div>
+        ${desk.path ? `<div class="settings-kv"><span>图标位置：<code>${esc(desk.path)}</code></span></div>` : ""}
+      </div>` : "";
+
     $("viewRoot").innerHTML = `
+      ${desktopCard}
       ${autostartCard}
       ${keepAwakeCard}
 
@@ -1354,6 +1374,31 @@
     $("recheckSysBtn")?.addEventListener("click", () => renderSettings());
     $("recheckSleepBtn")?.addEventListener("click", () => renderSettings());
     $("settingsCheckUpdateBtn")?.addEventListener("click", () => checkForUpdates(true));
+
+    $("createDesktopShortcutBtn")?.addEventListener("click", async (e) => {
+      e.target.disabled = true;
+      e.target.textContent = "正在生成...";
+      try {
+        const res = await postJson("/api/system/desktop_shortcut", { enabled: true });
+        showUpdateBanner({ variant: "success", badge: "桌面图标", badgeClass: "green", message: res.message || "已生成桌面图标", showApply: false, dismissText: "知道了" });
+        await renderSettings();
+      } catch (err) {
+        alert("生成桌面图标失败：" + err.message);
+        await renderSettings();
+      }
+    });
+
+    $("removeDesktopShortcutBtn")?.addEventListener("click", async (e) => {
+      e.target.disabled = true;
+      try {
+        const res = await postJson("/api/system/desktop_shortcut", { enabled: false });
+        showUpdateBanner({ variant: "info", badge: "桌面图标", badgeClass: "blue", message: res.message || "已移除桌面图标", showApply: false, dismissText: "知道了" });
+        await renderSettings();
+      } catch (err) {
+        alert("移除桌面图标失败：" + err.message);
+        await renderSettings();
+      }
+    });
 
     $("enableAutostartBtn")?.addEventListener("click", async (e) => {
       e.target.disabled = true;

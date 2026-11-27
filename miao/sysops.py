@@ -10,9 +10,13 @@ import os
 from pathlib import Path
 import platform
 import re
+import shutil
 import signal
+import stat
+import struct
 import subprocess
 import sys
+import tempfile
 import threading
 from typing import Any
 
@@ -526,6 +530,7 @@ def get_system_status(
         "pid": os.getpid(),
         "root": str(root),
         "autostart": autostart,
+        "desktop_shortcut": get_desktop_shortcut_status(root=root),
         "keep_awake": {
             "mode": mode,
             "process_active": proc_active,
@@ -540,6 +545,243 @@ def get_system_status(
             "modes": plat_modes,
         },
     }
+
+
+# ---------------------------------------------------------------------------
+# Desktop Shortcut (Windows .lnk with .ico, macOS .app with .icns)
+# ---------------------------------------------------------------------------
+
+def png_to_ico_bytes(png_bytes: bytes) -> bytes:
+    """Wrap raw PNG bytes into a valid Windows ICO container (Vista+ supports PNG-in-ICO)."""
+    if len(png_bytes) < 24 or png_bytes[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError("图标文件不是有效的 PNG 格式")
+    w, h = struct.unpack(">II", png_bytes[16:24])
+    bw = 0 if w >= 256 else w
+    bh = 0 if h >= 256 else h
+    header = struct.pack("<HHH", 0, 1, 1)  # reserved=0, type=1(ICO), count=1
+    entry = struct.pack("<BBBBHHII", bw, bh, 0, 0, 1, 32, len(png_bytes), 6 + 16)
+    return header + entry + png_bytes
+
+
+def _default_desktop_dir(override: Path | None = None) -> Path | None:
+    if override is not None:
+        return override
+    if _platform_name() == "windows":
+        try:
+            out = _run_cmd_text(
+                ["powershell", "-NoProfile", "-Command", "[Environment]::GetFolderPath('Desktop')"],
+                timeout=4.0,
+            ).strip()
+            if out:
+                return Path(out)
+        except Exception:
+            pass
+    cand = Path.home() / "Desktop"
+    return cand if cand.exists() else Path.home() / "Desktop"
+
+
+def get_desktop_shortcut_status(
+    root: Path = ROOT,
+    desktop_dir: Path | None = None,
+) -> dict[str, Any]:
+    plat = _platform_name()
+    ddir = _default_desktop_dir(desktop_dir)
+    if ddir is None:
+        return {"supported": False, "platform": plat, "exists": False, "path": None, "note": "无法定位桌面目录"}
+
+    if plat == "windows":
+        target = ddir / "喵助理.lnk"
+        exists = target.is_file()
+        return {
+            "supported": True,
+            "platform": plat,
+            "exists": exists,
+            "path": str(target),
+            "note": "已在桌面生成「喵助理」快捷方式：双击无黑框启动并自动打开网页；若已在后台运行则直接打开网页。" if exists else "尚未在桌面生成快捷图标。",
+        }
+    if plat == "macos":
+        target = ddir / "喵助理.app"
+        exists = target.is_dir()
+        return {
+            "supported": True,
+            "platform": plat,
+            "exists": exists,
+            "path": str(target),
+            "note": "已在桌面生成「喵助理.app」应用图标：双击自动拉起服务并打开网页；若已在运行则直接打开网页。" if exists else "尚未在桌面生成快捷图标。",
+        }
+    return {"supported": False, "platform": plat, "exists": False, "path": None, "note": "当前操作系统暂不支持自动生成桌面图标"}
+
+
+def _build_macos_icns(png_path: Path, icns_dest: Path) -> bool:
+    """Convert PNG to macOS .icns using built-in sips + iconutil."""
+    if not png_path.is_file():
+        return False
+    try:
+        with tempfile.TemporaryDirectory(prefix="miao-icon-") as tmp:
+            iconset = Path(tmp) / "AppIcon.iconset"
+            iconset.mkdir()
+            for sz in (16, 32, 64, 128, 256, 512):
+                subprocess.run(
+                    ["sips", "-z", str(sz), str(sz), str(png_path), "--out", str(iconset / f"icon_{sz}x{sz}.png")],
+                    capture_output=True,
+                    check=True,
+                    timeout=5.0,
+                )
+                sz2 = sz * 2
+                subprocess.run(
+                    ["sips", "-z", str(sz2), str(sz2), str(png_path), "--out", str(iconset / f"icon_{sz}x{sz}@2x.png")],
+                    capture_output=True,
+                    check=True,
+                    timeout=5.0,
+                )
+            subprocess.run(
+                ["iconutil", "-c", "icns", str(iconset), "-o", str(icns_dest)],
+                capture_output=True,
+                check=True,
+                timeout=5.0,
+            )
+            return icns_dest.is_file()
+    except Exception:
+        return False
+
+
+def set_desktop_shortcut(
+    enabled: bool,
+    root: Path = ROOT,
+    data_dir: Path = DATA_DIR,
+    port: int = 4320,
+    desktop_dir: Path | None = None,
+) -> dict[str, Any]:
+    plat = _platform_name()
+    ddir = _default_desktop_dir(desktop_dir)
+    if ddir is None or plat not in ("windows", "macos"):
+        return {
+            "ok": False,
+            "error": "当前操作系统暂不支持自动生成桌面图标",
+            "desktop_shortcut": get_desktop_shortcut_status(root, desktop_dir),
+        }
+
+    icon_png = root / "web" / "icon.png"
+    try:
+        if plat == "windows":
+            lnk_path = ddir / "喵助理.lnk"
+            if not enabled:
+                if lnk_path.is_file():
+                    lnk_path.unlink()
+                return {
+                    "ok": True,
+                    "message": "已移除桌面「喵助理」快捷图标",
+                    "desktop_shortcut": get_desktop_shortcut_status(root, desktop_dir),
+                }
+
+            ddir.mkdir(parents=True, exist_ok=True)
+            data_dir.mkdir(parents=True, exist_ok=True)
+
+            # 1. Generate Windows .ico from web/icon.png
+            ico_path = data_dir / "miao.ico"
+            if icon_png.is_file():
+                ico_path.write_bytes(png_to_ico_bytes(icon_png.read_bytes()))
+
+            # 2. Create silent VBS launcher that runs `scripts\miao.cmd --port <port> --open`
+            vbs_path = data_dir / "launch_miao.vbs"
+            root_str = str(root).replace('"', '""')
+            vbs_path.write_text(
+                'Set WshShell = CreateObject("WScript.Shell")\r\n'
+                f'WshShell.CurrentDirectory = "{root_str}"\r\n'
+                f'WshShell.Run "cmd.exe /c """"{root_str}\\scripts\\miao.cmd"" --port {int(port)} --open""", 0, False\r\n',
+                encoding="utf-8",
+            )
+
+            # 3. Create Desktop .lnk via PowerShell WScript.Shell
+            ps_cmd = (
+                "$ws = New-Object -ComObject WScript.Shell; "
+                f"$sc = $ws.CreateShortcut('{str(lnk_path).replace(chr(39), chr(39)*2)}'); "
+                "$sc.TargetPath = 'wscript.exe'; "
+                f"$sc.Arguments = '//B \"{str(vbs_path)}\"'; "
+                f"$sc.WorkingDirectory = '{str(root).replace(chr(39), chr(39)*2)}'; "
+                "$sc.Description = '喵助理 · 店铺实时经营看板'; "
+                + (f"$sc.IconLocation = '{str(ico_path).replace(chr(39), chr(39)*2)},0'; " if ico_path.is_file() else "")
+                + "$sc.Save()"
+            )
+            kwargs: dict[str, Any] = {"capture_output": True, "timeout": 10.0, "check": True}
+            if os.name == "nt":
+                kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            subprocess.run(["powershell", "-NoProfile", "-Command", ps_cmd], **kwargs)
+            return {
+                "ok": True,
+                "message": "已在桌面生成「喵助理」快捷图标（双击自动启动并打开网页，已启动则直接打开网页）",
+                "desktop_shortcut": get_desktop_shortcut_status(root, desktop_dir),
+            }
+
+        # macOS: generate Desktop/喵助理.app bundle
+        app_path = ddir / "喵助理.app"
+        if not enabled:
+            if app_path.exists():
+                shutil.rmtree(app_path)
+            return {
+                "ok": True,
+                "message": "已移除桌面「喵助理.app」图标",
+                "desktop_shortcut": get_desktop_shortcut_status(root, desktop_dir),
+            }
+
+        ddir.mkdir(parents=True, exist_ok=True)
+        if app_path.exists():
+            shutil.rmtree(app_path)
+        macos_dir = app_path / "Contents" / "MacOS"
+        res_dir = app_path / "Contents" / "Resources"
+        macos_dir.mkdir(parents=True)
+        res_dir.mkdir(parents=True)
+
+        has_icns = _build_macos_icns(icon_png, res_dir / "AppIcon.icns")
+        icon_xml = "  <key>CFBundleIconFile</key>\n  <string>AppIcon</string>\n" if has_icns else ""
+        (app_path / "Contents" / "Info.plist").write_text(
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+            '<plist version="1.0">\n<dict>\n'
+            "  <key>CFBundleName</key>\n  <string>喵助理</string>\n"
+            "  <key>CFBundleDisplayName</key>\n  <string>喵助理</string>\n"
+            "  <key>CFBundleIdentifier</key>\n  <string>com.miao.assistant.launcher</string>\n"
+            "  <key>CFBundleExecutable</key>\n  <string>launch</string>\n"
+            "  <key>CFBundlePackageType</key>\n  <string>APPL</string>\n"
+            "  <key>LSUIElement</key>\n  <true/>\n"
+            f"{icon_xml}"
+            "</dict>\n</plist>\n",
+            encoding="utf-8",
+        )
+
+        root_quoted = str(root).replace("'", "'\\''")
+        launch_script = macos_dir / "launch"
+        launch_script.write_text(
+            "#!/usr/bin/env bash\n"
+            f'URL="http://127.0.0.1:{int(port)}/"\n'
+            f'if curl -fsS --max-time 1 "http://127.0.0.1:{int(port)}/api/update/status" >/dev/null 2>&1; then\n'
+            '  open "$URL"\n'
+            "  exit 0\n"
+            "fi\n"
+            f"cd '{root_quoted}' || exit 1\n"
+            f"nohup /usr/bin/python3 -m miao.server --port {int(port)} >/tmp/miao-server.log 2>&1 </dev/null &\n"
+            "for i in 1 2 3 4 5 6 7 8 9 10 11 12; do\n"
+            f'  if curl -fsS --max-time 1 "http://127.0.0.1:{int(port)}/api/update/status" >/dev/null 2>&1; then\n'
+            "    break\n"
+            "  fi\n"
+            "  sleep 0.25\n"
+            "done\n"
+            'open "$URL"\n',
+            encoding="utf-8",
+        )
+        launch_script.chmod(launch_script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+        return {
+            "ok": True,
+            "message": "已在桌面生成「喵助理.app」图标（双击自动启动并打开网页，已启动则直接打开网页）",
+            "desktop_shortcut": get_desktop_shortcut_status(root, desktop_dir),
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "error": f"操作桌面图标失败：{exc}",
+            "desktop_shortcut": get_desktop_shortcut_status(root, desktop_dir),
+        }
 
 
 # ---------------------------------------------------------------------------

@@ -77,6 +77,7 @@ def make_handler(
     on_shutdown: Callable[[], None] | None = None,
     port: int = 4320,
     startup_dir: Path | None = None,
+    desktop_dir: Path | None = None,
 ):
     data_dir = db_path.parent
     # Ensure Miao database & schema exist on fresh install
@@ -300,6 +301,12 @@ def make_handler(
                 elif path == "/api/system/autostart":
                     enabled = bool(body.get("enabled", True))
                     result = sysops.set_autostart(enabled, root=repo_root, port=port, startup_dir=startup_dir)
+                    self._send_json(result, HTTPStatus.OK if result.get("ok") else HTTPStatus.BAD_REQUEST)
+                elif path == "/api/system/desktop_shortcut":
+                    enabled = bool(body.get("enabled", True))
+                    result = sysops.set_desktop_shortcut(
+                        enabled, root=repo_root, data_dir=data_dir, port=port, desktop_dir=desktop_dir
+                    )
                     self._send_json(result, HTTPStatus.OK if result.get("ok") else HTTPStatus.BAD_REQUEST)
                 elif path == "/api/system/keep_awake":
                     mode = str(body.get("mode") or "off").strip()

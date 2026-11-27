@@ -61,6 +61,30 @@ class TestMiaoSysops(unittest.TestCase):
             self.assertFalse(r2["autostart"]["enabled"])
             self.assertFalse(vbs.exists())
 
+    def test_png_to_ico_wrapper(self) -> None:
+        png = (ROOT / "web" / "icon.png").read_bytes()
+        ico = sysops.png_to_ico_bytes(png)
+        self.assertEqual(ico[:4], b"\x00\x00\x01\x00")
+        self.assertIn(b"\x89PNG\r\n\x1a\n", ico)
+
+    def test_desktop_shortcut_lifecycle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            desk = Path(tmp) / "Desktop"
+            data_dir = Path(tmp) / "data"
+            desk.mkdir()
+            data_dir.mkdir()
+
+            r1 = sysops.set_desktop_shortcut(True, root=ROOT, data_dir=data_dir, port=4320, desktop_dir=desk)
+            self.assertTrue(r1["ok"], r1)
+            self.assertTrue(r1["desktop_shortcut"]["exists"])
+            created_path = Path(r1["desktop_shortcut"]["path"])
+            self.assertTrue(created_path.exists())
+
+            r2 = sysops.set_desktop_shortcut(False, root=ROOT, data_dir=data_dir, port=4320, desktop_dir=desk)
+            self.assertTrue(r2["ok"], r2)
+            self.assertFalse(r2["desktop_shortcut"]["exists"])
+            self.assertFalse(created_path.exists())
+
     def test_settings_http_endpoints(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "miao"
