@@ -1,7 +1,7 @@
 {
-  "version": "1.0.8",
+  "version": "1.0.9",
   "released_at": "2026-11-29",
-  "notes": "日报新增一键补全往日日结功能（自动扫描缺失日期并逐日补抓）",
+  "notes": "修复日报查询万相台日结计划字段名(attrs)，展示全部往日付费明细",
   "repo": "01dmt/miao-assistant",
   "branch": "main",
   "mirrors": [

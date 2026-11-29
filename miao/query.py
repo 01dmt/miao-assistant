@@ -283,7 +283,7 @@ def get_watched_daily(
         try:
             for r in conn.execute(
                 f"""
-                SELECT report_date, entity_id, title, attrs_json
+                SELECT report_date, entity_id, title, attrs
                 FROM warehouse_row
                 WHERE shop = ? AND dataset = 'alimama.campaigns' AND report_date IN ({placeholders})
                 """,
@@ -291,7 +291,7 @@ def get_watched_daily(
             ):
                 attrs = {}
                 try:
-                    attrs = json.loads(r["attrs_json"] or "{}")
+                    attrs = json.loads(r["attrs"] or "{}")
                 except ValueError:
                     pass
                 camp_meta[(str(r["report_date"]), str(r["entity_id"]))] = {

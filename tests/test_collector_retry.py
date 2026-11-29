@@ -120,6 +120,30 @@ class TestCollectorRetry(unittest.TestCase):
                 [("alimama.campaigns", "2026-11-26", 1), ("sycm.daily_items", "2026-11-26", 1)],
             )
 
+            # Verify get_watched_daily reads settled alimama.campaigns via promo_units mapping
+            from miao import query as mq
+            with sqlite3.connect(db) as conn:
+                conn.row_factory = sqlite3.Row
+                collector._save_wh_batch(
+                    conn,
+                    "测试店",
+                    "alimama.promo_units",
+                    "2026-11-26",
+                    "snap",
+                    "2026-11-26T10:00:00+08:00",
+                    [("u1", "unit", {"campaign_id": "778899", "item_id": "934622231301"}, {})],
+                )
+                conn.execute(
+                    "INSERT INTO watched_items(shop, item_id, alias, title, pict_url, enabled, added_at) VALUES(?,?,?,?,?,1,?)",
+                    ("测试店", "934622231301", "主推", "188主推吹风机", "", "2026-11-26T10:00:00+08:00"),
+                )
+                daily = mq.get_watched_daily(conn, "测试店")
+            rows = daily["link_daily_board"][0]["rows"]
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["source"], "daily")
+            self.assertEqual(rows[0]["metrics"]["ztc_spend"], 320.5)
+            self.assertEqual(rows[0]["metrics"]["ztc_dir_orders"], 12.0)
+
 
 if __name__ == "__main__":
     unittest.main()
