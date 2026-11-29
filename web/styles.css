@@ -498,3 +498,29 @@ table.hourly-main-table td.col-group-start {
   white-space: pre-wrap;
   color: var(--text);
 }
+
+/* Sidebar Nav Group (关注商品 -> 小时报 / 日报) */
+.nav-group { display: flex; flex-direction: column; gap: 2px; }
+.nav-group-head {
+  display: flex; align-items: center; justify-content: space-between;
+  border: none; background: transparent; color: var(--text);
+  padding: 9px 10px; border-radius: 8px; cursor: pointer;
+  font-size: 13px; font-weight: 600; text-align: left; transition: background .15s;
+}
+.nav-group-head:hover { background: var(--surface-2); }
+.nav-group-left { display: inline-flex; align-items: center; gap: 10px; }
+.nav-caret { font-size: 11px; color: var(--muted); transition: transform .15s; }
+.nav-group:not(.open) .nav-caret { transform: rotate(-90deg); }
+.nav-sub {
+  display: flex; flex-direction: column; gap: 2px;
+  padding-left: 18px;
+}
+.nav-group:not(.open) .nav-sub { display: none; }
+.nav-sub .nav-item { padding: 7px 10px; font-size: 12.5px; }
+.nav-sub-dot { width: 5px; height: 5px; border-radius: 50%; background: currentColor; opacity: .55; }
+.source-tag {
+  display: inline-block; margin-left: 6px; padding: 1px 5px; border-radius: 4px;
+  font-size: 10px; line-height: 1.2; font-weight: 600; vertical-align: middle;
+  background: var(--surface-2); color: var(--muted);
+}
+.source-tag.live { background: var(--accent-soft); color: var(--accent); }

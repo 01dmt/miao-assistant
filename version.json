@@ -1,7 +1,7 @@
 {
-  "version": "1.0.6",
-  "released_at": "2026-11-27",
-  "notes": "采集增加网络/DNS瞬断自动重试，手动抓取实时展示进度条与日志",
+  "version": "1.0.7",
+  "released_at": "2026-11-29",
+  "notes": "菜单升级为「关注商品（小时报 / 日报）」，新增往日日报经营表与付费明细",
   "repo": "01dmt/miao-assistant",
   "branch": "main",
   "mirrors": [

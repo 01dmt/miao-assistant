@@ -222,6 +222,8 @@ def make_handler(
                     elif path == "/api/hourly":
                         all_snap = (_first(qs, "all_snapshots") or "").lower() in ("1", "true", "yes")
                         self._send_json(mq.get_hourly_live(conn, shop, _first(qs, "date"), all_snapshots=all_snap))
+                    elif path == "/api/watched_daily":
+                        self._send_json(mq.get_watched_daily(conn, shop, start, end))
                     elif path == "/api/watched":
                         self._send_json(mq.list_watched_items(conn, shop))
                     elif path == "/api/jobs":

@@ -12,6 +12,8 @@
     hourlyFocusItemId: "",
     hourlySelectedFlow: "",
     hourlyPaidHour: "",
+    dailyPaidDate: "",
+    dailyRangeDays: "14",
     showWatchManager: false,
     showThresholdEditor: false,
     explorerDataset: "",
@@ -24,7 +26,8 @@
   };
 
   const TAB_TITLES = {
-    watched: "关注商品 · 小时监控",
+    watched: "关注商品 · 小时报",
+    watched_daily: "关注商品 · 日报",
     sync: "采集中心 · 自定义任务与能力边界",
     auth: "账号与 Cookies 连接检测",
     notify: "通知渠道 · Bark 与小时报推送",
@@ -251,6 +254,232 @@
     };
     poll();
     state.syncPollTimer = setInterval(poll, 800);
+  }
+
+  async function renderWatchedDaily() {
+    const [data, watchData] = await Promise.all([
+      api("/api/watched_daily", { shop: state.shop }),
+      api("/api/watched", { shop: state.shop }),
+    ]);
+    const board = data.link_daily_board || [];
+    const watchedList = watchData.items || [];
+
+    if (!state.hourlyFocusItemId || !board.some((b) => b.item_id === state.hourlyFocusItemId)) {
+      state.hourlyFocusItemId = board.length ? board[0].item_id : "";
+    }
+    const activeLink = board.find((b) => b.item_id === state.hourlyFocusItemId) || null;
+    const allRows = activeLink ? activeLink.rows : [];
+    const daysOpt = state.dailyRangeDays || "14";
+    const linkRows = daysOpt === "all" ? allRows : allRows.slice(-Number(daysOpt));
+
+    if (!state.dailyPaidDate || !linkRows.some((r) => r.date === state.dailyPaidDate)) {
+      state.dailyPaidDate = linkRows.length ? linkRows[linkRows.length - 1].date : "";
+    }
+    const paidRow = linkRows.find((r) => r.date === state.dailyPaidDate)
+      || (linkRows.length ? linkRows[linkRows.length - 1] : null);
+    const pm = paidRow ? (paidRow.metrics || {}) : {};
+    const ztcSp = Math.max(0, Number(pm.ztc_spend) || 0);
+    const crwSp = Math.max(0, Number(pm.crowd_spend) || 0);
+    const sitSp = Math.max(0, Number(pm.site_spend) || 0);
+    const totalPaidSpend = ztcSp + crwSp + sitSp;
+    const linkPayAmt = isNum(pm.pay_amt) ? Number(pm.pay_amt) : null;
+    const totalFeeRatio = (linkPayAmt !== null && linkPayAmt > 0 && totalPaidSpend > 0) ? totalPaidSpend / linkPayAmt : null;
+    const totalRoi = (linkPayAmt !== null && totalPaidSpend > 0) ? linkPayAmt / totalPaidSpend : null;
+    const paidSlices = [
+      { label: "直通车", value: ztcSp, color: "#2563eb" },
+      { label: "人群推广", value: crwSp, color: "#f97316" },
+      { label: "全站推广", value: sitSp, color: "#10b981" },
+    ];
+
+    const uvChartRows = linkRows.filter((r) => isNum(r.metrics?.uv)).map((r) => ({
+      day: r.date.slice(5), title: r.date, val: Math.max(0, Number(r.metrics.uv) || 0),
+    }));
+    const spendChartRows = linkRows.filter((r) => isNum(r.metrics?.ztc_spend)).map((r) => ({
+      day: r.date.slice(5), title: r.date, val: Math.max(0, Number(r.metrics.ztc_spend) || 0),
+    }));
+
+    $("viewRoot").innerHTML = `
+      <div class="card">
+        <div class="card-header">
+          <div class="item-head">
+            ${activeLink?.pict_url ? `<img class="item-thumb item-thumb-lg" src="${esc(activeLink.pict_url)}" referrerpolicy="no-referrer" alt="" />` : ""}
+            <div>
+              <div class="card-title">关注商品 · 日报经营表 <span class="badge blue">往日汇总</span></div>
+              <div class="card-sub">${activeLink ? `${activeLink.watched ? "★ 关注中 · " : ""}${activeLink.alias ? `[${esc(activeLink.alias)}] ` : ""}${esc(activeLink.title)}（${esc(activeLink.item_id)}）` : "暂无关注商品往日数据"}</div>
+            </div>
+          </div>
+          <div class="toolbar">
+            ${board.length ? `<select class="select" id="dailyFocusLinkSelect" style="max-width:260px;">
+              ${board.map((b) => `<option value="${esc(b.item_id)}" ${b.item_id === state.hourlyFocusItemId ? "selected" : ""}>${b.watched ? "★ " : ""}${esc((b.alias || b.title).slice(0, 20))} (${esc(b.item_id)})</option>`).join("")}
+            </select>` : ""}
+            ${activeLink?.watched ? `<button class="btn" id="dailyEditAliasBtn">改备注</button>` : ""}
+            <button class="btn" id="dailyGotoWatchBtn">配置关注商品 (${watchedList.length})</button>
+            <div class="preset-group" id="dailyRangeToggle">
+              <button class="pill ${daysOpt === "7" ? "active" : ""}" data-days="7">近 7 天</button>
+              <button class="pill ${daysOpt === "14" ? "active" : ""}" data-days="14">近 14 天</button>
+              <button class="pill ${daysOpt === "30" ? "active" : ""}" data-days="30">近 30 天</button>
+              <button class="pill ${daysOpt === "all" ? "active" : ""}" data-days="all">全部 (${allRows.length}天)</button>
+            </div>
+            ${activeLink ? `<button class="btn" id="dailyDrawerBtn">30天/SKU</button>` : ""}
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table class="hourly-main-table">
+            <thead><tr>
+              <th>日期</th>
+              <th class="num col-group-start">成交金额</th>
+              <th class="num">访客</th>
+              <th class="num col-group-start">支付件数</th>
+              <th class="num">支付人数</th><th class="num col-rate">支付率</th>
+              <th class="num col-group-start">加购</th><th class="num col-rate">加购率</th>
+              <th class="num col-group-start">收藏</th><th class="num col-rate">收藏率</th>
+              <th class="num col-group-start">搜索访客<span class="sub-code">商品及其他/引导</span></th>
+              <th class="num">搜索成交</th><th class="num col-rate">搜索转化率</th>
+            </tr></thead>
+            <tbody>
+              ${[...linkRows].reverse().map((r) => {
+                const m = r.metrics || {};
+                const srcTag = r.source === "live_latest"
+                  ? `<span class="source-tag live" title="当日盘中最新累计快照">盘中 ${esc(r.snapshot_time || "")}</span>`
+                  : `<span class="source-tag" title="生意参谋历史日结数据">日结</span>`;
+                return `<tr>
+                  <td><strong>${esc(r.date)}</strong>${srcTag}</td>
+                  <td class="num col-group-start"><strong>${fmtCny(m.pay_amt, 2)}</strong></td>
+                  <td class="num"><strong>${fmtInt(m.uv)}</strong></td>
+                  <td class="num col-group-start"><strong>${fmtInt(m.pay_units)}</strong></td>
+                  <td class="num"><strong>${fmtInt(m.pay_buyers)}</strong></td>
+                  <td class="num col-rate">${fmtRate(m.pay_buyers, m.uv)}</td>
+                  <td class="num col-group-start">${fmtInt(m.cart_cnt)}</td>
+                  <td class="num col-rate">${fmtRate(m.cart_cnt, m.uv)}</td>
+                  <td class="num col-group-start">${fmtInt(m.collect_cnt)}</td>
+                  <td class="num col-rate">${fmtRate(m.collect_cnt, m.uv)}</td>
+                  <td class="num col-group-start"><strong>${fmtInt(m.search_item_uv)}</strong></td>
+                  <td class="num"><strong>${fmtInt(m.search_item_pay_buyers)}</strong></td>
+                  <td class="num col-rate">${fmtRate(m.search_item_pay_buyers, m.search_item_uv)}</td>
+                </tr>`;
+              }).join("") || `<tr><td colspan="13" class="empty-state">该商品暂无往日数据</td></tr>`}
+            </tbody>
+          </table>
+        </div>
+
+        <div style="margin-top:16px;">
+          <div class="paid-header-bar">
+            <div>
+              <div class="card-title">付费统计 · ${esc(paidRow?.date || "—")} <span class="badge blue">${paidRow?.source === "live_latest" ? `盘中 ${esc(paidRow?.snapshot_time || "")}` : "日结"}</span></div>
+              <div class="card-sub" style="margin-top:3px;">直通车 · 人群推广 · 全站推广（万相台口径 · 直接成交笔数 · 点击下方任意日期行切换）</div>
+              <div class="card-sub" style="margin-top:2px;">付费合计 <strong>${fmtCny(totalPaidSpend, 2)}</strong> ｜ 单品成交 <strong>${fmtCny(linkPayAmt, 2)}</strong></div>
+            </div>
+            <div class="paid-header-metrics">
+              <div class="mini-kpi">
+                <div class="mini-kpi-label">总费比</div>
+                <div class="mini-kpi-val">${fmtPct(totalFeeRatio, 1)}</div>
+              </div>
+              <div class="mini-kpi">
+                <div class="mini-kpi-label">综合 ROI</div>
+                <div class="mini-kpi-val">${isNum(totalRoi) ? fmtNum(totalRoi, 2) + "x" : "—"}</div>
+              </div>
+              ${renderDonutChart(paidSlices)}
+            </div>
+          </div>
+
+          <div class="table-wrap">
+            <table>
+              <thead><tr>
+                <th>日期</th>
+                <th class="num">直通车花费</th><th class="num">直通车点击</th>
+                <th class="num">直通车成交</th><th class="num">直通车转化率</th>
+                <th class="num">直通车加购</th><th class="num">直通车加购率</th>
+                <th class="num">直通车收藏</th><th class="num">直通车收藏率</th>
+                <th class="num">人群花费</th><th class="num">人群点击</th>
+                <th class="num">人群成交</th><th class="num">人群转化率</th>
+                <th class="num">人群加购</th><th class="num">人群加购率</th>
+                <th class="num">人群收藏</th><th class="num">人群收藏率</th>
+                <th class="num">全站花费</th><th class="num">全站点击</th>
+                <th class="num">全站成交</th><th class="num">全站转化率</th>
+                <th class="num">全站加购</th><th class="num">全站加购率</th>
+                <th class="num">全站收藏</th><th class="num">全站收藏率</th>
+              </tr></thead>
+              <tbody>
+                ${[...linkRows].reverse().map((r) => {
+                  const m = r.metrics || {};
+                  const active = paidRow && r.date === paidRow.date;
+                  return `<tr class="clickable" data-daily-paid-date="${esc(r.date)}" style="${active ? "background:var(--accent-soft);" : ""}">
+                    <td><strong>${esc(r.date)}</strong></td>
+                    <td class="num"><strong>${fmtCny(m.ztc_spend, 2)}</strong></td>
+                    <td class="num"><strong>${fmtInt(m.ztc_clicks)}</strong></td>
+                    <td class="num"><strong>${fmtInt(m.ztc_dir_orders)}</strong></td>
+                    <td class="num" style="color:var(--muted);">${fmtRate(m.ztc_dir_orders, m.ztc_clicks)}</td>
+                    <td class="num"><strong>${fmtInt(m.ztc_carts)}</strong></td>
+                    <td class="num" style="color:var(--muted);">${fmtRate(m.ztc_carts, m.ztc_clicks)}</td>
+                    <td class="num"><strong>${fmtInt(m.ztc_collects)}</strong></td>
+                    <td class="num" style="color:var(--muted);">${fmtRate(m.ztc_collects, m.ztc_clicks)}</td>
+                    <td class="num"><strong>${fmtCny(m.crowd_spend, 2)}</strong></td>
+                    <td class="num"><strong>${fmtInt(m.crowd_clicks)}</strong></td>
+                    <td class="num"><strong>${fmtInt(m.crowd_dir_orders)}</strong></td>
+                    <td class="num" style="color:var(--muted);">${fmtRate(m.crowd_dir_orders, m.crowd_clicks)}</td>
+                    <td class="num"><strong>${fmtInt(m.crowd_carts)}</strong></td>
+                    <td class="num" style="color:var(--muted);">${fmtRate(m.crowd_carts, m.crowd_clicks)}</td>
+                    <td class="num"><strong>${fmtInt(m.crowd_collects)}</strong></td>
+                    <td class="num" style="color:var(--muted);">${fmtRate(m.crowd_collects, m.crowd_clicks)}</td>
+                    <td class="num"><strong>${fmtCny(m.site_spend, 2)}</strong></td>
+                    <td class="num"><strong>${fmtInt(m.site_clicks)}</strong></td>
+                    <td class="num"><strong>${fmtInt(m.site_dir_orders)}</strong></td>
+                    <td class="num" style="color:var(--muted);">${fmtRate(m.site_dir_orders, m.site_clicks)}</td>
+                    <td class="num"><strong>${fmtInt(m.site_carts)}</strong></td>
+                    <td class="num" style="color:var(--muted);">${fmtRate(m.site_carts, m.site_clicks)}</td>
+                    <td class="num"><strong>${fmtInt(m.site_collects)}</strong></td>
+                    <td class="num" style="color:var(--muted);">${fmtRate(m.site_collects, m.site_clicks)}</td>
+                  </tr>`;
+                }).join("") || `<tr><td colspan="25" class="empty-state">暂无往日付费数据</td></tr>`}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-header"><div class="card-title">单品每日访客趋势</div></div>
+          ${renderSimpleBarChart(uvChartRows, "day", "val", "单品访客", "var(--chart-1)")}
+        </div>
+        <div class="card">
+          <div class="card-header"><div class="card-title">单品每日直通车花费趋势</div></div>
+          ${renderSimpleBarChart(spendChartRows, "day", "val", "直通车花费", "var(--chart-2)")}
+        </div>
+      </div>`;
+
+    $("dailyFocusLinkSelect")?.addEventListener("change", (e) => {
+      state.hourlyFocusItemId = e.target.value;
+      state.dailyPaidDate = "";
+      renderWatchedDaily();
+    });
+    $("dailyRangeToggle")?.querySelectorAll(".pill").forEach((btn) => btn.addEventListener("click", () => {
+      state.dailyRangeDays = btn.dataset.days;
+      state.dailyPaidDate = "";
+      renderWatchedDaily();
+    }));
+    $("dailyGotoWatchBtn")?.addEventListener("click", () => {
+      state.tab = "sync";
+      $("mainNav").querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.tab === "sync"));
+      renderActiveTab();
+    });
+    $("dailyEditAliasBtn")?.addEventListener("click", async () => {
+      if (!activeLink) return;
+      const next = prompt(`修改商品 ${activeLink.item_id} 的备注简称（留空则清除备注）：`, activeLink.alias || "");
+      if (next === null) return;
+      try {
+        await postJson("/api/watched", { action: "update_alias", shop: state.shop, item_id: activeLink.item_id, alias: next.trim() });
+        await renderWatchedDaily();
+      } catch (err) { alert("保存备注失败：" + err.message); }
+    });
+    $("dailyDrawerBtn")?.addEventListener("click", () => {
+      if (activeLink) openProductDrawer(activeLink.item_id, activeLink.alias || activeLink.title);
+    });
+    document.querySelectorAll("tr[data-daily-paid-date]").forEach((tr) => tr.addEventListener("click", () => {
+      state.dailyPaidDate = tr.dataset.dailyPaidDate;
+      renderWatchedDaily();
+    }));
   }
 
   async function renderWatched() {
@@ -1538,6 +1767,7 @@
     $("viewRoot").innerHTML = `<div class="empty-state">加载中...</div>`;
     try {
       if (state.tab === "watched") await renderWatched();
+      else if (state.tab === "watched_daily") await renderWatchedDaily();
       else if (state.tab === "sync") await renderSyncCenter();
       else if (state.tab === "auth") await renderAuth();
       else if (state.tab === "notify") await renderNotify();
@@ -1581,6 +1811,9 @@
       const dark = document.documentElement.getAttribute("data-theme") === "dark";
       document.documentElement.setAttribute("data-theme", dark ? "light" : "dark");
       localStorage.setItem("miao_theme", dark ? "light" : "dark");
+    });
+    $("watchedGroupToggle")?.addEventListener("click", () => {
+      $("watchedNavGroup")?.classList.toggle("open");
     });
     $("mainNav").querySelectorAll(".nav-item").forEach((btn) => btn.addEventListener("click", () => {
       $("mainNav").querySelectorAll(".nav-item").forEach((b) => b.classList.remove("active"));

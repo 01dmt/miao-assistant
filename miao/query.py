@@ -146,6 +146,314 @@ def get_hourly_live(
     return data
 
 
+def _classify_ad_channel(scene: str, biz: str, title: str) -> str | None:
+    is_site = ("全站" in scene) or (biz == "onebpSite") or ("全站" in title)
+    if scene == "关键词推广" or biz == "onebpSearch":
+        return "ztc"
+    if "人群" in scene or biz == "onebpDisplay":
+        return "crowd"
+    if is_site:
+        return "site"
+    return None
+
+
+def get_watched_daily(
+    conn: sqlite3.Connection,
+    shop: str | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
+) -> dict[str, Any]:
+    """Build per-link daily operating board with the same metrics as hourly board.
+
+    Combines:
+      - Settled daily datasets (`sycm.daily_items` + `alimama.campaigns`) labeled `daily`
+      - Latest daily cumulative snapshot from live datasets (`sycm.live_item_overview`,
+        `sycm.live_item_flow`, `alimama.live_campaigns`) for dates without settled daily rows,
+        labeled `live_latest` with exact snapshot time.
+    """
+    active_shop = _default_shop(conn, shop)
+
+    # 1. Load watched items & catalog metadata
+    watched_order: dict[str, int] = {}
+    watched_alias: dict[str, str] = {}
+    watched_pict: dict[str, str] = {}
+    link_titles: dict[str, str] = {}
+    try:
+        for r in conn.execute("SELECT item_id, title FROM latest_qn_catalog WHERE shop = ?", (active_shop,)):
+            if r["item_id"]:
+                link_titles[str(r["item_id"])] = r["title"] or str(r["item_id"])
+    except sqlite3.OperationalError:
+        pass
+    try:
+        for idx, r in enumerate(
+            conn.execute(
+                "SELECT item_id, alias, title, pict_url FROM watched_items WHERE shop = ? AND enabled = 1 ORDER BY added_at ASC",
+                (active_shop,),
+            )
+        ):
+            iid = str(r["item_id"])
+            watched_order[iid] = idx
+            if r["alias"]:
+                watched_alias[iid] = str(r["alias"])
+            if r["pict_url"]:
+                watched_pict[iid] = str(r["pict_url"])
+            if r["title"] and iid not in link_titles:
+                link_titles[iid] = str(r["title"])
+    except sqlite3.OperationalError:
+        pass
+
+    # Campaign -> item_ids mapping from alimama.promo_units
+    camp_to_items: dict[str, set[str]] = {}
+    try:
+        for r in conn.execute(
+            """
+            SELECT json_extract(attrs, '$.campaign_id') AS cid,
+                   json_extract(attrs, '$.item_id') AS iid
+            FROM warehouse_entities
+            WHERE shop = ? AND dataset = 'alimama.promo_units'
+            """,
+            (active_shop,),
+        ):
+            if r["cid"] and r["iid"]:
+                camp_to_items.setdefault(str(r["cid"]), set()).add(str(r["iid"]))
+    except sqlite3.OperationalError:
+        pass
+
+    # Discover all available dates across daily & live datasets
+    daily_dates: set[str] = set()
+    live_dates: set[str] = set()
+    try:
+        for r in conn.execute(
+            """
+            SELECT DISTINCT dataset, report_date
+            FROM warehouse_batch
+            WHERE shop = ? AND dataset IN (
+                'sycm.daily_items', 'alimama.campaigns',
+                'sycm.live_item_overview', 'sycm.live_item_flow', 'alimama.live_campaigns'
+            )
+            """,
+            (active_shop,),
+        ):
+            ds, dt = str(r["dataset"]), str(r["report_date"])
+            if ds in ("sycm.daily_items", "alimama.campaigns"):
+                daily_dates.add(dt)
+            else:
+                live_dates.add(dt)
+    except sqlite3.OperationalError:
+        pass
+
+    all_dates_full = sorted(daily_dates | live_dates)
+    min_date = all_dates_full[0] if all_dates_full else None
+    max_date = all_dates_full[-1] if all_dates_full else None
+
+    filtered_dates = [
+        d for d in all_dates_full
+        if (not start_date or d >= start_date) and (not end_date or d <= end_date)
+    ]
+
+    # Per-item per-date metrics map: item_id -> date -> row dict
+    per_item_days: dict[str, dict[str, dict[str, Any]]] = {iid: {} for iid in watched_order}
+
+    # 2. Load settled daily dates from sycm.daily_items + alimama.campaigns
+    settled_dates = [d for d in filtered_dates if d in daily_dates]
+    if settled_dates:
+        placeholders = ",".join("?" for _ in settled_dates)
+        # 2a. sycm.daily_items
+        item_metrics_by_day: dict[tuple[str, str], dict[str, float]] = {}
+        try:
+            for r in conn.execute(
+                f"""
+                SELECT report_date, entity_id, metric, value
+                FROM warehouse_metric
+                WHERE shop = ? AND dataset = 'sycm.daily_items' AND report_date IN ({placeholders})
+                  AND metric IN ('payAmt', 'itmUv', 'payItmCnt', 'payByrCnt', 'itemCartCnt', 'itemCltByrCnt', 'seGuideUv', 'seGuidePayByrCnt')
+                """,
+                (active_shop, *settled_dates),
+            ):
+                iid = str(r["entity_id"])
+                if watched_order and iid not in watched_order:
+                    continue
+                item_metrics_by_day.setdefault((iid, str(r["report_date"])), {})[str(r["metric"])] = float(r["value"])
+        except sqlite3.OperationalError:
+            pass
+
+        # 2b. alimama.campaigns -> mapped to items by channel
+        camp_meta: dict[tuple[str, str], dict[str, str]] = {}
+        try:
+            for r in conn.execute(
+                f"""
+                SELECT report_date, entity_id, title, attrs_json
+                FROM warehouse_row
+                WHERE shop = ? AND dataset = 'alimama.campaigns' AND report_date IN ({placeholders})
+                """,
+                (active_shop, *settled_dates),
+            ):
+                attrs = {}
+                try:
+                    attrs = json.loads(r["attrs_json"] or "{}")
+                except ValueError:
+                    pass
+                camp_meta[(str(r["report_date"]), str(r["entity_id"]))] = {
+                    "title": str(r["title"] or ""),
+                    "scene": str(attrs.get("originalSceneName") or attrs.get("scene1Name") or ""),
+                    "biz": str(attrs.get("bizCode") or ""),
+                }
+        except sqlite3.OperationalError:
+            pass
+
+        camp_metrics: dict[tuple[str, str], dict[str, float]] = {}
+        try:
+            for r in conn.execute(
+                f"""
+                SELECT report_date, entity_id, metric, value
+                FROM warehouse_metric
+                WHERE shop = ? AND dataset = 'alimama.campaigns' AND report_date IN ({placeholders})
+                  AND metric IN ('charge', 'click', 'alipayDirNum', 'cartInshopNum', 'itemColInshopNum')
+                """,
+                (active_shop, *settled_dates),
+            ):
+                camp_metrics.setdefault((str(r["report_date"]), str(r["entity_id"])), {})[str(r["metric"])] = float(r["value"])
+        except sqlite3.OperationalError:
+            pass
+
+        # Aggregate campaigns per (item_id, date, channel)
+        ad_by_item_day: dict[tuple[str, str], dict[str, dict[str, float]]] = {}
+        candidate_iids = list(watched_order.keys()) or list({k[0] for k in item_metrics_by_day})
+        for (dt, cid), cm in camp_metrics.items():
+            meta = camp_meta.get((dt, cid), {})
+            ch = _classify_ad_channel(meta.get("scene", ""), meta.get("biz", ""), meta.get("title", ""))
+            if not ch:
+                continue
+            mapped_iids = set(camp_to_items.get(cid, ()))
+            if ch == "site":
+                for iid in candidate_iids:
+                    if len(iid) >= 9 and iid[:9] in meta.get("title", ""):
+                        mapped_iids.add(iid)
+            for iid in mapped_iids:
+                if watched_order and iid not in watched_order:
+                    continue
+                bucket = ad_by_item_day.setdefault((iid, dt), {}).setdefault(
+                    ch, {"spend": 0.0, "clicks": 0.0, "dir_orders": 0.0, "carts": 0.0, "collects": 0.0}
+                )
+                bucket["spend"] += cm.get("charge", 0.0)
+                bucket["clicks"] += cm.get("click", 0.0)
+                bucket["dir_orders"] += cm.get("alipayDirNum", 0.0)
+                bucket["carts"] += cm.get("cartInshopNum", 0.0)
+                bucket["collects"] += cm.get("itemColInshopNum", 0.0)
+
+        for iid in candidate_iids:
+            for dt in settled_dates:
+                im = item_metrics_by_day.get((iid, dt))
+                am = ad_by_item_day.get((iid, dt))
+                if not im and not am:
+                    continue
+                im = im or {}
+                am = am or {}
+                ztc = am.get("ztc")
+                crw = am.get("crowd")
+                sit = am.get("site")
+                per_item_days.setdefault(iid, {})[dt] = {
+                    "date": dt,
+                    "source": "daily",
+                    "snapshot_time": None,
+                    "metrics": {
+                        "pay_amt": im.get("payAmt"),
+                        "uv": im.get("itmUv"),
+                        "pay_units": im.get("payItmCnt"),
+                        "pay_buyers": im.get("payByrCnt"),
+                        "cart_cnt": im.get("itemCartCnt"),
+                        "collect_cnt": im.get("itemCltByrCnt"),
+                        "search_item_uv": im.get("seGuideUv"),
+                        "search_item_pay_buyers": im.get("seGuidePayByrCnt"),
+                        "ztc_spend": round(ztc["spend"], 2) if ztc else None,
+                        "ztc_clicks": ztc["clicks"] if ztc else None,
+                        "ztc_dir_orders": ztc["dir_orders"] if ztc else None,
+                        "ztc_carts": ztc["carts"] if ztc else None,
+                        "ztc_collects": ztc["collects"] if ztc else None,
+                        "crowd_spend": round(crw["spend"], 2) if crw else None,
+                        "crowd_clicks": crw["clicks"] if crw else None,
+                        "crowd_dir_orders": crw["dir_orders"] if crw else None,
+                        "crowd_carts": crw["carts"] if crw else None,
+                        "crowd_collects": crw["collects"] if crw else None,
+                        "site_spend": round(sit["spend"], 2) if sit else None,
+                        "site_clicks": sit["clicks"] if sit else None,
+                        "site_dir_orders": sit["dir_orders"] if sit else None,
+                        "site_carts": sit["carts"] if sit else None,
+                        "site_collects": sit["collects"] if sit else None,
+                    },
+                }
+
+    # 3. For live-only dates (no settled daily row yet), pull latest cumulative snapshot from get_hourly_live
+    live_only_dates = [d for d in filtered_dates if d in live_dates and d not in daily_dates]
+    for dt in live_only_dates:
+        hdata = _bq.get_hourly_live(conn, active_shop, dt, all_snapshots=True)
+        for item in hdata.get("link_hourly_board") or []:
+            iid = str(item["item_id"])
+            if watched_order and iid not in watched_order:
+                continue
+            if item.get("title") and iid not in link_titles:
+                link_titles[iid] = str(item["title"])
+            valid_rows = [r for r in (item.get("rows") or []) if not r.get("missing") and r.get("cumulative")]
+            if not valid_rows:
+                continue
+            latest = valid_rows[-1]
+            c = latest["cumulative"]
+            per_item_days.setdefault(iid, {})[dt] = {
+                "date": dt,
+                "source": "live_latest",
+                "snapshot_time": latest.get("hour") or "",
+                "metrics": {
+                    "pay_amt": c.get("pay_amt"),
+                    "uv": c.get("uv"),
+                    "pay_units": c.get("pay_units"),
+                    "pay_buyers": c.get("pay_buyers"),
+                    "cart_cnt": c.get("cart_cnt"),
+                    "collect_cnt": c.get("collect_cnt"),
+                    "search_item_uv": c.get("search_item_uv"),
+                    "search_item_pay_buyers": c.get("search_item_pay_buyers"),
+                    "ztc_spend": c.get("ztc_spend"),
+                    "ztc_clicks": c.get("ztc_clicks"),
+                    "ztc_dir_orders": c.get("ztc_dir_orders"),
+                    "ztc_carts": c.get("ztc_carts"),
+                    "ztc_collects": c.get("ztc_collects"),
+                    "crowd_spend": c.get("crowd_spend"),
+                    "crowd_clicks": c.get("crowd_clicks"),
+                    "crowd_dir_orders": c.get("crowd_dir_orders"),
+                    "crowd_carts": c.get("crowd_carts"),
+                    "crowd_collects": c.get("crowd_collects"),
+                    "site_spend": c.get("site_spend"),
+                    "site_clicks": c.get("site_clicks"),
+                    "site_dir_orders": c.get("site_dir_orders"),
+                    "site_carts": c.get("site_carts"),
+                    "site_collects": c.get("site_collects"),
+                },
+            }
+
+    ordered_iids = sorted(
+        per_item_days.keys(),
+        key=lambda iid: (0 if iid in watched_order else 1, watched_order.get(iid, 999999), iid),
+    )
+    board: list[dict[str, Any]] = []
+    for iid in ordered_iids:
+        day_map = per_item_days[iid]
+        rows = [day_map[d] for d in sorted(day_map.keys())]
+        board.append({
+            "item_id": iid,
+            "title": link_titles.get(iid, iid),
+            "alias": watched_alias.get(iid, ""),
+            "pict_url": watched_pict.get(iid, ""),
+            "watched": iid in watched_order,
+            "rows": rows,
+        })
+
+    return {
+        "shop": active_shop,
+        "date_range": {"min_date": min_date, "max_date": max_date},
+        "available_dates": all_dates_full,
+        "link_daily_board": board,
+    }
+
+
 def list_sync_jobs(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     try:
         rows = conn.execute(
