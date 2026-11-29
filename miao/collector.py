@@ -1005,6 +1005,8 @@ def backfill_daily_settled(
                             on_retry=make_retry_cb(f"[日结单品] {d}"),
                         )
                         rows = _parse_sycm_daily_items(payload)
+                        if not rows:
+                            raise RuntimeError("平台暂未生成该日单品日结数据（返回 0 条），稍后自动补抓")
                         _save_wh_batch(
                             conn, active_shop, "sycm.daily_items", d, "rank", stamp, rows,
                             status="returned", note="喵助理往日日结补全",
@@ -1070,19 +1072,27 @@ def backfill_daily_settled(
 
 
 def run_scheduled_jobs(db_path: Path = DEFAULT_DB) -> int:
-    """Run all enabled hourly-scheduled sync jobs."""
+    """Run all enabled hourly-scheduled sync jobs, plus automatic 09:00 / 12:00 daily backfill."""
     with sqlite3.connect(db_path) as conn:
         conn.row_factory = sqlite3.Row
         ensure_miao_schema(conn)
         jobs = conn.execute(
             "SELECT job_id FROM sync_jobs WHERE enabled=1 AND schedule_hourly=1 ORDER BY job_id"
         ).fetchall()
+    rc = 0
     if not jobs:
         print("没有启用的整点调度任务。", flush=True)
-        return 0
-    rc = 0
-    for j in jobs:
-        res = run_sync_job(db_path, j["job_id"], trigger="schedule")
-        if res["status"] == "error":
-            rc = 2
+    else:
+        for j in jobs:
+            res = run_sync_job(db_path, j["job_id"], trigger="schedule")
+            if res["status"] == "error":
+                rc = 2
+
+    # Daily settled backfill at 09:xx (primary) and 12:xx (fallback retry if 09:00 was delayed)
+    now_hour = datetime.now(CN).hour
+    if now_hour in (9, 12):
+        missing = find_missing_daily_dates(db_path, lookback_days=7)
+        if missing:
+            print(f"[{datetime.now(CN).strftime('%H:%M:%S')}] 触发 {now_hour:02d}:00 定时日结抓取（待补 {len(missing)} 天）", flush=True)
+            backfill_daily_settled(db_path, lookback_days=7, trigger=f"schedule_{now_hour:02d}")
     return rc

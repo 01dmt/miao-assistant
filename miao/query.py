@@ -164,13 +164,10 @@ def get_watched_daily(
     start_date: str | None = None,
     end_date: str | None = None,
 ) -> dict[str, Any]:
-    """Build per-link daily operating board with the same metrics as hourly board.
+    """Build per-link daily operating board strictly from settled daily datasets.
 
-    Combines:
-      - Settled daily datasets (`sycm.daily_items` + `alimama.campaigns`) labeled `daily`
-      - Latest daily cumulative snapshot from live datasets (`sycm.live_item_overview`,
-        `sycm.live_item_flow`, `alimama.live_campaigns`) for dates without settled daily rows,
-        labeled `live_latest` with exact snapshot time.
+    Uses only settled `sycm.daily_items` + `alimama.campaigns` (never mixes intraday
+    hourly live snapshots into the daily table).
     """
     active_shop = _default_shop(conn, shop)
 
@@ -220,34 +217,26 @@ def get_watched_daily(
     except sqlite3.OperationalError:
         pass
 
-    # Discover all available dates across daily & live datasets
+    # Discover all settled daily dates
     daily_dates: set[str] = set()
-    live_dates: set[str] = set()
     try:
         for r in conn.execute(
             """
-            SELECT DISTINCT dataset, report_date
+            SELECT DISTINCT report_date
             FROM warehouse_batch
-            WHERE shop = ? AND dataset IN (
-                'sycm.daily_items', 'alimama.campaigns',
-                'sycm.live_item_overview', 'sycm.live_item_flow', 'alimama.live_campaigns'
-            )
+            WHERE shop = ? AND dataset IN ('sycm.daily_items', 'alimama.campaigns') AND row_count > 0
             """,
             (active_shop,),
         ):
-            ds, dt = str(r["dataset"]), str(r["report_date"])
-            if ds in ("sycm.daily_items", "alimama.campaigns"):
-                daily_dates.add(dt)
-            else:
-                live_dates.add(dt)
+            daily_dates.add(str(r["report_date"]))
     except sqlite3.OperationalError:
         pass
 
-    all_dates_full = sorted(daily_dates | live_dates)
+    all_dates_full = sorted(daily_dates)
     min_date = all_dates_full[0] if all_dates_full else None
     max_date = all_dates_full[-1] if all_dates_full else None
 
-    filtered_dates = [
+    settled_dates = [
         d for d in all_dates_full
         if (not start_date or d >= start_date) and (not end_date or d <= end_date)
     ]
@@ -256,7 +245,6 @@ def get_watched_daily(
     per_item_days: dict[str, dict[str, dict[str, Any]]] = {iid: {} for iid in watched_order}
 
     # 2. Load settled daily dates from sycm.daily_items + alimama.campaigns
-    settled_dates = [d for d in filtered_dates if d in daily_dates]
     if settled_dates:
         placeholders = ",".join("?" for _ in settled_dates)
         # 2a. sycm.daily_items
@@ -383,52 +371,6 @@ def get_watched_daily(
                         "site_collects": sit["collects"] if sit else None,
                     },
                 }
-
-    # 3. For live-only dates (no settled daily row yet), pull latest cumulative snapshot from get_hourly_live
-    live_only_dates = [d for d in filtered_dates if d in live_dates and d not in daily_dates]
-    for dt in live_only_dates:
-        hdata = _bq.get_hourly_live(conn, active_shop, dt, all_snapshots=True)
-        for item in hdata.get("link_hourly_board") or []:
-            iid = str(item["item_id"])
-            if watched_order and iid not in watched_order:
-                continue
-            if item.get("title") and iid not in link_titles:
-                link_titles[iid] = str(item["title"])
-            valid_rows = [r for r in (item.get("rows") or []) if not r.get("missing") and r.get("cumulative")]
-            if not valid_rows:
-                continue
-            latest = valid_rows[-1]
-            c = latest["cumulative"]
-            per_item_days.setdefault(iid, {})[dt] = {
-                "date": dt,
-                "source": "live_latest",
-                "snapshot_time": latest.get("hour") or "",
-                "metrics": {
-                    "pay_amt": c.get("pay_amt"),
-                    "uv": c.get("uv"),
-                    "pay_units": c.get("pay_units"),
-                    "pay_buyers": c.get("pay_buyers"),
-                    "cart_cnt": c.get("cart_cnt"),
-                    "collect_cnt": c.get("collect_cnt"),
-                    "search_item_uv": c.get("search_item_uv"),
-                    "search_item_pay_buyers": c.get("search_item_pay_buyers"),
-                    "ztc_spend": c.get("ztc_spend"),
-                    "ztc_clicks": c.get("ztc_clicks"),
-                    "ztc_dir_orders": c.get("ztc_dir_orders"),
-                    "ztc_carts": c.get("ztc_carts"),
-                    "ztc_collects": c.get("ztc_collects"),
-                    "crowd_spend": c.get("crowd_spend"),
-                    "crowd_clicks": c.get("crowd_clicks"),
-                    "crowd_dir_orders": c.get("crowd_dir_orders"),
-                    "crowd_carts": c.get("crowd_carts"),
-                    "crowd_collects": c.get("crowd_collects"),
-                    "site_spend": c.get("site_spend"),
-                    "site_clicks": c.get("site_clicks"),
-                    "site_dir_orders": c.get("site_dir_orders"),
-                    "site_carts": c.get("site_carts"),
-                    "site_collects": c.get("site_collects"),
-                },
-            }
 
     ordered_iids = sorted(
         per_item_days.keys(),

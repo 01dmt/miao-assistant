@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+from datetime import datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
@@ -20,7 +21,7 @@ from urllib.request import urlopen
 import webbrowser
 
 from . import auth, collector, notify, query as mq, sysops, updater
-from .config import ALIMAMA_ROOT, DEFAULT_DB, ROOT
+from .config import ALIMAMA_ROOT, CN, DEFAULT_DB, ROOT
 from .schema import ensure_miao_schema
 
 WEB_DIR = ROOT / "web"
@@ -421,6 +422,32 @@ def sq_ro(db_path: Path) -> sqlite3.Connection:
     return mq.connect_ro(db_path)
 
 
+def _start_daily_auto_scheduler(db_path: Path, stop_event: threading.Event) -> None:
+    """Background daemon for Windows/macOS server: auto-fetch settled daily data at 09:05, retry at 12:05 if missing."""
+    attempted_slots: set[str] = set()
+
+    def loop() -> None:
+        while not stop_event.wait(30.0):
+            try:
+                now = datetime.now(CN)
+                if now.hour in (9, 12) and 5 <= now.minute <= 20:
+                    slot = now.strftime("%Y-%m-%d-%H")
+                    if slot in attempted_slots:
+                        continue
+                    with _SYNC_LOCK:
+                        if _ACTIVE_SYNC["running"]:
+                            continue
+                    missing = collector.find_missing_daily_dates(db_path, lookback_days=7)
+                    attempted_slots.add(slot)
+                    if missing:
+                        print(f"[{now.strftime('%H:%M:%S')}] 内置定时触发 {now.hour:02d}:05 日结补抓（待补 {len(missing)} 天）", flush=True)
+                        _trigger_async_daily_backfill(db_path, lookback_days=7)
+            except Exception:
+                pass
+
+    threading.Thread(target=loop, name="miao-daily-scheduler", daemon=True).start()
+
+
 def _is_miao_running(port: int) -> bool:
     try:
         with urlopen(f"http://127.0.0.1:{port}/api/update/status", timeout=1.5) as resp:
@@ -476,6 +503,8 @@ def main(argv: list[str] | None = None) -> int:
 
     server_holder.append(server)
     sysops.restore_keep_awake_on_startup(args.db.parent)
+    scheduler_stop = threading.Event()
+    _start_daily_auto_scheduler(args.db, scheduler_stop)
     print(f"🐱 喵助理已启动：{url}")
     print(f"数据源：{args.db}")
     if args.open:
@@ -485,6 +514,7 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         print("\n喵助理服务已停止。")
     finally:
+        scheduler_stop.set()
         sysops._KEEP_AWAKE_MGR.stop()
         server.server_close()
 

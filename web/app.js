@@ -305,8 +305,8 @@
           <div class="item-head">
             ${activeLink?.pict_url ? `<img class="item-thumb item-thumb-lg" src="${esc(activeLink.pict_url)}" referrerpolicy="no-referrer" alt="" />` : ""}
             <div>
-              <div class="card-title">关注商品 · 日报经营表 <span class="badge blue">往日汇总</span></div>
-              <div class="card-sub">${activeLink ? `${activeLink.watched ? "★ 关注中 · " : ""}${activeLink.alias ? `[${esc(activeLink.alias)}] ` : ""}${esc(activeLink.title)}（${esc(activeLink.item_id)}）` : "暂无关注商品往日数据"}</div>
+              <div class="card-title">关注商品 · 日报经营表 <span class="badge blue">正式日结</span></div>
+              <div class="card-sub">${activeLink ? `${activeLink.watched ? "★ 关注中 · " : ""}${activeLink.alias ? `[${esc(activeLink.alias)}] ` : ""}${esc(activeLink.title)}（${esc(activeLink.item_id)}）· 每日 09:00 自动抓取，若延迟 12:00 自动补抓` : "暂无关注商品往日日结数据"}</div>
             </div>
           </div>
           <div class="toolbar">
@@ -344,11 +344,8 @@
             <tbody>
               ${[...linkRows].reverse().map((r) => {
                 const m = r.metrics || {};
-                const srcTag = r.source === "live_latest"
-                  ? `<span class="source-tag live" title="当日盘中最新累计快照">盘中 ${esc(r.snapshot_time || "")}</span>`
-                  : `<span class="source-tag" title="生意参谋历史日结数据">日结</span>`;
                 return `<tr>
-                  <td><strong>${esc(r.date)}</strong>${srcTag}</td>
+                  <td><strong>${esc(r.date)}</strong></td>
                   <td class="num col-group-start"><strong>${fmtCny(m.pay_amt, 2)}</strong></td>
                   <td class="num"><strong>${fmtInt(m.uv)}</strong></td>
                   <td class="num col-group-start"><strong>${fmtInt(m.pay_units)}</strong></td>
@@ -370,7 +367,7 @@
         <div style="margin-top:16px;">
           <div class="paid-header-bar">
             <div>
-              <div class="card-title">付费统计 · ${esc(paidRow?.date || "—")} <span class="badge blue">${paidRow?.source === "live_latest" ? `盘中 ${esc(paidRow?.snapshot_time || "")}` : "日结"}</span></div>
+              <div class="card-title">付费统计 · ${esc(paidRow?.date || "—")} <span class="badge blue">正式日结</span></div>
               <div class="card-sub" style="margin-top:3px;">直通车 · 人群推广 · 全站推广（万相台口径 · 直接成交笔数 · 点击下方任意日期行切换）</div>
               <div class="card-sub" style="margin-top:2px;">付费合计 <strong>${fmtCny(totalPaidSpend, 2)}</strong> ｜ 单品成交 <strong>${fmtCny(linkPayAmt, 2)}</strong></div>
             </div>

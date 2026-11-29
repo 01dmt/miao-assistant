@@ -1,7 +1,7 @@
 {
-  "version": "1.0.9",
+  "version": "1.0.10",
   "released_at": "2026-11-29",
-  "notes": "修复日报查询万相台日结计划字段名(attrs)，展示全部往日付费明细",
+  "notes": "日报仅展示正式日结（不再混用小时报），并新增每日 09:00 自动抓取、延迟则 12:00 自动补抓",
   "repo": "01dmt/miao-assistant",
   "branch": "main",
   "mirrors": [
