@@ -1,7 +1,7 @@
 {
-  "version": "1.0.10",
+  "version": "1.0.11",
   "released_at": "2026-11-29",
-  "notes": "日报仅展示正式日结（不再混用小时报），并新增每日 09:00 自动抓取、延迟则 12:00 自动补抓",
+  "notes": "小时报与日报经营表最右侧新增「费比」和「ROI」列（支持累计/增量/全量）",
   "repo": "01dmt/miao-assistant",
   "branch": "main",
   "mirrors": [

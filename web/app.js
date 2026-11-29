@@ -60,6 +60,16 @@
     const diff = Number(cur) / Number(prev) - 1;
     return `<span class="${diff >= 0 ? "delta-up" : "delta-down"}">${diff >= 0 ? "+" : ""}${(diff * 100).toFixed(1)}%</span>`;
   };
+  const calcFeeAndRoi = (m) => {
+    if (!m) return { feeRatio: null, roi: null };
+    const totalSpend = (isNum(m.ztc_spend) ? Math.max(0, Number(m.ztc_spend)) : 0)
+      + (isNum(m.crowd_spend) ? Math.max(0, Number(m.crowd_spend)) : 0)
+      + (isNum(m.site_spend) ? Math.max(0, Number(m.site_spend)) : 0);
+    const payAmt = isNum(m.pay_amt) ? Number(m.pay_amt) : null;
+    const feeRatio = (payAmt !== null && payAmt > 0 && totalSpend > 0) ? totalSpend / payAmt : null;
+    const roi = (payAmt !== null && totalSpend > 0) ? payAmt / totalSpend : null;
+    return { feeRatio, roi };
+  };
 
   async function api(path, params = {}) {
     const usp = new URLSearchParams();
@@ -340,10 +350,13 @@
               <th class="num col-group-start">收藏</th><th class="num col-rate">收藏率</th>
               <th class="num col-group-start">搜索访客<span class="sub-code">商品及其他/引导</span></th>
               <th class="num">搜索成交</th><th class="num col-rate">搜索转化率</th>
+              <th class="num col-group-start">费比</th>
+              <th class="num">ROI</th>
             </tr></thead>
             <tbody>
               ${[...linkRows].reverse().map((r) => {
                 const m = r.metrics || {};
+                const { feeRatio, roi } = calcFeeAndRoi(m);
                 return `<tr>
                   <td><strong>${esc(r.date)}</strong></td>
                   <td class="num col-group-start"><strong>${fmtCny(m.pay_amt, 2)}</strong></td>
@@ -358,8 +371,10 @@
                   <td class="num col-group-start"><strong>${fmtInt(m.search_item_uv)}</strong></td>
                   <td class="num"><strong>${fmtInt(m.search_item_pay_buyers)}</strong></td>
                   <td class="num col-rate">${fmtRate(m.search_item_pay_buyers, m.search_item_uv)}</td>
+                  <td class="num col-group-start"><strong>${fmtPct(feeRatio, 1)}</strong></td>
+                  <td class="num"><strong>${isNum(roi) ? fmtNum(roi, 2) + "x" : "—"}</strong></td>
                 </tr>`;
-              }).join("") || `<tr><td colspan="13" class="empty-state">该商品暂无往日数据</td></tr>`}
+              }).join("") || `<tr><td colspan="15" class="empty-state">该商品暂无往日数据</td></tr>`}
             </tbody>
           </table>
         </div>
@@ -632,10 +647,13 @@
               <th class="num col-group-start">收藏</th><th class="num col-rate">收藏率</th>
               <th class="num col-group-start">搜索访客<span class="sub-code">商品及其他</span></th>
               <th class="num">搜索成交</th><th class="num col-rate">搜索转化率</th>
+              <th class="num col-group-start">费比</th>
+              <th class="num">ROI</th>
             </tr></thead>
             <tbody>
               ${[...linkRows].reverse().map((r) => {
                 const m = isDelta ? r.delta : r.cumulative;
+                const { feeRatio, roi } = calcFeeAndRoi(m);
                 return `<tr${r.missing ? ` style="opacity:0.55;"` : ""}>
                   <td><strong>${esc(r.hour)}</strong>${!r.missing && isDelta && r.span_hours && r.span_hours > 1.35 ? `<span class="span-tag" title="距上一有效快照 ${r.span_hours.toFixed(1)} 小时">${r.span_hours.toFixed(1)}h</span>` : ""}</td>
                   <td class="num col-group-start"><strong>${fmtCny(m.pay_amt, 2)}</strong></td>
@@ -650,8 +668,10 @@
                   <td class="num col-group-start"><strong>${fmtInt(m.search_item_uv)}</strong></td>
                   <td class="num"><strong>${fmtInt(m.search_item_pay_buyers)}</strong></td>
                   <td class="num col-rate">${fmtRate(m.search_item_pay_buyers, m.search_item_uv)}</td>
+                  <td class="num col-group-start"><strong>${fmtPct(feeRatio, 1)}</strong></td>
+                  <td class="num"><strong>${isNum(roi) ? fmtNum(roi, 2) + "x" : "—"}</strong></td>
                 </tr>`;
-              }).join("") || `<tr><td colspan="13" class="empty-state">${state.hourlyAllSnapshots ? "该商品当日暂无采集数据，可点右上角「立即采集」抓取" : "当日暂无严格整点快照（仅显示 :00~:05 内采集的数据），可打开上方「全量数据」开关查看全部采集记录"}</td></tr>`}
+              }).join("") || `<tr><td colspan="15" class="empty-state">${state.hourlyAllSnapshots ? "该商品当日暂无采集数据，可点右上角「立即采集」抓取" : "当日暂无严格整点快照（仅显示 :00~:05 内采集的数据），可打开上方「全量数据」开关查看全部采集记录"}</td></tr>`}
             </tbody>
           </table>
         </div>
