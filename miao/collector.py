@@ -1,7 +1,7 @@
 """喵助理模块化数据采集引擎与能力边界注册表（严格只读平台，零浏览器弹窗优先）。"""
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime, timedelta
 import json
 import os
 from pathlib import Path
@@ -805,6 +805,268 @@ def run_sync_job(
         log(f"[通知推送] 异常：{exc}")
 
     return result
+
+
+def _parse_sycm_daily_items(payload: dict) -> list[tuple[str, str, dict, dict[str, Any]]]:
+    """Parse `sycm item-list` JSON into warehouse rows."""
+    d = payload
+    if isinstance(d, dict) and isinstance(d.get("data"), dict):
+        d = d["data"]
+    if isinstance(d, dict) and isinstance(d.get("data"), dict):
+        d = d["data"]
+    entries = d.get("data") if isinstance(d, dict) else (d if isinstance(d, list) else [])
+    if not isinstance(entries, list):
+        raise RuntimeError("sycm item-list 返回结构不含列表")
+
+    metric_keys = (
+        "payAmt", "itmUv", "itmPv", "payItmCnt", "payByrCnt", "itemCartCnt", "itemCartByrCnt",
+        "itemCltByrCnt", "seGuideUv", "seGuidePayByrCnt", "seGuidePayRate", "payRate",
+        "crtAmt", "crtByrCnt", "crtItmQty", "crtRate", "visitCartRate", "visitCltRate",
+        "uvAvgValue", "payPct", "itmBounceRate", "itmStayTime", "stayTimeAvg",
+        "newPayByrCnt", "payOldByrCnt", "olderPayAmt", "sucRefundAmt", "rfdSucGoodsAmt",
+        "subPayOrdAmt", "subPayOrdItmQty", "juPayAmt", "mtdPayAmt", "mtdPayItmCnt", "ytdPayAmt",
+    )
+    rows: list[tuple[str, str, dict, dict[str, Any]]] = []
+    for r in entries:
+        if not isinstance(r, dict):
+            continue
+        item = r.get("item") if isinstance(r.get("item"), dict) else {}
+        raw_id = item.get("itemId")
+        if raw_id is None:
+            rid_obj = r.get("itemId")
+            raw_id = rid_obj.get("value") if isinstance(rid_obj, dict) else rid_obj
+        iid = str(raw_id or "").strip()
+        if not iid:
+            continue
+        title = str(item.get("title") or iid).strip()
+        attrs: dict[str, Any] = {}
+        for k in ("cateId", "cateLevel1Id", "cateLevel2Id", "itemStatus", "hasSku"):
+            if k in r and r[k] is not None:
+                v = r[k]
+                attrs[k] = v.get("value") if isinstance(v, dict) else v
+        if "online" in item:
+            attrs["reported_online"] = item.get("online")
+        metrics = {k: r[k] for k in metric_keys if k in r and r[k] is not None}
+        rows.append((iid, title, attrs, metrics))
+    return rows
+
+
+def _parse_alimama_daily_campaigns(payload: dict) -> list[tuple[str, str, dict, dict[str, Any]]]:
+    """Parse `alimama report-campaign` JSON into warehouse rows."""
+    data = payload.get("data") if isinstance(payload, dict) else {}
+    entries = data.get("list") if isinstance(data, dict) else (payload if isinstance(payload, list) else [])
+    if not isinstance(entries, list):
+        raise RuntimeError("alimama report-campaign 返回结构不含列表")
+
+    attr_keys = ("sceneId", "originalSceneId", "originalSceneName", "scene1Name", "bizCode", "originalBizCode")
+    metric_keys = (
+        "charge", "adPv", "click", "ctr", "ecpc", "cartInshopNum", "cartDirNum", "cartIndirNum",
+        "itemColInshopNum", "shopColDirNum", "colCartNum", "alipayInshopAmt", "alipayInshopNum",
+        "alipayDirAmt", "alipayDirNum", "alipayIndirAmt", "alipayIndirNum", "roi", "cvr",
+        "cartRate", "cartCost", "alipayInshopUv", "alipayInshopCost", "colCartCost", "itemColCartCost",
+        "gmvInshopNum", "inshopUv", "inshopPotentialUv", "inshopPotentialUvRate",
+        "newAlipayInshopUv", "newAlipayInshopUvRate", "leadsNum", "lzNum",
+    )
+    rows: list[tuple[str, str, dict, dict[str, Any]]] = []
+    for r in entries:
+        if not isinstance(r, dict) or r.get("campaignId") is None:
+            continue
+        cid = str(r["campaignId"]).strip()
+        title = str(r.get("campaignName") or cid)
+        attrs = {k: r[k] for k in attr_keys if k in r and r[k] is not None}
+        metrics = {k: r[k] for k in metric_keys if k in r and r[k] is not None}
+        rows.append((cid, title, attrs, metrics))
+    return rows
+
+
+def find_missing_daily_dates(
+    db_path: Path = DEFAULT_DB,
+    shop: str | None = None,
+    lookback_days: int = 30,
+) -> list[tuple[str, bool, bool]]:
+    """Return [(date_str, missing_sycm, missing_alimama), ...] within [yesterday-(lookback-1) .. yesterday]."""
+    active_shop = _infer_shop(db_path, shop)
+    yesterday = datetime.now(CN).date() - timedelta(days=1)
+    days = [(yesterday - timedelta(days=i)).isoformat() for i in range(max(1, int(lookback_days)) - 1, -1, -1)]
+    has_sycm: set[str] = set()
+    has_ad: set[str] = set()
+    if db_path.is_file():
+        with sqlite3.connect(db_path) as conn:
+            ensure_miao_schema(conn)
+            for ds, dt in conn.execute(
+                """
+                SELECT DISTINCT dataset, report_date
+                FROM warehouse_batch
+                WHERE shop = ? AND dataset IN ('sycm.daily_items', 'alimama.campaigns') AND row_count > 0
+                """,
+                (active_shop,),
+            ):
+                if ds == "sycm.daily_items":
+                    has_sycm.add(str(dt))
+                elif ds == "alimama.campaigns":
+                    has_ad.add(str(dt))
+    out: list[tuple[str, bool, bool]] = []
+    for d in days:
+        ms = d not in has_sycm
+        ma = d not in has_ad
+        if ms or ma:
+            out.append((d, ms, ma))
+    return out
+
+
+def backfill_daily_settled(
+    db_path: Path = DEFAULT_DB,
+    *,
+    shop: str | None = None,
+    dates: list[str] | None = None,
+    lookback_days: int = 30,
+    delay: float = 1.5,
+    trigger: str = "ui",
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Backfill missing settled daily data (`sycm.daily_items` + `alimama.campaigns`) for past dates."""
+    active_shop = _infer_shop(db_path, shop)
+    run_id = f"daily_{datetime.now(CN).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:4]}"
+    started_at = datetime.now(CN).isoformat(timespec="seconds")
+    logs: list[str] = []
+
+    if dates:
+        yesterday_iso = (datetime.now(CN).date() - timedelta(days=1)).isoformat()
+        plan = [(d.strip(), True, True) for d in sorted(set(dates)) if d.strip() and d.strip() <= yesterday_iso]
+    else:
+        plan = find_missing_daily_dates(db_path, active_shop, lookback_days=lookback_days)
+
+    step_total = sum((1 if ms else 0) + (1 if ma else 0) for _, ms, ma in plan)
+    prog = {"job_name": "往日日结补全", "step_done": 0, "step_total": step_total, "current_step": "正在扫描缺失日结日期..."}
+
+    def emit(step_text: str | None = None, *, done_delta: int = 0) -> None:
+        if done_delta:
+            prog["step_done"] = min(prog["step_total"], prog["step_done"] + done_delta)
+        if step_text is not None:
+            prog["current_step"] = step_text
+        if progress_cb is not None:
+            try:
+                progress_cb({
+                    "job_id": "daily_backfill",
+                    "job_name": prog["job_name"],
+                    "step_done": prog["step_done"],
+                    "step_total": prog["step_total"],
+                    "current_step": prog["current_step"],
+                    "logs": list(logs[-40:]),
+                })
+            except Exception:
+                pass
+
+    def log(msg: str) -> None:
+        line = f"[{datetime.now(CN).strftime('%H:%M:%S')}] {msg}"
+        logs.append(line)
+        print(line, flush=True)
+        emit()
+
+    def make_retry_cb(label: str) -> Callable[[int, int, str], None]:
+        def _on_retry(attempt: int, total: int, reason: str) -> None:
+            log(f"{label} 网络/DNS 瞬断，5 秒后自动重试（第 {attempt}/{total} 次）：{reason}")
+            emit(f"等待网络恢复，重试 {label}（{attempt}/{total}）...")
+        return _on_retry
+
+    if not plan:
+        msg = f"近 {lookback_days} 天（截至昨日）的日结数据已全部完整，无需补抓。"
+        log(msg)
+        return {"run_id": run_id, "job_id": "daily_backfill", "status": "ok", "summary": msg, "filled_dates": [], "logs": logs}
+
+    with sqlite3.connect(db_path) as conn:
+        ensure_miao_schema(conn)
+        with conn:
+            conn.execute(
+                "INSERT INTO sync_runs(run_id, job_id, trigger, started_at, status, summary, log_text) VALUES(?,?,?,?,?,?,?)",
+                (run_id, "daily_backfill", trigger, started_at, "running", f"补全 {len(plan)} 天往日日结", ""),
+            )
+
+    log(f"开始补全往日日结：共 {len(plan)} 天（{plan[0][0]} ~ {plan[-1][0]}），共 {step_total} 个接口请求")
+    ok_count = 0
+    err_parts: list[str] = []
+    filled_dates: list[str] = []
+
+    with TemporaryDirectory(prefix="miao-daily-") as tmp:
+        stage = Path(tmp).resolve()
+        with sqlite3.connect(db_path) as conn:
+            ensure_miao_schema(conn)
+            for d, need_sycm, need_ad in plan:
+                day_ok = True
+                stamp = datetime.now(CN).isoformat(timespec="seconds")
+                if need_sycm:
+                    emit(f"正在补全 {d} 生意参谋单品日结...")
+                    try:
+                        out_p = stage / f"sycm-items-{d}.json"
+                        payload = _call_json_cli(
+                            "sycm",
+                            ["item-list", "--date", d, "--limit", "50"],
+                            out_file=out_p,
+                            on_retry=make_retry_cb(f"[日结单品] {d}"),
+                        )
+                        rows = _parse_sycm_daily_items(payload)
+                        _save_wh_batch(
+                            conn, active_shop, "sycm.daily_items", d, "rank", stamp, rows,
+                            status="returned", note="喵助理往日日结补全",
+                        )
+                        ok_count += 1
+                        emit(done_delta=1)
+                        log(f"[日结单品] {d} 成功 ({len(rows)} 款)")
+                    except Exception as exc:
+                        day_ok = False
+                        err_parts.append(f"sycm:{d}")
+                        emit(done_delta=1)
+                        log(f"[日结单品] {d} 失败：{exc}")
+                    time.sleep(delay)
+
+                if need_ad:
+                    emit(f"正在补全 {d} 万相台计划日结...")
+                    try:
+                        out_p = stage / f"alimama-plans-{d}.json"
+                        payload = _call_json_cli(
+                            "alimama",
+                            ["report-campaign", "--date", d, "--limit", "100", "--all-fields"],
+                            out_file=out_p,
+                            on_retry=make_retry_cb(f"[日结计划] {d}"),
+                        )
+                        rows = _parse_alimama_daily_campaigns(payload)
+                        _save_wh_batch(
+                            conn, active_shop, "alimama.campaigns", d, "15d", stamp, rows,
+                            status="matched_count" if rows else "empty", note="喵助理往日日结补全（15天归因）",
+                        )
+                        ok_count += 1
+                        emit(done_delta=1)
+                        log(f"[日结计划] {d} 成功 ({len(rows)} 条)")
+                    except Exception as exc:
+                        day_ok = False
+                        err_parts.append(f"alimama:{d}")
+                        emit(done_delta=1)
+                        log(f"[日结计划] {d} 失败：{exc}")
+                    time.sleep(delay)
+
+                if day_ok:
+                    filled_dates.append(d)
+
+            status = "ok" if not err_parts else ("partial" if ok_count > 0 else "error")
+            summary = f"日结补全：成功 {ok_count}/{step_total} 项（完整补齐 {len(filled_dates)}/{len(plan)} 天）"
+            if err_parts:
+                summary += f"；失败: {', '.join(err_parts[:6])}"
+            finished_at = datetime.now(CN).isoformat(timespec="seconds")
+            with conn:
+                conn.execute(
+                    "UPDATE sync_runs SET finished_at=?, status=?, summary=?, log_text=? WHERE run_id=?",
+                    (finished_at, status, summary, "\n".join(logs), run_id),
+                )
+
+    emit(f"补全结束：{summary}")
+    return {
+        "run_id": run_id,
+        "job_id": "daily_backfill",
+        "status": status,
+        "summary": summary,
+        "filled_dates": filled_dates,
+        "logs": logs,
+    }
 
 
 def run_scheduled_jobs(db_path: Path = DEFAULT_DB) -> int:

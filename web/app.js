@@ -263,6 +263,7 @@
     ]);
     const board = data.link_daily_board || [];
     const watchedList = watchData.items || [];
+    const missingDates = data.missing_daily_dates || [];
 
     if (!state.hourlyFocusItemId || !board.some((b) => b.item_id === state.hourlyFocusItemId)) {
       state.hourlyFocusItemId = board.length ? board[0].item_id : "";
@@ -313,6 +314,9 @@
               ${board.map((b) => `<option value="${esc(b.item_id)}" ${b.item_id === state.hourlyFocusItemId ? "selected" : ""}>${b.watched ? "★ " : ""}${esc((b.alias || b.title).slice(0, 20))} (${esc(b.item_id)})</option>`).join("")}
             </select>` : ""}
             ${activeLink?.watched ? `<button class="btn" id="dailyEditAliasBtn">改备注</button>` : ""}
+            <button class="btn ${missingDates.length ? "btn-primary" : ""}" id="backfillDailyBtn" title="${missingDates.length ? `待补日结：${missingDates.join(", ")}` : "近 30 天截至昨日日结均已完整"}">
+              ${missingDates.length ? `补全往日日结 (缺 ${missingDates.length} 天)` : "检查/补全往日日结"}
+            </button>
             <button class="btn" id="dailyGotoWatchBtn">配置关注商品 (${watchedList.length})</button>
             <div class="preset-group" id="dailyRangeToggle">
               <button class="pill ${daysOpt === "7" ? "active" : ""}" data-days="7">近 7 天</button>
@@ -475,6 +479,22 @@
     });
     $("dailyDrawerBtn")?.addEventListener("click", () => {
       if (activeLink) openProductDrawer(activeLink.item_id, activeLink.alias || activeLink.title);
+    });
+    $("backfillDailyBtn")?.addEventListener("click", async () => {
+      try {
+        const res = await postJson("/api/sync/backfill_daily", { lookback_days: 30 });
+        updateSyncPill(true, res.message || "补全往日日结中...");
+        renderSyncPanel({
+          running: true,
+          step_done: 0,
+          step_total: 0,
+          current_step: res.message || "正在补全往日日结...",
+          logs: [],
+        });
+        startSyncPolling();
+      } catch (err) {
+        alert("启动日结补全失败：" + err.message);
+      }
     });
     document.querySelectorAll("tr[data-daily-paid-date]").forEach((tr) => tr.addEventListener("click", () => {
       state.dailyPaidDate = tr.dataset.dailyPaidDate;

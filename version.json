@@ -1,7 +1,7 @@
 {
-  "version": "1.0.7",
+  "version": "1.0.8",
   "released_at": "2026-11-29",
-  "notes": "菜单升级为「关注商品（小时报 / 日报）」，新增往日日报经营表与付费明细",
+  "notes": "日报新增一键补全往日日结功能（自动扫描缺失日期并逐日补抓）",
   "repo": "01dmt/miao-assistant",
   "branch": "main",
   "mirrors": [

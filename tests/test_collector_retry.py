@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -60,6 +62,63 @@ class TestCollectorRetry(unittest.TestCase):
 
         self.assertIn("风控", str(ctx.exception))
         self.assertEqual(mock_run.call_count, 1)
+
+    def test_backfill_daily_settled_writes_both_datasets(self) -> None:
+        sycm_payload = {
+            "data": {
+                "data": [
+                    {
+                        "item": {"itemId": "934622231301", "title": "188主推吹风机"},
+                        "payAmt": {"value": 5200.5},
+                        "itmUv": {"value": 310},
+                        "payByrCnt": {"value": 28},
+                        "seGuideUv": {"value": 90},
+                    }
+                ]
+            }
+        }
+        ad_payload = {
+            "data": {
+                "list": [
+                    {
+                        "campaignId": "778899",
+                        "campaignName": "关键词推广-主推",
+                        "originalSceneName": "关键词推广",
+                        "bizCode": "onebpSearch",
+                        "charge": 320.5,
+                        "click": 180,
+                        "alipayDirNum": 12,
+                    }
+                ]
+            }
+        }
+
+        def fake_call(platform, argv_tail, **kwargs):
+            return sycm_payload if platform == "sycm" else ad_payload
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "miao.sqlite3"
+            progress_events = []
+            with patch.object(collector, "_call_json_cli", side_effect=fake_call):
+                res = collector.backfill_daily_settled(
+                    db,
+                    shop="测试店",
+                    dates=["2026-11-26"],
+                    delay=0.0,
+                    progress_cb=progress_events.append,
+                )
+
+            self.assertEqual(res["status"], "ok")
+            self.assertEqual(res["filled_dates"], ["2026-11-26"])
+            self.assertTrue(len(progress_events) >= 2)
+            with sqlite3.connect(db) as conn:
+                batches = conn.execute(
+                    "SELECT dataset, report_date, row_count FROM warehouse_batch ORDER BY dataset"
+                ).fetchall()
+            self.assertEqual(
+                batches,
+                [("alimama.campaigns", "2026-11-26", 1), ("sycm.daily_items", "2026-11-26", 1)],
+            )
 
 
 if __name__ == "__main__":

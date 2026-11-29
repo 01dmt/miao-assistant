@@ -97,6 +97,53 @@ def _trigger_async_sync(db_path: Path, job_id: str) -> dict:
     return {"accepted": True, "running": True, "job_id": job_id, "message": "已开始采集，实时进度同步中..."}
 
 
+def _trigger_async_daily_backfill(db_path: Path, lookback_days: int = 30, dates: list[str] | None = None) -> dict:
+    with _SYNC_LOCK:
+        if _ACTIVE_SYNC["running"]:
+            return {"accepted": False, "running": True, "job_id": _ACTIVE_SYNC["job_id"], "message": "已有采集任务在运行中，请稍候..."}
+        _ACTIVE_SYNC.update({
+            "running": True,
+            "job_id": "daily_backfill",
+            "job_name": "往日日结补全",
+            "step_done": 0,
+            "step_total": 0,
+            "current_step": "正在扫描缺失的往日日结日期...",
+            "logs": [],
+        })
+
+    def on_progress(ev: dict) -> None:
+        with _SYNC_LOCK:
+            _ACTIVE_SYNC["job_name"] = ev.get("job_name") or "往日日结补全"
+            _ACTIVE_SYNC["step_done"] = ev.get("step_done", 0)
+            _ACTIVE_SYNC["step_total"] = ev.get("step_total", 0)
+            _ACTIVE_SYNC["current_step"] = ev.get("current_step", "")
+            _ACTIVE_SYNC["logs"] = ev.get("logs", [])
+
+    def worker() -> None:
+        try:
+            res = collector.backfill_daily_settled(
+                db_path,
+                dates=dates,
+                lookback_days=lookback_days,
+                trigger="ui",
+                progress_cb=on_progress,
+            )
+            with _SYNC_LOCK:
+                _ACTIVE_SYNC["last_result"] = res
+                _ACTIVE_SYNC["logs"] = res.get("logs", [])[-40:]
+        except Exception as exc:
+            with _SYNC_LOCK:
+                _ACTIVE_SYNC["last_result"] = {"job_id": "daily_backfill", "status": "error", "summary": str(exc)}
+        finally:
+            with _SYNC_LOCK:
+                _ACTIVE_SYNC["running"] = False
+                _ACTIVE_SYNC["job_id"] = None
+                _ACTIVE_SYNC["current_step"] = ""
+
+    threading.Thread(target=worker, daemon=True).start()
+    return {"accepted": True, "running": True, "job_id": "daily_backfill", "message": "已开始补全往日日结，实时进度同步中..."}
+
+
 def make_handler(
     db_path: Path,
     web_dir: Path = WEB_DIR,
@@ -304,6 +351,11 @@ def make_handler(
                 elif path == "/api/sync/trigger":
                     job_id = str(body.get("job_id") or "watched_hourly").strip()
                     self._send_json(_trigger_async_sync(db_path, job_id))
+                elif path == "/api/sync/backfill_daily":
+                    lookback = int(body.get("lookback_days") or 30)
+                    dates_arg = body.get("dates")
+                    clean_dates = [str(d).strip() for d in dates_arg if str(d).strip()] if isinstance(dates_arg, list) else None
+                    self._send_json(_trigger_async_daily_backfill(db_path, lookback_days=max(1, min(lookback, 90)), dates=clean_dates))
                 elif path == "/api/alerts/thresholds":
                     saved = collector.save_alert_thresholds(db_path, body.get("thresholds") or body)
                     self._send_json({"thresholds": saved})

@@ -1,6 +1,7 @@
 """喵助理统一语义查询层（看板与 MCP 共用，严格只读）。"""
 from __future__ import annotations
 
+from datetime import datetime, timedelta
 import json
 from pathlib import Path
 import re
@@ -8,7 +9,7 @@ import sqlite3
 from typing import Any
 
 from . import _base_query as _bq
-from .config import ALIMAMA_FIELDS_PATH, DEFAULT_ALERT_THRESHOLDS, DEFAULT_DB
+from .config import ALIMAMA_FIELDS_PATH, CN, DEFAULT_ALERT_THRESHOLDS, DEFAULT_DB
 
 # Redirect base query defaults to 喵助理's own DB & alimama fields.json
 _bq.DEFAULT_DB = DEFAULT_DB
@@ -446,10 +447,33 @@ def get_watched_daily(
             "rows": rows,
         })
 
+    # Compute missing settled daily dates over recent 30 days (up to yesterday)
+    yesterday = datetime.now(CN).date() - timedelta(days=1)
+    recent_30 = [(yesterday - timedelta(days=i)).isoformat() for i in range(29, -1, -1)]
+    settled_sycm: set[str] = set()
+    settled_ad: set[str] = set()
+    try:
+        for r in conn.execute(
+            """
+            SELECT DISTINCT dataset, report_date
+            FROM warehouse_batch
+            WHERE shop = ? AND dataset IN ('sycm.daily_items', 'alimama.campaigns') AND row_count > 0
+            """,
+            (active_shop,),
+        ):
+            if r["dataset"] == "sycm.daily_items":
+                settled_sycm.add(str(r["report_date"]))
+            else:
+                settled_ad.add(str(r["report_date"]))
+    except sqlite3.OperationalError:
+        pass
+    missing_daily_dates = [d for d in recent_30 if (d not in settled_sycm) or (d not in settled_ad)]
+
     return {
         "shop": active_shop,
         "date_range": {"min_date": min_date, "max_date": max_date},
         "available_dates": all_dates_full,
+        "missing_daily_dates": missing_daily_dates,
         "link_daily_board": board,
     }
 
