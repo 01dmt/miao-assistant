@@ -21,8 +21,10 @@
     skuSortDir: "desc",
     titlePreset: "7", // "1" | "7" | "30" | "custom_day"
     titleDay: "",
-    titleTab: "se_keyword", // "se_keyword" | "core_keyword" | "prop_keyword" | "words" | "recommend"
+    titleTab: "root_analysis", // "root_analysis" | "se_keyword" | "core_keyword" | "prop_keyword" | "words" | "recommend"
     titleSearch: "",
+    titleExtraRoots: "",
+    titleExpandedRoot: "",
     titleSortKey: "uv",
     titleSortDir: "desc",
     showWatchManager: false,
@@ -306,6 +308,7 @@
       item_id: state.hourlyFocusItemId,
       start: win.start,
       end: win.end,
+      extra_roots: state.titleExtraRoots || "",
     });
 
     const words = data.words || [];
@@ -313,6 +316,9 @@
     const seList = data.se_keyword || [];
     const coreList = data.core_keyword || [];
     const propList = data.prop_keyword || [];
+    const rootAnalysis = data.root_analysis || { rows: [], totals: {} };
+    const rootRows = rootAnalysis.rows || [];
+    const rootTotals = rootAnalysis.totals || {};
     const recFlat = [
       ...(rec.rec_cate_words || []).map((x) => ({ ...x, group: "类目词" })),
       ...(rec.rec_prop_words || []).map((x) => ({ ...x, group: "属性词" })),
@@ -328,7 +334,7 @@
       return `<span class="title-chip ${cls}" title="${esc(tip)}">${esc(w.word)}${isNum(w.uv) ? `<span class="title-chip-uv">${fmtInt(w.uv)}</span>` : ""}</span>`;
     }).join("");
 
-    const activeTab = state.titleTab || "se_keyword";
+    const activeTab = state.titleTab || "root_analysis";
     const q = (state.titleSearch || "").trim().toLowerCase();
     const sk = state.titleSortKey || "uv";
     const sd = state.titleSortDir || "desc";
@@ -342,10 +348,84 @@
       return sd === "asc" ? cmp : -cmp;
     });
 
-    const csvUrl = `/api/title.csv?shop=${encodeURIComponent(state.shop || "")}&item_id=${encodeURIComponent(state.hourlyFocusItemId || "")}&start=${encodeURIComponent(win.start)}&end=${encodeURIComponent(win.end)}&tab=${encodeURIComponent(activeTab)}`;
+    // Conditional formatting color scale for conversion rate (Excel-style green -> yellow -> red)
+    const rateHeatStyle = (rate, maxRate) => {
+      if (!isNum(rate)) return "";
+      const r = Number(rate);
+      if (r <= 0) return "background:rgba(34,197,94,0.32);color:#14532d;";
+      const ratio = Math.min(1, r / Math.max(maxRate || 0.25, 0.15));
+      if (ratio >= 0.75) return "background:rgba(239,68,68,0.42);color:#7f1d1d;";
+      if (ratio >= 0.45) return "background:rgba(249,115,22,0.32);color:#7c2d12;";
+      if (ratio >= 0.2) return "background:rgba(250,204,21,0.38);color:#713f12;";
+      return "background:rgba(132,204,22,0.30);color:#365314;";
+    };
+
+    const csvUrl = `/api/title.csv?shop=${encodeURIComponent(state.shop || "")}&item_id=${encodeURIComponent(state.hourlyFocusItemId || "")}&start=${encodeURIComponent(win.start)}&end=${encodeURIComponent(win.end)}&tab=${encodeURIComponent(activeTab)}&extra_roots=${encodeURIComponent(state.titleExtraRoots || "")}`;
 
     let tableHtml = "";
-    if (activeTab === "se_keyword" || activeTab === "core_keyword" || activeTab === "prop_keyword") {
+    if (activeTab === "root_analysis") {
+      const filtered = q ? rootRows.filter((r) => String(r.root || "").toLowerCase().includes(q)) : rootRows;
+      const sorted = sortList(filtered);
+      const maxRate = Math.max(...rootRows.map((r) => (isNum(r.pay_rate) ? Number(r.pay_rate) : 0)), 0.2);
+      const bodyRows = sorted.map((r) => {
+        const expanded = state.titleExpandedRoot === r.root;
+        const mainRow = `<tr class="clickable" data-root-expand="${esc(r.root)}">
+          <td>
+            <strong>${esc(r.root)}</strong>
+            ${r.in_title ? "" : `<span class="badge blue" style="margin-left:4px;">自定义</span>`}
+            <span class="sub-code">${expanded ? "▾ 收起" : "▸ 查看"}命中的 ${fmtInt(r.matched_count)} 条搜索词</span>
+          </td>
+          <td class="num"><strong>${fmtInt(r.uv)}</strong></td>
+          <td class="num"><strong>${fmtInt(r.pay_buyers)}</strong></td>
+          <td class="num root-rate-cell" style="${rateHeatStyle(r.pay_rate, maxRate)}">${isNum(r.pay_rate) ? fmtPct(r.pay_rate, 2) : ""}</td>
+          <td class="num">${fmtInt(r.collect_buyers)}</td>
+          <td class="num">${fmtInt(r.cart_cnt)}</td>
+          <td class="num" style="color:var(--muted);">${r.uv > 0 ? fmtRate(r.cart_cnt, r.uv) : "—"}</td>
+        </tr>`;
+        if (!expanded) return mainRow;
+        const mlist = r.matched_keywords || [];
+        const detailHtml = mlist.length
+          ? `<div class="root-detail-tags">${mlist.map((mk) => `<span class="root-detail-tag"><strong>${esc(mk.keyword)}</strong><span>访客 ${fmtInt(mk.uv)}</span><span>成交 ${fmtInt(mk.pay_buyers)}</span><span>${fmtPct(mk.pay_rate, 1)}</span></span>`).join("")}</div>`
+          : `<span class="card-sub">当前入店搜索词中暂无包含「${esc(r.root)}」的搜索词</span>`;
+        return mainRow + `<tr class="root-detail-row"><td colspan="7">${detailHtml}</td></tr>`;
+      }).join("");
+
+      const totRow = rootTotals.search_term_count ? `
+        <tr class="root-total-row">
+          <td>总计 <span class="sub-code">全量 ${fmtInt(rootTotals.search_term_count)} 条入店搜索词</span></td>
+          <td class="num">${fmtInt(rootTotals.uv)}</td>
+          <td class="num">${fmtInt(rootTotals.pay_buyers)}</td>
+          <td class="num root-rate-cell" style="${rateHeatStyle(rootTotals.pay_rate, maxRate)}">${fmtPct(rootTotals.pay_rate, 2)}</td>
+          <td class="num">${fmtInt(rootTotals.collect_buyers)}</td>
+          <td class="num">${fmtInt(rootTotals.cart_cnt)}</td>
+          <td class="num">${rootTotals.uv > 0 ? fmtRate(rootTotals.cart_cnt, rootTotals.uv) : "—"}</td>
+        </tr>` : "";
+
+      tableHtml = `
+        <div class="toolbar" style="margin-bottom:10px;">
+          <span class="card-sub">追加对比词根（逗号或空格分隔，例如：<code>吹风机 静音 学生</code>）：</span>
+          <input class="input" id="extraRootsInput" placeholder="输入标题外词根对比..." value="${esc(state.titleExtraRoots || "")}" style="width:220px;" />
+          <button class="btn" id="applyExtraRootsBtn">加入对比</button>
+          ${state.titleExtraRoots ? `<button class="btn btn-ghost" id="clearExtraRootsBtn">清空</button>` : ""}
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr>
+              <th>关键词（词根）</th>
+              <th class="num sortable" data-title-sort="uv">求和项:访客${sortArrow("uv")}</th>
+              <th class="num sortable" data-title-sort="pay_buyers">求和项:成交${sortArrow("pay_buyers")}</th>
+              <th class="num sortable" data-title-sort="pay_rate">转化${sortArrow("pay_rate")}</th>
+              <th class="num sortable" data-title-sort="collect_buyers">求和项:收藏${sortArrow("collect_buyers")}</th>
+              <th class="num sortable" data-title-sort="cart_cnt">求和项:加购${sortArrow("cart_cnt")}</th>
+              <th class="num">加购率</th>
+            </tr></thead>
+            <tbody>
+              ${bodyRows || `<tr><td colspan="7" class="empty-state">暂无词根分析数据</td></tr>`}
+              ${totRow}
+            </tbody>
+          </table>
+        </div>`;
+    } else if (activeTab === "se_keyword" || activeTab === "core_keyword" || activeTab === "prop_keyword") {
       const src = activeTab === "se_keyword" ? seList : activeTab === "core_keyword" ? coreList : propList;
       const filtered = q ? src.filter((r) => String(r.keyword || "").toLowerCase().includes(q)) : src;
       const sorted = sortList(filtered);
@@ -460,6 +540,7 @@
 
           <div class="card-header" style="margin-top:8px;">
             <div class="preset-group" id="titleTabToggle">
+              <button class="pill ${activeTab === "root_analysis" ? "active" : ""}" data-tab="root_analysis">词根分析 (${rootRows.length})</button>
               <button class="pill ${activeTab === "se_keyword" ? "active" : ""}" data-tab="se_keyword">搜索词 (${seList.length})</button>
               <button class="pill ${activeTab === "core_keyword" ? "active" : ""}" data-tab="core_keyword">品类词 (${coreList.length})</button>
               <button class="pill ${activeTab === "prop_keyword" ? "active" : ""}" data-tab="prop_keyword">修饰词 (${propList.length})</button>
@@ -513,6 +594,25 @@
       else { state.titleSortKey = k; state.titleSortDir = "desc"; }
       renderWatchedTitle();
     }));
+    document.querySelectorAll("tr[data-root-expand]").forEach((tr) => tr.addEventListener("click", () => {
+      const rw = tr.dataset.rootExpand;
+      state.titleExpandedRoot = state.titleExpandedRoot === rw ? "" : rw;
+      renderWatchedTitle();
+    }));
+    $("applyExtraRootsBtn")?.addEventListener("click", () => {
+      state.titleExtraRoots = ($("extraRootsInput")?.value || "").trim();
+      renderWatchedTitle();
+    });
+    $("extraRootsInput")?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        state.titleExtraRoots = (e.target.value || "").trim();
+        renderWatchedTitle();
+      }
+    });
+    $("clearExtraRootsBtn")?.addEventListener("click", () => {
+      state.titleExtraRoots = "";
+      renderWatchedTitle();
+    });
 
     const doFetch = async (btnEl) => {
       if (!activeItem) return;

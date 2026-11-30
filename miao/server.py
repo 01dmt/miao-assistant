@@ -284,6 +284,8 @@ def make_handler(
                             )
                         )
                     elif path == "/api/title":
+                        raw_extra = _first(qs, "extra_roots") or ""
+                        extra_roots = [x.strip() for x in raw_extra.replace("，", ",").replace(" ", ",").split(",") if x.strip()]
                         self._send_json(
                             mq.get_watched_title(
                                 conn,
@@ -291,13 +293,53 @@ def make_handler(
                                 _first(qs, "item_id"),
                                 start_date=start,
                                 end_date=end,
+                                extra_roots=extra_roots or None,
                             )
                         )
                     elif path == "/api/title.csv":
                         iid = _first(qs, "item_id")
-                        tab = _first(qs, "tab", "se_keyword") or "se_keyword"
-                        tdata = mq.get_watched_title(conn, shop, iid, start_date=start, end_date=end)
-                        if tab in ("se_keyword", "core_keyword", "prop_keyword"):
+                        tab = _first(qs, "tab", "root_analysis") or "root_analysis"
+                        raw_extra = _first(qs, "extra_roots") or ""
+                        extra_roots = [x.strip() for x in raw_extra.replace("，", ",").replace(" ", ",").split(",") if x.strip()]
+                        tdata = mq.get_watched_title(conn, shop, iid, start_date=start, end_date=end, extra_roots=extra_roots or None)
+                        if tab == "root_analysis":
+                            ra = tdata.get("root_analysis") or {}
+                            cols = [
+                                {"key": "root", "label": "关键词(词根)"},
+                                {"key": "in_title_cn", "label": "是否标题词"},
+                                {"key": "matched_count", "label": "命中搜索词数"},
+                                {"key": "uv", "label": "求和项:访客"},
+                                {"key": "pay_buyers", "label": "求和项:成交"},
+                                {"key": "pay_rate_pct", "label": "转化"},
+                                {"key": "collect_buyers", "label": "求和项:收藏"},
+                                {"key": "cart_cnt", "label": "求和项:加购"},
+                            ]
+                            rows_csv = [
+                                {
+                                    "root": r.get("root"),
+                                    "in_title_cn": "是" if r.get("in_title") else "自定义",
+                                    "matched_count": r.get("matched_count"),
+                                    "uv": int(round(r["uv"])) if r.get("uv") is not None else 0,
+                                    "pay_buyers": int(round(r["pay_buyers"])) if r.get("pay_buyers") is not None else 0,
+                                    "pay_rate_pct": f"{r['pay_rate'] * 100:.2f}%" if r.get("pay_rate") is not None else "",
+                                    "collect_buyers": int(round(r["collect_buyers"])) if r.get("collect_buyers") is not None else 0,
+                                    "cart_cnt": int(round(r["cart_cnt"])) if r.get("cart_cnt") is not None else 0,
+                                }
+                                for r in (ra.get("rows") or [])
+                            ]
+                            tot = ra.get("totals") or {}
+                            if tot:
+                                rows_csv.append({
+                                    "root": "总计(全量搜索词)",
+                                    "in_title_cn": "",
+                                    "matched_count": tot.get("search_term_count", 0),
+                                    "uv": int(round(tot.get("uv") or 0)),
+                                    "pay_buyers": int(round(tot.get("pay_buyers") or 0)),
+                                    "pay_rate_pct": f"{tot['pay_rate'] * 100:.2f}%" if tot.get("pay_rate") is not None else "",
+                                    "collect_buyers": int(round(tot.get("collect_buyers") or 0)),
+                                    "cart_cnt": int(round(tot.get("cart_cnt") or 0)),
+                                })
+                        elif tab in ("se_keyword", "core_keyword", "prop_keyword"):
                             cols = [
                                 {"key": "keyword", "label": "关键词"},
                                 {"key": "is_title_cn", "label": "是否在标题"},

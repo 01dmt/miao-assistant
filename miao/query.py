@@ -555,6 +555,92 @@ def get_watched_sku(
     }
 
 
+def compute_root_word_analysis(
+    words: list[dict[str, Any]],
+    se_keywords: list[dict[str, Any]],
+    extra_roots: list[str] | None = None,
+) -> dict[str, Any]:
+    """Pivot-table style root-word analysis: aggregate se_keyword metrics per title root word."""
+    roots: list[tuple[str, bool]] = []
+    seen: set[str] = set()
+    for w in words or []:
+        rw = str(w.get("word") or "").strip()
+        if rw and rw.lower() not in seen:
+            seen.add(rw.lower())
+            roots.append((rw, True))
+    for ex in extra_roots or []:
+        rw = str(ex or "").strip()
+        if rw and rw.lower() not in seen:
+            seen.add(rw.lower())
+            roots.append((rw, False))
+
+    rows: list[dict[str, Any]] = []
+    for root_word, in_title in roots:
+        needle = root_word.lower()
+        uv_sum = 0.0
+        pay_sum = 0.0
+        clt_sum = 0.0
+        cart_sum = 0.0
+        matched: list[dict[str, Any]] = []
+        for sk in se_keywords or []:
+            kw = str(sk.get("keyword") or "")
+            if needle in kw.lower():
+                u = float(sk.get("uv") or 0.0)
+                p = float(sk.get("pay_buyers") or 0.0)
+                c = float(sk.get("collect_buyers") or 0.0)
+                ca = float(sk.get("cart_cnt") or 0.0)
+                uv_sum += u
+                pay_sum += p
+                clt_sum += c
+                cart_sum += ca
+                matched.append({
+                    "keyword": kw,
+                    "uv": u,
+                    "pay_buyers": p,
+                    "pay_rate": sk.get("pay_rate"),
+                    "cart_cnt": ca,
+                })
+        matched.sort(key=lambda x: (-x["uv"], -x["pay_buyers"]))
+        rows.append({
+            "root": root_word,
+            "in_title": in_title,
+            "matched_count": len(matched),
+            "uv": uv_sum,
+            "pay_buyers": pay_sum,
+            "pay_rate": (pay_sum / uv_sum) if uv_sum > 0 else None,
+            "collect_buyers": clt_sum,
+            "cart_cnt": cart_sum,
+            "matched_keywords": matched[:25],
+        })
+
+    rows.sort(key=lambda r: (-r["uv"], -r["pay_buyers"], r["root"]))
+
+    # Grand total across all search keywords (deduplicated at search-term level)
+    total_uv = sum(float(sk.get("uv") or 0.0) for sk in (se_keywords or []))
+    total_pay = sum(float(sk.get("pay_buyers") or 0.0) for sk in (se_keywords or []))
+    total_clt = sum(float(sk.get("collect_buyers") or 0.0) for sk in (se_keywords or []))
+    total_cart = sum(float(sk.get("cart_cnt") or 0.0) for sk in (se_keywords or []))
+
+    # Sum of roots (Excel pivot table style)
+    root_uv_sum = sum(r["uv"] for r in rows)
+    root_pay_sum = sum(r["pay_buyers"] for r in rows)
+
+    return {
+        "rows": rows,
+        "totals": {
+            "search_term_count": len(se_keywords or []),
+            "uv": total_uv,
+            "pay_buyers": total_pay,
+            "pay_rate": (total_pay / total_uv) if total_uv > 0 else None,
+            "collect_buyers": total_clt,
+            "cart_cnt": total_cart,
+            "root_uv_sum": root_uv_sum,
+            "root_pay_sum": root_pay_sum,
+            "root_pay_rate": (root_pay_sum / root_uv_sum) if root_uv_sum > 0 else None,
+        },
+    }
+
+
 def get_watched_title(
     conn: sqlite3.Connection,
     shop: str | None = None,
@@ -562,6 +648,7 @@ def get_watched_title(
     *,
     start_date: str | None = None,
     end_date: str | None = None,
+    extra_roots: list[str] | None = None,
 ) -> dict[str, Any]:
     """Read cached title analysis & keyword lists from `sycm.title_analysis`."""
     active_shop = _default_shop(conn, shop)
@@ -606,6 +693,10 @@ def get_watched_title(
                 except ValueError:
                     bundle = {}
 
+    words_list = bundle.get("words") or []
+    se_list = bundle.get("se_keyword") or []
+    root_analysis = compute_root_word_analysis(words_list, se_list, extra_roots=extra_roots) if (words_list or se_list) else {"rows": [], "totals": {}}
+
     return {
         "shop": active_shop,
         "item_id": target_iid,
@@ -615,11 +706,12 @@ def get_watched_title(
         "has_data": batch is not None and bool(bundle),
         "observed_at": str(batch["observed_at"]) if batch is not None else None,
         "note": str(batch["note"]) if batch is not None else "",
-        "words": bundle.get("words") or [],
+        "words": words_list,
         "recommend": bundle.get("recommend") or {},
-        "se_keyword": bundle.get("se_keyword") or [],
+        "se_keyword": se_list,
         "core_keyword": bundle.get("core_keyword") or [],
         "prop_keyword": bundle.get("prop_keyword") or [],
+        "root_analysis": root_analysis,
     }
 
 

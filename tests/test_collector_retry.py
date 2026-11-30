@@ -260,6 +260,21 @@ class TestCollectorRetry(unittest.TestCase):
             self.assertEqual(q["se_keyword"][0]["uv"], 256.0)
             self.assertTrue(q["se_keyword"][0]["is_title"])
 
+            # Verify root_analysis pivot aggregation + extra_roots
+            with sqlite3.connect(db) as conn:
+                conn.row_factory = sqlite3.Row
+                q_extra = mq.get_watched_title(
+                    conn, "测试店", "934622231301", start_date="2026-11-23", end_date="2026-11-29", extra_roots=["吹风机"]
+                )
+            ra = q_extra["root_analysis"]
+            by_root = {r["root"]: r for r in ra["rows"]}
+            self.assertEqual(by_root["吹风机"]["uv"], 256.0)
+            self.assertEqual(by_root["吹风机"]["pay_buyers"], 34.0)
+            self.assertFalse(by_root["吹风机"]["in_title"])
+            self.assertEqual(by_root["2026"]["uv"], 0.0)
+            self.assertIsNone(by_root["2026"]["pay_rate"])
+            self.assertEqual(ra["totals"]["uv"], 256.0)
+
 
 if __name__ == "__main__":
     unittest.main()
