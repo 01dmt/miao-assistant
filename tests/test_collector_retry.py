@@ -275,6 +275,51 @@ class TestCollectorRetry(unittest.TestCase):
             self.assertIsNone(by_root["2026"]["pay_rate"])
             self.assertEqual(ra["totals"]["uv"], 256.0)
 
+    def test_refetch_same_sku_window_replaces_cleanly(self):
+        """Re-fetching the same SKU window twice must not hit UNIQUE constraint on warehouse_row."""
+        from miao import query as mq
+
+        def fake_cli(platform, argv, **kwargs):
+            return {
+                "code": 0,
+                "data": {
+                    "data": [
+                        {
+                            "skuId": {"value": "1001"},
+                            "skuName": {"value": "颜色:红色"},
+                            "payAmt": {"value": 120.5},
+                            "payItmCnt": {"value": 2},
+                            "payByrCnt": {"value": 2},
+                            "cartCnt": {"value": 5},
+                        },
+                        {
+                            "skuId": {"value": "1001"},
+                            "skuName": {"value": "颜色:红色(更新)"},
+                            "payAmt": {"value": 200.0},
+                            "payItmCnt": {"value": 3},
+                            "payByrCnt": {"value": 3},
+                            "cartCnt": {"value": 6},
+                        },
+                    ]
+                },
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "miao.sqlite3"
+            with patch.object(collector, "_call_json_cli", side_effect=fake_cli):
+                r1 = collector.fetch_item_sku_sales(
+                    db, "934622231301", mode="range", start_date="2026-11-29", end_date="2026-11-29", shop="测试店"
+                )
+                r2 = collector.fetch_item_sku_sales(
+                    db, "934622231301", mode="range", start_date="2026-11-29", end_date="2026-11-29", shop="测试店"
+                )
+            self.assertTrue(r1["ok"] and r2["ok"])
+            with sqlite3.connect(db) as conn:
+                conn.row_factory = sqlite3.Row
+                q = mq.get_watched_sku(conn, "测试店", "934622231301", mode="range", start_date="2026-11-29", end_date="2026-11-29")
+            self.assertEqual(len(q["rows"]), 1)
+            self.assertEqual(q["rows"][0]["pay_amt"], 200.0)
+
 
 if __name__ == "__main__":
     unittest.main()

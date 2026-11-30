@@ -149,7 +149,23 @@ def _save_wh_batch(
     status: str = "matched_count",
     note: str = "",
 ) -> None:
+    # Deduplicate by entity_id (keep latest entry) so repeated platform rows never trigger UNIQUE error
+    dedup: dict[str, tuple[str, str, dict, dict[str, Any]]] = {}
+    for item in rows:
+        dedup[str(item[0])] = item
+    clean_rows = list(dedup.values())
+
     with conn:
+        # Explicitly delete child tables first — SQLite disables PRAGMA foreign_keys by default,
+        # so DELETE FROM warehouse_batch alone does not cascade to warehouse_row / warehouse_metric.
+        conn.execute(
+            "DELETE FROM warehouse_metric WHERE shop=? AND dataset=? AND report_date=? AND scope=?",
+            (shop, dataset, report_date, scope),
+        )
+        conn.execute(
+            "DELETE FROM warehouse_row WHERE shop=? AND dataset=? AND report_date=? AND scope=?",
+            (shop, dataset, report_date, scope),
+        )
         conn.execute(
             "DELETE FROM warehouse_batch WHERE shop=? AND dataset=? AND report_date=? AND scope=?",
             (shop, dataset, report_date, scope),
@@ -159,9 +175,9 @@ def _save_wh_batch(
             INSERT INTO warehouse_batch(shop, dataset, report_date, observed_at, scope, row_count, source_count, status, note)
             VALUES(?,?,?,?,?,?,?,?,?)
             """,
-            (shop, dataset, report_date, observed_at, scope, len(rows), len(rows), status, note),
+            (shop, dataset, report_date, observed_at, scope, len(clean_rows), len(clean_rows), status, note),
         )
-        for entity_id, title, attrs, metrics in rows:
+        for entity_id, title, attrs, metrics in clean_rows:
             conn.execute(
                 "INSERT INTO warehouse_row VALUES(?,?,?,?,?,?,?)",
                 (shop, dataset, report_date, scope, entity_id, title, json.dumps(attrs, ensure_ascii=False)),
@@ -1255,6 +1271,14 @@ def fetch_item_sku_sales(
             )
             # Replace previous snapshot for same (shop, dataset, scope) so each window keeps latest clean pull
             conn.execute(
+                "DELETE FROM warehouse_metric WHERE shop=? AND dataset='sycm.sku_sales' AND scope=?",
+                (active_shop, scope),
+            )
+            conn.execute(
+                "DELETE FROM warehouse_row WHERE shop=? AND dataset='sycm.sku_sales' AND scope=?",
+                (active_shop, scope),
+            )
+            conn.execute(
                 "DELETE FROM warehouse_batch WHERE shop=? AND dataset='sycm.sku_sales' AND scope=?",
                 (active_shop, scope),
             )
@@ -1411,6 +1435,14 @@ def fetch_item_title_analysis(
                 INSERT OR IGNORE INTO dataset_catalog
                 VALUES('sycm.title_analysis', '生意参谋 / 商品360 标题与选词', '店铺 × 窗口 × 商品', '含标题分词、搜索词、品类词、修饰词及官方推荐词')
                 """
+            )
+            conn.execute(
+                "DELETE FROM warehouse_metric WHERE shop=? AND dataset='sycm.title_analysis' AND scope=?",
+                (active_shop, scope),
+            )
+            conn.execute(
+                "DELETE FROM warehouse_row WHERE shop=? AND dataset='sycm.title_analysis' AND scope=?",
+                (active_shop, scope),
             )
             conn.execute(
                 "DELETE FROM warehouse_batch WHERE shop=? AND dataset='sycm.title_analysis' AND scope=?",

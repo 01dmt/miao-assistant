@@ -2701,23 +2701,79 @@
     }).catch(() => {});
   }
 
-  function showUpdateBanner({ variant = "info", badge = "新版本", badgeClass = "blue", message = "", showApply = false, dismissText = "关闭" }) {
-    const banner = $("updateBanner");
-    banner.className = "update-banner" + (variant === "success" ? " success" : variant === "error" ? " error" : "");
+  let updateApplying = false;
+
+  function setUpdateDot(hasUpdate, remoteVersion = "") {
+    const dot = $("updateDot");
+    const btn = $("checkUpdateBtn");
+    if (dot) {
+      dot.classList.toggle("hidden", !hasUpdate);
+      dot.title = hasUpdate && remoteVersion ? `发现新版本 v${remoteVersion}` : "发现新版本";
+    }
+    if (btn) {
+      btn.title = hasUpdate && remoteVersion ? `发现新版本 v${remoteVersion}，点击查看更新内容` : "检查是否有新版本";
+    }
+  }
+
+  function showUpdateModal({
+    title = "检查更新",
+    variant = "info",
+    badge = "新版本",
+    badgeClass = "blue",
+    localVersion = "",
+    remoteVersion = "",
+    releasedAt = "",
+    notes = "",
+    message = "",
+    showApply = false,
+    dismissText = "关闭",
+  }) {
+    $("updateModalTitle").textContent = title;
     const badgeEl = $("updateBadge");
     badgeEl.textContent = badge;
     badgeEl.className = `badge ${badgeClass}`;
-    $("updateMessage").textContent = message;
+
+    const verGrid = $("updateVersionGrid");
+    if (localVersion && remoteVersion) {
+      $("updateLocalVer").textContent = `v${localVersion}`;
+      $("updateRemoteVer").textContent = `v${remoteVersion}`;
+      verGrid.classList.remove("hidden");
+    } else {
+      verGrid.classList.add("hidden");
+    }
+
+    const notesCard = $("updateNotesCard");
+    if (notes) {
+      $("updateNotesBody").textContent = notes;
+      $("updateReleaseDate").textContent = releasedAt || "";
+      notesCard.classList.remove("hidden");
+    } else {
+      notesCard.classList.add("hidden");
+    }
+
+    const msgEl = $("updateMessage");
+    msgEl.textContent = message || "";
+    msgEl.className = "update-status-msg" + (variant === "success" ? " success" : variant === "error" ? " error" : "");
+    msgEl.classList.toggle("hidden", !message);
+
     const applyBtn = $("applyUpdateBtn");
     applyBtn.classList.toggle("hidden", !showApply);
     applyBtn.disabled = false;
     applyBtn.textContent = "一键更新";
-    $("dismissUpdateBtn").textContent = dismissText;
-    banner.classList.remove("hidden");
+
+    const dismissBtn = $("dismissUpdateBtn");
+    dismissBtn.disabled = false;
+    dismissBtn.textContent = dismissText;
+
+    const closeBtn = $("updateCloseBtn");
+    if (closeBtn) closeBtn.disabled = false;
+
+    $("updateBackdrop").classList.remove("hidden");
   }
 
-  function hideUpdateBanner() {
-    $("updateBanner").classList.add("hidden");
+  function hideUpdateModal() {
+    if (updateApplying) return;
+    $("updateBackdrop")?.classList.add("hidden");
   }
 
   async function waitForRestartAndReload(expectedVersion) {
@@ -2735,7 +2791,9 @@
         }
       } catch (_) {}
     }
-    showUpdateBanner({
+    updateApplying = false;
+    showUpdateModal({
+      title: "更新完成",
       variant: "error",
       badge: "需手动刷新",
       badgeClass: "amber",
@@ -2747,16 +2805,19 @@
 
   async function checkForUpdates(manual = false) {
     const btn = $("checkUpdateBtn");
+    const btnText = $("checkUpdateBtnText");
     if (manual && btn) {
       btn.disabled = true;
-      btn.textContent = "检查中...";
+      if (btnText) btnText.textContent = "检查中...";
     }
     try {
       const data = await api("/api/update/status", { check: "1" });
       if (data.local_version) $("appVersion").textContent = `v${data.local_version}`;
       if (!data.configured) {
+        setUpdateDot(false);
         if (manual) {
-          showUpdateBanner({
+          showUpdateModal({
+            title: "检查更新",
             variant: "info",
             badge: "未配置",
             badgeClass: "amber",
@@ -2768,7 +2829,8 @@
       }
       if (data.error) {
         if (manual) {
-          showUpdateBanner({
+          showUpdateModal({
+            title: "检查更新",
             variant: "error",
             badge: "检查失败",
             badgeClass: "red",
@@ -2779,28 +2841,44 @@
         return;
       }
       if (data.has_update) {
-        const notes = data.notes ? ` · ${data.notes}` : "";
-        showUpdateBanner({
-          variant: "info",
-          badge: "发现新版本",
-          badgeClass: "blue",
-          message: `v${data.remote_version}（当前 v${data.local_version}）${notes}`,
-          showApply: true,
-          dismissText: "稍后",
-        });
-      } else if (manual) {
-        showUpdateBanner({
-          variant: "success",
-          badge: "已是最新",
-          badgeClass: "green",
-          message: `当前已是最新版本 v${data.local_version}`,
-          showApply: false,
-          dismissText: "知道了",
-        });
+        setUpdateDot(true, data.remote_version || "");
+        if (manual) {
+          showUpdateModal({
+            title: "发现新版本",
+            variant: "info",
+            badge: `v${data.remote_version}`,
+            badgeClass: "blue",
+            localVersion: data.local_version || "",
+            remoteVersion: data.remote_version || "",
+            releasedAt: data.released_at || "",
+            notes: data.notes || "包含功能优化与问题修复",
+            message: "点击「一键更新」将自动拉取最新代码并重启（本地 data/ 数据不会被改动）。",
+            showApply: true,
+            dismissText: "稍后再说",
+          });
+        }
+      } else {
+        setUpdateDot(false);
+        if (manual) {
+          showUpdateModal({
+            title: "检查更新",
+            variant: "success",
+            badge: "已是最新",
+            badgeClass: "green",
+            localVersion: data.local_version || "",
+            remoteVersion: data.remote_version || data.local_version || "",
+            releasedAt: data.released_at || "",
+            notes: data.notes || "",
+            message: `当前已是最新版本 v${data.local_version}，无需更新。`,
+            showApply: false,
+            dismissText: "知道了",
+          });
+        }
       }
     } catch (err) {
       if (manual) {
-        showUpdateBanner({
+        showUpdateModal({
+          title: "检查更新",
           variant: "error",
           badge: "检查失败",
           badgeClass: "red",
@@ -2811,18 +2889,24 @@
     } finally {
       if (manual && btn) {
         btn.disabled = false;
-        btn.textContent = "检查更新";
+        if (btnText) btnText.textContent = "检查更新";
       }
     }
   }
 
   async function applyRemoteUpdate() {
+    updateApplying = true;
     const applyBtn = $("applyUpdateBtn");
     const dismissBtn = $("dismissUpdateBtn");
+    const closeBtn = $("updateCloseBtn");
+    const msgEl = $("updateMessage");
     applyBtn.disabled = true;
     applyBtn.textContent = "正在更新...";
     dismissBtn.disabled = true;
-    $("updateMessage").textContent = "正在下载喵助理最新代码并替换文件（本地 data/ 数据不会被改动），请稍候...";
+    if (closeBtn) closeBtn.disabled = true;
+    msgEl.className = "update-status-msg";
+    msgEl.classList.remove("hidden");
+    msgEl.textContent = "正在下载喵助理最新代码并替换文件（本地 data/ 数据不会被改动），请稍候...";
     try {
       const res = await fetch("/api/update/apply", {
         method: "POST",
@@ -2833,6 +2917,7 @@
       if (!res.ok || !data.ok) {
         throw new Error(data.error || `HTTP ${res.status}`);
       }
+      setUpdateDot(false);
       sessionStorage.setItem(
         "miao_just_updated",
         JSON.stringify({
@@ -2843,21 +2928,22 @@
       if (data.restarting) {
         $("updateBadge").textContent = "重启中";
         $("updateBadge").className = "badge green";
-        $("updateMessage").textContent = `已更新至 v${data.to_version}（共 ${data.updated_files} 个文件），正在重启喵助理并自动刷新...`;
+        msgEl.className = "update-status-msg success";
+        msgEl.textContent = `已更新至 v${data.to_version}（共 ${data.updated_files} 个文件），正在重启喵助理并自动刷新...`;
         await waitForRestartAndReload(data.to_version);
       } else {
         window.location.reload();
       }
     } catch (err) {
+      updateApplying = false;
       dismissBtn.disabled = false;
-      showUpdateBanner({
-        variant: "error",
-        badge: "更新失败",
-        badgeClass: "red",
-        message: `更新未完成：${err.message}`,
-        showApply: true,
-        dismissText: "关闭",
-      });
+      if (closeBtn) closeBtn.disabled = false;
+      applyBtn.disabled = false;
+      applyBtn.textContent = "重试更新";
+      $("updateBadge").textContent = "更新失败";
+      $("updateBadge").className = "badge red";
+      msgEl.className = "update-status-msg error";
+      msgEl.textContent = `更新未完成：${err.message}`;
     }
   }
 
@@ -2867,11 +2953,12 @@
       sessionStorage.removeItem("miao_just_updated");
       try {
         const info = JSON.parse(saved);
-        showUpdateBanner({
+        showUpdateModal({
+          title: "更新完成",
           variant: "success",
-          badge: "更新完成",
+          badge: `v${info.to_version}`,
           badgeClass: "green",
-          message: `喵助理已成功更新到 v${info.to_version}（共更新 ${info.updated_files} 个文件）`,
+          message: `喵助理已成功更新到 v${info.to_version}（共更新 ${info.updated_files} 个文件）。`,
           showApply: false,
           dismissText: "知道了",
         });
@@ -2880,7 +2967,16 @@
 
     $("checkUpdateBtn")?.addEventListener("click", () => checkForUpdates(true));
     $("applyUpdateBtn")?.addEventListener("click", () => applyRemoteUpdate());
-    $("dismissUpdateBtn")?.addEventListener("click", () => hideUpdateBanner());
+    $("dismissUpdateBtn")?.addEventListener("click", () => hideUpdateModal());
+    $("updateCloseBtn")?.addEventListener("click", () => hideUpdateModal());
+    $("updateBackdrop")?.addEventListener("click", (e) => {
+      if (e.target === $("updateBackdrop")) hideUpdateModal();
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && !$("updateBackdrop")?.classList.contains("hidden")) {
+        hideUpdateModal();
+      }
+    });
 
     api("/api/update/status")
       .then((d) => {

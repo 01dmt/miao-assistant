@@ -62,7 +62,10 @@
         <div class="meta-line"><span>历史范围</span><strong id="historyRange">—</strong></div>
         <div class="meta-line"><span>当前版本</span><strong id="appVersion">—</strong></div>
         <button class="btn btn-ghost full" id="openGuideBtn">新手图文教程</button>
-        <button class="btn btn-ghost full" id="checkUpdateBtn">检查更新</button>
+        <button class="btn btn-ghost full update-check-btn" id="checkUpdateBtn">
+          <span id="checkUpdateBtnText">检查更新</span>
+          <span class="update-dot hidden" id="updateDot" title="发现新版本"></span>
+        </button>
         <button class="btn btn-ghost full" id="themeToggle">切换深色 / 浅色</button>
       </div>
     </aside>
@@ -88,17 +91,6 @@
           <button class="btn" id="refreshBtn">刷新</button>
         </div>
       </header>
-
-      <div class="update-banner hidden" id="updateBanner">
-        <div class="update-banner-text">
-          <span class="badge blue" id="updateBadge">新版本</span>
-          <span id="updateMessage"></span>
-        </div>
-        <div class="update-banner-actions">
-          <button class="btn btn-primary" id="applyUpdateBtn">一键更新</button>
-          <button class="btn btn-ghost" id="dismissUpdateBtn">稍后</button>
-        </div>
-      </div>
 
       <div class="sync-panel hidden" id="syncPanel">
         <div class="sync-panel-head">
@@ -155,6 +147,44 @@
           <button class="btn" id="guidePrevBtn">上一步</button>
           <button class="btn btn-primary" id="guideNextBtn">下一步</button>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Update Modal -->
+  <div class="update-backdrop hidden" id="updateBackdrop">
+    <div class="update-modal" role="dialog" aria-modal="true" aria-labelledby="updateModalTitle">
+      <div class="update-modal-header">
+        <div class="update-modal-title-row">
+          <div class="update-modal-title" id="updateModalTitle">检查更新</div>
+          <span class="badge blue" id="updateBadge">新版本</span>
+        </div>
+        <button class="btn btn-ghost" id="updateCloseBtn">关闭</button>
+      </div>
+      <div class="update-modal-body">
+        <div class="update-version-grid hidden" id="updateVersionGrid">
+          <div class="update-ver-box">
+            <span class="update-ver-label">当前版本</span>
+            <strong id="updateLocalVer">—</strong>
+          </div>
+          <div class="update-ver-arrow">→</div>
+          <div class="update-ver-box highlight">
+            <span class="update-ver-label">最新版本</span>
+            <strong id="updateRemoteVer">—</strong>
+          </div>
+        </div>
+        <div class="update-notes-card hidden" id="updateNotesCard">
+          <div class="update-notes-head">
+            <span>更新内容</span>
+            <span class="muted" id="updateReleaseDate"></span>
+          </div>
+          <div class="update-notes-body" id="updateNotesBody"></div>
+        </div>
+        <div class="update-status-msg" id="updateMessage"></div>
+      </div>
+      <div class="update-modal-footer">
+        <button class="btn btn-ghost" id="dismissUpdateBtn">关闭</button>
+        <button class="btn btn-primary hidden" id="applyUpdateBtn">一键更新</button>
       </div>
     </div>
   </div>

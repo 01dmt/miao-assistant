@@ -1,7 +1,7 @@
 {
-  "version": "1.0.16",
+  "version": "1.0.17",
   "released_at": "2026-11-30",
-  "notes": "新增首次打开自动弹出「3分钟新手图文教程」与 Windows 绿色免安装 ZIP 打包脚本",
+  "notes": "修复重复拉取 SKU/标题触发唯一约束报错；更新提示改为左下角红点 + 模态窗展示版本与更新内容",
   "repo": "01dmt/miao-assistant",
   "branch": "main",
   "mirrors": [
