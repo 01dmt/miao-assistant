@@ -555,6 +555,74 @@ def get_watched_sku(
     }
 
 
+def get_watched_title(
+    conn: sqlite3.Connection,
+    shop: str | None = None,
+    item_id: str | None = None,
+    *,
+    start_date: str | None = None,
+    end_date: str | None = None,
+) -> dict[str, Any]:
+    """Read cached title analysis & keyword lists from `sycm.title_analysis`."""
+    active_shop = _default_shop(conn, shop)
+    watched = list_watched_items(conn, active_shop).get("items") or []
+    target_iid = str(item_id or "").strip()
+    if not target_iid and watched:
+        target_iid = str(watched[0]["item_id"])
+
+    yesterday_iso = (datetime.now(CN).date() - timedelta(days=1)).isoformat()
+    s_str = str(start_date or (datetime.now(CN).date() - timedelta(days=7)).isoformat()).strip()
+    e_str = str(end_date or yesterday_iso).strip()
+    scope = f"{s_str}_{e_str}:{target_iid}"
+
+    batch = None
+    bundle: dict[str, Any] = {}
+    if target_iid:
+        try:
+            batch = conn.execute(
+                """
+                SELECT report_date, observed_at, note
+                FROM warehouse_batch
+                WHERE shop = ? AND dataset = 'sycm.title_analysis' AND scope = ?
+                ORDER BY observed_at DESC LIMIT 1
+                """,
+                (active_shop, scope),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            batch = None
+
+        if batch is not None:
+            row = conn.execute(
+                """
+                SELECT attrs FROM warehouse_row
+                WHERE shop = ? AND dataset = 'sycm.title_analysis' AND report_date = ? AND scope = ?
+                LIMIT 1
+                """,
+                (active_shop, str(batch["report_date"]), scope),
+            ).fetchone()
+            if row and row["attrs"]:
+                try:
+                    bundle = json.loads(row["attrs"])
+                except ValueError:
+                    bundle = {}
+
+    return {
+        "shop": active_shop,
+        "item_id": target_iid,
+        "start_date": s_str,
+        "end_date": e_str,
+        "scope": scope,
+        "has_data": batch is not None and bool(bundle),
+        "observed_at": str(batch["observed_at"]) if batch is not None else None,
+        "note": str(batch["note"]) if batch is not None else "",
+        "words": bundle.get("words") or [],
+        "recommend": bundle.get("recommend") or {},
+        "se_keyword": bundle.get("se_keyword") or [],
+        "core_keyword": bundle.get("core_keyword") or [],
+        "prop_keyword": bundle.get("prop_keyword") or [],
+    }
+
+
 def list_sync_jobs(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     try:
         rows = conn.execute(

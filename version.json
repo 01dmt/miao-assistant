@@ -1,7 +1,7 @@
 {
-  "version": "1.0.12",
+  "version": "1.0.13",
   "released_at": "2026-11-30",
-  "notes": "关注商品新增「SKU」菜单：支持商品360实时库存与单日/7/15/30天/自定义区间销量拉取",
+  "notes": "关注商品新增「标题」菜单：含标题分词热力图、搜索词/品类词/修饰词列表与一键下载CSV",
   "repo": "01dmt/miao-assistant",
   "branch": "main",
   "mirrors": [

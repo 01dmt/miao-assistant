@@ -19,6 +19,12 @@
     skuEnd: "",
     skuSortKey: "pay_amt",
     skuSortDir: "desc",
+    titlePreset: "7", // "1" | "7" | "30" | "custom_day"
+    titleDay: "",
+    titleTab: "se_keyword", // "se_keyword" | "core_keyword" | "prop_keyword" | "words" | "recommend"
+    titleSearch: "",
+    titleSortKey: "uv",
+    titleSortDir: "desc",
     showWatchManager: false,
     showThresholdEditor: false,
     explorerDataset: "",
@@ -34,6 +40,7 @@
     watched: "关注商品 · 小时报",
     watched_daily: "关注商品 · 日报",
     watched_sku: "关注商品 · SKU 销量",
+    watched_title: "关注商品 · 标题与选词",
     sync: "采集中心 · 自定义任务与能力边界",
     auth: "账号与 Cookies 连接检测",
     notify: "通知渠道 · Bark 与小时报推送",
@@ -270,6 +277,261 @@
     };
     poll();
     state.syncPollTimer = setInterval(poll, 800);
+  }
+
+  function _resolveTitleWindow() {
+    const p = state.titlePreset || "7";
+    if (p === "1" || p === "7" || p === "30") {
+      const n = Number(p);
+      const end = _isoDaysAgo(1);
+      const start = _isoDaysAgo(n);
+      const label = n === 1 ? `昨日 (${end})` : `近 ${n} 天 (${start} ~ ${end})`;
+      return { start, end, label };
+    }
+    const d = state.titleDay || _isoDaysAgo(1);
+    state.titleDay = d;
+    return { start: d, end: d, label: `单日 (${d})` };
+  }
+
+  async function renderWatchedTitle() {
+    const watchData = await api("/api/watched", { shop: state.shop });
+    const watchedList = watchData.items || [];
+    if (!state.hourlyFocusItemId || !watchedList.some((w) => w.item_id === state.hourlyFocusItemId)) {
+      state.hourlyFocusItemId = watchedList.length ? watchedList[0].item_id : "";
+    }
+    const activeItem = watchedList.find((w) => w.item_id === state.hourlyFocusItemId) || null;
+    const win = _resolveTitleWindow();
+    const data = await api("/api/title", {
+      shop: state.shop,
+      item_id: state.hourlyFocusItemId,
+      start: win.start,
+      end: win.end,
+    });
+
+    const words = data.words || [];
+    const rec = data.recommend || {};
+    const seList = data.se_keyword || [];
+    const coreList = data.core_keyword || [];
+    const propList = data.prop_keyword || [];
+    const recFlat = [
+      ...(rec.rec_cate_words || []).map((x) => ({ ...x, group: "类目词" })),
+      ...(rec.rec_prop_words || []).map((x) => ({ ...x, group: "属性词" })),
+      ...(rec.rec_tail_words || []).map((x) => ({ ...x, group: "长尾词" })),
+      ...(rec.rec_brand_words || []).map((x) => ({ ...x, group: "品牌词" })),
+    ];
+
+    const maxWordUv = Math.max(...words.map((w) => Number(w.uv) || 0), 1);
+    const chipsHtml = words.map((w) => {
+      const uv = Number(w.uv) || 0;
+      const cls = !isNum(w.uv) || uv === 0 ? "dead" : uv >= maxWordUv * 0.65 ? "hot" : uv >= maxWordUv * 0.25 ? "mid" : "low";
+      const tip = isNum(w.uv) ? `搜索引导访客 ${fmtInt(w.uv)} · 转化率 ${fmtPct(w.pay_rate, 1)}` : "零搜索引流词（可考虑替换优化）";
+      return `<span class="title-chip ${cls}" title="${esc(tip)}">${esc(w.word)}${isNum(w.uv) ? `<span class="title-chip-uv">${fmtInt(w.uv)}</span>` : ""}</span>`;
+    }).join("");
+
+    const activeTab = state.titleTab || "se_keyword";
+    const q = (state.titleSearch || "").trim().toLowerCase();
+    const sk = state.titleSortKey || "uv";
+    const sd = state.titleSortDir || "desc";
+    const sortArrow = (k) => (sk === k ? (sd === "asc" ? " ↑" : " ↓") : "");
+
+    const sortList = (arr) => [...arr].sort((a, b) => {
+      const av = a[sk], bv = b[sk];
+      if (av === null || av === undefined) return 1;
+      if (bv === null || bv === undefined) return -1;
+      const cmp = isNum(av) && isNum(bv) ? Number(av) - Number(bv) : String(av).localeCompare(String(bv), "zh-CN");
+      return sd === "asc" ? cmp : -cmp;
+    });
+
+    const csvUrl = `/api/title.csv?shop=${encodeURIComponent(state.shop || "")}&item_id=${encodeURIComponent(state.hourlyFocusItemId || "")}&start=${encodeURIComponent(win.start)}&end=${encodeURIComponent(win.end)}&tab=${encodeURIComponent(activeTab)}`;
+
+    let tableHtml = "";
+    if (activeTab === "se_keyword" || activeTab === "core_keyword" || activeTab === "prop_keyword") {
+      const src = activeTab === "se_keyword" ? seList : activeTab === "core_keyword" ? coreList : propList;
+      const filtered = q ? src.filter((r) => String(r.keyword || "").toLowerCase().includes(q)) : src;
+      const sorted = sortList(filtered);
+      tableHtml = `
+        <div class="table-wrap">
+          <table>
+            <thead><tr>
+              <th>关键词</th>
+              <th class="num sortable" data-title-sort="uv">访客数${sortArrow("uv")}</th>
+              <th class="num sortable" data-title-sort="pay_buyers">支付买家数${sortArrow("pay_buyers")}</th>
+              <th class="num sortable" data-title-sort="pay_rate">支付转化率${sortArrow("pay_rate")}</th>
+              <th class="num sortable" data-title-sort="collect_buyers">商品收藏人数${sortArrow("collect_buyers")}</th>
+              <th class="num sortable" data-title-sort="cart_cnt">加购人数${sortArrow("cart_cnt")}</th>
+            </tr></thead>
+            <tbody>
+              ${sorted.map((r) => `<tr>
+                <td><strong>${esc(r.keyword)}</strong>${r.is_title ? ` <span class="badge blue" style="margin-left:4px;">标题</span>` : ""}</td>
+                <td class="num"><strong>${fmtInt(r.uv)}</strong></td>
+                <td class="num"><strong>${fmtInt(r.pay_buyers)}</strong></td>
+                <td class="num">${fmtPct(r.pay_rate, 2)}</td>
+                <td class="num">${fmtInt(r.collect_buyers)}</td>
+                <td class="num">${fmtInt(r.cart_cnt)}</td>
+              </tr>`).join("") || `<tr><td colspan="6" class="empty-state">暂无匹配的关键词数据</td></tr>`}
+            </tbody>
+          </table>
+        </div>`;
+    } else if (activeTab === "words") {
+      const filtered = q ? words.filter((w) => String(w.word || "").toLowerCase().includes(q)) : words;
+      const sorted = sortList(filtered);
+      tableHtml = `
+        <div class="table-wrap">
+          <table>
+            <thead><tr>
+              <th>标题分词</th>
+              <th class="num sortable" data-title-sort="uv">搜索引导访客${sortArrow("uv")}</th>
+              <th class="num sortable" data-title-sort="pay_rate">支付转化率${sortArrow("pay_rate")}</th>
+              <th>诊断建议</th>
+            </tr></thead>
+            <tbody>
+              ${sorted.map((w) => {
+                const dead = !isNum(w.uv) || Number(w.uv) === 0;
+                return `<tr>
+                  <td><strong>${esc(w.word)}</strong></td>
+                  <td class="num"><strong>${fmtInt(w.uv)}</strong></td>
+                  <td class="num">${fmtPct(w.pay_rate, 2)}</td>
+                  <td>${dead ? `<span class="badge amber">零引流 · 可考虑替换</span>` : `<span class="badge green">有效引流</span>`}</td>
+                </tr>`;
+              }).join("") || `<tr><td colspan="4" class="empty-state">暂无分词数据</td></tr>`}
+            </tbody>
+          </table>
+        </div>`;
+    } else {
+      const filtered = q ? recFlat.filter((r) => String(r.word || "").toLowerCase().includes(q) || String(r.group || "").includes(q)) : recFlat;
+      tableHtml = `
+        <div class="table-wrap">
+          <table>
+            <thead><tr>
+              <th>分类</th>
+              <th>推荐词</th>
+              <th class="num">推荐分</th>
+              <th class="num">热度排名 (越小越热)</th>
+              <th class="num">竞争度排名</th>
+              <th>关联原标题词</th>
+            </tr></thead>
+            <tbody>
+              ${filtered.map((r) => {
+                const rel = Array.isArray(r.reason) ? [r.reason[1], r.reason[4]].filter(Boolean).join(" / ") : "";
+                return `<tr>
+                  <td><span class="badge blue">${esc(r.group)}</span></td>
+                  <td><strong>${esc(r.word)}</strong></td>
+                  <td class="num">${isNum(r.score) && Number(r.score) > 0 ? fmtNum(r.score, 2) : "—"}</td>
+                  <td class="num">Top ${fmtNum(Number(r.hot_pctile || 0) * 100, 2)}%</td>
+                  <td class="num">Top ${fmtNum(Number(r.compete_pctile || 0) * 100, 2)}%</td>
+                  <td style="color:var(--muted);">${esc(rel || "—")}</td>
+                </tr>`;
+              }).join("") || `<tr><td colspan="6" class="empty-state">暂无官方推荐词</td></tr>`}
+            </tbody>
+          </table>
+        </div>`;
+    }
+
+    $("viewRoot").innerHTML = `
+      <div class="card">
+        <div class="card-header">
+          <div class="item-head">
+            ${activeItem?.pict_url ? `<img class="item-thumb item-thumb-lg" src="${esc(activeItem.pict_url)}" referrerpolicy="no-referrer" alt="" />` : ""}
+            <div>
+              <div class="card-title">关注商品 · 标题与选词优化 <span class="badge blue">${esc(win.label)}</span></div>
+              <div class="card-sub">${activeItem ? `${activeItem.alias ? `[${esc(activeItem.alias)}] ` : ""}${esc(activeItem.title)}（${esc(activeItem.item_id)}）` : "请先添加关注商品"}${data.observed_at ? ` · 最近拉取 ${esc(shortTs(data.observed_at))}` : ""}</div>
+            </div>
+          </div>
+          <div class="toolbar">
+            ${watchedList.length ? `<select class="select" id="titleItemSelect" style="max-width:240px;">
+              ${watchedList.map((w) => `<option value="${esc(w.item_id)}" ${w.item_id === state.hourlyFocusItemId ? "selected" : ""}>★ ${esc((w.alias || w.title).slice(0, 20))} (${esc(w.item_id)})</option>`).join("")}
+            </select>` : ""}
+            <div class="preset-group" id="titlePresetToggle">
+              <button class="pill ${state.titlePreset === "1" ? "active" : ""}" data-preset="1">昨日</button>
+              <button class="pill ${state.titlePreset === "7" ? "active" : ""}" data-preset="7">近 7 天</button>
+              <button class="pill ${state.titlePreset === "30" ? "active" : ""}" data-preset="30">近 30 天</button>
+              <button class="pill ${state.titlePreset === "custom_day" ? "active" : ""}" data-preset="custom_day">指定单日</button>
+            </div>
+            ${state.titlePreset === "custom_day" ? `<label class="date-input"><span>日期</span><input type="date" id="titleDayInput" value="${esc(win.start)}" /></label>` : ""}
+            <button class="btn btn-primary" id="fetchTitleBtn" ${!activeItem ? "disabled" : ""}>${data.has_data ? "重新拉取标题数据" : "拉取标题数据"}</button>
+          </div>
+        </div>
+
+        ${data.has_data ? `
+          <div style="margin-bottom:6px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+            <span class="card-sub"><strong>标题分词热力图</strong>（红色=高引流核心词，绿色虚线=零引流待优化词，悬停看明细）</span>
+          </div>
+          <div class="title-chips">${chipsHtml || `<span class="card-sub">暂无分词</span>`}</div>
+
+          <div class="card-header" style="margin-top:8px;">
+            <div class="preset-group" id="titleTabToggle">
+              <button class="pill ${activeTab === "se_keyword" ? "active" : ""}" data-tab="se_keyword">搜索词 (${seList.length})</button>
+              <button class="pill ${activeTab === "core_keyword" ? "active" : ""}" data-tab="core_keyword">品类词 (${coreList.length})</button>
+              <button class="pill ${activeTab === "prop_keyword" ? "active" : ""}" data-tab="prop_keyword">修饰词 (${propList.length})</button>
+              <button class="pill ${activeTab === "words" ? "active" : ""}" data-tab="words">标题分词 (${words.length})</button>
+              <button class="pill ${activeTab === "recommend" ? "active" : ""}" data-tab="recommend">官方推荐词 (${recFlat.length})</button>
+            </div>
+            <div class="toolbar">
+              <input class="input" id="titleSearchInput" placeholder="搜索关键词..." value="${esc(state.titleSearch || "")}" style="width:180px;" />
+              <a class="btn" href="${csvUrl}" download>下载 CSV ↓</a>
+            </div>
+          </div>
+
+          ${tableHtml}
+        ` : `
+          <div class="empty-state">
+            <div style="margin-bottom:10px;">本地尚未缓存「${esc(win.label)}」的标题与搜索词数据</div>
+            <button class="btn btn-primary" id="emptyFetchTitleBtn" ${!activeItem ? "disabled" : ""}>立即从商品 360 拉取标题与搜索词</button>
+          </div>
+        `}
+      </div>`;
+
+    $("titleItemSelect")?.addEventListener("change", (e) => {
+      state.hourlyFocusItemId = e.target.value;
+      renderWatchedTitle();
+    });
+    $("titlePresetToggle")?.querySelectorAll(".pill").forEach((btn) => btn.addEventListener("click", () => {
+      state.titlePreset = btn.dataset.preset;
+      renderWatchedTitle();
+    }));
+    $("titleDayInput")?.addEventListener("change", (e) => {
+      state.titleDay = e.target.value;
+      renderWatchedTitle();
+    });
+    $("titleTabToggle")?.querySelectorAll(".pill").forEach((btn) => btn.addEventListener("click", () => {
+      state.titleTab = btn.dataset.tab;
+      state.titleSortKey = "uv";
+      state.titleSortDir = "desc";
+      renderWatchedTitle();
+    }));
+    $("titleSearchInput")?.addEventListener("input", (e) => {
+      state.titleSearch = e.target.value;
+      const pos = e.target.selectionStart;
+      renderWatchedTitle().then(() => {
+        const el = $("titleSearchInput");
+        if (el) { el.focus(); el.setSelectionRange(pos, pos); }
+      });
+    });
+    document.querySelectorAll("th[data-title-sort]").forEach((th) => th.addEventListener("click", () => {
+      const k = th.dataset.titleSort;
+      if (state.titleSortKey === k) state.titleSortDir = state.titleSortDir === "desc" ? "asc" : "desc";
+      else { state.titleSortKey = k; state.titleSortDir = "desc"; }
+      renderWatchedTitle();
+    }));
+
+    const doFetch = async (btnEl) => {
+      if (!activeItem) return;
+      if (btnEl) { btnEl.disabled = true; btnEl.textContent = "拉取中..."; }
+      try {
+        await postJson("/api/title/fetch", {
+          shop: state.shop,
+          item_id: activeItem.item_id,
+          start: win.start,
+          end: win.end,
+        });
+        await renderWatchedTitle();
+      } catch (err) {
+        alert("拉取标题数据失败：" + err.message);
+        await renderWatchedTitle();
+      }
+    };
+    $("fetchTitleBtn")?.addEventListener("click", (e) => doFetch(e.target));
+    $("emptyFetchTitleBtn")?.addEventListener("click", (e) => doFetch(e.target));
   }
 
   function _isoDaysAgo(daysAgo) {
@@ -2051,6 +2313,7 @@
       if (state.tab === "watched") await renderWatched();
       else if (state.tab === "watched_daily") await renderWatchedDaily();
       else if (state.tab === "watched_sku") await renderWatchedSku();
+      else if (state.tab === "watched_title") await renderWatchedTitle();
       else if (state.tab === "sync") await renderSyncCenter();
       else if (state.tab === "auth") await renderAuth();
       else if (state.tab === "notify") await renderNotify();

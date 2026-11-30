@@ -1281,6 +1281,163 @@ def fetch_item_sku_sales(
     }
 
 
+def _parse_title_word_list(payload: dict) -> list[dict[str, Any]]:
+    """Parse `/cc/item/title/v2/word/list.json` response into flat keyword rows."""
+    if not isinstance(payload, dict) or payload.get("code") not in (0, None):
+        return []
+    outer = payload.get("data")
+    entries = outer.get("data") if isinstance(outer, dict) else (outer if isinstance(outer, list) else [])
+    out: list[dict[str, Any]] = []
+    for r in entries or []:
+        if not isinstance(r, dict):
+            continue
+        kw = str(_sku_field(r, "keywd") or "").strip()
+        if not kw:
+            continue
+        out.append({
+            "keyword": kw,
+            "is_title": bool(r.get("isTitle")),
+            "uv": _num(_sku_field(r, "uv")),
+            "pay_buyers": _num(_sku_field(r, "payOrderByrCnt")),
+            "pay_rate": _num(_sku_field(r, "payConveRate")),
+            "collect_buyers": _num(_sku_field(r, "seItemCltByrCnt")),
+            "cart_cnt": _num(_sku_field(r, "seCartNum")),
+        })
+    return out
+
+
+def fetch_item_title_analysis(
+    db_path: Path = DEFAULT_DB,
+    item_id: str = "",
+    *,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    shop: str | None = None,
+    delay: float = 0.5,
+) -> dict[str, Any]:
+    """Fetch title word diagnosis, official recommendations, and se/core/prop keyword lists."""
+    iid = str(item_id or "").strip()
+    if not iid:
+        raise ValueError("缺少商品 ID")
+    active_shop = _infer_shop(db_path, shop)
+    now_dt = datetime.now(CN)
+    yesterday_iso = (now_dt.date() - timedelta(days=1)).isoformat()
+    s_str = str(start_date or yesterday_iso).strip()
+    e_str = str(end_date or s_str).strip()
+    try:
+        s_dt = date.fromisoformat(s_str)
+        e_dt = date.fromisoformat(e_str)
+    except ValueError:
+        raise ValueError(f"日期格式无效：{s_str} ~ {e_str}") from None
+    if e_dt < s_dt:
+        raise ValueError("结束日期不能早于开始日期")
+    span = (e_dt - s_dt).days + 1
+    if span == 1:
+        date_type = "day"
+    elif span == 7:
+        date_type = "recent7"
+    elif span == 30:
+        date_type = "recent30"
+    else:
+        raise ValueError(f"标题分析接口仅支持单日、近 7 天或近 30 天（当前选择 {span} 天）")
+
+    # 1. Title word breakdown + official recommendations
+    argv = ["item-title", "--item-id", iid, "--date", s_str, "--raw"]
+    if span > 1:
+        argv.extend(["--end-date", e_str])
+    title_raw = _call_json_cli("sycm", argv)
+    words_raw = title_raw.get("words") if isinstance(title_raw, dict) else []
+    recommend_raw = title_raw.get("recommend") if isinstance(title_raw, dict) else {}
+
+    words: list[dict[str, Any]] = []
+    for w in words_raw or []:
+        if not isinstance(w, dict):
+            continue
+        sw = str(w.get("searchWord") or "").strip()
+        if not sw:
+            continue
+        words.append({
+            "word": sw,
+            "uv": _num(_sku_field(w, "guideSeUv")),
+            "pay_rate": _num(_sku_field(w, "payRate")),
+        })
+
+    # 2. Keyword lists: se_keyword (搜索词), core_keyword (品类词), prop_keyword (修饰词)
+    kw_lists: dict[str, list[dict[str, Any]]] = {}
+    for kw_type, page_size in (("se_keyword", "100"), ("core_keyword", "50"), ("prop_keyword", "50")):
+        if delay > 0:
+            time.sleep(delay)
+        try:
+            payload = _call_json_cli(
+                "sycm",
+                [
+                    "api", "/cc/item/title/v2/word/list.json",
+                    "--param", f"itemId={iid}",
+                    "--param", f"dateType={date_type}",
+                    "--param", f"dateRange={s_str}|{e_str}",
+                    "--param", "device=0",
+                    "--param", f"kwType={kw_type}",
+                    "--param", "page=1",
+                    "--param", f"pageSize={page_size}",
+                    "--param", "order=desc",
+                    "--param", "orderBy=uv",
+                    "--param", "indexCode=uv,payOrderByrCnt,payConveRate",
+                ],
+            )
+            kw_lists[kw_type] = _parse_title_word_list(payload)
+        except Exception:
+            kw_lists[kw_type] = []
+
+    stamp = now_dt.isoformat(timespec="seconds")
+    scope = f"{s_str}_{e_str}:{iid}"
+    bundle = {
+        "item_id": iid,
+        "start_date": s_str,
+        "end_date": e_str,
+        "date_type": date_type,
+        "words": words,
+        "recommend": recommend_raw or {},
+        "se_keyword": kw_lists.get("se_keyword", []),
+        "core_keyword": kw_lists.get("core_keyword", []),
+        "prop_keyword": kw_lists.get("prop_keyword", []),
+    }
+    note = f"标题分析 ({s_str} ~ {e_str}) | 搜索词 {len(bundle['se_keyword'])} / 品类词 {len(bundle['core_keyword'])} / 修饰词 {len(bundle['prop_keyword'])}"
+
+    with sqlite3.connect(db_path) as conn:
+        ensure_miao_schema(conn)
+        with conn:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO dataset_catalog
+                VALUES('sycm.title_analysis', '生意参谋 / 商品360 标题与选词', '店铺 × 窗口 × 商品', '含标题分词、搜索词、品类词、修饰词及官方推荐词')
+                """
+            )
+            conn.execute(
+                "DELETE FROM warehouse_batch WHERE shop=? AND dataset='sycm.title_analysis' AND scope=?",
+                (active_shop, scope),
+            )
+        _save_wh_batch(
+            conn,
+            active_shop,
+            "sycm.title_analysis",
+            e_str,
+            scope,
+            stamp,
+            [(iid, f"标题分析 {iid}", bundle, {"se_count": len(bundle["se_keyword"]), "word_count": len(words)})],
+            status="returned",
+            note=note,
+        )
+
+    return {
+        "ok": True,
+        "shop": active_shop,
+        "item_id": iid,
+        "scope": scope,
+        "observed_at": stamp,
+        "note": note,
+    }
+
+
 def run_scheduled_jobs(db_path: Path = DEFAULT_DB) -> int:
     """Run all enabled hourly-scheduled sync jobs, plus automatic 09:00 / 12:00 daily backfill."""
     with sqlite3.connect(db_path) as conn:

@@ -215,6 +215,51 @@ class TestCollectorRetry(unittest.TestCase):
             self.assertEqual(q2["totals"]["pay_buyers"], 3.0)
             self.assertEqual(q2["totals"]["cart_cnt"], 6.0)
 
+    def test_fetch_item_title_analysis_and_query(self) -> None:
+        from miao import query as mq
+
+        def fake_cli(platform, argv_tail, **kwargs):
+            if argv_tail[0] == "item-title":
+                return {
+                    "words": [
+                        {"searchWord": "2026"},
+                        {"searchWord": "专用", "guideSeUv": {"value": 45}, "payRate": {"value": 0.1778}},
+                    ],
+                    "recommend": {"rec_cate_words": [{"word": "吹风机", "score": 27.0, "hot_pctile": 0.004, "compete_pctile": 0.004}]},
+                }
+            return {
+                "code": 0,
+                "data": {
+                    "data": [
+                        {
+                            "keywd": {"value": "吹风机"},
+                            "isTitle": True,
+                            "uv": {"value": 256},
+                            "payOrderByrCnt": {"value": 34},
+                            "payConveRate": {"value": 0.1328},
+                            "seItemCltByrCnt": {"value": 9},
+                            "seCartNum": {"value": 28},
+                        }
+                    ]
+                },
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "miao.sqlite3"
+            with patch.object(collector, "_call_json_cli", side_effect=fake_cli):
+                res = collector.fetch_item_title_analysis(
+                    db, "934622231301", start_date="2026-11-23", end_date="2026-11-29", shop="测试店", delay=0.0
+                )
+            self.assertTrue(res["ok"])
+            with sqlite3.connect(db) as conn:
+                conn.row_factory = sqlite3.Row
+                q = mq.get_watched_title(conn, "测试店", "934622231301", start_date="2026-11-23", end_date="2026-11-29")
+            self.assertTrue(q["has_data"])
+            self.assertEqual(len(q["words"]), 2)
+            self.assertEqual(q["se_keyword"][0]["keyword"], "吹风机")
+            self.assertEqual(q["se_keyword"][0]["uv"], 256.0)
+            self.assertTrue(q["se_keyword"][0]["is_title"])
+
 
 if __name__ == "__main__":
     unittest.main()

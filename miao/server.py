@@ -283,6 +283,77 @@ def make_handler(
                                 end_date=end,
                             )
                         )
+                    elif path == "/api/title":
+                        self._send_json(
+                            mq.get_watched_title(
+                                conn,
+                                shop,
+                                _first(qs, "item_id"),
+                                start_date=start,
+                                end_date=end,
+                            )
+                        )
+                    elif path == "/api/title.csv":
+                        iid = _first(qs, "item_id")
+                        tab = _first(qs, "tab", "se_keyword") or "se_keyword"
+                        tdata = mq.get_watched_title(conn, shop, iid, start_date=start, end_date=end)
+                        if tab in ("se_keyword", "core_keyword", "prop_keyword"):
+                            cols = [
+                                {"key": "keyword", "label": "关键词"},
+                                {"key": "is_title_cn", "label": "是否在标题"},
+                                {"key": "uv", "label": "访客数"},
+                                {"key": "pay_buyers", "label": "支付买家数"},
+                                {"key": "pay_rate_pct", "label": "支付转化率"},
+                                {"key": "collect_buyers", "label": "商品收藏人数"},
+                                {"key": "cart_cnt", "label": "加购人数"},
+                            ]
+                            rows_csv = [
+                                {
+                                    "keyword": r.get("keyword"),
+                                    "is_title_cn": "是" if r.get("is_title") else "否",
+                                    "uv": r.get("uv"),
+                                    "pay_buyers": r.get("pay_buyers"),
+                                    "pay_rate_pct": f"{r['pay_rate'] * 100:.2f}%" if r.get("pay_rate") is not None else "",
+                                    "collect_buyers": r.get("collect_buyers"),
+                                    "cart_cnt": r.get("cart_cnt"),
+                                }
+                                for r in (tdata.get(tab) or [])
+                            ]
+                        elif tab == "words":
+                            cols = [
+                                {"key": "word", "label": "标题分词"},
+                                {"key": "uv", "label": "引流搜索访客"},
+                                {"key": "pay_rate_pct", "label": "支付转化率"},
+                            ]
+                            rows_csv = [
+                                {
+                                    "word": r.get("word"),
+                                    "uv": r.get("uv"),
+                                    "pay_rate_pct": f"{r['pay_rate'] * 100:.2f}%" if r.get("pay_rate") is not None else "",
+                                }
+                                for r in (tdata.get("words") or [])
+                            ]
+                        else:
+                            rec = tdata.get("recommend") or {}
+                            cols = [
+                                {"key": "group", "label": "分类"},
+                                {"key": "word", "label": "推荐词"},
+                                {"key": "score", "label": "推荐分"},
+                                {"key": "hot_pct", "label": "热度分位"},
+                                {"key": "compete_pct", "label": "竞争度分位"},
+                            ]
+                            rows_csv = []
+                            for rk, rlabel in (("rec_cate_words", "类目词"), ("rec_prop_words", "属性词"), ("rec_tail_words", "长尾词"), ("rec_brand_words", "品牌词")):
+                                for x in rec.get(rk) or []:
+                                    rows_csv.append({
+                                        "group": rlabel,
+                                        "word": x.get("word"),
+                                        "score": round(float(x.get("score") or 0), 2),
+                                        "hot_pct": f"Top {float(x.get('hot_pctile') or 0) * 100:.3f}%",
+                                        "compete_pct": f"Top {float(x.get('compete_pctile') or 0) * 100:.3f}%",
+                                    })
+                        fname = f"title_{tdata['item_id']}_{tab}_{tdata['start_date']}_{tdata['end_date']}.csv"
+                        self._send_csv(fname, cols, rows_csv)
                     elif path == "/api/watched":
                         self._send_json(mq.list_watched_items(conn, shop))
                     elif path == "/api/jobs":
@@ -380,6 +451,20 @@ def make_handler(
                     with sq_ro(db_path) as conn:
                         data = mq.get_watched_sku(
                             conn, shop_arg, iid, mode=mode, start_date=s_date, end_date=e_date
+                        )
+                    data["fetch"] = fetch_res
+                    self._send_json(data)
+                elif path == "/api/title/fetch":
+                    iid = str(body.get("item_id") or "").strip()
+                    s_date = str(body.get("start") or "").strip() or None
+                    e_date = str(body.get("end") or "").strip() or None
+                    shop_arg = str(body.get("shop") or "").strip() or None
+                    fetch_res = collector.fetch_item_title_analysis(
+                        db_path, iid, start_date=s_date, end_date=e_date, shop=shop_arg
+                    )
+                    with sq_ro(db_path) as conn:
+                        data = mq.get_watched_title(
+                            conn, shop_arg, iid, start_date=s_date, end_date=e_date
                         )
                     data["fetch"] = fetch_res
                     self._send_json(data)

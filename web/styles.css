@@ -524,3 +524,48 @@ table.hourly-main-table td.col-group-start {
   background: var(--surface-2); color: var(--muted);
 }
 .source-tag.live { background: var(--accent-soft); color: var(--accent); }
+
+/* Title word heat chips */
+.title-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: 9px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  margin-bottom: 14px;
+}
+.title-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border-radius: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  border: 1px solid transparent;
+}
+.title-chip.dead {
+  background: rgba(16, 185, 129, 0.14);
+  color: var(--green);
+  border-style: dashed;
+  border-color: rgba(16, 185, 129, 0.45);
+}
+.title-chip.low {
+  background: rgba(239, 68, 68, 0.12);
+  color: var(--red);
+}
+.title-chip.mid {
+  background: rgba(239, 68, 68, 0.28);
+  color: var(--red);
+}
+.title-chip.hot {
+  background: #dc2626;
+  color: #fff;
+}
+.title-chip-uv {
+  font-size: 10.5px;
+  opacity: 0.85;
+  font-weight: 500;
+}
