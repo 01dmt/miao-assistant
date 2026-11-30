@@ -1,0 +1,44 @@
+services:
+  miao-chromium:
+    image: lscr.io/linuxserver/chromium:latest
+    container_name: miao-chromium
+    restart: unless-stopped
+    shm_size: "1gb"
+    security_opt:
+      - seccomp:unconfined
+    environment:
+      - PUID=0
+      - PGID=0
+      - TZ=Asia/Shanghai
+      - LC_ALL=zh_CN.UTF-8
+      - CHROME_CLI=--load-extension=/extensions/taobao-bridge https://one.alimama.com https://sycm.taobao.com
+    volumes:
+      - ./chromium-config:/config
+      - ./alimama/extension/unpacked:/extensions/taobao-bridge:ro
+    ports:
+      - "4320:4320" # 喵助理 Web 看板
+      - "4321:3000" # 网页版 Chrome (KasmVNC，用于登录淘宝与查看取数桥)
+
+  miao-assistant:
+    build:
+      context: ./miao-assistant
+      dockerfile: Dockerfile
+    image: miao-assistant:local
+    container_name: miao-assistant
+    restart: unless-stopped
+    network_mode: "service:miao-chromium"
+    depends_on:
+      - miao-chromium
+    environment:
+      - TZ=Asia/Shanghai
+      - MIAO_HOST=0.0.0.0
+      - MIAO_PORT=4320
+      - MIAO_ALIMAMA_ROOT=/app/alimama
+      - MIAO_SYCM_ROOT=/app/sycm-cli
+      - MIAO_ENABLE_HOURLY_SCHEDULER=1
+      # 如需加访问密码，取消下方注释并修改密码：
+      # - MIAO_PASSWORD=your-password
+    volumes:
+      - ./miao-assistant:/app/miao-assistant
+      - ./alimama:/app/alimama
+      - ./sycm-cli:/app/sycm-cli

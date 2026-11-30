@@ -2,13 +2,16 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import csv
 from datetime import datetime
+import hmac
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import mimetypes
+import os
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -154,6 +157,7 @@ def make_handler(
     port: int = 4320,
     startup_dir: Path | None = None,
     desktop_dir: Path | None = None,
+    password: str = "",
 ):
     data_dir = db_path.parent
     # Ensure Miao database & schema exist on fresh install
@@ -165,6 +169,27 @@ def make_handler(
         def log_message(self, fmt: str, *args) -> None:
             if args and str(args[1]).startswith(("4", "5")):
                 super().log_message(fmt, *args)
+
+        def _check_basic_auth(self) -> bool:
+            if not password:
+                return True
+            header = self.headers.get("Authorization") or ""
+            if header.startswith("Basic "):
+                try:
+                    decoded = base64.b64decode(header[6:].strip()).decode("utf-8", errors="ignore")
+                    _, _, pwd = decoded.partition(":")
+                    if hmac.compare_digest(pwd, password):
+                        return True
+                except Exception:
+                    pass
+            body = b"Unauthorized"
+            self.send_response(HTTPStatus.UNAUTHORIZED)
+            self.send_header("WWW-Authenticate", 'Basic realm="Miao Assistant"')
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return False
 
         def _send_json(self, payload: object, status: int = HTTPStatus.OK) -> None:
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -214,6 +239,8 @@ def make_handler(
             self.wfile.write(body)
 
         def do_GET(self) -> None:
+            if not self._check_basic_auth():
+                return
             parsed = urlparse(self.path)
             path = parsed.path
             qs = parse_qs(parsed.query)
@@ -442,6 +469,8 @@ def make_handler(
                 self._send_json({"error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
         def do_POST(self) -> None:
+            if not self._check_basic_auth():
+                return
             path = urlparse(self.path).path
             try:
                 body = self._read_json()
@@ -575,23 +604,35 @@ def sq_ro(db_path: Path) -> sqlite3.Connection:
     return mq.connect_ro(db_path)
 
 
-def _start_daily_auto_scheduler(db_path: Path, stop_event: threading.Event) -> None:
-    """Background daemon for Windows/macOS server: auto-fetch settled daily data at 09:05, retry at 12:05 if missing."""
-    attempted_slots: set[str] = set()
+def _start_daily_auto_scheduler(db_path: Path, stop_event: threading.Event, enable_hourly: bool = False) -> None:
+    """Background daemon:
+    - Always runs daily settled backfill at 09:05 (and retries at 12:05 if missing).
+    - When enable_hourly=True (e.g. Docker/NAS deployment without launchd), also runs
+      enabled hourly jobs at :00 each hour.
+    """
+    attempted_daily_slots: set[str] = set()
+    attempted_hourly_slots: set[str] = set()
 
     def loop() -> None:
-        while not stop_event.wait(30.0):
+        while not stop_event.wait(20.0):
             try:
                 now = datetime.now(CN)
+                slot = now.strftime("%Y-%m-%d-%H")
+                if enable_hourly and 0 <= now.minute <= 4 and slot not in attempted_hourly_slots:
+                    with _SYNC_LOCK:
+                        busy = bool(_ACTIVE_SYNC["running"])
+                    if not busy:
+                        attempted_hourly_slots.add(slot)
+                        print(f"[{now.strftime('%H:%M:%S')}] 容器内置整点调度触发：{slot}:00", flush=True)
+                        _trigger_async_sync(db_path, "watched_hourly")
                 if now.hour in (9, 12) and 5 <= now.minute <= 20:
-                    slot = now.strftime("%Y-%m-%d-%H")
-                    if slot in attempted_slots:
+                    if slot in attempted_daily_slots:
                         continue
                     with _SYNC_LOCK:
                         if _ACTIVE_SYNC["running"]:
                             continue
                     missing = collector.find_missing_daily_dates(db_path, lookback_days=7)
-                    attempted_slots.add(slot)
+                    attempted_daily_slots.add(slot)
                     if missing:
                         print(f"[{now.strftime('%H:%M:%S')}] 内置定时触发 {now.hour:02d}:05 日结补抓（待补 {len(missing)} 天）", flush=True)
                         _trigger_async_daily_backfill(db_path, lookback_days=7)
@@ -611,11 +652,14 @@ def _is_miao_running(port: int) -> bool:
 
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    p = argparse.ArgumentParser(description="启动喵助理本地数据看板服务（仅监听 127.0.0.1）。")
+    p = argparse.ArgumentParser(description="启动喵助理本地数据看板服务。")
     p.add_argument("--db", type=Path, default=DEFAULT_DB)
-    p.add_argument("--port", type=int, default=4320)
+    p.add_argument("--host", default=os.environ.get("MIAO_HOST") or "127.0.0.1")
+    p.add_argument("--port", type=int, default=int(os.environ.get("MIAO_PORT") or "4320"))
     p.add_argument("--open", action="store_true")
     args = p.parse_args(raw_argv)
+    password = (os.environ.get("MIAO_PASSWORD") or "").strip()
+    enable_hourly = (os.environ.get("MIAO_ENABLE_HOURLY_SCHEDULER") or "").strip().lower() in ("1", "true", "yes")
 
     restart_state = {"requested": False}
     server_holder: list[ThreadingHTTPServer] = []
@@ -640,14 +684,21 @@ def main(argv: list[str] | None = None) -> int:
 
         threading.Thread(target=_shutdown, daemon=True).start()
 
-    url = f"http://127.0.0.1:{args.port}/"
+    display_host = "127.0.0.1" if args.host in ("0.0.0.0", "") else args.host
+    url = f"http://{display_host}:{args.port}/"
     try:
         server = ThreadingHTTPServer(
-            ("127.0.0.1", args.port),
-            make_handler(args.db, on_restart=request_restart, on_shutdown=request_shutdown, port=args.port),
+            (args.host, args.port),
+            make_handler(
+                args.db,
+                on_restart=request_restart,
+                on_shutdown=request_shutdown,
+                port=args.port,
+                password=password,
+            ),
         )
     except OSError:
-        if _is_miao_running(args.port):
+        if args.host == "127.0.0.1" and _is_miao_running(args.port):
             print(f"🐱 喵助理已在后台运行：{url}")
             if args.open:
                 webbrowser.open(url)
@@ -657,9 +708,9 @@ def main(argv: list[str] | None = None) -> int:
     server_holder.append(server)
     sysops.restore_keep_awake_on_startup(args.db.parent)
     scheduler_stop = threading.Event()
-    _start_daily_auto_scheduler(args.db, scheduler_stop)
-    print(f"🐱 喵助理已启动：{url}")
-    print(f"数据源：{args.db}")
+    _start_daily_auto_scheduler(args.db, scheduler_stop, enable_hourly=enable_hourly)
+    print(f"🐱 喵助理已启动：http://{args.host}:{args.port}/" + (" (已启用访问密码)" if password else ""))
+    print(f"数据源：{args.db}" + (" | 内置整点采集已开启" if enable_hourly else ""))
     if args.open:
         webbrowser.open(url)
     try:

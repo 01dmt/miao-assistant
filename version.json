@@ -1,7 +1,7 @@
 {
-  "version": "1.0.14",
+  "version": "1.0.15",
   "released_at": "2026-11-30",
-  "notes": "标题页新增「词根分析」透视表（转化率红黄绿色阶、点击展开命中搜索词、自定义对比词根、一键导出CSV）",
+  "notes": "新增 Docker/Unraid 部署支持（--host、可选密码保护、内置整点调度、Dockerfile 与 docker-compose.yml）",
   "repo": "01dmt/miao-assistant",
   "branch": "main",
   "mirrors": [
