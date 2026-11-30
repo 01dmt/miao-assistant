@@ -98,26 +98,45 @@ set "BUNDLE_DIR=%~dp0"
 set "PATH=%BUNDLE_DIR%runtime\\python;%BUNDLE_DIR%runtime\\python\\Scripts;%PATH%"
 call "%BUNDLE_DIR%miao-assistant\\scripts\\miao.cmd" --open
 """
-(pkg / "启动喵助理.cmd").write_bytes(launcher.replace("\r\n", "\n").replace("\n", "\r\n").encode("ascii"))
+(pkg / "START_MIAO.cmd").write_bytes(launcher.replace("\r\n", "\n").replace("\n", "\r\n").encode("ascii"))
 
 readme = """🐱 喵助理（Windows 绿色免安装版）使用说明
 
 无需安装 Python、无需安装 Chrome（Windows 自带 Edge 即可），3 步上手：
 
-1. 解压整个文件夹到任意位置（例如 D:\\喵助理\\），不要直接在压缩包里双击。
-2. 双击「启动喵助理.cmd」，浏览器会自动打开 http://127.0.0.1:4320/ ，并自动弹出「新手图文教程」。
+1. 解压整个文件夹到任意位置（例如 D:\\miao-assistant\\），不要直接在压缩包里双击。
+2. 双击「START_MIAO.cmd」，浏览器会自动打开 http://127.0.0.1:4320/ ，并自动弹出「新手图文教程」。
 3. 按网页里的图文教程操作：
    - 在 Edge（edge://extensions）或 Chrome（chrome://extensions）打开开发人员模式，加载 alimama\\extension\\unpacked 插件；
    - 在同一个浏览器里登录万相台与生意参谋；
    - 在网页「设置」里可一键生成桌面猫猫图标、开启开机自启与防休眠保活；
    - 以后有新版时，网页顶部会自动提示「发现新版本」，点「一键更新」即可自动升级（不会覆盖本地数据）。
 """
-(pkg / "使用说明.txt").write_text(readme, encoding="utf-8-sig")
+(pkg / "README.txt").write_text(readme, encoding="utf-8-sig")
 PY
 
-echo "5/5 打包 ZIP..."
+echo "5/5 打包 ZIP（使用 Python zipfile 写入标准 UTF-8 标志，兼容 Windows 资源管理器不乱码）..."
 OUT_ZIP="$OUT_DIR/${BUNDLE_NAME}.zip"
 rm -f "$OUT_ZIP"
-(cd "$STAGE" && zip -rq "$OUT_ZIP" "$BUNDLE_NAME")
+python3 - "$STAGE" "$BUNDLE_NAME" "$OUT_ZIP" <<'PY'
+import os
+import sys
+import zipfile
+from pathlib import Path
+
+stage = Path(sys.argv[1])
+bundle_name = sys.argv[2]
+out_zip = Path(sys.argv[3])
+pkg = stage / bundle_name
+
+with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+    for root, dirs, files in os.walk(pkg):
+        dirs.sort()
+        files.sort()
+        for fname in files:
+            fpath = Path(root) / fname
+            arcname = fpath.relative_to(stage).as_posix()
+            zf.write(fpath, arcname)
+PY
 ls -lh "$OUT_ZIP"
 echo "✅ 打包完成：$OUT_ZIP"
