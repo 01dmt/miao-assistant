@@ -28,13 +28,31 @@ if [[ ! -f "$EMBED_ZIP" ]]; then
 fi
 unzip -q "$EMBED_ZIP" -d "$PKG/runtime/python"
 
-# Enable site-packages & parent paths in python312._pth
+# Enable site-packages in python312._pth, and add sitecustomize.py so embedded Python
+# honors PYTHONPATH and cwd (embedded Python ignores PYTHONPATH by default!).
 PTH_FILE="$(ls "$PKG/runtime/python"/python*._pth | head -n 1)"
 cat > "$PTH_FILE" <<'EOF'
 python312.zip
 .
 Lib\site-packages
+..\..\miao-assistant
 import site
+EOF
+
+cat > "$PKG/runtime/python/Lib/site-packages/sitecustomize.py" <<'EOF'
+import os
+import sys
+
+_cwd = os.getcwd()
+if _cwd and _cwd not in sys.path:
+    sys.path.insert(0, _cwd)
+
+_pypath = os.environ.get("PYTHONPATH", "")
+if _pypath:
+    for _p in reversed(_pypath.split(os.pathsep)):
+        _p = _p.strip()
+        if _p and _p not in sys.path:
+            sys.path.insert(0, _p)
 EOF
 
 echo "2/5 下载 Windows (win_amd64 / cp312) 预编译依赖包..."
@@ -97,6 +115,11 @@ rem Miao Assistant portable launcher for Windows (zero-install)
 set "BUNDLE_DIR=%~dp0"
 set "PATH=%BUNDLE_DIR%runtime\\python;%BUNDLE_DIR%runtime\\python\\Scripts;%PATH%"
 call "%BUNDLE_DIR%miao-assistant\\scripts\\miao.cmd" --open
+if errorlevel 1 (
+  echo.
+  echo [Miao Assistant] Startup failed with exit code %errorlevel%.
+  pause
+)
 """
 (pkg / "START_MIAO.cmd").write_bytes(launcher.replace("\r\n", "\n").replace("\n", "\r\n").encode("ascii"))
 
