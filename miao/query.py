@@ -420,6 +420,141 @@ def get_watched_daily(
     }
 
 
+def get_watched_sku(
+    conn: sqlite3.Connection,
+    shop: str | None = None,
+    item_id: str | None = None,
+    *,
+    mode: str = "live",
+    start_date: str | None = None,
+    end_date: str | None = None,
+) -> dict[str, Any]:
+    """Read cached SKU sales/inventory rows from `sycm.sku_sales` for a watched item and window."""
+    active_shop = _default_shop(conn, shop)
+    watched = list_watched_items(conn, active_shop).get("items") or []
+    target_iid = str(item_id or "").strip()
+    if not target_iid and watched:
+        target_iid = str(watched[0]["item_id"])
+
+    mode_clean = "live" if str(mode or "live").strip().lower() == "live" else "range"
+    yesterday_iso = (datetime.now(CN).date() - timedelta(days=1)).isoformat()
+    s_str = str(start_date or yesterday_iso).strip() if mode_clean != "live" else datetime.now(CN).date().isoformat()
+    e_str = str(end_date or s_str).strip() if mode_clean != "live" else s_str
+
+    if mode_clean == "live":
+        scope = f"live:{target_iid}"
+    elif s_str == e_str:
+        scope = f"day:{s_str}:{target_iid}"
+    else:
+        scope = f"range:{s_str}_{e_str}:{target_iid}"
+
+    batch = None
+    rows_out: list[dict[str, Any]] = []
+    if target_iid:
+        try:
+            batch = conn.execute(
+                """
+                SELECT report_date, observed_at, row_count, status, note
+                FROM warehouse_batch
+                WHERE shop = ? AND dataset = 'sycm.sku_sales' AND scope = ?
+                ORDER BY observed_at DESC LIMIT 1
+                """,
+                (active_shop, scope),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            batch = None
+
+        if batch is not None:
+            r_date = str(batch["report_date"])
+            meta_map: dict[str, dict[str, Any]] = {}
+            for r in conn.execute(
+                """
+                SELECT entity_id, title, attrs
+                FROM warehouse_row
+                WHERE shop = ? AND dataset = 'sycm.sku_sales' AND report_date = ? AND scope = ?
+                """,
+                (active_shop, r_date, scope),
+            ):
+                attrs = {}
+                try:
+                    attrs = json.loads(r["attrs"] or "{}")
+                except ValueError:
+                    pass
+                meta_map[str(r["entity_id"])] = {
+                    "sku_id": str(attrs.get("sku_id") or r["entity_id"]),
+                    "sku_name": str(attrs.get("sku_name") or r["title"] or r["entity_id"]),
+                    "update_time": str(attrs.get("update_time") or ""),
+                    "fetch_mode": str(attrs.get("mode") or mode_clean),
+                }
+
+            metrics_map: dict[str, dict[str, float]] = {}
+            for r in conn.execute(
+                """
+                SELECT entity_id, metric, value
+                FROM warehouse_metric
+                WHERE shop = ? AND dataset = 'sycm.sku_sales' AND report_date = ? AND scope = ?
+                """,
+                (active_shop, r_date, scope),
+            ):
+                metrics_map.setdefault(str(r["entity_id"]), {})[str(r["metric"])] = float(r["value"])
+
+            for eid, meta in meta_map.items():
+                mm = metrics_map.get(eid, {})
+                pay_amt = mm.get("payAmt")
+                pay_units = mm.get("payItmCnt")
+                pay_buyers = mm.get("payByrCnt")
+                cart_cnt = mm.get("cartCnt")
+                unit_price = (pay_amt / pay_units) if (pay_amt is not None and pay_units and pay_units > 0) else None
+                rows_out.append({
+                    "sku_id": meta["sku_id"],
+                    "sku_name": meta["sku_name"],
+                    "pay_amt": round(pay_amt, 2) if pay_amt is not None else None,
+                    "pay_units": pay_units,
+                    "pay_buyers": pay_buyers,
+                    "cart_cnt": cart_cnt,
+                    "unit_price": round(unit_price, 2) if unit_price is not None else None,
+                    "current_stock": mm.get("currentStockCnt"),
+                    "recent7_pay_cnt": mm.get("recent7PayCnt"),
+                    "sell_rate": mm.get("sellRate"),
+                    "stock_days": mm.get("stockDays"),
+                })
+
+    total_pay_amt = round(sum(r["pay_amt"] or 0.0 for r in rows_out), 2)
+    total_pay_units = sum(r["pay_units"] or 0.0 for r in rows_out)
+    total_pay_buyers = sum(r["pay_buyers"] or 0.0 for r in rows_out)
+    total_cart_cnt = sum(r["cart_cnt"] or 0.0 for r in rows_out)
+    total_stock = sum(r["current_stock"] or 0.0 for r in rows_out) if any(r["current_stock"] is not None for r in rows_out) else None
+    total_recent7 = sum(r["recent7_pay_cnt"] or 0.0 for r in rows_out) if any(r["recent7_pay_cnt"] is not None for r in rows_out) else None
+
+    for r in rows_out:
+        r["amt_share"] = (r["pay_amt"] / total_pay_amt) if (r["pay_amt"] is not None and total_pay_amt > 0) else None
+        r["unit_share"] = (r["pay_units"] / total_pay_units) if (r["pay_units"] is not None and total_pay_units > 0) else None
+
+    rows_out.sort(key=lambda r: (-(r["pay_amt"] or 0.0), -(r["pay_units"] or 0.0), -(r["cart_cnt"] or 0.0), r["sku_id"]))
+
+    return {
+        "shop": active_shop,
+        "item_id": target_iid,
+        "mode": mode_clean,
+        "start_date": s_str,
+        "end_date": e_str,
+        "scope": scope,
+        "has_data": batch is not None,
+        "observed_at": str(batch["observed_at"]) if batch is not None else None,
+        "note": str(batch["note"]) if batch is not None else "",
+        "totals": {
+            "sku_count": len(rows_out),
+            "pay_amt": total_pay_amt,
+            "pay_units": total_pay_units,
+            "pay_buyers": total_pay_buyers,
+            "cart_cnt": total_cart_cnt,
+            "current_stock": total_stock,
+            "recent7_pay_cnt": total_recent7,
+        },
+        "rows": rows_out,
+    }
+
+
 def list_sync_jobs(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     try:
         rows = conn.execute(

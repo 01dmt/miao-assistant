@@ -1,7 +1,7 @@
 {
-  "version": "1.0.11",
-  "released_at": "2026-11-29",
-  "notes": "小时报与日报经营表最右侧新增「费比」和「ROI」列（支持累计/增量/全量）",
+  "version": "1.0.12",
+  "released_at": "2026-11-30",
+  "notes": "关注商品新增「SKU」菜单：支持商品360实时库存与单日/7/15/30天/自定义区间销量拉取",
   "repo": "01dmt/miao-assistant",
   "branch": "main",
   "mirrors": [

@@ -144,6 +144,77 @@ class TestCollectorRetry(unittest.TestCase):
             self.assertEqual(rows[0]["metrics"]["ztc_spend"], 320.5)
             self.assertEqual(rows[0]["metrics"]["ztc_dir_orders"], 12.0)
 
+    def test_fetch_item_sku_sales_live_and_custom_sum(self) -> None:
+        from miao import query as mq
+
+        live_payload = {
+            "code": 0,
+            "data": {
+                "updateTime": "2026-11-30 11:00:00",
+                "data": {
+                    "data": [
+                        {
+                            "skuId": {"value": "s1"},
+                            "skuName": {"value": "颜色分类:玫红色"},
+                            "payAmt": {"value": 564.0},
+                            "payItmCnt": {"value": 3},
+                            "payByrCnt": {"value": 3},
+                            "cartCnt": {"value": 4},
+                            "currentStockCnt": 500,
+                            "recent7PayCnt": 80,
+                            "sellRate": 0.01,
+                            "stockDays": 40,
+                        }
+                    ]
+                },
+            },
+        }
+        day_payload = {
+            "code": 0,
+            "data": {
+                "data": [
+                    {
+                        "skuId": {"value": "s1"},
+                        "skuName": {"value": "颜色分类:玫红色"},
+                        "payAmt": {"value": 100.0},
+                        "payItmCnt": {"value": 1},
+                        "payByrCnt": {"value": 1},
+                        "cartCnt": {"value": 2},
+                    }
+                ]
+            },
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "miao.sqlite3"
+            with patch.object(collector, "_call_json_cli", return_value=live_payload):
+                res = collector.fetch_item_sku_sales(db, "934622231301", mode="live", shop="测试店")
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["row_count"], 1)
+
+            with sqlite3.connect(db) as conn:
+                conn.row_factory = sqlite3.Row
+                q = mq.get_watched_sku(conn, "测试店", "934622231301", mode="live")
+            self.assertTrue(q["has_data"])
+            self.assertEqual(q["totals"]["pay_amt"], 564.0)
+            self.assertEqual(q["rows"][0]["recent7_pay_cnt"], 80.0)
+
+            # Custom 3-day range sums 3 daily pulls including payByrCnt
+            with patch.object(collector, "_call_json_cli", return_value=day_payload) as mock_cli:
+                res2 = collector.fetch_item_sku_sales(
+                    db, "934622231301", mode="range", start_date="2026-11-25", end_date="2026-11-27", shop="测试店", delay=0.0
+                )
+            self.assertEqual(mock_cli.call_count, 3)
+            self.assertTrue(res2["ok"])
+            with sqlite3.connect(db) as conn:
+                conn.row_factory = sqlite3.Row
+                q2 = mq.get_watched_sku(
+                    conn, "测试店", "934622231301", mode="range", start_date="2026-11-25", end_date="2026-11-27"
+                )
+            self.assertEqual(q2["totals"]["pay_amt"], 300.0)
+            self.assertEqual(q2["totals"]["pay_buyers"], 3.0)
+            self.assertEqual(q2["totals"]["cart_cnt"], 6.0)
+
 
 if __name__ == "__main__":
     unittest.main()

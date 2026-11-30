@@ -14,6 +14,11 @@
     hourlyPaidHour: "",
     dailyPaidDate: "",
     dailyRangeDays: "14",
+    skuPreset: "live", // "live" | "1" | "7" | "15" | "30" | "custom"
+    skuStart: "",
+    skuEnd: "",
+    skuSortKey: "pay_amt",
+    skuSortDir: "desc",
     showWatchManager: false,
     showThresholdEditor: false,
     explorerDataset: "",
@@ -28,6 +33,7 @@
   const TAB_TITLES = {
     watched: "关注商品 · 小时报",
     watched_daily: "关注商品 · 日报",
+    watched_sku: "关注商品 · SKU 销量",
     sync: "采集中心 · 自定义任务与能力边界",
     auth: "账号与 Cookies 连接检测",
     notify: "通知渠道 · Bark 与小时报推送",
@@ -264,6 +270,245 @@
     };
     poll();
     state.syncPollTimer = setInterval(poll, 800);
+  }
+
+  function _isoDaysAgo(daysAgo) {
+    const d = new Date();
+    d.setDate(d.getDate() - daysAgo);
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, "0");
+    const day = String(d.getDate()).padStart(2, "0");
+    return `${y}-${m}-${day}`;
+  }
+
+  function _resolveSkuWindow() {
+    const p = state.skuPreset || "live";
+    if (p === "live") {
+      return { mode: "live", start: "", end: "", label: "今日实时（含库存 & 近7天销量）" };
+    }
+    if (p === "1" || p === "7" || p === "15" || p === "30") {
+      const n = Number(p);
+      const end = _isoDaysAgo(1);
+      const start = _isoDaysAgo(n);
+      const label = n === 1 ? `昨日 (${end})` : `近 ${n} 天 (${start} ~ ${end})`;
+      return { mode: "range", start, end, label };
+    }
+    const end = state.skuEnd || _isoDaysAgo(1);
+    const start = state.skuStart || _isoDaysAgo(3);
+    state.skuStart = start;
+    state.skuEnd = end;
+    return { mode: "range", start, end, label: start === end ? `单日 (${start})` : `自定义 (${start} ~ ${end})` };
+  }
+
+  function _cleanSkuName(name) {
+    return String(name || "").replace(/^颜色分类:/, "").trim();
+  }
+
+  async function renderWatchedSku() {
+    const watchData = await api("/api/watched", { shop: state.shop });
+    const watchedList = watchData.items || [];
+    if (!state.hourlyFocusItemId || !watchedList.some((w) => w.item_id === state.hourlyFocusItemId)) {
+      state.hourlyFocusItemId = watchedList.length ? watchedList[0].item_id : "";
+    }
+    const activeItem = watchedList.find((w) => w.item_id === state.hourlyFocusItemId) || null;
+    const win = _resolveSkuWindow();
+    const data = await api("/api/sku", {
+      shop: state.shop,
+      item_id: state.hourlyFocusItemId,
+      mode: win.mode,
+      start: win.start,
+      end: win.end,
+    });
+
+    const isLive = win.mode === "live";
+    const totals = data.totals || {};
+    const rawRows = data.rows || [];
+    const sk = state.skuSortKey || "pay_amt";
+    const sd = state.skuSortDir || "desc";
+    const rows = [...rawRows].sort((a, b) => {
+      const av = a[sk], bv = b[sk];
+      if (av === null || av === undefined) return 1;
+      if (bv === null || bv === undefined) return -1;
+      const cmp = isNum(av) && isNum(bv) ? Number(av) - Number(bv) : String(av).localeCompare(String(bv), "zh-CN");
+      return sd === "asc" ? cmp : -cmp;
+    });
+    const sortArrow = (k) => (sk === k ? (sd === "asc" ? " ↑" : " ↓") : "");
+
+    const topBars = rows.slice(0, 10);
+    const maxAmt = Math.max(...topBars.map((r) => Number(r.pay_amt) || 0), 1);
+
+    $("viewRoot").innerHTML = `
+      <div class="card">
+        <div class="card-header">
+          <div class="item-head">
+            ${activeItem?.pict_url ? `<img class="item-thumb item-thumb-lg" src="${esc(activeItem.pict_url)}" referrerpolicy="no-referrer" alt="" />` : ""}
+            <div>
+              <div class="card-title">关注商品 · SKU 销量分析 <span class="badge blue">${esc(win.label)}</span></div>
+              <div class="card-sub">${activeItem ? `${activeItem.alias ? `[${esc(activeItem.alias)}] ` : ""}${esc(activeItem.title)}（${esc(activeItem.item_id)}）` : "请先添加关注商品"}${data.observed_at ? ` · 最近拉取 ${esc(shortTs(data.observed_at))}` : ""}</div>
+            </div>
+          </div>
+          <div class="toolbar">
+            ${watchedList.length ? `<select class="select" id="skuItemSelect" style="max-width:250px;">
+              ${watchedList.map((w) => `<option value="${esc(w.item_id)}" ${w.item_id === state.hourlyFocusItemId ? "selected" : ""}>★ ${esc((w.alias || w.title).slice(0, 20))} (${esc(w.item_id)})</option>`).join("")}
+            </select>` : ""}
+            <div class="preset-group" id="skuPresetToggle">
+              <button class="pill ${state.skuPreset === "live" ? "active" : ""}" data-preset="live">今日实时</button>
+              <button class="pill ${state.skuPreset === "1" ? "active" : ""}" data-preset="1">昨日</button>
+              <button class="pill ${state.skuPreset === "7" ? "active" : ""}" data-preset="7">近 7 天</button>
+              <button class="pill ${state.skuPreset === "15" ? "active" : ""}" data-preset="15">近 15 天</button>
+              <button class="pill ${state.skuPreset === "30" ? "active" : ""}" data-preset="30">近 30 天</button>
+              <button class="pill ${state.skuPreset === "custom" ? "active" : ""}" data-preset="custom">自定义</button>
+            </div>
+            ${state.skuPreset === "custom" ? `
+              <label class="date-input"><span>起</span><input type="date" id="skuStartInput" value="${esc(win.start)}" /></label>
+              <label class="date-input"><span>止</span><input type="date" id="skuEndInput" value="${esc(win.end)}" /></label>
+            ` : ""}
+            <button class="btn btn-primary" id="fetchSkuBtn" ${!activeItem ? "disabled" : ""}>${data.has_data ? "重新拉取 SKU" : "拉取 SKU 数据"}</button>
+          </div>
+        </div>
+
+        ${data.has_data ? `
+          <div class="kpi-grid" style="margin-bottom:14px;">
+            <div class="kpi-card">
+              <div class="kpi-label"><span>SKU 总支付金额</span><span class="badge blue">${fmtInt(totals.sku_count)} 个SKU</span></div>
+              <div class="kpi-value">${fmtCny(totals.pay_amt, 2)}</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label"><span>总支付件数</span></div>
+              <div class="kpi-value">${fmtInt(totals.pay_units)}</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label"><span>总支付人数</span></div>
+              <div class="kpi-value">${fmtInt(totals.pay_buyers)}</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label"><span>总加购件数</span></div>
+              <div class="kpi-value">${fmtInt(totals.cart_cnt)}</div>
+            </div>
+            ${isLive ? `
+              <div class="kpi-card">
+                <div class="kpi-label"><span>近 7 天总销量</span></div>
+                <div class="kpi-value">${fmtInt(totals.recent7_pay_cnt)}</div>
+              </div>
+              <div class="kpi-card">
+                <div class="kpi-label"><span>现有总库存</span></div>
+                <div class="kpi-value">${fmtInt(totals.current_stock)}</div>
+              </div>
+            ` : ""}
+          </div>
+
+          <div class="table-wrap">
+            <table>
+              <thead><tr>
+                <th>SKU 规格</th>
+                <th class="num sortable" data-sku-sort="pay_amt">支付金额${sortArrow("pay_amt")}</th>
+                <th class="num">金额占比</th>
+                <th class="num sortable" data-sku-sort="pay_units">支付件数${sortArrow("pay_units")}</th>
+                <th class="num">销量占比</th>
+                <th class="num sortable" data-sku-sort="pay_buyers">支付人数${sortArrow("pay_buyers")}</th>
+                <th class="num sortable" data-sku-sort="cart_cnt">加购件数${sortArrow("cart_cnt")}</th>
+                <th class="num sortable" data-sku-sort="unit_price">件均价${sortArrow("unit_price")}</th>
+                ${isLive ? `
+                  <th class="num sortable" data-sku-sort="recent7_pay_cnt">近7天销量${sortArrow("recent7_pay_cnt")}</th>
+                  <th class="num sortable" data-sku-sort="current_stock">现有库存${sortArrow("current_stock")}</th>
+                  <th class="num sortable" data-sku-sort="sell_rate">售罄率${sortArrow("sell_rate")}</th>
+                  <th class="num sortable" data-sku-sort="stock_days">可售天数${sortArrow("stock_days")}</th>
+                ` : ""}
+              </tr></thead>
+              <tbody>
+                ${rows.map((r) => `<tr>
+                  <td title="${esc(r.sku_name)} (SKU ID: ${esc(r.sku_id)})">
+                    <span class="cell-title" style="max-width:340px;"><strong>${esc(_cleanSkuName(r.sku_name))}</strong></span>
+                    <span class="sub-code">${esc(r.sku_id)}</span>
+                  </td>
+                  <td class="num"><strong>${fmtCny(r.pay_amt, 2)}</strong></td>
+                  <td class="num" style="color:var(--muted);">${fmtPct(r.amt_share, 1)}</td>
+                  <td class="num"><strong>${fmtInt(r.pay_units)}</strong></td>
+                  <td class="num" style="color:var(--muted);">${fmtPct(r.unit_share, 1)}</td>
+                  <td class="num">${fmtInt(r.pay_buyers)}</td>
+                  <td class="num">${fmtInt(r.cart_cnt)}</td>
+                  <td class="num">${fmtCny(r.unit_price, 1)}</td>
+                  ${isLive ? `
+                    <td class="num"><strong>${fmtInt(r.recent7_pay_cnt)}</strong></td>
+                    <td class="num">${fmtInt(r.current_stock)}</td>
+                    <td class="num">${fmtPct(r.sell_rate, 2)}</td>
+                    <td class="num">${fmtInt(r.stock_days)}</td>
+                  ` : ""}
+                </tr>`).join("") || `<tr><td colspan="${isLive ? 12 : 8}" class="empty-state">该时间窗口暂无有动销的 SKU 记录</td></tr>`}
+              </tbody>
+            </table>
+          </div>
+        ` : `
+          <div class="empty-state">
+            <div style="margin-bottom:10px;">本地尚未缓存「${esc(win.label)}」的 SKU 数据</div>
+            <button class="btn btn-primary" id="emptyFetchSkuBtn" ${!activeItem ? "disabled" : ""}>立即从商品 360 拉取 SKU 数据</button>
+          </div>
+        `}
+      </div>
+
+      ${data.has_data && topBars.length ? `
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title">Top ${topBars.length} SKU 成交金额分布</div>
+            <div class="card-sub">${esc(data.note || "")}</div>
+          </div>
+          <div class="bar-list">
+            ${topBars.map((r) => {
+              const pctW = Math.max(1, Math.round(((Number(r.pay_amt) || 0) / maxAmt) * 100));
+              return `<div class="bar-row">
+                <div class="bar-row-top">
+                  <span class="cell-title" style="max-width:60%;">${esc(_cleanSkuName(r.sku_name))}</span>
+                  <span><strong>${fmtCny(r.pay_amt, 2)}</strong>（${fmtInt(r.pay_units)} 件 · ${fmtPct(r.amt_share, 1)}）</span>
+                </div>
+                <div class="bar-track"><div class="bar-fill" style="width:${pctW}%"></div></div>
+              </div>`;
+            }).join("")}
+          </div>
+        </div>
+      ` : ""}`;
+
+    $("skuItemSelect")?.addEventListener("change", (e) => {
+      state.hourlyFocusItemId = e.target.value;
+      renderWatchedSku();
+    });
+    $("skuPresetToggle")?.querySelectorAll(".pill").forEach((btn) => btn.addEventListener("click", () => {
+      state.skuPreset = btn.dataset.preset;
+      renderWatchedSku();
+    }));
+    $("skuStartInput")?.addEventListener("change", (e) => {
+      state.skuStart = e.target.value;
+      renderWatchedSku();
+    });
+    $("skuEndInput")?.addEventListener("change", (e) => {
+      state.skuEnd = e.target.value;
+      renderWatchedSku();
+    });
+    document.querySelectorAll("th[data-sku-sort]").forEach((th) => th.addEventListener("click", () => {
+      const k = th.dataset.skuSort;
+      if (state.skuSortKey === k) state.skuSortDir = state.skuSortDir === "desc" ? "asc" : "desc";
+      else { state.skuSortKey = k; state.skuSortDir = "desc"; }
+      renderWatchedSku();
+    }));
+
+    const doFetch = async (btnEl) => {
+      if (!activeItem) return;
+      if (btnEl) { btnEl.disabled = true; btnEl.textContent = "拉取中..."; }
+      try {
+        await postJson("/api/sku/fetch", {
+          shop: state.shop,
+          item_id: activeItem.item_id,
+          mode: win.mode,
+          start: win.start,
+          end: win.end,
+        });
+        await renderWatchedSku();
+      } catch (err) {
+        alert("拉取 SKU 失败：" + err.message);
+        await renderWatchedSku();
+      }
+    };
+    $("fetchSkuBtn")?.addEventListener("click", (e) => doFetch(e.target));
+    $("emptyFetchSkuBtn")?.addEventListener("click", (e) => doFetch(e.target));
   }
 
   async function renderWatchedDaily() {
@@ -1805,6 +2050,7 @@
     try {
       if (state.tab === "watched") await renderWatched();
       else if (state.tab === "watched_daily") await renderWatchedDaily();
+      else if (state.tab === "watched_sku") await renderWatchedSku();
       else if (state.tab === "sync") await renderSyncCenter();
       else if (state.tab === "auth") await renderAuth();
       else if (state.tab === "notify") await renderNotify();

@@ -1071,6 +1071,216 @@ def backfill_daily_settled(
     }
 
 
+def _parse_sku_list_entries(payload: dict) -> tuple[str, list[dict[str, Any]]]:
+    """Extract (update_time, entries) from `sycm item-sku-list --raw` output."""
+    if not isinstance(payload, dict):
+        raise RuntimeError("item-sku-list 返回格式异常")
+    if payload.get("code") not in (0, None):
+        raise RuntimeError(f"item-sku-list 返回 code={payload.get('code')} {payload.get('message') or ''}")
+    outer = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+    update_time = str(outer.get("updateTime") or "")
+    inner = outer.get("data")
+    if isinstance(inner, dict):
+        entries = inner.get("data") or []
+    elif isinstance(inner, list):
+        entries = inner
+    else:
+        entries = []
+    if not isinstance(entries, list):
+        entries = []
+    return update_time, entries
+
+
+def _sku_field(entry: dict[str, Any], key: str) -> Any:
+    v = entry.get(key)
+    return v.get("value") if isinstance(v, dict) else v
+
+
+def make_sku_scope(item_id: str, mode: str, start_date: str | None = None, end_date: str | None = None) -> str:
+    iid = str(item_id).strip()
+    if mode == "live":
+        return f"live:{iid}"
+    s = str(start_date or "").strip()
+    e = str(end_date or s).strip()
+    if s == e:
+        return f"day:{s}:{iid}"
+    return f"range:{s}_{e}:{iid}"
+
+
+def fetch_item_sku_sales(
+    db_path: Path = DEFAULT_DB,
+    item_id: str = "",
+    *,
+    mode: str = "live",
+    start_date: str | None = None,
+    end_date: str | None = None,
+    shop: str | None = None,
+    delay: float = 0.8,
+) -> dict[str, Any]:
+    """Fetch SKU sales/inventory from SYCM item-360 (`item-sku-list`) and persist to `sycm.sku_sales`."""
+    iid = str(item_id or "").strip()
+    if not iid:
+        raise ValueError("缺少商品 ID")
+    active_shop = _infer_shop(db_path, shop)
+    now_dt = datetime.now(CN)
+    today_iso = now_dt.date().isoformat()
+    stamp = now_dt.isoformat(timespec="seconds")
+
+    mode = "live" if str(mode or "live").strip().lower() == "live" else "range"
+    if mode == "live":
+        report_date = today_iso
+        scope = make_sku_scope(iid, "live")
+        payload = _call_json_cli(
+            "sycm",
+            ["item-sku-list", "--live", "--item-id", iid, "--limit", "100", "--raw"],
+        )
+        update_time, entries = _parse_sku_list_entries(payload)
+        rows: list[tuple[str, str, dict, dict[str, Any]]] = []
+        for idx, r in enumerate(entries):
+            if not isinstance(r, dict):
+                continue
+            skuid = str(_sku_field(r, "skuId") or idx).strip()
+            skuname = str(_sku_field(r, "skuName") or skuid).strip()
+            attrs = {
+                "item_id": iid,
+                "sku_id": skuid,
+                "sku_name": skuname,
+                "mode": "live",
+                "start_date": today_iso,
+                "end_date": today_iso,
+                "update_time": update_time,
+            }
+            metrics = {
+                k: _sku_field(r, k)
+                for k in ("payAmt", "payItmCnt", "payByrCnt", "cartCnt", "currentStockCnt", "recent7PayCnt", "sellRate", "stockDays")
+                if k in r
+            }
+            rows.append((f"{iid}:{skuid}", skuname, attrs, metrics))
+        note = f"商品360 SKU实时快照 ({update_time or stamp})"
+    else:
+        yesterday_iso = (now_dt.date() - timedelta(days=1)).isoformat()
+        s_str = str(start_date or yesterday_iso).strip()
+        e_str = str(end_date or s_str).strip()
+        try:
+            s_dt = date.fromisoformat(s_str)
+            e_dt = date.fromisoformat(e_str)
+        except ValueError:
+            raise ValueError(f"日期格式无效：{s_str} ~ {e_str}") from None
+        if e_dt < s_dt:
+            raise ValueError("结束日期不能早于开始日期")
+        span = (e_dt - s_dt).days + 1
+        report_date = e_str
+        scope = make_sku_scope(iid, "range", s_str, e_str)
+
+        if span in (1, 7, 15, 30):
+            argv = ["item-sku-list", "--item-id", iid, "--date", s_str, "--limit", "100", "--raw"]
+            if span > 1:
+                argv.extend(["--end-date", e_str])
+            payload = _call_json_cli("sycm", argv)
+            update_time, entries = _parse_sku_list_entries(payload)
+            rows = []
+            for idx, r in enumerate(entries):
+                if not isinstance(r, dict):
+                    continue
+                skuid = str(_sku_field(r, "skuId") or idx).strip()
+                skuname = str(_sku_field(r, "skuName") or skuid).strip()
+                attrs = {
+                    "item_id": iid,
+                    "sku_id": skuid,
+                    "sku_name": skuname,
+                    "mode": "single" if span == 1 else "window",
+                    "start_date": s_str,
+                    "end_date": e_str,
+                    "update_time": update_time,
+                }
+                metrics = {k: _sku_field(r, k) for k in ("payAmt", "payItmCnt", "payByrCnt", "cartCnt") if k in r}
+                rows.append((f"{iid}:{skuid}", skuname, attrs, metrics))
+            note = f"商品360 SKU销量 ({s_str} ~ {e_str}, {span}天)"
+        else:
+            if span > 14:
+                raise ValueError(f"非标自定义区间（当前 {span} 天）单次最多支持 14 天逐日汇总；如需更长周期请直接选择近 15 天或近 30 天。")
+            agg: dict[str, dict[str, Any]] = {}
+            for offset in range(span):
+                d_iso = (s_dt + timedelta(days=offset)).isoformat()
+                payload = _call_json_cli(
+                    "sycm",
+                    ["item-sku-list", "--item-id", iid, "--date", d_iso, "--limit", "100", "--raw"],
+                )
+                _, entries = _parse_sku_list_entries(payload)
+                for idx, r in enumerate(entries):
+                    if not isinstance(r, dict):
+                        continue
+                    skuid = str(_sku_field(r, "skuId") or idx).strip()
+                    skuname = str(_sku_field(r, "skuName") or skuid).strip()
+                    b = agg.setdefault(
+                        skuid,
+                        {"sku_name": skuname, "payAmt": 0.0, "payItmCnt": 0.0, "payByrCnt": 0.0, "cartCnt": 0.0},
+                    )
+                    if skuname and skuname != skuid:
+                        b["sku_name"] = skuname
+                    for mk in ("payAmt", "payItmCnt", "payByrCnt", "cartCnt"):
+                        val = _num(_sku_field(r, mk))
+                        if val is not None:
+                            b[mk] += val
+                if offset < span - 1 and delay > 0:
+                    time.sleep(delay)
+            rows = []
+            for skuid, b in agg.items():
+                attrs = {
+                    "item_id": iid,
+                    "sku_id": skuid,
+                    "sku_name": b["sku_name"],
+                    "mode": "custom_sum",
+                    "start_date": s_str,
+                    "end_date": e_str,
+                    "update_time": "",
+                }
+                metrics = {
+                    "payAmt": round(b["payAmt"], 2),
+                    "payItmCnt": b["payItmCnt"],
+                    "payByrCnt": b["payByrCnt"],
+                    "cartCnt": b["cartCnt"],
+                }
+                rows.append((f"{iid}:{skuid}", b["sku_name"], attrs, metrics))
+            note = f"商品360 SKU自定义区间按日汇总 ({s_str} ~ {e_str}, {span}天)"
+
+    with sqlite3.connect(db_path) as conn:
+        ensure_miao_schema(conn)
+        with conn:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO dataset_catalog
+                VALUES('sycm.sku_sales', '生意参谋 / 商品360 SKU销量', '店铺 × 窗口 × SKU', '支持实时库存及单日/7/15/30天/自定义区间汇总')
+                """
+            )
+            # Replace previous snapshot for same (shop, dataset, scope) so each window keeps latest clean pull
+            conn.execute(
+                "DELETE FROM warehouse_batch WHERE shop=? AND dataset='sycm.sku_sales' AND scope=?",
+                (active_shop, scope),
+            )
+        _save_wh_batch(
+            conn,
+            active_shop,
+            "sycm.sku_sales",
+            report_date,
+            scope,
+            stamp,
+            rows,
+            status="returned" if rows else "empty",
+            note=note,
+        )
+
+    return {
+        "ok": True,
+        "shop": active_shop,
+        "item_id": iid,
+        "scope": scope,
+        "row_count": len(rows),
+        "observed_at": stamp,
+        "note": note,
+    }
+
+
 def run_scheduled_jobs(db_path: Path = DEFAULT_DB) -> int:
     """Run all enabled hourly-scheduled sync jobs, plus automatic 09:00 / 12:00 daily backfill."""
     with sqlite3.connect(db_path) as conn:

@@ -272,6 +272,17 @@ def make_handler(
                         self._send_json(mq.get_hourly_live(conn, shop, _first(qs, "date"), all_snapshots=all_snap))
                     elif path == "/api/watched_daily":
                         self._send_json(mq.get_watched_daily(conn, shop, start, end))
+                    elif path == "/api/sku":
+                        self._send_json(
+                            mq.get_watched_sku(
+                                conn,
+                                shop,
+                                _first(qs, "item_id"),
+                                mode=_first(qs, "mode", "live") or "live",
+                                start_date=start,
+                                end_date=end,
+                            )
+                        )
                     elif path == "/api/watched":
                         self._send_json(mq.list_watched_items(conn, shop))
                     elif path == "/api/jobs":
@@ -357,6 +368,21 @@ def make_handler(
                     dates_arg = body.get("dates")
                     clean_dates = [str(d).strip() for d in dates_arg if str(d).strip()] if isinstance(dates_arg, list) else None
                     self._send_json(_trigger_async_daily_backfill(db_path, lookback_days=max(1, min(lookback, 90)), dates=clean_dates))
+                elif path == "/api/sku/fetch":
+                    iid = str(body.get("item_id") or "").strip()
+                    mode = str(body.get("mode") or "live").strip()
+                    s_date = str(body.get("start") or "").strip() or None
+                    e_date = str(body.get("end") or "").strip() or None
+                    shop_arg = str(body.get("shop") or "").strip() or None
+                    fetch_res = collector.fetch_item_sku_sales(
+                        db_path, iid, mode=mode, start_date=s_date, end_date=e_date, shop=shop_arg
+                    )
+                    with sq_ro(db_path) as conn:
+                        data = mq.get_watched_sku(
+                            conn, shop_arg, iid, mode=mode, start_date=s_date, end_date=e_date
+                        )
+                    data["fetch"] = fetch_res
+                    self._send_json(data)
                 elif path == "/api/alerts/thresholds":
                     saved = collector.save_alert_thresholds(db_path, body.get("thresholds") or body)
                     self._send_json({"thresholds": saved})
