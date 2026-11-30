@@ -1,23 +1,26 @@
 services:
   miao-chromium:
-    image: lscr.io/linuxserver/chromium:latest
+    image: lscr.io/linuxserver/chrome:latest
     container_name: miao-chromium
     restart: unless-stopped
-    shm_size: "1gb"
+    shm_size: "2gb"
     security_opt:
       - seccomp:unconfined
+    devices:
+      - /dev/dri:/dev/dri
     environment:
-      - PUID=0
-      - PGID=0
+      - PUID=1000
+      - PGID=1000
       - TZ=Asia/Shanghai
       - LC_ALL=zh_CN.UTF-8
-      - CHROME_CLI=--load-extension=/extensions/taobao-bridge https://one.alimama.com https://sycm.taobao.com
+      - CHROME_CLI=https://one.alimama.com https://sycm.taobao.com
     volumes:
       - ./chromium-config:/config
       - ./alimama/extension/unpacked:/extensions/taobao-bridge:ro
     ports:
       - "4320:4320" # 喵助理 Web 看板
-      - "4321:3000" # 网页版 Chrome (KasmVNC，用于登录淘宝与查看取数桥)
+      - "4321:3001" # 网页版 Chrome (Selkies HTTPS，打开 https://NAS_IP:4321/)
+      - "4322:3000" # 网页版 Chrome HTTP 备用端口
 
   miao-assistant:
     build:

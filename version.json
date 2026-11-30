@@ -1,7 +1,7 @@
 {
-  "version": "1.0.15",
+  "version": "1.0.16",
   "released_at": "2026-11-30",
-  "notes": "新增 Docker/Unraid 部署支持（--host、可选密码保护、内置整点调度、Dockerfile 与 docker-compose.yml）",
+  "notes": "新增首次打开自动弹出「3分钟新手图文教程」与 Windows 绿色免安装 ZIP 打包脚本",
   "repo": "01dmt/miao-assistant",
   "branch": "main",
   "mirrors": [

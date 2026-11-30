@@ -2485,9 +2485,220 @@
     $("drawerBackdrop").addEventListener("click", closeDrawer);
 
     initUpdater();
+    initGuide();
 
     await loadMeta(true);
     await renderActiveTab();
+  }
+
+  let guideStep = 0;
+  let guideExtPath = "";
+
+  function _guideStepsData() {
+    const extPath = guideExtPath || "解压目录\\alimama\\extension\\unpacked";
+    return [
+      {
+        tab: "1. 装取数桥插件",
+        title: "第一步：在 Edge 或 Chrome 加载「取数桥」插件（只需 1 次）",
+        svg: `<svg viewBox="0 0 680 215" xmlns="http://www.w3.org/2000/svg">
+          <rect x="2" y="2" width="676" height="211" rx="10" fill="#f8fafc" stroke="#cbd5e1"/>
+          <rect x="2" y="2" width="676" height="36" rx="10" fill="#e2e8f0"/>
+          <circle cx="22" cy="20" r="6" fill="#ef4444"/><circle cx="40" cy="20" r="6" fill="#f59e0b"/><circle cx="58" cy="20" r="6" fill="#22c55e"/>
+          <rect x="82" y="8" width="420" height="24" rx="12" fill="#ffffff" stroke="#2563eb" stroke-width="2"/>
+          <text x="98" y="24" font-size="12" fill="#1e293b" font-family="monospace">edge://extensions  或  chrome://extensions</text>
+          <text x="515" y="24" font-size="11" fill="#2563eb" font-weight="700">① 地址栏输入回车</text>
+          <rect x="18" y="52" width="180" height="145" rx="8" fill="#ffffff" stroke="#e2e8f0"/>
+          <text x="34" y="80" font-size="12" fill="#64748b">扩展管理侧边栏</text>
+          <rect x="28" y="138" width="160" height="42" rx="8" fill="#fef3c7" stroke="#d97706" stroke-width="2"/>
+          <text x="38" y="158" font-size="12" fill="#92400e" font-weight="700">② 打开开发人员模式</text>
+          <rect x="148" y="150" width="30" height="16" rx="8" fill="#2563eb"/><circle cx="170" cy="158" r="6" fill="#fff"/>
+          <rect x="214" y="52" width="448" height="145" rx="8" fill="#ffffff" stroke="#e2e8f0"/>
+          <rect x="232" y="68" width="175" height="34" rx="7" fill="#dbeafe" stroke="#2563eb" stroke-width="2"/>
+          <text x="246" y="89" font-size="12" fill="#1d4ed8" font-weight="700">③ 加载解压缩的扩展</text>
+          <path d="M412 85 L445 85" stroke="#2563eb" stroke-width="2" marker-end="url(#arr)"/>
+          <rect x="448" y="62" width="198" height="46" rx="7" fill="#ecfdf5" stroke="#059669" stroke-width="1.5"/>
+          <text x="460" y="82" font-size="11.5" fill="#065f46" font-weight="700">选择 extension\\unpacked</text>
+          <text x="460" y="99" font-size="10.5" fill="#047857">支持 Win 自带 Edge / Chrome</text>
+          <rect x="232" y="122" width="414" height="58" rx="8" fill="#f8fafc" stroke="#e2e8f0"/>
+          <text x="248" y="146" font-size="13" fill="#0f172a" font-weight="700">taobao-cli 取数桥  ✓ 已启用</text>
+          <text x="248" y="166" font-size="11" fill="#64748b">仅读取本店数据，绝不做任何写操作 / 调价 / 改开关</text>
+        </svg>`,
+        html: `
+          <ol class="guide-checklist">
+            <li>打开电脑自带的 <strong>Microsoft Edge</strong>（有 <strong>Chrome</strong> 也可以），在地址栏输入 <code>edge://extensions</code>（Chrome 输入 <code>chrome://extensions</code>）回车。</li>
+            <li>打开页面里的 <strong>「开发人员模式」</strong> 开关（Edge 在左下角，Chrome 在右上角）。</li>
+            <li>点击 <strong>「加载解压缩的扩展」</strong>，选择下面这个文件夹：</li>
+          </ol>
+          <div class="guide-path-box">
+            <code id="guideExtPathCode">${esc(extPath)}</code>
+            <button class="btn" id="guideCopyPathBtn">复制路径</button>
+          </div>`,
+      },
+      {
+        tab: "2. 扫码登录平台",
+        title: "第二步：在同一个浏览器里登录万相台与生意参谋",
+        svg: `<svg viewBox="0 0 680 185" xmlns="http://www.w3.org/2000/svg">
+          <rect x="2" y="2" width="676" height="181" rx="10" fill="#f8fafc" stroke="#cbd5e1"/>
+          <rect x="28" y="28" width="286" height="128" rx="10" fill="#ffffff" stroke="#2563eb" stroke-width="1.5"/>
+          <text x="48" y="60" font-size="15" fill="#1d4ed8" font-weight="700">① 万相台无界版</text>
+          <text x="48" y="84" font-size="12" fill="#475569">one.alimama.com</text>
+          <text x="48" y="110" font-size="11.5" fill="#0f172a">• 手机千牛 / 淘宝 App 扫码登录</text>
+          <text x="48" y="132" font-size="11.5" fill="#059669">• 读取直通车 / 人群 / 全站实时花费</text>
+          <rect x="366" y="28" width="286" height="128" rx="10" fill="#ffffff" stroke="#059669" stroke-width="1.5"/>
+          <text x="386" y="60" font-size="15" fill="#047857" font-weight="700">② 生意参谋</text>
+          <text x="386" y="84" font-size="12" fill="#475569">sycm.taobao.com</text>
+          <text x="386" y="110" font-size="11.5" fill="#0f172a">• 同一个浏览器新标签页打开登录</text>
+          <text x="386" y="132" font-size="11.5" fill="#059669">• 读取单品小时流量 / 日结 / SKU / 标题</text>
+        </svg>`,
+        html: `
+          <ol class="guide-checklist">
+            <li>在刚才装好插件的<strong>同一个浏览器</strong>中，分别打开下方两个后台并扫码登录：</li>
+            <li><strong>安全建议</strong>：建议使用仅带查看权限的<strong>子账号</strong>登录；工具所有接口均严格只读，不会改动任何计划或出价。</li>
+          </ol>
+          <div class="toolbar">
+            <a class="btn btn-primary" href="https://one.alimama.com" target="_blank" rel="noopener">打开万相台 ↗</a>
+            <a class="btn btn-primary" href="https://sycm.taobao.com" target="_blank" rel="noopener">打开生意参谋 ↗</a>
+          </div>`,
+      },
+      {
+        tab: "3. 检测并添加商品",
+        title: "第三步：检测连接，并添加你的主推关注商品",
+        svg: `<svg viewBox="0 0 680 185" xmlns="http://www.w3.org/2000/svg">
+          <rect x="2" y="2" width="676" height="181" rx="10" fill="#f8fafc" stroke="#cbd5e1"/>
+          <rect x="24" y="34" width="190" height="116" rx="10" fill="#ecfdf5" stroke="#059669" stroke-width="1.5"/>
+          <text x="40" y="64" font-size="13" fill="#065f46" font-weight="700">① 账号与连接</text>
+          <text x="40" y="90" font-size="11.5" fill="#047857">万相台：✓ 已连通</text>
+          <text x="40" y="112" font-size="11.5" fill="#047857">生意参谋：✓ 已连通</text>
+          <text x="40" y="134" font-size="11" fill="#64748b">点击「重新检测」变双绿</text>
+          <text x="225" y="96" font-size="20" fill="#94a3b8">→</text>
+          <rect x="250" y="34" width="190" height="116" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="1.5"/>
+          <text x="266" y="64" font-size="13" fill="#1d4ed8" font-weight="700">② 采集中心</text>
+          <text x="266" y="90" font-size="11.5" fill="#1e293b">输入主推商品 ID</text>
+          <text x="266" y="112" font-size="11.5" fill="#1e293b">起个简称（如 188主推）</text>
+          <text x="266" y="134" font-size="11" fill="#64748b">点右上角「立即采集」</text>
+          <text x="451" y="96" font-size="20" fill="#94a3b8">→</text>
+          <rect x="476" y="34" width="180" height="116" rx="10" fill="#fffbeb" stroke="#d97706" stroke-width="1.5"/>
+          <text x="492" y="64" font-size="13" fill="#92400e" font-weight="700">③ 关注商品看板</text>
+          <text x="492" y="90" font-size="11.5" fill="#1e293b">• 小时报 / 往日日报</text>
+          <text x="492" y="112" font-size="11.5" fill="#1e293b">• SKU 销量与库存</text>
+          <text x="492" y="134" font-size="11.5" fill="#1e293b">• 标题词根透视分析</text>
+        </svg>`,
+        html: `
+          <ol class="guide-checklist">
+            <li>点左侧 <strong>「账号与连接」</strong> → 点 <strong>「重新检测」</strong>，看到万相台和生意参谋都变成绿色即可。</li>
+            <li>点左侧 <strong>「采集中心」</strong> 添加你要盯的主推商品 ID，再点右上角 <strong>「立即采集」</strong> 就能看到实时数据。</li>
+          </ol>
+          <div class="toolbar">
+            <button class="btn btn-primary" id="guideGoAuthBtn">去「账号与连接」检测</button>
+            <button class="btn" id="guideGoSyncBtn">去「采集中心」加商品</button>
+          </div>`,
+      },
+      {
+        tab: "4. 桌面图标与自动更新",
+        title: "第四步：在「设置」开启桌面图标、开机自启与防休眠",
+        svg: `<svg viewBox="0 0 680 185" xmlns="http://www.w3.org/2000/svg">
+          <rect x="2" y="2" width="676" height="181" rx="10" fill="#f8fafc" stroke="#cbd5e1"/>
+          <rect x="24" y="26" width="198" height="132" rx="10" fill="#ffffff" stroke="#cbd5e1"/>
+          <text x="40" y="54" font-size="13" fill="#0f172a" font-weight="700">🖥️ 桌面快捷图标</text>
+          <text x="40" y="80" font-size="11.5" fill="#475569">一键生成桌面猫猫图标</text>
+          <text x="40" y="102" font-size="11.5" fill="#475569">双击直接打开网页看板</text>
+          <text x="40" y="124" font-size="11.5" fill="#059669">无黑框 · 不重复启动</text>
+          <rect x="241" y="26" width="198" height="132" rx="10" fill="#ffffff" stroke="#cbd5e1"/>
+          <text x="257" y="54" font-size="13" fill="#0f172a" font-weight="700">⚡ 开机自启 &amp; 保活</text>
+          <text x="257" y="80" font-size="11.5" fill="#475569">重启电脑自动后台拉起</text>
+          <text x="257" y="102" font-size="11.5" fill="#475569">防休眠保活避免断采</text>
+          <text x="257" y="124" font-size="11.5" fill="#059669">支持方案 A/B/C 一键切</text>
+          <rect x="458" y="26" width="198" height="132" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="1.5"/>
+          <text x="474" y="54" font-size="13" fill="#1d4ed8" font-weight="700">🚀 网页一键更新</text>
+          <text x="474" y="80" font-size="11.5" fill="#1e293b">有新版本顶部自动提示</text>
+          <text x="474" y="102" font-size="11.5" fill="#1e293b">点一下自动升级并重启</text>
+          <text x="474" y="124" font-size="11.5" fill="#059669">绝不覆盖本地 data/ 数据</text>
+        </svg>`,
+        html: `
+          <ol class="guide-checklist">
+            <li>点左侧 <strong>「设置」</strong>，可一键生成 <strong>桌面快捷图标</strong>、开启 <strong>Windows 开机自启</strong> 和 <strong>系统防休眠保活</strong>。</li>
+            <li>以后发布新功能时，页面顶部会自动弹出「发现新版本」，点 <strong>「一键更新」</strong> 几秒完成升级，随时可从左下角「新手图文教程」重看本指南。</li>
+          </ol>
+          <div class="toolbar">
+            <button class="btn btn-primary" id="guideGoSettingsBtn">去「设置」一键开启</button>
+          </div>`,
+      },
+    ];
+  }
+
+  function renderGuideStep() {
+    const steps = _guideStepsData();
+    guideStep = Math.max(0, Math.min(guideStep, steps.length - 1));
+    const cur = steps[guideStep];
+    $("guideStepsBar").innerHTML = steps.map((s, idx) =>
+      `<button class="guide-step-pill ${idx === guideStep ? "active" : ""}" data-gstep="${idx}">${esc(s.tab)}</button>`
+    ).join("");
+    $("guideBody").innerHTML = `
+      <div style="font-size:15px;font-weight:700;">${esc(cur.title)}</div>
+      <div class="guide-illus">${cur.svg}</div>
+      ${cur.html}`;
+    $("guidePrevBtn").disabled = guideStep === 0;
+    $("guideNextBtn").textContent = guideStep === steps.length - 1 ? "完成，开始使用" : "下一步";
+
+    $("guideStepsBar").querySelectorAll("[data-gstep]").forEach((b) => b.addEventListener("click", () => {
+      guideStep = Number(b.dataset.gstep);
+      renderGuideStep();
+    }));
+    $("guideCopyPathBtn")?.addEventListener("click", async (e) => {
+      const txt = $("guideExtPathCode")?.textContent || "";
+      try {
+        await navigator.clipboard.writeText(txt);
+        e.target.textContent = "已复制 ✓";
+        setTimeout(() => { e.target.textContent = "复制路径"; }, 1800);
+      } catch {
+        prompt("请手动复制插件文件夹路径：", txt);
+      }
+    });
+    const jumpTab = (tabName) => {
+      closeGuideModal();
+      state.tab = tabName;
+      $("mainNav").querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.tab === tabName));
+      renderActiveTab();
+    };
+    $("guideGoAuthBtn")?.addEventListener("click", () => jumpTab("auth"));
+    $("guideGoSyncBtn")?.addEventListener("click", () => jumpTab("sync"));
+    $("guideGoSettingsBtn")?.addEventListener("click", () => jumpTab("settings"));
+  }
+
+  function openGuideModal(startStep = 0) {
+    guideStep = startStep;
+    $("guideDontShowChk").checked = localStorage.getItem("miao_guide_dismissed") === "1";
+    $("guideBackdrop").classList.remove("hidden");
+    renderGuideStep();
+  }
+
+  function closeGuideModal() {
+    if ($("guideDontShowChk")?.checked) {
+      localStorage.setItem("miao_guide_dismissed", "1");
+    }
+    $("guideBackdrop").classList.add("hidden");
+  }
+
+  function initGuide() {
+    $("openGuideBtn")?.addEventListener("click", () => openGuideModal(0));
+    $("guideCloseBtn")?.addEventListener("click", () => closeGuideModal());
+    $("guideBackdrop")?.addEventListener("click", (e) => { if (e.target === $("guideBackdrop")) closeGuideModal(); });
+    $("guidePrevBtn")?.addEventListener("click", () => { if (guideStep > 0) { guideStep -= 1; renderGuideStep(); } });
+    $("guideNextBtn")?.addEventListener("click", () => {
+      const total = _guideStepsData().length;
+      if (guideStep < total - 1) { guideStep += 1; renderGuideStep(); }
+      else { localStorage.setItem("miao_guide_dismissed", "1"); closeGuideModal(); }
+    });
+
+    // Fetch real extension path & auto-open guide on first visit (when not dismissed and auth not yet ready)
+    api("/api/auth/config").then((d) => {
+      if (d?.extension_path) guideExtPath = d.extension_path;
+      const dismissed = localStorage.getItem("miao_guide_dismissed") === "1";
+      const ready = Boolean(d?.last_check?.ready);
+      if (!dismissed && !ready) {
+        openGuideModal(0);
+      }
+    }).catch(() => {});
   }
 
   function showUpdateBanner({ variant = "info", badge = "新版本", badgeClass = "blue", message = "", showApply = false, dismissText = "关闭" }) {

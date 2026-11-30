@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# 在 Mac 上交叉打包 Windows 全绿色免安装 ZIP（内置 Python 3.12 嵌入式版 + 预装全部 Windows 依赖，解压双击即用）
+# 用法: ./scripts/build_win_portable.sh [输出目录，默认 /Users/liman/Developer]
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+PARENT="$(cd "$ROOT/.." && pwd)"
+OUT_DIR="${1:-$PARENT}"
+
+PY_VER="3.12.8"
+PY_EMBED_URL="https://www.python.org/ftp/python/${PY_VER}/python-${PY_VER}-embed-amd64.zip"
+PY_EMBED_MIRROR="https://registry.npmmirror.com/-/binary/python/${PY_VER}/python-${PY_VER}-embed-amd64.zip"
+
+VERSION="$(python3 -c "import json; print(json.load(open('$ROOT/version.json'))['version'])")"
+BUNDLE_NAME="miao-assistant-win-v${VERSION}"
+STAGE="$(mktemp -d /tmp/miao-win-build.XXXXXX)"
+trap 'rm -rf "$STAGE"' EXIT
+
+PKG="$STAGE/$BUNDLE_NAME"
+mkdir -p "$PKG/runtime/python/Lib/site-packages" "$PKG/miao-assistant" "$PKG/alimama" "$PKG/sycm-cli"
+
+echo "1/5 下载 Windows Python ${PY_VER} 嵌入式绿色运行环境..."
+CACHE_DIR="$ROOT/.cache"
+mkdir -p "$CACHE_DIR"
+EMBED_ZIP="$CACHE_DIR/python-${PY_VER}-embed-amd64.zip"
+if [[ ! -f "$EMBED_ZIP" ]]; then
+  curl -fL --retry 2 "$PY_EMBED_MIRROR" -o "$EMBED_ZIP" || curl -fL --retry 2 "$PY_EMBED_URL" -o "$EMBED_ZIP"
+fi
+unzip -q "$EMBED_ZIP" -d "$PKG/runtime/python"
+
+# Enable site-packages & parent paths in python312._pth
+PTH_FILE="$(ls "$PKG/runtime/python"/python*._pth | head -n 1)"
+cat > "$PTH_FILE" <<'EOF'
+python312.zip
+.
+Lib\site-packages
+import site
+EOF
+
+echo "2/5 下载 Windows (win_amd64 / cp312) 预编译依赖包..."
+WHEELS_DIR="$CACHE_DIR/win_wheels_cp312"
+mkdir -p "$WHEELS_DIR"
+python3 -m pip download \
+  --only-binary=:all: \
+  --platform win_amd64 \
+  --python-version 312 \
+  --implementation cp \
+  -i https://pypi.tuna.tsinghua.edu.cn/simple \
+  -d "$WHEELS_DIR" \
+  "browser-cookie3>=0.20" "curl-cffi>=0.7" "websocket-client>=1.8" "mcp~=2.3" "openpyxl>=3.1" "Pillow>=10.0" "jinja2>=3.1"
+
+for whl in "$WHEELS_DIR"/*.whl; do
+  unzip -qo "$whl" -d "$PKG/runtime/python/Lib/site-packages"
+done
+# Remove dist-info clutter? Keep dist-info so importlib.metadata works!
+
+echo "3/5 复制纯净代码（不含任何个人 data/ 数据与日志）..."
+rsync -a --exclude='.git' --exclude='data' --exclude='.cache' --exclude='__pycache__' --exclude='*.pyc' --exclude='.DS_Store' \
+  "$ROOT/" "$PKG/miao-assistant/"
+rsync -a --exclude='.git' --exclude='data' --exclude='.runtime' --exclude='.python-packages' --exclude='reports' --exclude='__pycache__' --exclude='*.pyc' --exclude='.DS_Store' \
+  "$PARENT/alimama/" "$PKG/alimama/"
+rsync -a --exclude='.git' --exclude='data' --exclude='.runtime' --exclude='.python-packages' --exclude='reports' --exclude='__pycache__' --exclude='*.pyc' --exclude='.DS_Store' \
+  "$PARENT/sycm-cli/" "$PKG/sycm-cli/"
+
+# Patch alimama/sycm-cli tb.cmd so they also prefer bundled runtime\python\python.exe first
+python3 - "$PKG/alimama/scripts/tb.cmd" "$PKG/sycm-cli/scripts/tb.cmd" <<'PY'
+import sys
+from pathlib import Path
+
+snippet = (
+    'for %%I in ("%SKILL_DIR%\\..") do set "BUNDLE_ROOT=%%~fI"\r\n'
+    'if exist "%BUNDLE_ROOT%\\runtime\\python\\python.exe" (\r\n'
+    '  "%BUNDLE_ROOT%\\runtime\\python\\python.exe" -m tb %*\r\n'
+    '  exit /b !errorlevel!\r\n'
+    ')\r\n'
+)
+for p_str in sys.argv[1:]:
+    p = Path(p_str)
+    if not p.is_file():
+        continue
+    raw = p.read_bytes().decode("utf-8", errors="ignore").replace("\r\n", "\n")
+    marker = 'cd /d "%SKILL_DIR%"\n'
+    if marker in raw and "BUNDLE_ROOT" not in raw:
+        raw = raw.replace(marker, marker + snippet.replace("\r\n", "\n"), 1)
+        p.write_bytes(raw.replace("\n", "\r\n").encode("utf-8"))
+PY
+
+echo "4/5 生成根目录一键启动脚本与使用说明..."
+python3 - "$PKG" <<'PY'
+import sys
+from pathlib import Path
+
+pkg = Path(sys.argv[1])
+launcher = """@echo off
+setlocal EnableExtensions
+rem Miao Assistant portable launcher for Windows (zero-install)
+set "BUNDLE_DIR=%~dp0"
+set "PATH=%BUNDLE_DIR%runtime\\python;%BUNDLE_DIR%runtime\\python\\Scripts;%PATH%"
+call "%BUNDLE_DIR%miao-assistant\\scripts\\miao.cmd" --open
+"""
+(pkg / "启动喵助理.cmd").write_bytes(launcher.replace("\r\n", "\n").replace("\n", "\r\n").encode("ascii"))
+
+readme = """🐱 喵助理（Windows 绿色免安装版）使用说明
+
+无需安装 Python、无需安装 Chrome（Windows 自带 Edge 即可），3 步上手：
+
+1. 解压整个文件夹到任意位置（例如 D:\\喵助理\\），不要直接在压缩包里双击。
+2. 双击「启动喵助理.cmd」，浏览器会自动打开 http://127.0.0.1:4320/ ，并自动弹出「新手图文教程」。
+3. 按网页里的图文教程操作：
+   - 在 Edge（edge://extensions）或 Chrome（chrome://extensions）打开开发人员模式，加载 alimama\\extension\\unpacked 插件；
+   - 在同一个浏览器里登录万相台与生意参谋；
+   - 在网页「设置」里可一键生成桌面猫猫图标、开启开机自启与防休眠保活；
+   - 以后有新版时，网页顶部会自动提示「发现新版本」，点「一键更新」即可自动升级（不会覆盖本地数据）。
+"""
+(pkg / "使用说明.txt").write_text(readme, encoding="utf-8-sig")
+PY
+
+echo "5/5 打包 ZIP..."
+OUT_ZIP="$OUT_DIR/${BUNDLE_NAME}.zip"
+rm -f "$OUT_ZIP"
+(cd "$STAGE" && zip -rq "$OUT_ZIP" "$BUNDLE_NAME")
+ls -lh "$OUT_ZIP"
+echo "✅ 打包完成：$OUT_ZIP"
