@@ -1435,18 +1435,268 @@
     ]);
     const jobs = jobsData.jobs || [];
     const caps = jobsData.capabilities || [];
+    const scheduler = jobsData.scheduler || {};
     const runs = statusData.runs || [];
     const watchedList = watchData.items || [];
     const candidates = watchData.candidates || [];
+
+    const capById = Object.fromEntries(caps.map((c) => [c.id, c]));
+    const displayJobName = (job) => (
+      job.job_id === "watched_hourly" && (!job.name || job.name === "关注商品整点核心监控")
+        ? "关注商品-小时报"
+        : job.name
+    );
+    const jobNameById = Object.fromEntries(jobs.map((j) => [j.job_id, displayJobName(j)]));
+    const displayJobDesc = (job) => {
+      const raw = String(job.description || "").trim();
+      if (job.job_id === "watched_hourly" && (!raw || raw.includes("不开浏览器"))) {
+        return "每整点自动抓取关注商品的单品总览、实时流量来源与万相台计划实时数据";
+      }
+      return raw.replace(/（[^）]*不开浏览器[^）]*）/g, "").trim();
+    };
+    jobNameById.daily_backfill = "关注商品-日报";
+
+    const lastRunByJob = {};
+    for (const r of runs) {
+      if (!lastRunByJob[r.job_id]) lastRunByJob[r.job_id] = r;
+    }
+
+    const platformTag = (plat) => plat === "alimama"
+      ? `<span class="badge amber">万相台</span>`
+      : `<span class="badge blue">生意参谋</span>`;
+
+    const statusBadge = (st) => {
+      if (st === "ok") return `<span class="badge green">成功</span>`;
+      if (st === "running") return `<span class="badge blue">运行中</span>`;
+      if (st === "partial") return `<span class="badge amber">部分成功</span>`;
+      if (st === "error") return `<span class="badge red">失败</span>`;
+      return `<span class="badge">${esc(st || "—")}</span>`;
+    };
+
+    const triggerLabel = (t) => ({
+      ui: "手动点击",
+      schedule: "定时自动",
+      cron: "定时自动",
+      cli: "命令行",
+    }[t] || t || "—");
+
+    const estimateSecondsPerLink = (job) => {
+      const itemCnt = job.target_mode === "watched"
+        ? Math.max(1, watchedList.length)
+        : (job.target_mode === "custom" ? Math.max(1, (job.custom_items || "").split(",").filter((x) => x.trim()).length) : 1);
+      let totalSec = 0;
+      for (const cid of (job.capabilities || [])) {
+        const c = capById[cid];
+        if (!c) continue;
+        totalSec += (c.scope === "per_item" ? itemCnt : 1) * Number(c.est_seconds || 1.5);
+      }
+      return Math.max(1, Math.round(totalSec / itemCnt));
+    };
+
+    const targetLabel = (job) => {
+      if (job.target_mode === "watched") return `全部关注商品（${watchedList.length} 款）`;
+      if (job.target_mode === "custom") {
+        const ids = (job.custom_items || "").split(",").map((x) => x.trim()).filter(Boolean);
+        return `指定商品（${ids.length} 款）`;
+      }
+      return "全店";
+    };
+
+    const renderJobCard = (job) => {
+      const isHourly = !!job.schedule_hourly;
+      const last = lastRunByJob[job.job_id];
+      const estPerLink = estimateSecondsPerLink(job);
+      const shownName = displayJobName(job);
+      const shownDesc = displayJobDesc(job);
+      const capRows = (job.capabilities || []).map((cid) => {
+        const c = capById[cid];
+        if (!c) {
+          return `<div class="sync-cap-row"><span class="badge">${esc(cid)}</span></div>`;
+        }
+        const scopeNote = c.scope === "per_item" ? "按每款关注商品抓取" : "全店拉取 1 次后自动归属";
+        return `
+          <div class="sync-cap-row">
+            ${platformTag(c.platform)}
+            <div class="sync-cap-row-main">
+              <div class="sync-cap-row-title">${esc(c.name)} <span class="muted" style="font-weight:400;font-size:11px;">· ${scopeNote}</span></div>
+              <div class="sync-cap-row-fields">${esc(c.fields)}</div>
+            </div>
+          </div>`;
+      }).join("");
+
+      const scheduleDesc = isHourly
+        ? "每天 01:00–23:00 整点"
+        : "仅手动执行";
+
+      return `
+        <div class="sync-task-card ${isHourly ? "auto-hourly" : "manual"}">
+          <div class="sync-task-head">
+            <div>
+              <div class="sync-task-name">${esc(shownName)}</div>
+              ${shownDesc ? `<div class="sync-task-desc">${esc(shownDesc)}</div>` : ""}
+            </div>
+            ${isHourly
+              ? `<span class="badge green">每小时整点</span>`
+              : `<span class="badge">仅手动触发</span>`}
+          </div>
+          <div class="sync-task-meta">
+            <div class="sync-meta-item">
+              <span class="sync-meta-label">运行时间</span>
+              <span class="sync-meta-val">${scheduleDesc}</span>
+            </div>
+            <div class="sync-meta-item">
+              <span class="sync-meta-label">范围与耗时</span>
+              <span class="sync-meta-val">${esc(targetLabel(job))} · 约 ${estPerLink} 秒/链接</span>
+            </div>
+          </div>
+          <div class="sync-cap-list">
+            <div class="sync-cap-list-title">会执行的数据抓取（${(job.capabilities || []).length} 项）</div>
+            ${capRows}
+          </div>
+          <div class="sync-task-foot">
+            <div class="sync-task-last">
+              ${last
+                ? `最近运行：${esc(shortTs(last.started_at))} ${statusBadge(last.status)}`
+                : `最近运行：暂无记录`}
+            </div>
+            <div class="sync-task-actions">
+              <button class="btn btn-primary" data-run-job="${esc(job.job_id)}">立即执行</button>
+              <button class="btn" data-edit-job="${esc(job.job_id)}">编辑</button>
+              ${job.job_id !== "watched_hourly" ? `<button class="btn" data-del-job="${esc(job.job_id)}">删除</button>` : ""}
+            </div>
+          </div>
+        </div>`;
+    };
+
+    const dailyLast = lastRunByJob.daily_backfill;
+    const dailyTimesStr = (scheduler.daily_times || ["09:05", "12:05"]).join(" / ");
+    const hourlyJobs = jobs.filter((j) => j.schedule_hourly);
 
     $("viewRoot").innerHTML = `
       <div class="card">
         <div class="card-header">
           <div>
-            <div class="card-title">关注商品配置（当前 ${watchedList.length} 款）</div>
-            <div class="card-sub">加入列表的商品都会按「关注商品整点核心监控」每整点自动采集，也可点右侧按钮立即采集</div>
+            <div class="card-title">关注商品 · 自动定时采集任务</div>
+            <div class="card-sub">仅展示按时间自动运行的任务；SKU、标题词根等按需数据请在对应页面点击按钮拉取</div>
           </div>
-          <button class="btn btn-primary" id="syncWatchedNowBtn">立即采集关注商品</button>
+          <div class="toolbar">
+            ${scheduler.hourly_builtin_enabled
+              ? `<span class="badge green">内置整点调度已开启</span>`
+              : `<span class="badge">本地环境 · 内置整点调度未开启</span>`}
+            <button class="btn" id="openNewJobBtn">+ 新建定时任务</button>
+            <button class="btn btn-primary" id="syncWatchedNowBtn">立即采集关注商品</button>
+          </div>
+        </div>
+
+        <div class="sync-watch-chips">
+          <span class="muted">当前关注商品（${watchedList.length} 款）：</span>
+          ${watchedList.length
+            ? watchedList.map((w) => `
+                <span class="sync-watch-chip" title="${esc(w.title)}">
+                  <span>${esc(w.alias || (w.title || w.item_id).slice(0, 14))}</span>
+                  <span class="sync-watch-chip-id">${esc(w.item_id)}</span>
+                </span>`).join("")
+            : `<span class="muted">暂未添加关注商品，请在下方添加</span>`}
+        </div>
+
+        <div class="sync-plan-grid">
+          ${hourlyJobs.map(renderJobCard).join("")}
+
+          <div class="sync-task-card auto-daily">
+            <div class="sync-task-head">
+              <div>
+                <div class="sync-task-name">关注商品-日报</div>
+                <div class="sync-task-desc">自动抓取昨日及近 ${scheduler.daily_lookback_days || 7} 天已结算日结数据，供「关注商品 · 日报」查看</div>
+              </div>
+              <span class="badge blue">每天 ${esc(dailyTimesStr)}</span>
+            </div>
+            <div class="sync-task-meta">
+              <div class="sync-meta-item">
+                <span class="sync-meta-label">运行时间</span>
+                <span class="sync-meta-val">每天 09:05（缺失 12:05 补抓）</span>
+              </div>
+              <div class="sync-meta-item">
+                <span class="sync-meta-label">抓取范围</span>
+                <span class="sync-meta-val">全店日结单品与推广计划</span>
+              </div>
+            </div>
+            <div class="sync-cap-list">
+              <div class="sync-cap-list-title">会执行的数据抓取（3 项）</div>
+              <div class="sync-cap-row">
+                <span class="badge blue">生意参谋</span>
+                <div class="sync-cap-row-main">
+                  <div class="sync-cap-row-title">商品日结核心指标</div>
+                  <div class="sync-cap-row-fields">已结算访客、支付金额、支付人数、加购、收藏、转化率、客单价</div>
+                </div>
+              </div>
+              <div class="sync-cap-row">
+                <span class="badge blue">生意参谋</span>
+                <div class="sync-cap-row-main">
+                  <div class="sync-cap-row-title">单品日结流量来源（手淘搜索-商品及其他）</div>
+                  <div class="sync-cap-row-fields">无线端「手淘搜索-商品及其他」已结算访客与支付人数，与小时报完全同口径</div>
+                </div>
+              </div>
+              <div class="sync-cap-row">
+                <span class="badge amber">万相台</span>
+                <div class="sync-cap-row-main">
+                  <div class="sync-cap-row-title">推广计划日结汇总</div>
+                  <div class="sync-cap-row-fields">直通车 / 人群 / 全站推广的已结算花费、点击、成交额、费比、ROI</div>
+                </div>
+              </div>
+            </div>
+            <div class="sync-task-foot">
+              <div class="sync-task-last">
+                ${dailyLast
+                  ? `最近运行：${esc(shortTs(dailyLast.started_at))} ${statusBadge(dailyLast.status)}`
+                  : `最近运行：暂无记录`}
+              </div>
+              <div class="sync-task-actions">
+                <button class="btn btn-primary" id="syncBackfillDailyBtn">补全近 30 天日结</button>
+                <button class="btn" data-jump-tab="watched_daily">查看日报</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card hidden" id="jobEditorCard">
+        <div class="card-header">
+          <div>
+            <div class="card-title" id="jobFormTitle">新建自定义采集任务</div>
+            <div class="card-sub">自由组合下方只读 API 采集能力；勾选「参与整点自动调度」后会随每小时整点自动执行</div>
+          </div>
+          <button class="btn btn-ghost" id="closeJobEditorBtn">收起</button>
+        </div>
+        <div class="toolbar" style="margin-bottom:12px;">
+          <input type="hidden" id="jobIdInput" value="" />
+          <input class="input" id="jobNameInput" placeholder="任务名称（如：早晚SKU与分时核对）" style="width:240px;" />
+          <select class="select" id="jobTargetMode">
+            <option value="watched">目标：全部关注商品</option>
+            <option value="custom">目标：自定义商品 ID</option>
+          </select>
+          <input class="input" id="jobCustomItems" placeholder="自定义商品ID，逗号分隔" style="width:200px;" />
+          <label class="card-sub"><input type="checkbox" id="jobSchedCheck" /> 参与整点自动调度</label>
+          <button class="btn btn-primary" id="saveJobBtn">保存任务</button>
+        </div>
+        <div class="grid-caps" id="capCheckboxGrid">
+          ${caps.map((c) => `
+            <label class="cap-card cap-check">
+              <input type="checkbox" value="${esc(c.id)}" />
+              <div>
+                <div><strong>${esc(c.name)}</strong> ${platformTag(c.platform)} <span class="badge">~${c.est_seconds}s</span></div>
+                <div class="card-sub" style="margin-top:3px;">字段：${esc(c.fields)}</div>
+                <div class="card-sub" style="margin-top:2px;">说明：${esc(c.boundary)}</div>
+              </div>
+            </label>`).join("")}
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <div class="card-title">关注商品配置（当前 ${watchedList.length} 款）</div>
+            <div class="card-sub">在这里增删关注商品或修改备注，上方所有「关注商品」采集任务会自动同步生效</div>
+          </div>
         </div>
         <div class="toolbar" style="margin-bottom:12px;">
           <select class="select" id="watchCandidateSel" style="max-width:280px;">
@@ -1482,64 +1732,6 @@
 
       <div class="card">
         <div class="card-header">
-          <div>
-            <div class="card-title">已配置的自定义采集任务（${jobs.length} 个）</div>
-            <div class="card-sub">勾选「整点自动调度」的任务会在每天 01:00–23:00 整点自动运行；随时可点「立即执行」</div>
-          </div>
-        </div>
-        <div class="table-wrap">
-          <table>
-            <thead><tr><th>任务名称</th><th>包含能力</th><th>目标范围</th><th>整点自动</th><th class="num">操作</th></tr></thead>
-            <tbody>
-              ${jobs.map((j) => `<tr>
-                <td><strong>${esc(j.name)}</strong><span class="sub-code">${esc(j.job_id)} · ${esc(j.description)}</span></td>
-                <td>${(j.capabilities || []).map((c) => `<span class="badge blue" style="margin-right:4px;">${esc(c)}</span>`).join("")}</td>
-                <td>${j.target_mode === "watched" ? "全部关注商品" : (j.target_mode === "custom" ? `指定: ${esc(j.custom_items)}` : "全店")}</td>
-                <td>${j.schedule_hourly ? `<span class="badge green">已开启</span>` : `<span class="badge">仅手动</span>`}</td>
-                <td class="num">
-                  <button class="btn btn-primary" data-run-job="${esc(j.job_id)}">立即执行</button>
-                  <button class="btn" data-edit-job="${esc(j.job_id)}">编辑</button>
-                  ${j.job_id !== "watched_hourly" ? `<button class="btn" data-del-job="${esc(j.job_id)}">删除</button>` : ""}
-                </td>
-              </tr>`).join("")}
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      <div class="card">
-        <div class="card-header">
-          <div>
-            <div class="card-title" id="jobFormTitle">新建 / 编辑自定义采集任务</div>
-            <div class="card-sub">自由组合下方已探明边界的原子采集能力（全部为只读纯 API 直调）</div>
-          </div>
-        </div>
-        <div class="toolbar" style="margin-bottom:12px;">
-          <input type="hidden" id="jobIdInput" value="" />
-          <input class="input" id="jobNameInput" placeholder="任务名称（如：早晚SKU与分时核对）" style="width:240px;" />
-          <select class="select" id="jobTargetMode">
-            <option value="watched">目标：全部关注商品</option>
-            <option value="custom">目标：自定义商品 ID</option>
-          </select>
-          <input class="input" id="jobCustomItems" placeholder="自定义商品ID，逗号分隔" style="width:200px;" />
-          <label class="card-sub"><input type="checkbox" id="jobSchedCheck" /> 参与整点自动调度</label>
-          <button class="btn btn-primary" id="saveJobBtn">保存任务</button>
-        </div>
-        <div class="grid-caps" id="capCheckboxGrid">
-          ${caps.map((c) => `
-            <label class="cap-card cap-check">
-              <input type="checkbox" value="${esc(c.id)}" />
-              <div>
-                <div><strong>${esc(c.name)}</strong> <span class="badge">${esc(c.platform)} · ${esc(c.channel)} · ~${c.est_seconds}s</span></div>
-                <div class="card-sub" style="margin-top:3px;">字段：${esc(c.fields)}</div>
-                <div class="card-sub" style="margin-top:2px;">边界：${esc(c.boundary)}</div>
-              </div>
-            </label>`).join("")}
-        </div>
-      </div>
-
-      <div class="card">
-        <div class="card-header">
           <div class="card-title">最近采集运行记录（${runs.length} 条）</div>
           <button class="btn" id="reloadRunsBtn">刷新日志</button>
         </div>
@@ -1549,9 +1741,9 @@
             <tbody>
               ${runs.map((r) => `<tr>
                 <td>${esc(shortTs(r.started_at))}</td>
-                <td>${esc(r.job_id)}</td>
-                <td>${esc(r.trigger)}</td>
-                <td><span class="badge ${r.status === "ok" ? "green" : (r.status === "running" ? "blue" : (r.status === "partial" ? "amber" : "red"))}">${esc(r.status)}</span></td>
+                <td><strong>${esc(jobNameById[r.job_id] || r.job_id)}</strong></td>
+                <td>${esc(triggerLabel(r.trigger))}</td>
+                <td>${statusBadge(r.status)}</td>
                 <td>${esc(r.summary)}</td>
               </tr>`).join("") || `<tr><td colspan="5" class="empty-state">暂无运行记录</td></tr>`}
             </tbody>
@@ -1560,7 +1752,58 @@
         ${runs.length && runs[0].log_text ? `<div style="margin-top:10px;"><div class="card-sub" style="margin-bottom:4px;">最近一次详细日志（${esc(runs[0].run_id)}）：</div><div class="code-block">${esc(runs[0].log_text)}</div></div>` : ""}
       </div>`;
 
+    const openEditor = (job = null) => {
+      const card = $("jobEditorCard");
+      if (!card) return;
+      card.classList.remove("hidden");
+      if (job) {
+        $("jobFormTitle").textContent = `编辑采集任务：${job.name}`;
+        $("jobIdInput").value = job.job_id;
+        $("jobNameInput").value = job.name;
+        $("jobTargetMode").value = job.target_mode;
+        $("jobCustomItems").value = job.custom_items || "";
+        $("jobSchedCheck").checked = !!job.schedule_hourly;
+        $("capCheckboxGrid").querySelectorAll("input[type=checkbox]").forEach((cb) => {
+          cb.checked = (job.capabilities || []).includes(cb.value);
+        });
+      } else {
+        $("jobFormTitle").textContent = "新建定时采集任务";
+        $("jobIdInput").value = "";
+        $("jobNameInput").value = "";
+        $("jobTargetMode").value = "watched";
+        $("jobCustomItems").value = "";
+        $("jobSchedCheck").checked = true;
+        $("capCheckboxGrid").querySelectorAll("input[type=checkbox]").forEach((cb) => { cb.checked = false; });
+      }
+      card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    };
+
+    $("openNewJobBtn")?.addEventListener("click", () => openEditor(null));
+    $("closeJobEditorBtn")?.addEventListener("click", () => $("jobEditorCard")?.classList.add("hidden"));
     $("syncWatchedNowBtn")?.addEventListener("click", () => triggerSync("watched_hourly"));
+    $("syncBackfillDailyBtn")?.addEventListener("click", async () => {
+      try {
+        const res = await postJson("/api/sync/backfill_daily", { lookback_days: 30 });
+        updateSyncPill(true, res.message || "补全往日日结中...");
+        renderSyncPanel({
+          running: true,
+          step_done: 0,
+          step_total: 0,
+          current_step: res.message || "正在补全往日日结...",
+          logs: [],
+        });
+        startSyncPolling();
+      } catch (err) {
+        alert("触发补全失败：" + err.message);
+      }
+    });
+    document.querySelectorAll("button[data-jump-tab]").forEach((btn) => btn.addEventListener("click", () => {
+      const tab = btn.dataset.jumpTab;
+      if (tab) {
+        document.querySelector(`.nav-item[data-tab="${tab}"]`)?.click();
+      }
+    }));
+
     $("watchCandidateSel")?.addEventListener("change", (e) => { if (e.target.value && $("watchItemIdInput")) $("watchItemIdInput").value = e.target.value; });
     $("watchAddBtn")?.addEventListener("click", async () => {
       const btn = $("watchAddBtn");
@@ -1612,15 +1855,7 @@
     }));
     document.querySelectorAll("button[data-edit-job]").forEach((btn) => btn.addEventListener("click", () => {
       const j = jobs.find((x) => x.job_id === btn.dataset.editJob);
-      if (!j) return;
-      $("jobFormTitle").textContent = `正在编辑：${j.name} (${j.job_id})`;
-      $("jobIdInput").value = j.job_id;
-      $("jobNameInput").value = j.name;
-      $("jobTargetMode").value = j.target_mode;
-      $("jobCustomItems").value = j.custom_items || "";
-      $("jobSchedCheck").checked = !!j.schedule_hourly;
-      $("capCheckboxGrid").querySelectorAll("input[type=checkbox]").forEach((cb) => { cb.checked = (j.capabilities || []).includes(cb.value); });
-      $("jobFormTitle").scrollIntoView({ behavior: "smooth" });
+      if (j) openEditor(j);
     }));
     $("saveJobBtn").addEventListener("click", async () => {
       const selectedCaps = [...$("capCheckboxGrid").querySelectorAll("input[type=checkbox]:checked")].map((cb) => cb.value);

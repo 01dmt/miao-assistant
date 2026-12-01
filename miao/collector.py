@@ -724,7 +724,7 @@ def run_sync_job(
                     _save_wh_batch(conn, active_shop, "sycm.live_item_sku", day, stamp, stamp, sku_rows, note=f"喵助理任务 {job_id}")
                     ok_parts.append(f"SKU实时 {len(sku_rows)}行")
 
-            # 5. alimama.live_campaigns
+            # 5. alimama.live_campaigns (universalBP: 关键词+人群 + onebpSite: 货品全站推广)
             if "alimama.live_campaigns" in caps:
                 emit("正在采集：[万相台计划实时]")
                 try:
@@ -736,12 +736,68 @@ def run_sync_job(
                         on_retry=make_retry_cb("[万相台计划实时]"),
                     )
                     data = payload.get("data") if isinstance(payload, dict) else {}
-                    entries = data.get("list") or []
+                    entries = list(data.get("list") or [])
+                    seen_cids = {str(r.get("campaignId")) for r in entries if isinstance(r, dict) and r.get("campaignId") is not None}
+
+                    # 万相台 universalBP 实时报表不含货品全站推广 (onebpSite)，需单独补查一次 onebpSite 实时接口
+                    site_added = 0
+                    metric_keys = (
+                        "charge", "adPv", "click", "ctr", "ecpc", "cartInshopNum", "cartDirNum", "cartIndirNum",
+                        "itemColInshopNum", "shopColDirNum", "colCartNum", "alipayInshopAmt", "alipayInshopNum",
+                        "alipayDirAmt", "alipayDirNum", "alipayIndirAmt", "alipayIndirNum", "roi", "cvr",
+                        "cartRate", "cartCost",
+                    )
+                    try:
+                        site_body = json.dumps(
+                            {
+                                "bizCode": "onebpSite",
+                                "fromRealTime": True,
+                                "source": "baseReport",
+                                "from": "pcBaseReport",
+                                "byPage": True,
+                                "byPageWithoutCount": False,
+                                "totalTag": True,
+                                "needCountAccelerate": True,
+                                "rptType": "real_time",
+                                "queryDomains": ["campaign"],
+                                "queryFieldIn": list(metric_keys),
+                                "startTime": day,
+                                "endTime": day,
+                                "splitType": "hour",
+                                "effectEqual": 15,
+                                "havingList": [],
+                                "pageSize": 100,
+                                "pageNo": 1,
+                                "offset": 0,
+                                "orderField": "charge",
+                                "orderBy": "desc",
+                                "unifyType": "zhai",
+                            },
+                            ensure_ascii=False,
+                        )
+                        site_payload = _call_json_cli(
+                            "alimama",
+                            ["api", "/report/query.json?bizCode=onebpSite", "--method", "POST", "--body", site_body],
+                            on_retry=make_retry_cb("[万相台全站实时]"),
+                        )
+                        site_list = ((site_payload.get("data") if isinstance(site_payload, dict) else {}) or {}).get("list") or []
+                        for sr in site_list:
+                            if not isinstance(sr, dict) or sr.get("campaignId") is None:
+                                continue
+                            scid = str(sr["campaignId"])
+                            if scid not in seen_cids:
+                                entries.append(sr)
+                                seen_cids.add(scid)
+                                site_added += 1
+                    except Exception as site_exc:
+                        log(f"[万相台全站实时] 补充拉取失败（已保留直通车/人群数据）：{site_exc}")
+
                     ad_stamp = datetime.now(CN).isoformat(timespec="seconds")
                     ad_rows = []
                     attr_keys = ("sceneId", "bizCode", "originalSceneId", "originalSceneName", "scene1Name", "displayStatus", "onlineStatus", "gmtModified", "dayBudget", "totalBudget")
-                    metric_keys = ("charge", "adPv", "click", "ctr", "ecpc", "cartInshopNum", "cartDirNum", "cartIndirNum", "itemColInshopNum", "shopColDirNum", "colCartNum", "alipayInshopAmt", "alipayInshopNum", "alipayDirAmt", "alipayDirNum", "alipayIndirAmt", "alipayIndirNum", "roi", "cvr", "cartRate", "cartCost")
                     for r in entries:
+                        if not isinstance(r, dict) or r.get("campaignId") is None:
+                            continue
                         cid = str(r["campaignId"])
                         attrs = {k: r[k] for k in attr_keys if k in r and r[k] is not None}
                         metrics = {k: r[k] for k in metric_keys if k in r}
@@ -749,7 +805,7 @@ def run_sync_job(
                     _save_wh_batch(conn, active_shop, "alimama.live_campaigns", day, ad_stamp, ad_stamp, ad_rows, note=f"喵助理任务 {job_id}")
                     ok_parts.append(f"万相台计划 {len(ad_rows)}条")
                     emit(done_delta=1)
-                    log(f"[万相台计划实时] 成功 ({len(ad_rows)} 条)")
+                    log(f"[万相台计划实时] 成功 ({len(ad_rows)} 条，含全站 {site_added} 条)")
                 except Exception as exc:
                     err_parts.append("alimama.live_campaigns")
                     emit(done_delta=1)
@@ -899,34 +955,47 @@ def find_missing_daily_dates(
     db_path: Path = DEFAULT_DB,
     shop: str | None = None,
     lookback_days: int = 30,
-) -> list[tuple[str, bool, bool]]:
-    """Return [(date_str, missing_sycm, missing_alimama), ...] within [yesterday-(lookback-1) .. yesterday]."""
+) -> list[tuple[str, bool, bool, list[str]]]:
+    """Return [(date_str, missing_sycm, missing_alimama, missing_flow_item_ids), ...] within [yesterday-(lookback-1) .. yesterday]."""
     active_shop = _infer_shop(db_path, shop)
     yesterday = datetime.now(CN).date() - timedelta(days=1)
     days = [(yesterday - timedelta(days=i)).isoformat() for i in range(max(1, int(lookback_days)) - 1, -1, -1)]
     has_sycm: set[str] = set()
     has_ad: set[str] = set()
+    has_flow: set[tuple[str, str]] = set()
+    watched_iids: list[str] = []
     if db_path.is_file():
         with sqlite3.connect(db_path) as conn:
             ensure_miao_schema(conn)
-            for ds, dt in conn.execute(
+            watched_iids = [
+                str(r[0]) for r in conn.execute(
+                    "SELECT item_id FROM watched_items WHERE shop = ? AND enabled = 1 ORDER BY added_at ASC",
+                    (active_shop,),
+                ).fetchall()
+            ]
+            for ds, dt, sc, rc, st in conn.execute(
                 """
-                SELECT DISTINCT dataset, report_date
+                SELECT dataset, report_date, scope, row_count, status
                 FROM warehouse_batch
-                WHERE shop = ? AND dataset IN ('sycm.daily_items', 'alimama.campaigns') AND row_count > 0
+                WHERE shop = ? AND dataset IN ('sycm.daily_items', 'alimama.campaigns', 'sycm.daily_item_flow')
                 """,
                 (active_shop,),
             ):
-                if ds == "sycm.daily_items":
+                if ds == "sycm.daily_items" and (rc or 0) > 0:
                     has_sycm.add(str(dt))
-                elif ds == "alimama.campaigns":
+                elif ds == "alimama.campaigns" and (rc or 0) > 0:
                     has_ad.add(str(dt))
-    out: list[tuple[str, bool, bool]] = []
+                elif ds == "sycm.daily_item_flow" and ((rc or 0) > 0 or st in ("returned", "empty")):
+                    parts = str(sc or "").split(":")
+                    if len(parts) >= 3 and parts[0] == "day":
+                        has_flow.add((str(dt), parts[2]))
+    out: list[tuple[str, bool, bool, list[str]]] = []
     for d in days:
         ms = d not in has_sycm
         ma = d not in has_ad
-        if ms or ma:
-            out.append((d, ms, ma))
+        mf = [iid for iid in watched_iids if (d, iid) not in has_flow]
+        if ms or ma or mf:
+            out.append((d, ms, ma, mf))
     return out
 
 
@@ -940,20 +1009,28 @@ def backfill_daily_settled(
     trigger: str = "ui",
     progress_cb: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
-    """Backfill missing settled daily data (`sycm.daily_items` + `alimama.campaigns`) for past dates."""
+    """Backfill missing settled daily data (`sycm.daily_items` + `alimama.campaigns` + `sycm.daily_item_flow`) for past dates."""
     active_shop = _infer_shop(db_path, shop)
     run_id = f"daily_{datetime.now(CN).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:4]}"
     started_at = datetime.now(CN).isoformat(timespec="seconds")
     logs: list[str] = []
 
+    watched_titles: dict[str, str] = {}
+    if db_path.is_file():
+        with sqlite3.connect(db_path) as conn:
+            ensure_miao_schema(conn)
+            for iid, title in _resolve_targets(conn, active_shop, "watched", ""):
+                watched_titles[iid] = title
+
     if dates:
         yesterday_iso = (datetime.now(CN).date() - timedelta(days=1)).isoformat()
-        plan = [(d.strip(), True, True) for d in sorted(set(dates)) if d.strip() and d.strip() <= yesterday_iso]
+        all_watched = list(watched_titles.keys())
+        plan = [(d.strip(), True, True, list(all_watched)) for d in sorted(set(dates)) if d.strip() and d.strip() <= yesterday_iso]
     else:
         plan = find_missing_daily_dates(db_path, active_shop, lookback_days=lookback_days)
 
-    step_total = sum((1 if ms else 0) + (1 if ma else 0) for _, ms, ma in plan)
-    prog = {"job_name": "往日日结补全", "step_done": 0, "step_total": step_total, "current_step": "正在扫描缺失日结日期..."}
+    step_total = sum((1 if ms else 0) + (1 if ma else 0) + len(mf) for _, ms, ma, mf in plan)
+    prog = {"job_name": "关注商品-日报", "step_done": 0, "step_total": step_total, "current_step": "正在扫描缺失日结日期..."}
 
     def emit(step_text: str | None = None, *, done_delta: int = 0) -> None:
         if done_delta:
@@ -1007,7 +1084,14 @@ def backfill_daily_settled(
         stage = Path(tmp).resolve()
         with sqlite3.connect(db_path) as conn:
             ensure_miao_schema(conn)
-            for d, need_sycm, need_ad in plan:
+            with conn:
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO dataset_catalog
+                    VALUES('sycm.daily_item_flow', '生意参谋 / 单品日结流量来源', '店铺 × 日期 × 单品 × 来源节点', '无线端已结算单品流量来源树（含手淘搜索-商品及其他）')
+                    """
+                )
+            for d, need_sycm, need_ad, flow_iids in plan:
                 day_ok = True
                 stamp = datetime.now(CN).isoformat(timespec="seconds")
                 if need_sycm:
@@ -1061,6 +1145,37 @@ def backfill_daily_settled(
                         emit(done_delta=1)
                         log(f"[日结计划] {d} 失败：{exc}")
                     time.sleep(delay)
+
+                for iid in flow_iids:
+                    title = watched_titles.get(iid, iid)
+                    emit(f"正在补全 {d} 手淘搜索-商品及其他 ({title})...")
+                    try:
+                        payload = _call_json_cli(
+                            "sycm",
+                            [
+                                "api", "/flow/v3/item/source/v3.json",
+                                "--param", f"itemId={iid}", "--param", "device=2", "--param", "belong=all",
+                                "--param", "dateType=day", "--param", f"dateRange={d}|{d}",
+                                "--param", "page=1", "--param", "pageSize=50",
+                                "--param", "order=desc", "--param", "orderBy=uv",
+                                "--param", "indexCode=uv,payByrCnt,payAmt,payRate",
+                            ],
+                            on_retry=make_retry_cb(f"[日结流量来源] {d} {iid}"),
+                        )
+                        rows = _flatten_flow_rows(iid, title, payload)
+                        _save_wh_batch(
+                            conn, active_shop, "sycm.daily_item_flow", d, f"day:{d}:{iid}", stamp, rows,
+                            status="returned" if rows else "empty", note="喵助理日结流量来源（含手淘搜索-商品及其他）",
+                        )
+                        ok_count += 1
+                        emit(done_delta=1)
+                        log(f"[日结流量来源] {d} {iid} 成功 ({len(rows)} 节点)")
+                    except Exception as exc:
+                        day_ok = False
+                        err_parts.append(f"flow:{d}:{iid}")
+                        emit(done_delta=1)
+                        log(f"[日结流量来源] {d} {iid} 失败：{exc}")
+                    time.sleep(max(0.4, delay * 0.5))
 
                 if day_ok:
                     filled_dates.append(d)

@@ -426,7 +426,16 @@ def make_handler(
                     elif path == "/api/watched":
                         self._send_json(mq.list_watched_items(conn, shop))
                     elif path == "/api/jobs":
-                        self._send_json({"jobs": mq.list_sync_jobs(conn), "capabilities": collector.list_capabilities()})
+                        self._send_json({
+                            "jobs": mq.list_sync_jobs(conn),
+                            "capabilities": collector.list_capabilities(),
+                            "scheduler": {
+                                "hourly_builtin_enabled": (os.environ.get("MIAO_ENABLE_HOURLY_SCHEDULER") or "").strip().lower() in ("1", "true", "yes"),
+                                "hourly_window": "01:00–23:00 每小时整点（0 点不抓）",
+                                "daily_times": ["09:05", "12:05"],
+                                "daily_lookback_days": 7,
+                            },
+                        })
                     elif path == "/api/overview":
                         self._send_json(mq.get_overview(conn, shop, start, end))
                     elif path == "/api/products":
@@ -618,7 +627,7 @@ def _start_daily_auto_scheduler(db_path: Path, stop_event: threading.Event, enab
             try:
                 now = datetime.now(CN)
                 slot = now.strftime("%Y-%m-%d-%H")
-                if enable_hourly and 0 <= now.minute <= 4 and slot not in attempted_hourly_slots:
+                if enable_hourly and 1 <= now.hour <= 23 and 0 <= now.minute <= 4 and slot not in attempted_hourly_slots:
                     with _SYNC_LOCK:
                         busy = bool(_ACTIVE_SYNC["running"])
                     if not busy:

@@ -330,17 +330,64 @@ def get_watched_daily(
                 bucket["carts"] += cm.get("cartInshopNum", 0.0)
                 bucket["collects"] += cm.get("itemColInshopNum", 0.0)
 
+        # 2c. sycm.daily_item_flow -> exact 无线端「手淘搜索-商品及其他」settled daily UV & payByrCnt
+        flow_fetched: set[tuple[str, str]] = set()
+        flow_search_item: dict[tuple[str, str], dict[str, float]] = {}
+        try:
+            for r in conn.execute(
+                f"""
+                SELECT report_date, scope, row_count, status
+                FROM warehouse_batch
+                WHERE shop = ? AND dataset = 'sycm.daily_item_flow' AND report_date IN ({placeholders})
+                """,
+                (active_shop, *settled_dates),
+            ):
+                if (r["row_count"] or 0) > 0 or str(r["status"] or "") in ("returned", "empty"):
+                    parts = str(r["scope"] or "").split(":")
+                    if len(parts) >= 3 and parts[0] == "day":
+                        flow_fetched.add((parts[2], str(r["report_date"])))
+            for r in conn.execute(
+                f"""
+                SELECT r.report_date,
+                       json_extract(r.attrs, '$.item_id') AS item_id,
+                       m.metric,
+                       m.value
+                FROM warehouse_row r
+                JOIN warehouse_metric m
+                  ON m.shop = r.shop AND m.dataset = r.dataset
+                 AND m.report_date = r.report_date AND m.scope = r.scope
+                 AND m.entity_id = r.entity_id
+                WHERE r.shop = ? AND r.dataset = 'sycm.daily_item_flow'
+                  AND r.report_date IN ({placeholders})
+                  AND json_extract(r.attrs, '$.pageName') = '手淘搜索-商品及其他'
+                  AND m.metric IN ('uv', 'payByrCnt')
+                """,
+                (active_shop, *settled_dates),
+            ):
+                iid = str(r["item_id"] or "").strip()
+                if not iid:
+                    continue
+                if watched_order and iid not in watched_order:
+                    continue
+                flow_search_item.setdefault((iid, str(r["report_date"])), {})[str(r["metric"])] = float(r["value"])
+        except sqlite3.OperationalError:
+            pass
+
         for iid in candidate_iids:
             for dt in settled_dates:
                 im = item_metrics_by_day.get((iid, dt))
                 am = ad_by_item_day.get((iid, dt))
-                if not im and not am:
+                fm = flow_search_item.get((iid, dt))
+                has_flow_day = (iid, dt) in flow_fetched
+                if not im and not am and not has_flow_day:
                     continue
                 im = im or {}
                 am = am or {}
                 ztc = am.get("ztc")
                 crw = am.get("crowd")
                 sit = am.get("site")
+                search_uv = (fm.get("uv", 0.0) if fm else 0.0) if has_flow_day else None
+                search_pay = (fm.get("payByrCnt", 0.0) if fm else 0.0) if has_flow_day else None
                 per_item_days.setdefault(iid, {})[dt] = {
                     "date": dt,
                     "source": "daily",
@@ -352,8 +399,8 @@ def get_watched_daily(
                         "pay_buyers": im.get("payByrCnt"),
                         "cart_cnt": im.get("itemCartCnt"),
                         "collect_cnt": im.get("itemCltByrCnt"),
-                        "search_item_uv": im.get("seGuideUv"),
-                        "search_item_pay_buyers": im.get("seGuidePayByrCnt"),
+                        "search_item_uv": search_uv,
+                        "search_item_pay_buyers": search_pay,
                         "ztc_spend": round(ztc["spend"], 2) if ztc else None,
                         "ztc_clicks": ztc["clicks"] if ztc else None,
                         "ztc_dir_orders": ztc["dir_orders"] if ztc else None,
@@ -394,22 +441,34 @@ def get_watched_daily(
     recent_30 = [(yesterday - timedelta(days=i)).isoformat() for i in range(29, -1, -1)]
     settled_sycm: set[str] = set()
     settled_ad: set[str] = set()
+    settled_flow: set[tuple[str, str]] = set()
     try:
         for r in conn.execute(
             """
-            SELECT DISTINCT dataset, report_date
+            SELECT dataset, report_date, scope, row_count, status
             FROM warehouse_batch
-            WHERE shop = ? AND dataset IN ('sycm.daily_items', 'alimama.campaigns') AND row_count > 0
+            WHERE shop = ? AND dataset IN ('sycm.daily_items', 'alimama.campaigns', 'sycm.daily_item_flow')
             """,
             (active_shop,),
         ):
-            if r["dataset"] == "sycm.daily_items":
+            ds = str(r["dataset"])
+            if ds == "sycm.daily_items" and (r["row_count"] or 0) > 0:
                 settled_sycm.add(str(r["report_date"]))
-            else:
+            elif ds == "alimama.campaigns" and (r["row_count"] or 0) > 0:
                 settled_ad.add(str(r["report_date"]))
+            elif ds == "sycm.daily_item_flow" and ((r["row_count"] or 0) > 0 or str(r["status"] or "") in ("returned", "empty")):
+                parts = str(r["scope"] or "").split(":")
+                if len(parts) >= 3 and parts[0] == "day":
+                    settled_flow.add((parts[2], str(r["report_date"])))
     except sqlite3.OperationalError:
         pass
-    missing_daily_dates = [d for d in recent_30 if (d not in settled_sycm) or (d not in settled_ad)]
+    watched_iids_list = list(watched_order.keys())
+    missing_daily_dates = [
+        d for d in recent_30
+        if (d not in settled_sycm)
+        or (d not in settled_ad)
+        or any((iid, d) not in settled_flow for iid in watched_iids_list)
+    ]
 
     return {
         "shop": active_shop,

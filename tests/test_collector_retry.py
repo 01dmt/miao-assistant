@@ -320,6 +320,142 @@ class TestCollectorRetry(unittest.TestCase):
             self.assertEqual(len(q["rows"]), 1)
             self.assertEqual(q["rows"][0]["pay_amt"], 200.0)
 
+    def test_daily_search_uses_flow_item_search_node(self):
+        """Daily board search metrics must come from sycm.daily_item_flow '手淘搜索-商品及其他', not seGuideUv."""
+        from miao import query as mq
+        from miao.schema import ensure_miao_schema
+
+        def fake_cli(platform, argv, **kwargs):
+            if platform == "sycm" and argv[0] == "item-list":
+                return {
+                    "code": 0,
+                    "data": {
+                        "data": [
+                            {
+                                "item": {"itemId": "934622231301", "title": "测试商品"},
+                                "payAmt": {"value": 1000.0},
+                                "itmUv": {"value": 300},
+                                "payItmCnt": {"value": 10},
+                                "payByrCnt": {"value": 10},
+                                "seGuideUv": {"value": 99},
+                                "seGuidePayByrCnt": {"value": 9},
+                            }
+                        ]
+                    },
+                }
+            if platform == "alimama":
+                return {"data": {"list": []}}
+            if platform == "sycm" and argv[0] == "api" and "/flow/v3/item/source/v3.json" in argv:
+                return {
+                    "code": 0,
+                    "data": {
+                        "data": [
+                            {
+                                "pageId": {"value": "23.s1150"},
+                                "pageName": {"value": "手淘搜索"},
+                                "uv": {"value": 24},
+                                "payByrCnt": {"value": 4},
+                                "children": [
+                                    {
+                                        "pageId": {"value": "23.s1150.3"},
+                                        "pageName": {"value": "手淘搜索-商品及其他"},
+                                        "uv": {"value": 16},
+                                        "payByrCnt": {"value": 4},
+                                    },
+                                    {
+                                        "pageId": {"value": "23.s1150.1"},
+                                        "pageName": {"value": "手淘搜索-短视频"},
+                                        "uv": {"value": 8},
+                                        "payByrCnt": {"value": 0},
+                                    },
+                                ],
+                            }
+                        ]
+                    },
+                }
+            raise AssertionError(f"Unexpected call: {platform} {argv}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "miao.sqlite3"
+            with sqlite3.connect(db) as conn:
+                ensure_miao_schema(conn)
+                conn.execute(
+                    "INSERT INTO watched_items(shop, item_id, alias, title, pict_url, enabled, added_at) VALUES(?,?,?,?,?,?,?)",
+                    ("测试店", "934622231301", "主推", "测试商品", "", 1, "2026-11-30T10:00:00+08:00"),
+                )
+            with patch.object(collector, "_call_json_cli", side_effect=fake_cli):
+                res = collector.backfill_daily_settled(
+                    db, shop="测试店", dates=["2026-11-30"], delay=0.0
+                )
+            self.assertEqual(res["status"], "ok")
+            with sqlite3.connect(db) as conn:
+                conn.row_factory = sqlite3.Row
+                daily = mq.get_watched_daily(conn, "测试店", "2026-11-30", "2026-11-30")
+            m = daily["link_daily_board"][0]["rows"][0]["metrics"]
+            self.assertEqual(m["search_item_uv"], 16.0)
+            self.assertEqual(m["search_item_pay_buyers"], 4.0)
+
+    def test_hourly_live_campaigns_includes_onebp_site(self):
+        """alimama.live_campaigns must merge onebpSite realtime campaigns alongside universalBP."""
+        from miao.schema import ensure_miao_schema
+
+        def fake_cli(platform, argv, **kwargs):
+            if platform == "alimama" and argv[0] == "report-realtime":
+                return {
+                    "data": {
+                        "list": [
+                            {
+                                "campaignId": 1001,
+                                "campaignName": "关键词推广_主推",
+                                "bizCode": "onebpSearch",
+                                "originalSceneName": "关键词推广",
+                                "charge": 50.0,
+                                "click": 40,
+                            }
+                        ]
+                    }
+                }
+            if platform == "alimama" and argv[0] == "api" and "onebpSite" in argv[1]:
+                return {
+                    "data": {
+                        "list": [
+                            {
+                                "campaignId": 84962623901,
+                                "campaignName": "货品全站推广_20261116_113329_109431533",
+                                "bizCode": "onebpSite",
+                                "originalSceneName": "货品全站推广",
+                                "scene1Name": "货品全站推广",
+                                "charge": 129.39,
+                                "click": 103,
+                                "cartInshopNum": 2,
+                                "alipayDirNum": 0,
+                            }
+                        ]
+                    }
+                }
+            raise AssertionError(f"Unexpected call: {platform} {argv}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "miao.sqlite3"
+            with sqlite3.connect(db) as conn:
+                ensure_miao_schema(conn)
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO sync_jobs(job_id, name, description, capabilities_json, target_mode, custom_items, schedule_hourly, enabled, updated_at)
+                    VALUES('test_ad_only', '仅广告实时', '', '["alimama.live_campaigns"]', 'shop', '', 0, 1, '2026-12-01T10:00:00+08:00')
+                    """
+                )
+            with patch.object(collector, "_call_json_cli", side_effect=fake_cli):
+                res = collector.run_sync_job(db, "test_ad_only", shop="测试店", delay=0.0)
+            self.assertEqual(res["status"], "ok")
+            with sqlite3.connect(db) as conn:
+                rows = conn.execute(
+                    "SELECT entity_id, json_extract(attrs, '$.bizCode') FROM warehouse_row WHERE dataset='alimama.live_campaigns'"
+                ).fetchall()
+            by_cid = {r[0]: r[1] for r in rows}
+            self.assertEqual(by_cid.get("1001"), "onebpSearch")
+            self.assertEqual(by_cid.get("84962623901"), "onebpSite")
+
 
 if __name__ == "__main__":
     unittest.main()

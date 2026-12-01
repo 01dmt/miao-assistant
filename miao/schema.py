@@ -211,8 +211,8 @@ CREATE TABLE IF NOT EXISTS miao_settings (
 DEFAULT_JOBS = [
     (
         "watched_hourly",
-        "关注商品整点核心监控",
-        "每整点自动采集全部关注商品的单品总览、无线端实时流量来源与万相台计划实时（3 个纯 API，不开浏览器）。",
+        "关注商品-小时报",
+        "每整点自动抓取关注商品的单品总览、实时流量来源与万相台计划实时数据",
         ["sycm.item_overview", "sycm.item_flow", "alimama.live_campaigns"],
         "watched",
         "",
