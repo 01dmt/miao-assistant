@@ -237,6 +237,89 @@ class MiaoAssistantTests(unittest.TestCase):
             self.assertTrue(info["enabled"])
             self.assertEqual(info["url"], "https://10.10.10.3:4321/")
 
+    def test_feishu_notify_channel(self):
+        from unittest import mock
+        from miao import notify
+
+        # 1. Self-built App mode (personal direct message)
+        saved_app = notify.save_notify_config(
+            self.db_path,
+            {
+                "enabled": True,
+                "channels": {
+                    "feishu": {
+                        "enabled": True,
+                        "mode": "app",
+                        "app_id": "cli_test123",
+                        "app_secret": "sec_test456",
+                        "receive_id": "ou_testuser789",
+                        "receive_id_type": "auto",
+                        "url": "http://10.10.10.3:4320/",
+                    }
+                },
+            },
+        )
+        self.assertEqual(saved_app["channels"]["feishu"]["mode"], "app")
+        self.assertEqual(notify._infer_feishu_receive_id_type("ou_abc"), "open_id")
+        self.assertEqual(notify._infer_feishu_receive_id_type("a@b.com"), "email")
+        self.assertEqual(notify._infer_feishu_receive_id_type("oc_grp"), "chat_id")
+
+        calls = []
+
+        class _FakeResp:
+            def __init__(self, payload: bytes):
+                self.status = 200
+                self._payload = payload
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return self._payload
+
+        def fake_app_urlopen(req, timeout=10):
+            body = json.loads(req.data.decode("utf-8"))
+            calls.append((req.full_url, body))
+            if "tenant_access_token" in req.full_url:
+                return _FakeResp(b'{"code": 0, "tenant_access_token": "t-fake-token", "expire": 7200}')
+            return _FakeResp(b'{"code": 0, "msg": "success"}')
+
+        with mock.patch.object(notify, "urlopen", side_effect=fake_app_urlopen):
+            res_app = notify.dispatch_notification(self.db_path, "🐱 15:00 小时报", "测试正文", subtitle="副标题")
+        self.assertTrue(res_app["ok"])
+        self.assertEqual(len(calls), 2)
+        self.assertIn("receive_id_type=open_id", calls[1][0])
+        self.assertEqual(calls[1][1]["receive_id"], "ou_testuser789")
+        self.assertEqual(calls[1][1]["msg_type"], "interactive")
+
+        # 2. Group Webhook mode with signing
+        notify.save_notify_config(
+            self.db_path,
+            {
+                "enabled": True,
+                "channels": {
+                    "feishu": {
+                        "enabled": True,
+                        "mode": "webhook",
+                        "webhook_url": "https://open.feishu.cn/open-apis/bot/v2/hook/test-token",
+                        "secret": "test-secret",
+                    }
+                },
+            },
+        )
+        self.assertEqual(len(notify._feishu_sign("1700000000", "test-secret")), 44)
+        captured = {}
+
+        def fake_wh_urlopen(req, timeout=10):
+            captured["url"] = req.full_url
+            captured["body"] = json.loads(req.data.decode("utf-8"))
+            return _FakeResp(b'{"code": 0, "msg": "success"}')
+
+        with mock.patch.object(notify, "urlopen", side_effect=fake_wh_urlopen):
+            res = notify.dispatch_notification(self.db_path, "🐱 15:00 小时报", "测试正文", subtitle="副标题")
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["results"][0]["channel"], "feishu")
+        self.assertEqual(captured["body"]["msg_type"], "interactive")
+        self.assertIn("sign", captured["body"])
+        self.assertIn("timestamp", captured["body"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,10 +1,14 @@
-"""喵助理通知渠道管理与小时报推送（首版支持 Bark，预留多渠道扩展）。"""
+"""喵助理通知渠道管理与小时报推送（支持 Bark 与飞书机器人，预留多渠道扩展）。"""
 from __future__ import annotations
 
+import base64
 from datetime import datetime
+import hashlib
+import hmac
 import json
 from pathlib import Path
 import sqlite3
+import time
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
@@ -29,9 +33,9 @@ CHANNELS_META: list[dict[str, Any]] = [
     },
     {
         "id": "feishu",
-        "name": "飞书机器人",
-        "status": "planned",
-        "description": "预留渠道，后续版本支持飞书自定义机器人。",
+        "name": "飞书推送（自建应用 / 群机器人）",
+        "status": "supported",
+        "description": "支持飞书自建应用私聊直推个人（App ID + Secret）与群自定义机器人 Webhook，安卓不杀后台 100% 必达。",
     },
     {
         "id": "dingtalk",
@@ -60,7 +64,18 @@ DEFAULT_NOTIFY_CONFIG: dict[str, Any] = {
             "level": "active",
             "icon": "",
             "url": "http://127.0.0.1:4320/",
-        }
+        },
+        "feishu": {
+            "enabled": False,
+            "mode": "app",
+            "app_id": "",
+            "app_secret": "",
+            "receive_id": "",
+            "receive_id_type": "auto",
+            "webhook_url": "",
+            "secret": "",
+            "url": "",
+        },
     },
 }
 
@@ -97,6 +112,18 @@ def _deep_merge_notify_config(raw: dict[str, Any] | None) -> dict[str, Any]:
                 if parsed.scheme and parsed.netloc and parts:
                     b["server_url"] = f"{parsed.scheme}://{parsed.netloc}"
                     b["device_key"] = parts[0]
+        feishu_in = chs.get("feishu")
+        if isinstance(feishu_in, dict):
+            f = cfg["channels"]["feishu"]
+            if "enabled" in feishu_in:
+                f["enabled"] = bool(feishu_in["enabled"])
+            for k in ("mode", "app_id", "app_secret", "receive_id", "receive_id_type", "webhook_url", "secret", "url"):
+                if k in feishu_in and feishu_in[k] is not None:
+                    f[k] = str(feishu_in[k]).strip()
+            if f["mode"] not in ("app", "webhook"):
+                f["mode"] = "webhook" if (f["webhook_url"] and not f["app_id"]) else "app"
+            if f["receive_id_type"] not in ("auto", "open_id", "user_id", "union_id", "email", "chat_id"):
+                f["receive_id_type"] = "auto"
     return cfg
 
 
@@ -114,7 +141,15 @@ def get_notify_config(db_path: Path = DEFAULT_DB) -> dict[str, Any]:
 
 
 def save_notify_config(db_path: Path, payload: dict[str, Any]) -> dict[str, Any]:
-    cfg = _deep_merge_notify_config(payload)
+    existing = get_notify_config(db_path)
+    merged_in = json.loads(json.dumps(payload)) if isinstance(payload, dict) else {}
+    # Preserve any existing channel config omitted by an older client payload
+    in_chs = merged_in.get("channels")
+    if isinstance(in_chs, dict):
+        for ch_key, ch_val in (existing.get("channels") or {}).items():
+            if ch_key not in in_chs:
+                in_chs[ch_key] = ch_val
+    cfg = _deep_merge_notify_config(merged_in)
     now = datetime.now(CN).isoformat(timespec="seconds")
     with sqlite3.connect(db_path) as conn:
         ensure_miao_schema(conn)
@@ -220,6 +255,237 @@ def send_bark(
         return {"channel": "bark", "ok": False, "error": str(exc)}
 
 
+def _feishu_sign(timestamp: str, secret: str) -> str:
+    """Compute Feishu custom bot webhook HMAC-SHA256 signature."""
+    string_to_sign = f"{timestamp}\n{secret}"
+    hmac_code = hmac.new(string_to_sign.encode("utf-8"), digestmod=hashlib.sha256).digest()
+    return base64.b64encode(hmac_code).decode("utf-8")
+
+
+def _infer_feishu_receive_id_type(receive_id: str, configured: str = "auto") -> str:
+    if configured and configured != "auto":
+        return configured
+    rid = receive_id.strip()
+    if rid.startswith("ou_"):
+        return "open_id"
+    if rid.startswith("oc_"):
+        return "chat_id"
+    if rid.startswith("on_"):
+        return "union_id"
+    if "@" in rid:
+        return "email"
+    return "user_id"
+
+
+def _build_feishu_card(
+    title: str,
+    body: str,
+    *,
+    subtitle: str | None = None,
+    level: str | None = None,
+    jump_url: str = "",
+) -> dict[str, Any]:
+    is_alert = (level == "timeSensitive") or ("失败" in title) or ("🚨" in title) or ("⚠️" in title)
+    header_template = "red" if ("失败" in title or "⚠️" in title) else ("orange" if is_alert else "blue")
+
+    md_parts = []
+    if subtitle:
+        md_parts.append(f"**{subtitle}**")
+    if body:
+        md_parts.append(body)
+    elements: list[dict[str, Any]] = [
+        {"tag": "div", "text": {"tag": "lark_md", "content": "\n\n".join(md_parts) or title}}
+    ]
+    if jump_url:
+        elements.append(
+            {
+                "tag": "action",
+                "actions": [
+                    {
+                        "tag": "button",
+                        "text": {"tag": "plain_text", "content": "打开喵助理看板"},
+                        "type": "primary",
+                        "url": jump_url,
+                    }
+                ],
+            }
+        )
+    return {
+        "config": {"wide_screen_mode": True},
+        "header": {
+            "title": {"tag": "plain_text", "content": title},
+            "template": header_template,
+        },
+        "elements": elements,
+    }
+
+
+def _send_feishu_app(
+    feishu_cfg: dict[str, Any],
+    title: str,
+    body: str,
+    *,
+    subtitle: str | None = None,
+    level: str | None = None,
+    timeout: int = 10,
+) -> dict[str, Any]:
+    """Send an interactive card via Feishu self-built App Open API (direct to user or chat)."""
+    app_id = str(feishu_cfg.get("app_id") or "").strip()
+    app_secret = str(feishu_cfg.get("app_secret") or "").strip()
+    receive_id = str(feishu_cfg.get("receive_id") or "").strip()
+    if not app_id or not app_secret:
+        return {"channel": "feishu", "ok": False, "error": "未配置飞书自建应用 App ID 或 App Secret"}
+    if not receive_id:
+        return {"channel": "feishu", "ok": False, "error": "未配置接收者 ID（open_id / 邮箱 / user_id / chat_id）"}
+
+    # Step 1: Fetch tenant_access_token
+    tok_req = Request(
+        "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal",
+        data=json.dumps({"app_id": app_id, "app_secret": app_secret}).encode("utf-8"),
+        headers={"Content-Type": "application/json; charset=utf-8", "User-Agent": "miao-assistant/1.0"},
+        method="POST",
+    )
+    try:
+        with urlopen(tok_req, timeout=timeout) as resp:
+            tok_data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        if tok_data.get("code", -1) != 0 or not tok_data.get("tenant_access_token"):
+            return {
+                "channel": "feishu",
+                "ok": False,
+                "error": f"获取 tenant_access_token 失败 (code={tok_data.get('code')}): {tok_data.get('msg')}",
+            }
+        token = str(tok_data["tenant_access_token"])
+    except HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")[:300]
+        return {"channel": "feishu", "ok": False, "http_status": exc.code, "error": f"鉴权 HTTP {exc.code}: {detail}"}
+    except URLError as exc:
+        return {"channel": "feishu", "ok": False, "error": f"鉴权网络错误：{exc.reason}"}
+    except Exception as exc:
+        return {"channel": "feishu", "ok": False, "error": f"鉴权异常：{exc}"}
+
+    # Step 2: Send interactive card message
+    rid_type = _infer_feishu_receive_id_type(receive_id, str(feishu_cfg.get("receive_id_type") or "auto"))
+    card = _build_feishu_card(
+        title,
+        body,
+        subtitle=subtitle,
+        level=level,
+        jump_url=str(feishu_cfg.get("url") or "").strip(),
+    )
+    msg_payload = {
+        "receive_id": receive_id,
+        "msg_type": "interactive",
+        "content": json.dumps(card, ensure_ascii=False),
+    }
+    msg_req = Request(
+        f"https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type={rid_type}",
+        data=json.dumps(msg_payload, ensure_ascii=False).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json; charset=utf-8",
+            "Authorization": f"Bearer {token}",
+            "User-Agent": "miao-assistant/1.0",
+        },
+        method="POST",
+    )
+    try:
+        with urlopen(msg_req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            try:
+                data = json.loads(raw)
+            except ValueError:
+                data = {"raw": raw}
+            code = data.get("code", 0) if isinstance(data, dict) else 0
+            ok = resp.status == 200 and code == 0
+            msg = (data.get("msg") or "ok") if isinstance(data, dict) else raw
+            return {
+                "channel": "feishu",
+                "ok": ok,
+                "http_status": resp.status,
+                "message": f"app({rid_type}): {msg}",
+                "error": None if ok else f"code={code}: {msg}",
+            }
+    except HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")[:300]
+        return {"channel": "feishu", "ok": False, "http_status": exc.code, "error": f"发消息 HTTP {exc.code}: {detail}"}
+    except URLError as exc:
+        return {"channel": "feishu", "ok": False, "error": f"发消息网络错误：{exc.reason}"}
+    except Exception as exc:
+        return {"channel": "feishu", "ok": False, "error": str(exc)}
+
+
+def send_feishu(
+    feishu_cfg: dict[str, Any],
+    title: str,
+    body: str,
+    *,
+    subtitle: str | None = None,
+    level: str | None = None,
+    timeout: int = 10,
+) -> dict[str, Any]:
+    """Send an interactive card notification via Feishu self-built App or custom bot webhook."""
+    mode = str(feishu_cfg.get("mode") or "app").strip()
+    if mode == "app":
+        return _send_feishu_app(feishu_cfg, title, body, subtitle=subtitle, level=level, timeout=timeout)
+
+    webhook_url = str(feishu_cfg.get("webhook_url") or "").strip()
+    if not webhook_url:
+        return {"channel": "feishu", "ok": False, "error": "未配置飞书机器人 Webhook 地址"}
+    if not webhook_url.startswith(("http://", "https://")):
+        return {"channel": "feishu", "ok": False, "error": "飞书 Webhook 地址必须以 https:// 开头"}
+
+    card = _build_feishu_card(
+        title,
+        body,
+        subtitle=subtitle,
+        level=level,
+        jump_url=str(feishu_cfg.get("url") or "").strip(),
+    )
+    payload: dict[str, Any] = {"msg_type": "interactive", "card": card}
+    secret = str(feishu_cfg.get("secret") or "").strip()
+    if secret:
+        ts = str(int(time.time()))
+        payload["timestamp"] = ts
+        payload["sign"] = _feishu_sign(ts, secret)
+
+    req = Request(
+        webhook_url,
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers={"Content-Type": "application/json; charset=utf-8", "User-Agent": "miao-assistant/1.0"},
+        method="POST",
+    )
+    try:
+        with urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            try:
+                data = json.loads(raw)
+            except ValueError:
+                data = {"raw": raw}
+            code = data.get("code", data.get("StatusCode", 0)) if isinstance(data, dict) else 0
+            ok = resp.status == 200 and code == 0
+            msg = (data.get("msg") or data.get("StatusMessage") or "ok") if isinstance(data, dict) else raw
+            return {
+                "channel": "feishu",
+                "ok": ok,
+                "http_status": resp.status,
+                "message": msg,
+                "error": None if ok else f"code={code}: {msg}",
+            }
+    except HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")[:300]
+        return {"channel": "feishu", "ok": False, "http_status": exc.code, "error": f"HTTP {exc.code}: {detail}"}
+    except URLError as exc:
+        return {"channel": "feishu", "ok": False, "error": f"网络错误：{exc.reason}"}
+    except Exception as exc:
+        return {"channel": "feishu", "ok": False, "error": str(exc)}
+
+
+def _feishu_is_configured(feishu_cfg: dict[str, Any]) -> bool:
+    mode = str(feishu_cfg.get("mode") or "app").strip()
+    if mode == "app":
+        return bool(feishu_cfg.get("app_id") and feishu_cfg.get("app_secret") and feishu_cfg.get("receive_id"))
+    return bool(feishu_cfg.get("webhook_url"))
+
+
 def dispatch_notification(
     db_path: Path,
     title: str,
@@ -236,15 +502,20 @@ def dispatch_notification(
         return {"ok": False, "skipped": True, "reason": "全局通知开关未开启", "results": []}
 
     results: list[dict[str, Any]] = []
-    bark_cfg = (cfg.get("channels") or {}).get("bark") or {}
-    if bark_cfg.get("enabled") or (force and bark_cfg.get("device_key")):
+    channels = cfg.get("channels") or {}
+    bark_cfg = channels.get("bark") or {}
+    feishu_cfg = channels.get("feishu") or {}
+
+    if bark_cfg.get("enabled") or (force and bark_cfg.get("device_key") and not feishu_cfg.get("enabled")):
         results.append(send_bark(bark_cfg, title, body, subtitle=subtitle, level=level))
+    if feishu_cfg.get("enabled") or (force and _feishu_is_configured(feishu_cfg) and not bark_cfg.get("enabled")):
+        results.append(send_feishu(feishu_cfg, title, body, subtitle=subtitle, level=level))
 
     if not results:
         out = {
             "ok": False,
             "skipped": True,
-            "reason": "未启用任何通知渠道（请先开启并配置 Bark）",
+            "reason": "未启用任何通知渠道（请先开启并配置 Bark 或飞书机器人）",
             "event": event,
             "sent_at": datetime.now(CN).isoformat(timespec="seconds"),
             "title": title,
@@ -532,7 +803,7 @@ def send_test_notification(db_path: Path, mode: str = "ping") -> dict[str, Any]:
         db_path,
         "🐱 喵助理 · 通知连通成功",
         f"发送时间：{now_str}\n后续小时报抓取成功将推送精简数据简报，失败将第一时间推送原因。",
-        subtitle="Bark 推送已就绪",
+        subtitle="通知推送已就绪",
         event="test_ping",
         force=True,
     )

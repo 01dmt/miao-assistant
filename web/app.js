@@ -2363,6 +2363,11 @@
     const cfg = info.config || {};
     const hr = cfg.hourly_report || {};
     const bark = (cfg.channels && cfg.channels.bark) || {};
+    const feishu = (cfg.channels && cfg.channels.feishu) || {};
+    const feishuMode = feishu.mode === "webhook" ? "webhook" : "app";
+    const feishuReady = feishuMode === "app"
+      ? Boolean(feishu.app_id && feishu.app_secret && feishu.receive_id)
+      : Boolean(feishu.webhook_url);
     const last = info.last_result;
     const channels = info.channels_meta || [];
 
@@ -2396,6 +2401,11 @@
             <div class="kpi-label"><span>Bark 推送渠道</span>${bark.enabled && bark.device_key ? `<span class="badge green">已启用</span>` : `<span class="badge amber">待配置</span>`}</div>
             <div class="kpi-value" style="font-size:16px;">${esc(bark.device_key ? `${bark.server_url || "https://api.day.app"}` : "未填写 Device Key")}</div>
             <div class="kpi-sub">分组：${esc(bark.group || "喵助理")} · 级别：${esc(bark.level || "active")}</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label"><span>飞书推送渠道</span>${feishu.enabled && feishuReady ? `<span class="badge green">已启用</span>` : `<span class="badge amber">待配置</span>`}</div>
+            <div class="kpi-value" style="font-size:16px;">${feishuReady ? (feishuMode === "app" ? "自建应用（个人直推）" : "群机器人（Webhook）") : "未完成配置"}</div>
+            <div class="kpi-sub">${feishuMode === "app" ? (feishu.receive_id ? `接收者：${esc(feishu.receive_id.slice(0, 18))}` : "填写 App ID / Secret / 接收者 ID") : (feishu.secret ? "已开启签名校验" : "未设签名校验")}</div>
           </div>
           <div class="kpi-card">
             <div class="kpi-label"><span>最近一次推送</span>${lastBadge}</div>
@@ -2455,33 +2465,93 @@
         <div class="card">
           <div class="card-header">
             <div>
-              <div class="card-title">小时报抓取通知规则（v1）</div>
-              <div class="card-sub">控制整点关注商品抓取完成后的推送时机与简报内容</div>
+              <div class="card-title">飞书推送配置（安卓 / iOS / 桌面）</div>
+              <div class="card-sub">支持「个人/自建应用私聊直推」与「群自定义机器人」，可与 Bark 并行推送</div>
             </div>
+            <label style="display:flex;align-items:center;gap:6px;font-size:13px;font-weight:600;cursor:pointer;">
+              <input type="checkbox" id="feishuEnabledChk" ${feishu.enabled ? "checked" : ""} /> 启用飞书
+            </label>
           </div>
-          <div style="display:flex;flex-direction:column;gap:12px;">
-            <label style="display:flex;align-items:center;gap:8px;font-size:13.5px;font-weight:600;cursor:pointer;">
-              <input type="checkbox" id="notifyGlobalChk" ${cfg.enabled ? "checked" : ""} /> 开启全局自动通知
-            </label>
-            <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
-              <input type="checkbox" id="hrEnabledChk" ${hr.enabled !== false ? "checked" : ""} /> 启用「小时报抓取通知」
-            </label>
-            <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
-              <input type="checkbox" id="hrSuccessChk" ${hr.notify_on_success !== false ? "checked" : ""} /> 抓取成功 → 推送关注商品数据简报（本时增量 + 日累计 + 付费/费比/ROI）
-            </label>
-            <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
-              <input type="checkbox" id="hrFailureChk" ${hr.notify_on_failure !== false ? "checked" : ""} /> 抓取失败 / 部分失败 → 立即推送失败原因（自动使用 timeSensitive 提醒）
-            </label>
-            <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
-              <input type="checkbox" id="hrAlertsChk" ${hr.include_alerts !== false ? "checked" : ""} /> 简报底部附带当前小时异动提醒
-            </label>
-            <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
-              <input type="checkbox" id="hrOnlySchedChk" ${hr.only_scheduled ? "checked" : ""} /> 仅在整点自动定时采集时推送（勾选后手动点「立即采集」不推送）
-            </label>
-            <div class="toolbar" style="margin-top:6px;">
-              <button class="btn btn-primary" id="saveNotifyCfgBtn">保存通知配置</button>
-              <button class="btn" id="saveAndTestNotifyBtn">保存并发送测试通知</button>
+          <div style="display:flex;flex-direction:column;gap:10px;">
+            <div class="toolbar">
+              <div class="preset-group" id="feishuModeToggle">
+                <button type="button" class="pill ${feishuMode === "app" ? "active" : ""}" data-fmode="app">个人/自建应用（私聊直推）</button>
+                <button type="button" class="pill ${feishuMode === "webhook" ? "active" : ""}" data-fmode="webhook">群机器人（Webhook）</button>
+              </div>
             </div>
+
+            <div id="feishuAppFields" class="${feishuMode === "app" ? "" : "hidden"}" style="display:flex;flex-direction:column;gap:10px;">
+              <div class="card-sub">飞书开放平台创建企业自建应用 → 开启「机器人」能力并开通 <code>im:message:send_as_bot</code> 权限 → 发布版本后填入下方即可私聊发给自己</div>
+              <div class="grid-2" style="gap:10px;">
+                <label class="card-sub">App ID
+                  <input class="input" id="feishuAppIdInput" style="width:100%;margin-top:4px;" value="${esc(feishu.app_id || "")}" placeholder="cli_xxxxxxxxxxxxxxxx" />
+                </label>
+                <label class="card-sub">App Secret
+                  <input class="input" type="password" id="feishuAppSecretInput" style="width:100%;margin-top:4px;" value="${esc(feishu.app_secret || "")}" placeholder="粘贴应用 App Secret" />
+                </label>
+              </div>
+              <div class="grid-2" style="gap:10px;">
+                <label class="card-sub">接收者 ID（填你的 <code>open_id</code> / 飞书邮箱 / <code>user_id</code> / 群 <code>chat_id</code>）
+                  <input class="input" id="feishuReceiveIdInput" style="width:100%;margin-top:4px;" value="${esc(feishu.receive_id || "")}" placeholder="如 ou_xxxx 或你的飞书登录邮箱" />
+                </label>
+                <label class="card-sub">接收者 ID 类型
+                  <select class="select" id="feishuReceiveTypeSel" style="width:100%;margin-top:4px;">
+                    <option value="auto" ${(feishu.receive_id_type || "auto") === "auto" ? "selected" : ""}>自动识别（ou_=open_id / @=邮箱 / oc_=群）</option>
+                    <option value="open_id" ${feishu.receive_id_type === "open_id" ? "selected" : ""}>open_id（个人）</option>
+                    <option value="email" ${feishu.receive_id_type === "email" ? "selected" : ""}>email（飞书邮箱）</option>
+                    <option value="user_id" ${feishu.receive_id_type === "user_id" ? "selected" : ""}>user_id（员工 ID）</option>
+                    <option value="chat_id" ${feishu.receive_id_type === "chat_id" ? "selected" : ""}>chat_id（指定群）</option>
+                  </select>
+                </label>
+              </div>
+            </div>
+
+            <div id="feishuWebhookFields" class="${feishuMode === "webhook" ? "" : "hidden"}" style="display:flex;flex-direction:column;gap:10px;">
+              <div class="card-sub">飞书群 → 设置 → 群机器人 → 添加自定义机器人 → 复制 Webhook 地址粘贴到下方</div>
+              <label class="card-sub">飞书机器人 Webhook 地址
+                <input class="input" id="feishuWebhookInput" style="width:100%;margin-top:4px;" value="${esc(feishu.webhook_url || "")}" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." />
+              </label>
+              <label class="card-sub">签名校验密钥 Secret（可选；若开启「签名校验」则必填，否则留空）
+                <input class="input" id="feishuSecretInput" style="width:100%;margin-top:4px;" value="${esc(feishu.secret || "")}" placeholder="留空表示不启用签名校验" />
+              </label>
+            </div>
+
+            <label class="card-sub">卡片底部「打开喵助理看板」跳转链接（可选）
+              <input class="input" id="feishuUrlInput" style="width:100%;margin-top:4px;" value="${esc(feishu.url || "")}" placeholder="例如 http://10.10.10.3:4320/（留空不显示按钮）" />
+            </label>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <div class="card-title">小时报抓取通知规则</div>
+            <div class="card-sub">控制整点关注商品抓取完成后的推送时机与简报内容（对所有已启用渠道生效）</div>
+          </div>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:12px;">
+          <label style="display:flex;align-items:center;gap:8px;font-size:13.5px;font-weight:600;cursor:pointer;">
+            <input type="checkbox" id="notifyGlobalChk" ${cfg.enabled ? "checked" : ""} /> 开启全局自动通知
+          </label>
+          <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
+            <input type="checkbox" id="hrEnabledChk" ${hr.enabled !== false ? "checked" : ""} /> 启用「小时报抓取通知」
+          </label>
+          <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
+            <input type="checkbox" id="hrSuccessChk" ${hr.notify_on_success !== false ? "checked" : ""} /> 抓取成功 → 推送关注商品数据简报（本时增量 + 日累计 + 付费/费比/ROI）
+          </label>
+          <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
+            <input type="checkbox" id="hrFailureChk" ${hr.notify_on_failure !== false ? "checked" : ""} /> 抓取失败 / 部分失败 → 立即推送失败原因（自动标红 / 时效性提醒）
+          </label>
+          <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
+            <input type="checkbox" id="hrAlertsChk" ${hr.include_alerts !== false ? "checked" : ""} /> 简报底部附带当前小时异动提醒
+          </label>
+          <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
+            <input type="checkbox" id="hrOnlySchedChk" ${hr.only_scheduled ? "checked" : ""} /> 仅在整点自动定时采集时推送（勾选后手动点「立即采集」不推送）
+          </label>
+          <div class="toolbar" style="margin-top:6px;">
+            <button class="btn btn-primary" id="saveNotifyCfgBtn">保存通知配置</button>
+            <button class="btn" id="saveAndTestNotifyBtn">保存并发送测试通知</button>
           </div>
         </div>
       </div>
@@ -2525,6 +2595,16 @@
         </div>
       </div>`;
 
+    let curFeishuMode = feishuMode;
+    $("feishuModeToggle")?.querySelectorAll("button[data-fmode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        curFeishuMode = btn.dataset.fmode;
+        $("feishuModeToggle").querySelectorAll("button[data-fmode]").forEach((b) => b.classList.toggle("active", b.dataset.fmode === curFeishuMode));
+        $("feishuAppFields")?.classList.toggle("hidden", curFeishuMode !== "app");
+        $("feishuWebhookFields")?.classList.toggle("hidden", curFeishuMode !== "webhook");
+      });
+    });
+
     const collectPayload = () => ({
       enabled: $("notifyGlobalChk").checked,
       hourly_report: {
@@ -2545,12 +2625,22 @@
           url: $("barkUrlInput").value.trim(),
           icon: $("barkIconInput").value.trim(),
         },
+        feishu: {
+          enabled: $("feishuEnabledChk").checked,
+          mode: curFeishuMode,
+          app_id: $("feishuAppIdInput").value.trim(),
+          app_secret: $("feishuAppSecretInput").value.trim(),
+          receive_id: $("feishuReceiveIdInput").value.trim(),
+          receive_id_type: $("feishuReceiveTypeSel").value,
+          webhook_url: $("feishuWebhookInput").value.trim(),
+          secret: $("feishuSecretInput").value.trim(),
+          url: $("feishuUrlInput").value.trim(),
+        },
       },
     });
 
     const saveCfg = async () => {
       const payload = collectPayload();
-      // Convenience: if user filled device_key and enabled Bark, auto-enable global switch if they click save & test? Keep explicit user toggle, only auto-save cleanly.
       return postJson("/api/notify/config", payload);
     };
 
@@ -2561,8 +2651,10 @@
       try {
         await saveCfg();
         const r = await postJson("/api/notify/test", { mode });
-        if (r.ok) alert("推送成功！请查看手机 Bark 通知。");
-        else alert("推送未成功：" + (r.reason || (r.results && r.results[0] && r.results[0].error) || "请检查 Bark 配置"));
+        const chNames = (r.results || []).filter((x) => x.ok).map((x) => x.channel).join("、");
+        if (r.ok) alert(`推送成功（${chNames || "已发送"}）！请查看手机通知。`);
+        else if (r.partial) alert(`部分渠道推送成功（${chNames}），详情请看下方回执。`);
+        else alert("推送未成功：" + (r.reason || (r.results && r.results.map((x) => `${x.channel}: ${x.error}`).join("; ")) || "请检查通知渠道配置"));
         await renderNotify();
       } catch (err) {
         alert("推送失败：" + err.message);
