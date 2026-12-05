@@ -18,6 +18,7 @@ DEFAULT_AUTH_CONFIG: dict[str, str] = {
     "extension_id": DEFAULT_EXTENSION_ID,
     "account": "",
     "shop": "",
+    "browser_url": "",            # NAS/Docker 内置浏览器地址（留空则 Docker 下自动用 https://<当前主机>:4321/）
 }
 
 _SENSITIVE_RE = re.compile(r"(cookie|token|csrf|_tb_token_)\s*[:=]\s*[^\s,;\"']{6,}", re.I)
@@ -62,6 +63,7 @@ def save_auth_config(db_path: Path, payload: dict[str, Any]) -> dict[str, str]:
         "extension_id": str(payload.get("extension_id", cur["extension_id"])).strip(),
         "account": str(payload.get("account", cur["account"])).strip(),
         "shop": str(payload.get("shop", cur["shop"])).strip(),
+        "browser_url": str(payload.get("browser_url", cur["browser_url"])).strip(),
     }
     now = datetime.now(CN).isoformat(timespec="seconds")
     with sqlite3.connect(db_path) as conn:
@@ -75,6 +77,27 @@ def save_auth_config(db_path: Path, payload: dict[str, Any]) -> dict[str, str]:
                 (json.dumps(new_cfg, ensure_ascii=False), now),
             )
     return new_cfg
+
+
+def get_builtin_browser_info(db_path: Path = DEFAULT_DB) -> dict[str, Any]:
+    """Return built-in browser metadata for NAS/Docker deployments."""
+    cfg = get_auth_config(db_path)
+    configured_url = (cfg.get("browser_url") or os.environ.get("MIAO_BROWSER_URL") or "").strip()
+    in_docker = Path("/.dockerenv").exists()
+    env_port = (os.environ.get("MIAO_BROWSER_PORT") or "").strip()
+    scheme = (os.environ.get("MIAO_BROWSER_SCHEME") or "https").strip().rstrip(":/") or "https"
+    try:
+        port = int(env_port) if env_port else 4321
+    except ValueError:
+        port = 4321
+    enabled = bool(configured_url or in_docker or env_port)
+    return {
+        "enabled": enabled,
+        "url": configured_url,
+        "scheme": scheme,
+        "port": port,
+        "in_docker": in_docker,
+    }
 
 
 def get_last_auth_check(db_path: Path = DEFAULT_DB) -> dict[str, Any] | None:

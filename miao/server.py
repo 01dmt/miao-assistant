@@ -273,6 +273,7 @@ def make_handler(
                         "config": auth.get_auth_config(db_path),
                         "last_check": auth.get_last_auth_check(db_path),
                         "extension_path": str(ALIMAMA_ROOT / "extension" / "unpacked"),
+                        "builtin_browser": auth.get_builtin_browser_info(db_path),
                     })
                     return
                 if path == "/api/notify/config":
@@ -299,6 +300,8 @@ def make_handler(
                         self._send_json(mq.get_hourly_live(conn, shop, _first(qs, "date"), all_snapshots=all_snap))
                     elif path == "/api/watched_daily":
                         self._send_json(mq.get_watched_daily(conn, shop, start, end))
+                    elif path == "/api/watched_campaigns":
+                        self._send_json(mq.get_watched_campaigns(conn, shop, start, end, _first(qs, "date")))
                     elif path == "/api/sku":
                         self._send_json(
                             mq.get_watched_sku(

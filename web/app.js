@@ -27,6 +27,21 @@
     titleExpandedRoot: "",
     titleSortKey: "uv",
     titleSortDir: "desc",
+    watchedAdsMode: "live", // "live" | "day" | "history"
+    watchedAdsDay: "",
+    watchedAdsRangePreset: "7", // "7" | "14" | "30" | "all" | "custom"
+    watchedAdsStart: "",
+    watchedAdsEnd: "",
+    watchedAdsShowAll: false, // false = 默认仅显示当日有花费或开启状态的计划
+    watchedAdsItemId: "",
+    watchedAdsScene: "all",
+    watchedAdsStatus: "all",
+    watchedAdsSearch: "",
+    watchedAdsHourlyDate: "",
+    watchedAdsHourlyMode: "cumulative", // "cumulative" | "delta"
+    watchedAdsHourlyView: "by_plan", // "by_plan" | "by_hour"
+    watchedAdsHourlyPlanId: "all",
+    watchedAdsHourlyHour: "",
     showWatchManager: false,
     showThresholdEditor: false,
     explorerDataset: "",
@@ -43,6 +58,7 @@
     watched_daily: "关注商品 · 日报",
     watched_sku: "关注商品 · SKU 销量",
     watched_title: "关注商品 · 标题与选词",
+    watched_ads: "关注商品 · 投流",
     sync: "采集中心 · 自定义任务与能力边界",
     auth: "账号与 Cookies 连接检测",
     notify: "通知渠道 · Bark 与小时报推送",
@@ -201,6 +217,140 @@
       alert("触发采集失败：" + err.message);
     }
   }
+
+  async function triggerDailyBackfillDates(dates) {
+    try {
+      const res = await postJson("/api/sync/backfill_daily", { dates });
+      updateSyncPill(true, res.message || "补全单日日结中...");
+      renderSyncPanel({
+        running: true,
+        step_done: 0,
+        step_total: 0,
+        current_step: res.message || `正在补全 ${dates.join(", ")} 日结数据...`,
+        logs: [],
+      });
+      startSyncPolling();
+    } catch (err) {
+      alert("启动单日补全失败：" + err.message);
+    }
+  }
+
+  let _closeActiveCal = null;
+  function _localTodayIso() {
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  }
+
+  function renderCalendarTrigger(id, value, prefix = "") {
+    return `<span class="cal-wrap" id="${esc(id)}Wrap">
+      <button type="button" class="cal-trigger" id="${esc(id)}Btn">
+        <span>📅 ${prefix ? `${esc(prefix)} ` : ""}${esc(value || "选择日期")}</span>
+        <span class="cal-caret">▾</span>
+      </button>
+      <div class="cal-popover hidden" id="${esc(id)}Pop"></div>
+    </span>`;
+  }
+
+  function mountCalendarPicker(id, opts) {
+    const wrap = $(`${id}Wrap`);
+    const btn = $(`${id}Btn`);
+    const pop = $(`${id}Pop`);
+    if (!wrap || !btn || !pop) return;
+
+    const availSet = new Set(opts.availableDates || []);
+    const selectedIso = opts.value || "";
+    const todayIso = _localTodayIso();
+    const allowToday = opts.allowToday !== false;
+
+    const initDateStr = selectedIso || (opts.availableDates && opts.availableDates[0]) || todayIso;
+    const initParts = initDateStr.split("-").map(Number);
+    let viewYear = initParts[0] || new Date().getFullYear();
+    let viewMonth = (initParts[1] || (new Date().getMonth() + 1)) - 1; // 0-indexed
+
+    const closePop = () => {
+      pop.classList.add("hidden");
+      if (_closeActiveCal === closePop) _closeActiveCal = null;
+    };
+
+    const paintCal = () => {
+      const firstDow = (new Date(viewYear, viewMonth, 1).getDay() + 6) % 7; // Mon=0..Sun=6
+      const daysInMonth = new Date(viewYear, viewMonth + 1, 0).getDate();
+      const cells = [];
+      for (let i = 0; i < firstDow; i++) cells.push(`<span class="cal-day empty"></span>`);
+      for (let d = 1; d <= daysInMonth; d++) {
+        const iso = `${viewYear}-${String(viewMonth + 1).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+        const isFuture = iso > todayIso || (!allowToday && iso === todayIso);
+        const hasData = availSet.has(iso);
+        const isSel = iso === selectedIso;
+        const isToday = iso === todayIso;
+        const cls = [
+          "cal-day",
+          isFuture ? "future" : (hasData ? "has-data" : "no-data"),
+          isSel ? "selected" : "",
+          isToday ? "is-today" : "",
+        ].filter(Boolean).join(" ");
+        const tip = isFuture
+          ? "暂无未来数据"
+          : (hasData ? `${iso}（已有数据，点击查看）` : `${iso}（暂无数据，点击尝试补全）`);
+        cells.push(`<button type="button" class="${cls}" data-cal-day="${iso}" data-has-data="${hasData ? "1" : "0"}" title="${esc(tip)}">${d}</button>`);
+      }
+
+      pop.innerHTML = `
+        <div class="cal-head">
+          <button type="button" class="cal-nav-btn" data-cal-nav="-1" title="上个月">‹</button>
+          <span class="cal-month-title">${viewYear}年 ${String(viewMonth + 1).padStart(2, "0")}月</span>
+          <button type="button" class="cal-nav-btn" data-cal-nav="1" title="下个月">›</button>
+        </div>
+        <div class="cal-weekdays"><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span><span>日</span></div>
+        <div class="cal-grid">${cells.join("")}</div>
+        <div class="cal-foot">
+          <span><i class="cal-dot-ok"></i>有数据</span>
+          <span><i class="cal-dot-miss"></i>灰色点击补全</span>
+        </div>`;
+
+      pop.querySelectorAll("button[data-cal-nav]").forEach((navBtn) => {
+        navBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          viewMonth += Number(navBtn.dataset.calNav);
+          if (viewMonth < 0) { viewMonth = 11; viewYear -= 1; }
+          if (viewMonth > 11) { viewMonth = 0; viewYear += 1; }
+          paintCal();
+        });
+      });
+
+      pop.querySelectorAll("button[data-cal-day]").forEach((dayBtn) => {
+        dayBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          const iso = dayBtn.dataset.calDay;
+          const hasData = dayBtn.dataset.hasData === "1";
+          closePop();
+          if (hasData) {
+            opts.onSelect?.(iso);
+          } else {
+            opts.onMissing?.(iso);
+          }
+        });
+      });
+    };
+
+    btn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const willOpen = pop.classList.contains("hidden");
+      if (_closeActiveCal && _closeActiveCal !== closePop) _closeActiveCal();
+      if (willOpen) {
+        paintCal();
+        pop.classList.remove("hidden");
+        _closeActiveCal = closePop;
+      } else {
+        closePop();
+      }
+    });
+
+    pop.addEventListener("click", (ev) => ev.stopPropagation());
+  }
+
+  document.addEventListener("click", () => { if (_closeActiveCal) _closeActiveCal(); });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && _closeActiveCal) _closeActiveCal(); });
 
   function updateSyncPill(running, text) {
     const pill = $("syncStatusPill");
@@ -527,7 +677,7 @@
               <button class="pill ${state.titlePreset === "30" ? "active" : ""}" data-preset="30">近 30 天</button>
               <button class="pill ${state.titlePreset === "custom_day" ? "active" : ""}" data-preset="custom_day">指定单日</button>
             </div>
-            ${state.titlePreset === "custom_day" ? `<label class="date-input"><span>日期</span><input type="date" id="titleDayInput" value="${esc(win.start)}" /></label>` : ""}
+            ${state.titlePreset === "custom_day" ? renderCalendarTrigger("titleDayCal", win.start) : ""}
             <button class="btn btn-primary" id="fetchTitleBtn" ${!activeItem ? "disabled" : ""}>${data.has_data ? "重新拉取标题数据" : "拉取标题数据"}</button>
           </div>
         </div>
@@ -570,10 +720,36 @@
       state.titlePreset = btn.dataset.preset;
       renderWatchedTitle();
     }));
-    $("titleDayInput")?.addEventListener("change", (e) => {
-      state.titleDay = e.target.value;
-      renderWatchedTitle();
-    });
+    if (state.titlePreset === "custom_day") {
+      mountCalendarPicker("titleDayCal", {
+        value: win.start,
+        availableDates: data.available_single_dates || [],
+        allowToday: false,
+        onSelect: (iso) => {
+          state.titleDay = iso;
+          renderWatchedTitle();
+        },
+        onMissing: async (iso) => {
+          if (!activeItem) return;
+          if (!confirm(`日期 ${iso} 暂无本地标题数据，是否立即从商品 360 尝试拉取补全？`)) return;
+          state.titleDay = iso;
+          const btn = $("fetchTitleBtn");
+          if (btn) { btn.disabled = true; btn.textContent = `补全 ${iso} 中...`; }
+          try {
+            await postJson("/api/title/fetch", {
+              shop: state.shop,
+              item_id: activeItem.item_id,
+              start: iso,
+              end: iso,
+            });
+            await renderWatchedTitle();
+          } catch (err) {
+            alert("补全失败：" + err.message);
+            await renderWatchedTitle();
+          }
+        },
+      });
+    }
     $("titleTabToggle")?.querySelectorAll(".pill").forEach((btn) => btn.addEventListener("click", () => {
       state.titleTab = btn.dataset.tab;
       state.titleSortKey = "uv";
@@ -1235,9 +1411,7 @@
               <button class="pill ${!isDelta ? "active" : ""}" data-mode="cumulative">累计数据</button>
               <button class="pill ${isDelta ? "active" : ""}" data-mode="delta">增量模式</button>
             </div>
-            <select class="select" id="hourlyDateSelect">
-              ${dates.map((d) => `<option value="${esc(d)}" ${d === data.report_date ? "selected" : ""}>${esc(d)}</option>`).join("")}
-            </select>
+            ${renderCalendarTrigger("hourlyDateCal", data.report_date)}
             ${activeLink ? `<button class="btn" id="focusLinkDrawerBtn">30天/SKU</button>` : ""}
           </div>
         </div>
@@ -1395,7 +1569,23 @@
 
     $("hourlyModeToggle").querySelectorAll("button[data-mode]").forEach((btn) => btn.addEventListener("click", () => { state.hourlyMode = btn.dataset.mode; renderWatched(); }));
     $("hourlyAllSnapToggle")?.addEventListener("change", (e) => { state.hourlyAllSnapshots = !!e.target.checked; state.hourlyPaidHour = ""; state.hourlySelectedFlow = ""; renderWatched(); });
-    $("hourlyDateSelect")?.addEventListener("change", (e) => { state.hourlyDate = e.target.value; state.hourlyFocusItemId = ""; renderWatched(); });
+    mountCalendarPicker("hourlyDateCal", {
+      value: data.report_date,
+      availableDates: dates,
+      allowToday: true,
+      onSelect: (iso) => {
+        state.hourlyDate = iso;
+        state.hourlyFocusItemId = "";
+        renderWatched();
+      },
+      onMissing: (iso) => {
+        if (iso === _localTodayIso()) {
+          if (confirm("今日尚无实时快照，是否立即采集一次小时报数据？")) triggerSync("watched_hourly");
+        } else if (confirm(`日期 ${iso} 暂无小时快照（平台不支持回补历史整点）。是否尝试补全 ${iso} 的正式日结数据？`)) {
+          triggerDailyBackfillDates([iso]);
+        }
+      },
+    });
     $("focusLinkSelect")?.addEventListener("change", (e) => { state.hourlyFocusItemId = e.target.value; state.hourlyPaidHour = ""; renderWatched(); });
     document.querySelectorAll("tr[data-paid-hour]").forEach((tr) => tr.addEventListener("click", () => { state.hourlyPaidHour = tr.dataset.paidHour; renderWatched(); }));
     $("focusLinkDrawerBtn")?.addEventListener("click", () => activeLink && openProductDrawer(activeLink.item_id, activeLink.title));
@@ -2006,10 +2196,27 @@
       <div class="card"><div class="card-title" style="margin-bottom:8px;">关联 SKU（${d.skus.length}）</div>${d.skus.length ? `<div class="table-wrap" style="max-height:220px;"><table><thead><tr><th>SKU ID</th><th>标题</th></tr></thead><tbody>${d.skus.map((s) => `<tr><td>${esc(s.sku_id)}</td><td>${esc(s.title)}</td></tr>`).join("")}</tbody></table></div>` : `<div class="card-sub">无 SKU 记录</div>`}</div>`;
   }
 
+  function resolveBuiltinBrowserUrl(browserInfo, ignoreCustom = false) {
+    if (!browserInfo || !browserInfo.enabled) return "";
+    if (!ignoreCustom) {
+      const custom = String(browserInfo.url || "").trim();
+      if (custom) return custom;
+    }
+    const scheme = String(browserInfo.scheme || "https").replace(/:\/?\/?$/, "") || "https";
+    const port = Number(browserInfo.port) || 4321;
+    const host = window.location.hostname || "127.0.0.1";
+    return `${scheme}://${host}:${port}/`;
+  }
+
   async function renderAuth() {
     const info = await api("/api/auth/config");
     const cfg = info.config || {};
     const last = info.last_check || null;
+    const builtinBrowser = info.builtin_browser || {};
+    const builtinBrowserUrl = resolveBuiltinBrowserUrl(builtinBrowser);
+    const autoBuiltinBrowserUrl = resolveBuiltinBrowserUrl(builtinBrowser, true);
+    const alimamaLoginHref = builtinBrowserUrl || "https://one.alimama.com";
+    const sycmLoginHref = builtinBrowserUrl || "https://sycm.taobao.com";
 
     const statusBadge = (ok) => ok ? `<span class="badge green">已连通</span>` : `<span class="badge red">未就绪</span>`;
 
@@ -2018,11 +2225,11 @@
         <div class="card-header">
           <div>
             <div class="card-title">一键账号 &amp; Cookies 连接检测</div>
-            <div class="card-sub">只检测万相台与生意参谋登录态是否有效，绝不存储或回显任何 Cookie / Token 原文${last ? ` · 上次检测：${esc(shortTs(last.checked_at))}` : " · 尚未检测"}</div>
+            <div class="card-sub">只检测万相台与生意参谋登录态是否有效，绝不存储或回显任何 Cookie / Token 原文${last ? ` · 上次检测：${esc(shortTs(last.checked_at))}` : " · 尚未检测"}${builtinBrowserUrl ? ` · NAS 内置浏览器：${esc(builtinBrowserUrl)}` : ""}</div>
           </div>
           <div class="toolbar">
-            <a class="btn" href="https://one.alimama.com" target="_blank" rel="noreferrer">打开万相台登录</a>
-            <a class="btn" href="https://sycm.taobao.com" target="_blank" rel="noreferrer">打开生意参谋登录</a>
+            <a class="btn" href="${esc(alimamaLoginHref)}" target="_blank" rel="noreferrer"${builtinBrowserUrl ? ` title="在 NAS 内置浏览器中登录万相台 (${esc(builtinBrowserUrl)})"` : ""}>打开万相台登录</a>
+            <a class="btn" href="${esc(sycmLoginHref)}" target="_blank" rel="noreferrer"${builtinBrowserUrl ? ` title="在 NAS 内置浏览器中登录生意参谋 (${esc(builtinBrowserUrl)})"` : ""}>打开生意参谋登录</a>
             <button class="btn btn-primary" id="runAuthCheckBtn">一键检测登录态 / Cookies</button>
           </div>
         </div>
@@ -2068,6 +2275,10 @@
             <label class="card-sub">默认账号名（多账号切换时填写，单账号可留空）
               <input class="input" id="authAccInput" style="width:100%;margin-top:4px;" value="${esc(cfg.account || "")}" placeholder="可选，如 店铺主号" />
             </label>
+            ${(builtinBrowser.enabled || cfg.browser_url) ? `
+            <label class="card-sub">NAS 内置浏览器地址（留空则自动使用 ${esc(autoBuiltinBrowserUrl || "https://<当前主机>:4321/")}）
+              <input class="input" id="authBrowserUrlInput" style="width:100%;margin-top:4px;" value="${esc(cfg.browser_url || "")}" placeholder="${esc(autoBuiltinBrowserUrl || "https://<NAS_IP>:4321/")}" />
+            </label>` : ""}
             <div class="toolbar">
               <button class="btn btn-primary" id="saveAuthCfgBtn">保存配置</button>
               <button class="btn" id="saveAndCheckBtn">保存并立即检测</button>
@@ -2096,7 +2307,7 @@
           <div class="code-block" style="margin-top:10px;">首次使用 3 步引导：
 1. 在 Chrome / Ego Lite 打开扩展页加载取数桥目录：
    ${esc(info.extension_path || "")}
-2. 在同一浏览器登录万相台 (one.alimama.com) 和生意参谋 (sycm.taobao.com)
+2. ${builtinBrowserUrl ? `在 NAS 内置浏览器 (${esc(builtinBrowserUrl)}) 登录万相台 (one.alimama.com) 和生意参谋 (sycm.taobao.com)` : "在同一浏览器登录万相台 (one.alimama.com) 和生意参谋 (sycm.taobao.com)"}
 3. 点击上方「一键检测登录态 / Cookies」，两项变绿即可开始整点采集！</div>
         </div>
       </div>
@@ -2121,10 +2332,12 @@
       }
     };
     const doSave = async () => {
+      const browserUrlEl = $("authBrowserUrlInput");
       await postJson("/api/auth/config", {
         mode: $("authModeSel").value,
         extension_id: $("authExtInput").value.trim(),
         account: $("authAccInput").value.trim(),
+        ...(browserUrlEl ? { browser_url: browserUrlEl.value.trim() } : {}),
       });
     };
     $("runAuthCheckBtn").addEventListener("click", doCheck);
@@ -2640,6 +2853,650 @@
     });
   }
 
+  async function renderWatchedAds() {
+    const mode = state.watchedAdsMode || "live"; // "live" | "day" | "history"
+    const isLive = mode === "live";
+    const isDay = mode === "day";
+    const isHist = mode === "history";
+    $("historyDateControls").classList.add("hidden");
+
+    // Compute query start/end based on mode
+    let reqStart = "";
+    let reqEnd = "";
+    if (isDay && state.watchedAdsDay) {
+      reqStart = state.watchedAdsDay;
+      reqEnd = state.watchedAdsDay;
+    } else if (isHist && state.watchedAdsStart && state.watchedAdsEnd) {
+      reqStart = state.watchedAdsStart;
+      reqEnd = state.watchedAdsEnd;
+    }
+
+    let data = await api("/api/watched_campaigns", {
+      shop: state.shop,
+      start: reqStart,
+      end: reqEnd,
+      date: state.watchedAdsHourlyDate,
+    });
+
+    const dailyDates = data.available_daily_dates || [];
+    const latestDaily = dailyDates[0] || "";
+    const oldestDaily = dailyDates[dailyDates.length - 1] || "";
+
+    // Initialize default day / range on first entry and re-query if needed
+    if (isDay && (!state.watchedAdsDay || !dailyDates.includes(state.watchedAdsDay)) && latestDaily) {
+      state.watchedAdsDay = latestDaily;
+      data = await api("/api/watched_campaigns", {
+        shop: state.shop,
+        start: latestDaily,
+        end: latestDaily,
+        date: state.watchedAdsHourlyDate,
+      });
+    } else if (isHist && (!state.watchedAdsStart || !state.watchedAdsEnd) && latestDaily) {
+      const endObj = new Date(latestDaily + "T00:00:00");
+      const daysN = state.watchedAdsRangePreset === "all" ? dailyDates.length : Number(state.watchedAdsRangePreset || 7);
+      const startObj = new Date(endObj);
+      startObj.setDate(endObj.getDate() - Math.max(0, daysN - 1));
+      const isoStart = startObj.toISOString().slice(0, 10);
+      state.watchedAdsStart = oldestDaily && isoStart < oldestDaily ? oldestDaily : isoStart;
+      state.watchedAdsEnd = latestDaily;
+      data = await api("/api/watched_campaigns", {
+        shop: state.shop,
+        start: state.watchedAdsStart,
+        end: state.watchedAdsEnd,
+        date: state.watchedAdsHourlyDate,
+      });
+    }
+
+    const allItems = data.items || [];
+    const hourlyDates = data.available_hourly_dates || [];
+    if (!state.watchedAdsHourlyDate || !hourlyDates.includes(state.watchedAdsHourlyDate)) {
+      state.watchedAdsHourlyDate = data.hourly_date || (hourlyDates[0] || "");
+    }
+    const sortState = state.sort.watched_ads || { key: isLive ? "live_spend" : "spend", dir: "desc" };
+
+    // Always display ONE watched item at a time
+    if (!state.watchedAdsItemId || !allItems.some((it) => it.item_id === state.watchedAdsItemId)) {
+      const prefer = allItems.find((it) => it.item_id === state.hourlyFocusItemId) || allItems[0];
+      state.watchedAdsItemId = prefer ? prefer.item_id : "";
+    }
+    const activeItem = allItems.find((it) => it.item_id === state.watchedAdsItemId) || null;
+
+    const sortCampaignRows = (rows, key, dir) => {
+      if (!key) return rows;
+      return [...rows].sort((a, b) => {
+        const av = a[key], bv = b[key];
+        if (av === null || av === undefined || av === "") return 1;
+        if (bv === null || bv === undefined || bv === "") return -1;
+        const cmp = isNum(av) && isNum(bv) ? Number(av) - Number(bv) : String(av).localeCompare(String(bv), "zh-CN");
+        return dir === "asc" ? cmp : -cmp;
+      });
+    };
+
+    // 1. Top Product Switcher Cards
+    const switcherHtml = `
+      <div class="card" style="padding:12px 14px;">
+        <div class="card-header" style="margin-bottom:10px;">
+          <div>
+            <div class="card-title">选择关注商品（共 ${allItems.length} 款）</div>
+            <div class="card-sub">点击商品卡片切换下方「投放总览」与「小时粒度明细」</div>
+          </div>
+          <div class="toolbar">
+            <button class="btn" id="waGotoWatchBtn">配置关注商品 (${allItems.length})</button>
+          </div>
+        </div>
+        ${allItems.length ? `<div class="watched-switcher-grid">
+          ${allItems.map((it) => {
+            const s = it.summary || {};
+            const active = it.item_id === state.watchedAdsItemId;
+            const cardSpend = isLive ? s.live_spend : s.spend;
+            const cardRoi = isLive ? s.live_roi : s.roi;
+            return `<button type="button" class="watched-switch-card ${active ? "active" : ""}" data-wa-pick-item="${esc(it.item_id)}">
+              ${it.pict_url ? `<img class="item-thumb" src="${esc(it.pict_url)}" referrerpolicy="no-referrer" alt="" />` : ""}
+              <div class="watched-switch-meta">
+                <div class="watched-switch-title" title="${esc(it.title)}">★ ${it.alias ? `[${esc(it.alias)}] ` : ""}${esc(it.title)}</div>
+                <div class="watched-switch-sub">
+                  <span>${s.campaign_count || 0} 条计划</span>
+                  <span>${isLive ? "今日" : (isDay ? state.watchedAdsDay.slice(5) : "区间")} <strong>${fmtCny(cardSpend, 2)}</strong> · ROI ${isNum(cardRoi) ? fmtNum(cardRoi, 2) : "—"}</span>
+                </div>
+              </div>
+            </button>`;
+          }).join("")}
+        </div>` : `<div class="empty-state" style="padding:18px 0;">尚未配置关注商品，请点击「配置关注商品」添加。</div>`}
+      </div>`;
+
+    if (!activeItem) {
+      $("viewRoot").innerHTML = `
+        <div class="notice">${(data.warnings || []).map((w) => `<div>• ${esc(w)}</div>`).join("")}</div>
+        ${switcherHtml}`;
+      $("waGotoWatchBtn")?.addEventListener("click", () => {
+        state.tab = "sync";
+        $("mainNav").querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.tab === "sync"));
+        renderActiveTab();
+      });
+      return;
+    }
+
+    // 2. Top-Middle: Campaign Overview for activeItem
+    const s = activeItem.summary || {};
+    const allCamps = activeItem.campaigns || [];
+    const showAll = Boolean(state.watchedAdsShowAll);
+    const isActiveOrTodaySpend = (c) => {
+      if (isLive) return (isNum(c.live_spend) && Number(c.live_spend) > 0) || c.display_status === "start";
+      if (isDay) return (isNum(c.spend) && Number(c.spend) > 0) || c.display_status === "start";
+      return (isNum(c.spend) && Number(c.spend) > 0) || (isNum(c.live_spend) && Number(c.live_spend) > 0) || c.display_status === "start";
+    };
+    const q = (state.watchedAdsSearch || "").toLowerCase();
+    const filteredCamps = sortCampaignRows(
+      allCamps.filter((c) => {
+        if (!showAll && !isActiveOrTodaySpend(c)) return false;
+        if (state.watchedAdsScene !== "all" && c.scene !== state.watchedAdsScene) return false;
+        if (state.watchedAdsStatus !== "all" && (c.display_status || "unknown") !== state.watchedAdsStatus) return false;
+        if (q && !(`${c.title} ${c.campaign_id} ${c.scene}`).toLowerCase().includes(q)) return false;
+        return true;
+      }),
+      sortState.key,
+      sortState.dir,
+    );
+
+    const cols = isLive
+      ? [
+          { key: "title", label: "计划名称（点击看分时）" },
+          { key: "scene", label: "场景" },
+          { key: "display_status", label: "状态" },
+          { key: "day_budget", label: "日预算", num: true },
+          { key: "live_spend", label: "实时花费", num: true },
+          { key: "live_impressions", label: "实时展现", num: true },
+          { key: "live_clicks", label: "实时点击", num: true },
+          { key: "live_ctr", label: "点击率", num: true },
+          { key: "live_cpc", label: "PPC", num: true },
+          { key: "live_carts", label: "实时加购", num: true },
+          { key: "live_collects", label: "实时收藏", num: true },
+          { key: "live_dir_orders", label: "直接成交(笔)", num: true },
+          { key: "live_attributed", label: "实时归因成交", num: true },
+          { key: "live_roi", label: "实时ROI", num: true },
+          { key: "spend", label: "历史区间花费", num: true },
+        ]
+      : [
+          { key: "title", label: "计划名称（点击看分时）" },
+          { key: "scene", label: "场景" },
+          { key: "display_status", label: "状态" },
+          { key: "day_budget", label: "日预算", num: true },
+          ...(isHist ? [{ key: "active_days", label: "有数天数", num: true }] : []),
+          { key: "spend", label: isDay ? "当日花费" : "区间花费", num: true },
+          { key: "impressions", label: "展现", num: true },
+          { key: "clicks", label: "点击", num: true },
+          { key: "ctr", label: "点击率", num: true },
+          { key: "cpc", label: "PPC", num: true },
+          { key: "carts", label: "加购", num: true },
+          { key: "collects", label: "收藏", num: true },
+          { key: "dir_orders", label: "直接成交(笔)", num: true },
+          { key: "attributed_amount", label: "15日归因成交", num: true },
+          { key: "roi", label: "广告ROI", num: true },
+          { key: "live_spend", label: "今日实时花费", num: true },
+        ];
+
+    const sceneBadgeCls = (scene) => {
+      const s = String(scene || "");
+      if (s.includes("关键词")) return "blue";
+      if (s.includes("人群")) return "amber";
+      if (s.includes("全站")) return "green";
+      return "";
+    };
+
+    const renderOverviewRow = (c) => {
+      const spendVal = isLive ? c.live_spend : c.spend;
+      const roiVal = isLive ? c.live_roi : c.roi;
+      const lowRoi = isNum(spendVal) && Number(spendVal) >= (isHist ? 500 : 100) && (!isNum(roiVal) || Number(roiVal) < 1.5);
+      const roiHtml = lowRoi
+        ? `<span class="badge red">${isNum(roiVal) ? fmtNum(roiVal, 2) : "0.00"}</span>`
+        : (isNum(roiVal) ? fmtNum(roiVal, 2) : "—");
+      const selected = state.watchedAdsHourlyView === "by_plan" && state.watchedAdsHourlyPlanId === c.campaign_id;
+      if (isLive) {
+        return `<tr class="clickable ${selected ? "row-selected" : ""}" data-wa-pick-plan="${esc(c.campaign_id)}">
+          <td><span class="cell-title" title="${esc(c.title)}">${esc(c.title)}</span><span class="sub-code">${esc(c.campaign_id)}</span></td>
+          <td><span class="badge ${sceneBadgeCls(c.scene)}">${esc(c.scene || "—")}</span></td>
+          <td><span class="badge ${c.display_status === "start" ? "green" : ""}">${esc(c.display_status || "—")}</span></td>
+          <td class="num">${fmtCny(c.day_budget, 0)}</td>
+          <td class="num"><strong>${fmtCny(c.live_spend, 2)}</strong></td>
+          <td class="num">${fmtInt(c.live_impressions)}</td>
+          <td class="num">${fmtInt(c.live_clicks)}</td>
+          <td class="num">${fmtPct(c.live_ctr, 2)}</td>
+          <td class="num">${fmtCny(c.live_cpc, 2)}</td>
+          <td class="num">${fmtInt(c.live_carts)}</td>
+          <td class="num">${fmtInt(c.live_collects)}</td>
+          <td class="num">${fmtInt(c.live_dir_orders)}</td>
+          <td class="num">${fmtCny(c.live_attributed, 2)}</td>
+          <td class="num">${roiHtml}</td>
+          <td class="num">${fmtCny(c.spend, 2)}</td>
+        </tr>`;
+      }
+      return `<tr class="clickable ${selected ? "row-selected" : ""}" data-wa-pick-plan="${esc(c.campaign_id)}">
+        <td><span class="cell-title" title="${esc(c.title)}">${esc(c.title)}</span><span class="sub-code">${esc(c.campaign_id)}</span></td>
+        <td><span class="badge ${sceneBadgeCls(c.scene)}">${esc(c.scene || "—")}</span></td>
+        <td><span class="badge ${c.display_status === "start" ? "green" : ""}">${esc(c.display_status || "—")}</span></td>
+        <td class="num">${fmtCny(c.day_budget, 0)}</td>
+        ${isHist ? `<td class="num">${fmtInt(c.active_days)}</td>` : ""}
+        <td class="num"><strong>${fmtCny(c.spend, 2)}</strong></td>
+        <td class="num">${fmtInt(c.impressions)}</td>
+        <td class="num">${fmtInt(c.clicks)}</td>
+        <td class="num">${fmtPct(c.ctr, 2)}</td>
+        <td class="num">${fmtCny(c.cpc, 2)}</td>
+        <td class="num">${fmtInt(c.carts)}</td>
+        <td class="num">${fmtInt(c.collects)}</td>
+        <td class="num">${fmtInt(c.dir_orders)}</td>
+        <td class="num">${fmtCny(c.attributed_amount, 2)}</td>
+        <td class="num">${roiHtml}</td>
+        <td class="num">${fmtCny(c.live_spend, 2)}</td>
+      </tr>`;
+    };
+
+    const sumSpend = isLive ? s.live_spend : s.spend;
+    const sumClicks = isLive ? s.live_clicks : s.clicks;
+    const sumCpc = isLive ? s.live_cpc : s.cpc;
+    const sumCarts = isLive ? s.live_carts : s.carts;
+    const sumAttr = isLive ? s.live_attributed : s.attributed_amount;
+    const sumRoi = isLive ? s.live_roi : s.roi;
+
+    const sceneBadges = (activeItem.scenes || []).map((sc) => {
+      const scSpend = isLive ? sc.live_spend : sc.spend;
+      const scRoi = isLive ? sc.live_roi : sc.roi;
+      return `<span class="badge ${sceneBadgeCls(sc.scene)}">${esc(sc.scene)} (${sc.campaign_count}条) · ${fmtCny(scSpend, 2)} · ROI ${isNum(scRoi) ? fmtNum(scRoi, 2) : "—"}</span>`;
+    }).join(" ");
+
+    const overviewHtml = `
+      <div class="card">
+        <div class="card-header">
+          <div class="toolbar">
+            <div class="preset-group" id="waScopeToggle">
+              <button class="pill ${!showAll ? "active" : ""}" data-showall="0" title="默认仅显示当日有花费或开启状态的计划">有花费/开启中</button>
+              <button class="pill ${showAll ? "active" : ""}" data-showall="1">展示全部计划 (${allCamps.length})</button>
+            </div>
+            <div class="preset-group" id="waModeToggle">
+              <button class="pill ${isLive ? "active" : ""}" data-mode="live">今日实时</button>
+              <button class="pill ${isDay ? "active" : ""}" data-mode="day">单日</button>
+              <button class="pill ${isHist ? "active" : ""}" data-mode="history">历史区间</button>
+            </div>
+            ${isDay ? renderCalendarTrigger("waDayCal", state.watchedAdsDay) : ""}
+            ${isHist ? `<div class="preset-group" id="waRangePresetToggle">
+              <button class="pill ${state.watchedAdsRangePreset === "7" ? "active" : ""}" data-rp="7">近7天</button>
+              <button class="pill ${state.watchedAdsRangePreset === "14" ? "active" : ""}" data-rp="14">近14天</button>
+              <button class="pill ${state.watchedAdsRangePreset === "30" ? "active" : ""}" data-rp="30">近30天</button>
+              <button class="pill ${state.watchedAdsRangePreset === "all" ? "active" : ""}" data-rp="all">全部</button>
+            </div>
+            <label class="date-input"><span>起</span><input type="date" id="waStartDate" value="${esc(state.watchedAdsStart)}" /></label>
+            <label class="date-input"><span>止</span><input type="date" id="waEndDate" value="${esc(state.watchedAdsEnd)}" /></label>` : ""}
+            <div class="preset-group" id="waSceneToggle">
+              <button class="pill ${state.watchedAdsScene === "all" ? "active" : ""}" data-scene="all">全部</button>
+              <button class="pill ${state.watchedAdsScene === "关键词推广" ? "active" : ""}" data-scene="关键词推广">关键词</button>
+              <button class="pill ${state.watchedAdsScene === "精准人群推广" ? "active" : ""}" data-scene="精准人群推广">人群</button>
+              <button class="pill ${state.watchedAdsScene === "货品全站推广" ? "active" : ""}" data-scene="货品全站推广">全站</button>
+            </div>
+            <select class="select" id="waStatusSelect">
+              <option value="all" ${state.watchedAdsStatus === "all" ? "selected" : ""}>全部状态</option>
+              <option value="start" ${state.watchedAdsStatus === "start" ? "selected" : ""}>投放中 (start)</option>
+              <option value="pause" ${state.watchedAdsStatus === "pause" ? "selected" : ""}>已暂停 (pause)</option>
+            </select>
+            <input class="input" id="waSearchInput" value="${esc(state.watchedAdsSearch)}" placeholder="搜索计划名 / ID..." style="width:150px;" />
+            <button class="btn" id="waDrawerBtn">30天/SKU</button>
+          </div>
+        </div>
+
+        <div class="kpi-grid" style="margin-bottom:12px;">
+          <div class="kpi-card">
+            <div class="kpi-label"><span>${isLive ? "今日实时总花费" : (isDay ? "单日总花费" : "区间总花费")}</span></div>
+            <div class="kpi-value">${fmtCny(sumSpend, 2)}</div>
+            <div class="kpi-sub">${isLive ? `快照 ${esc(shortTs(data.latest_live_observed_at).slice(5))}` : (isDay ? `${esc(state.watchedAdsDay)} 日结` : `${esc(data.period.start_date)} ~ ${esc(data.period.end_date)}`)}</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label"><span>${isLive ? "实时点击 / PPC" : (isDay ? "单日点击 / PPC" : "区间点击 / PPC")}</span></div>
+            <div class="kpi-value">${fmtInt(sumClicks)}</div>
+            <div class="kpi-sub">平均 PPC ${fmtCny(sumCpc, 2)}</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label"><span>${isLive ? "实时加购" : (isDay ? "单日加购" : "区间加购")}</span></div>
+            <div class="kpi-value">${fmtInt(sumCarts)}</div>
+            <div class="kpi-sub">收藏 ${fmtInt(isLive ? s.live_collects : s.collects)} · 直接成交 ${fmtInt(isLive ? s.live_dir_orders : s.dir_orders)} 笔</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label"><span>${isLive ? "实时归因成交" : "15日归因成交"}</span></div>
+            <div class="kpi-value">${fmtCny(sumAttr, 2)}</div>
+            <div class="kpi-sub">综合 ROI ${isNum(sumRoi) ? fmtNum(sumRoi, 2) : "—"}</div>
+          </div>
+        </div>
+
+        ${sceneBadges ? `<div class="toolbar" style="margin-bottom:10px;">${sceneBadges}</div>` : ""}
+
+        <div class="table-wrap" style="max-height:380px;">
+          <table>
+            <thead><tr>
+              ${cols.map((c) => `<th class="sortable ${c.num ? "num" : ""}" data-wa-sort="${c.key}">${esc(c.label)}${sortState.key === c.key ? (sortState.dir === "asc" ? " ▲" : " ▼") : ""}</th>`).join("")}
+            </tr></thead>
+            <tbody>
+              ${filteredCamps.map(renderOverviewRow).join("") || `<tr><td colspan="${cols.length}" class="empty-state">${allCamps.length ? "当前筛选条件下无匹配计划" : "该关注商品暂无关联万相台计划记录"}</td></tr>`}
+            </tbody>
+          </table>
+        </div>
+      </div>`;
+
+    // 3. Bottom: Hourly-Granularity Data for activeItem
+    const hourlySlots = activeItem.hourly || [];
+    const isDelta = state.watchedAdsHourlyMode === "delta";
+    const hModeLabel = isDelta ? "小时增量" : "当日累计";
+    const isByHour = state.watchedAdsHourlyView === "by_hour";
+
+    // Build plan options appearing in this item's campaigns or hourly slots
+    const planOptionsMap = new Map();
+    allCamps.forEach((c) => planOptionsMap.set(c.campaign_id, { id: c.campaign_id, title: c.title, scene: c.scene }));
+    hourlySlots.forEach((sl) => (sl.campaigns || []).forEach((c) => {
+      if (!planOptionsMap.has(c.campaign_id)) planOptionsMap.set(c.campaign_id, { id: c.campaign_id, title: c.title, scene: c.scene });
+    }));
+    const planOptions = [...planOptionsMap.values()];
+    if (state.watchedAdsHourlyPlanId !== "all" && !planOptionsMap.has(state.watchedAdsHourlyPlanId)) {
+      state.watchedAdsHourlyPlanId = "all";
+    }
+    if (!state.watchedAdsHourlyHour || !hourlySlots.some((sl) => sl.hour === state.watchedAdsHourlyHour)) {
+      state.watchedAdsHourlyHour = hourlySlots.length ? hourlySlots[hourlySlots.length - 1].hour : "";
+    }
+
+    let hourlyTableHtml = "";
+    if (!hourlySlots.length) {
+      hourlyTableHtml = `<div class="empty-state">日期 ${esc(state.watchedAdsHourlyDate || "—")} 暂无该商品的小时粒度投流快照，请切换上方日期。</div>`;
+    } else if (!isByHour) {
+      // View 1: By Plan across all hours (all plans summed OR single selected plan)
+      const selPlan = state.watchedAdsHourlyPlanId === "all" ? null : planOptionsMap.get(state.watchedAdsHourlyPlanId);
+      const getSlotBudget = (sl) => {
+        if (!selPlan) return sl.day_budget;
+        const found = (sl.campaigns || []).find((c) => c.campaign_id === selPlan.id);
+        return found ? found.day_budget : null;
+      };
+      const rowsHtml = [...hourlySlots].map((sl, idx) => ({ sl, prevSl: idx > 0 ? hourlySlots[idx - 1] : null })).reverse().map(({ sl, prevSl }) => {
+        let m = null;
+        if (!selPlan) {
+          m = isDelta ? sl.delta : sl.cumulative;
+        } else {
+          const found = (sl.campaigns || []).find((c) => c.campaign_id === selPlan.id);
+          if (!found) {
+            m = null;
+          } else {
+            const p = isDelta ? "delta_" : "cum_";
+            m = {
+              day_budget: found.day_budget,
+              spend: found[`${p}spend`],
+              impressions: found[`${p}impressions`],
+              clicks: found[`${p}clicks`],
+              ctr: found[`${p}ctr`],
+              cpc: found[`${p}cpc`],
+              carts: found[`${p}carts`],
+              collects: found[`${p}collects`],
+              dir_orders: found[`${p}dir_orders`],
+              attributed_amount: found[`${p}attributed`],
+              roi: found[`${p}roi`],
+            };
+          }
+        }
+        const curB = m ? m.day_budget : getSlotBudget(sl);
+        const prevB = prevSl ? getSlotBudget(prevSl) : null;
+        let budgetDiffHtml = "";
+        if (isNum(curB) && isNum(prevB) && Number(curB) !== Number(prevB)) {
+          const diff = Number(curB) - Number(prevB);
+          budgetDiffHtml = `<span class="sub-code" style="color:${diff > 0 ? "var(--green)" : "var(--red)"};">${diff > 0 ? `↑+${fmtInt(diff)}` : `↓${fmtInt(diff)}`}</span>`;
+        }
+        return `<tr>
+          <td><strong>${esc(sl.hour)}</strong>${isDelta && sl.span_hours && sl.span_hours > 1.35 ? `<span class="sub-code">${sl.span_hours.toFixed(1)}h跨度</span>` : ""}</td>
+          <td>${esc(isDelta ? sl.window : shortTs(sl.snapshot_at).slice(11))}</td>
+          <td class="num">${isNum(curB) ? fmtCny(curB, 0) : "—"}${budgetDiffHtml}</td>
+          <td class="num"><strong>${m ? fmtCny(m.spend, 2) : "—"}</strong></td>
+          <td class="num">${m ? fmtInt(m.impressions) : "—"}</td>
+          <td class="num">${m ? fmtInt(m.clicks) : "—"}</td>
+          <td class="num">${m ? fmtPct(m.ctr, 2) : "—"}</td>
+          <td class="num">${m ? fmtCny(m.cpc, 2) : "—"}</td>
+          <td class="num">${m ? fmtInt(m.carts) : "—"}</td>
+          <td class="num">${m ? fmtInt(m.collects) : "—"}</td>
+          <td class="num">${m ? fmtInt(m.dir_orders) : "—"}</td>
+          <td class="num">${m ? fmtCny(m.attributed_amount, 2) : "—"}</td>
+          <td class="num">${m && isNum(m.roi) ? fmtNum(m.roi, 2) : "—"}</td>
+        </tr>`;
+      }).join("");
+      hourlyTableHtml = `
+        <div class="table-wrap" style="max-height:460px;">
+          <table>
+            <thead><tr>
+              <th>整点</th>
+              <th>${isDelta ? "统计窗口" : "快照时间"}</th>
+              <th class="num">当时日预算</th>
+              <th class="num">${hModeLabel}花费</th>
+              <th class="num">${hModeLabel}展现</th>
+              <th class="num">${hModeLabel}点击</th>
+              <th class="num">点击率</th>
+              <th class="num">PPC</th>
+              <th class="num">${hModeLabel}加购</th>
+              <th class="num">${hModeLabel}收藏</th>
+              <th class="num">直接成交(笔)</th>
+              <th class="num">${hModeLabel}归因成交</th>
+              <th class="num">ROI</th>
+            </tr></thead>
+            <tbody>${rowsHtml}</tbody>
+          </table>
+        </div>`;
+    } else {
+      // View 2: By Hour across all plans of this item
+      const activeSlot = hourlySlots.find((sl) => sl.hour === state.watchedAdsHourlyHour) || hourlySlots[hourlySlots.length - 1];
+      const p = isDelta ? "delta_" : "cum_";
+      const rowsHtml = (activeSlot?.campaigns || []).map((c) => `<tr>
+        <td><span class="cell-title" title="${esc(c.title)}">${esc(c.title)}</span><span class="sub-code">${esc(c.campaign_id)}</span></td>
+        <td><span class="badge ${sceneBadgeCls(c.scene)}">${esc(c.scene || "—")}</span></td>
+        <td class="num">${isNum(c.day_budget) ? fmtCny(c.day_budget, 0) : "—"}</td>
+        <td class="num"><strong>${fmtCny(c[`${p}spend`], 2)}</strong></td>
+        <td class="num">${fmtInt(c[`${p}impressions`])}</td>
+        <td class="num">${fmtInt(c[`${p}clicks`])}</td>
+        <td class="num">${fmtPct(c[`${p}ctr`], 2)}</td>
+        <td class="num">${fmtCny(c[`${p}cpc`], 2)}</td>
+        <td class="num">${fmtInt(c[`${p}carts`])}</td>
+        <td class="num">${fmtInt(c[`${p}collects`])}</td>
+        <td class="num">${fmtInt(c[`${p}dir_orders`])}</td>
+        <td class="num">${fmtCny(c[`${p}attributed`], 2)}</td>
+        <td class="num">${isNum(c[`${p}roi`]) ? fmtNum(c[`${p}roi`], 2) : "—"}</td>
+      </tr>`).join("");
+      hourlyTableHtml = `
+        <div class="card-sub" style="margin-bottom:8px;">当前整点：<strong>${esc(activeSlot.hour)}</strong>（${esc(isDelta ? activeSlot.window : shortTs(activeSlot.snapshot_at))}） · 该商品合计 ${fmtCny((isDelta ? activeSlot.delta : activeSlot.cumulative).spend, 2)}${isNum(activeSlot.day_budget) ? ` · 当时总日预算 ${fmtCny(activeSlot.day_budget, 0)}` : ""}</div>
+        <div class="table-wrap" style="max-height:460px;">
+          <table>
+            <thead><tr>
+              <th>计划名称</th>
+              <th>场景</th>
+              <th class="num">当时日预算</th>
+              <th class="num">${hModeLabel}花费</th>
+              <th class="num">${hModeLabel}展现</th>
+              <th class="num">${hModeLabel}点击</th>
+              <th class="num">点击率</th>
+              <th class="num">PPC</th>
+              <th class="num">${hModeLabel}加购</th>
+              <th class="num">${hModeLabel}收藏</th>
+              <th class="num">直接成交(笔)</th>
+              <th class="num">${hModeLabel}归因成交</th>
+              <th class="num">ROI</th>
+            </tr></thead>
+            <tbody>${rowsHtml || `<tr><td colspan="13" class="empty-state">该整点无计划数据</td></tr>`}</tbody>
+          </table>
+        </div>`;
+    }
+
+    const hourlyHtml = `
+      <div class="card" id="waHourlyCard">
+        <div class="card-header">
+          <div>
+            <div class="card-title">小时粒度投流明细 <span class="badge ${isDelta ? "amber" : "blue"}">${hModeLabel}</span></div>
+            <div class="card-sub">${esc(state.watchedAdsHourlyDate || "—")} · 共 ${hourlySlots.length} 个整点快照 · 随「关注商品-小时报」每整点自动拉取（含计划实时表现、开关状态与商品映射），点击上方总览中任意计划行可聚焦其全天分时</div>
+          </div>
+          <div class="toolbar">
+            <div class="preset-group" id="waHourlyViewToggle">
+              <button class="pill ${!isByHour ? "active" : ""}" data-view="by_plan">按计划看分时</button>
+              <button class="pill ${isByHour ? "active" : ""}" data-view="by_hour">按整点看各计划</button>
+            </div>
+            ${!isByHour ? `<select class="select" id="waHourlyPlanSelect" style="max-width:240px;">
+              <option value="all" ${state.watchedAdsHourlyPlanId === "all" ? "selected" : ""}>全部所属计划合计 (${planOptions.length}条)</option>
+              ${planOptions.map((pl) => `<option value="${esc(pl.id)}" ${pl.id === state.watchedAdsHourlyPlanId ? "selected" : ""}>[${esc(pl.scene.slice(0, 2))}] ${esc(pl.title)}</option>`).join("")}
+            </select>` : `<select class="select" id="waHourlyHourSelect">
+              ${[...hourlySlots].reverse().map((sl) => `<option value="${esc(sl.hour)}" ${sl.hour === state.watchedAdsHourlyHour ? "selected" : ""}>${esc(sl.hour)} (${esc(sl.window)})</option>`).join("")}
+            </select>`}
+            <div class="preset-group" id="waHourlyModeToggle">
+              <button class="pill ${!isDelta ? "active" : ""}" data-hmode="cumulative">当日累计</button>
+              <button class="pill ${isDelta ? "active" : ""}" data-hmode="delta">小时增量</button>
+            </div>
+            ${renderCalendarTrigger("waHourlyDateCal", state.watchedAdsHourlyDate)}
+          </div>
+        </div>
+        ${hourlyTableHtml}
+      </div>`;
+
+    $("viewRoot").innerHTML = `
+      ${switcherHtml}
+      ${overviewHtml}
+      ${hourlyHtml}
+      <div class="notice">${(data.warnings || []).map((w) => `<div>• ${esc(w)}</div>`).join("")}</div>`;
+
+    // Bind product switcher cards
+    document.querySelectorAll("button[data-wa-pick-item]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const iid = btn.dataset.waPickItem;
+        if (iid !== state.watchedAdsItemId) {
+          state.watchedAdsItemId = iid;
+          state.hourlyFocusItemId = iid;
+          state.watchedAdsHourlyPlanId = "all";
+          state.watchedAdsHourlyHour = "";
+          renderWatchedAds();
+        }
+      });
+    });
+
+    // Bind overview controls
+    $("waScopeToggle")?.querySelectorAll("button[data-showall]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.watchedAdsShowAll = btn.dataset.showall === "1";
+        renderWatchedAds();
+      });
+    });
+    $("waModeToggle")?.querySelectorAll("button[data-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.watchedAdsMode = btn.dataset.mode;
+        state.sort.watched_ads = { key: state.watchedAdsMode === "live" ? "live_spend" : "spend", dir: "desc" };
+        renderWatchedAds();
+      });
+    });
+    if (isDay) {
+      mountCalendarPicker("waDayCal", {
+        value: state.watchedAdsDay,
+        availableDates: dailyDates,
+        allowToday: false,
+        onSelect: (iso) => {
+          state.watchedAdsDay = iso;
+          renderWatchedAds();
+        },
+        onMissing: (iso) => {
+          if (confirm(`日期 ${iso} 暂无万相台单日日结数据，是否立即尝试补全该日数据？`)) {
+            state.watchedAdsDay = iso;
+            triggerDailyBackfillDates([iso]);
+          }
+        },
+      });
+    }
+    $("waRangePresetToggle")?.querySelectorAll("button[data-rp]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const rp = btn.dataset.rp;
+        state.watchedAdsRangePreset = rp;
+        if (latestDaily) {
+          if (rp === "all") {
+            state.watchedAdsStart = oldestDaily || latestDaily;
+            state.watchedAdsEnd = latestDaily;
+          } else {
+            const endObj = new Date(latestDaily + "T00:00:00");
+            const startObj = new Date(endObj);
+            startObj.setDate(endObj.getDate() - (Number(rp) - 1));
+            const iso = startObj.toISOString().slice(0, 10);
+            state.watchedAdsStart = oldestDaily && iso < oldestDaily ? oldestDaily : iso;
+            state.watchedAdsEnd = latestDaily;
+          }
+        }
+        renderWatchedAds();
+      });
+    });
+    $("waStartDate")?.addEventListener("change", (e) => {
+      state.watchedAdsRangePreset = "custom";
+      state.watchedAdsStart = e.target.value;
+      renderWatchedAds();
+    });
+    $("waEndDate")?.addEventListener("change", (e) => {
+      state.watchedAdsRangePreset = "custom";
+      state.watchedAdsEnd = e.target.value;
+      renderWatchedAds();
+    });
+    $("waSceneToggle")?.querySelectorAll("button[data-scene]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.watchedAdsScene = btn.dataset.scene;
+        renderWatchedAds();
+      });
+    });
+    $("waStatusSelect")?.addEventListener("change", (e) => { state.watchedAdsStatus = e.target.value; renderWatchedAds(); });
+    $("waSearchInput")?.addEventListener("input", (e) => {
+      state.watchedAdsSearch = e.target.value;
+      const pos = e.target.selectionStart;
+      renderWatchedAds().then(() => {
+        const el = $("waSearchInput");
+        if (el) { el.focus(); el.setSelectionRange(pos, pos); }
+      });
+    });
+    document.querySelectorAll("th[data-wa-sort]").forEach((th) => {
+      th.addEventListener("click", () => {
+        const k = th.dataset.waSort;
+        const cur = state.sort.watched_ads || { key: isLive ? "live_spend" : "spend", dir: "desc" };
+        state.sort.watched_ads = { key: k, dir: cur.key === k && cur.dir === "desc" ? "asc" : "desc" };
+        renderWatchedAds();
+      });
+    });
+    document.querySelectorAll("tr[data-wa-pick-plan]").forEach((tr) => {
+      tr.addEventListener("click", () => {
+        state.watchedAdsHourlyView = "by_plan";
+        state.watchedAdsHourlyPlanId = tr.dataset.waPickPlan;
+        renderWatchedAds().then(() => {
+          $("waHourlyCard")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        });
+      });
+    });
+    $("waDrawerBtn")?.addEventListener("click", () => openProductDrawer(activeItem.item_id, activeItem.title));
+    $("waGotoWatchBtn")?.addEventListener("click", () => {
+      state.tab = "sync";
+      $("mainNav").querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.tab === "sync"));
+      renderActiveTab();
+    });
+
+    // Bind hourly controls
+    $("waHourlyViewToggle")?.querySelectorAll("button[data-view]").forEach((btn) => {
+      btn.addEventListener("click", () => { state.watchedAdsHourlyView = btn.dataset.view; renderWatchedAds(); });
+    });
+    $("waHourlyModeToggle")?.querySelectorAll("button[data-hmode]").forEach((btn) => {
+      btn.addEventListener("click", () => { state.watchedAdsHourlyMode = btn.dataset.hmode; renderWatchedAds(); });
+    });
+    $("waHourlyPlanSelect")?.addEventListener("change", (e) => { state.watchedAdsHourlyPlanId = e.target.value; renderWatchedAds(); });
+    $("waHourlyHourSelect")?.addEventListener("change", (e) => { state.watchedAdsHourlyHour = e.target.value; renderWatchedAds(); });
+    mountCalendarPicker("waHourlyDateCal", {
+      value: state.watchedAdsHourlyDate,
+      availableDates: hourlyDates,
+      allowToday: true,
+      onSelect: (iso) => {
+        state.watchedAdsHourlyDate = iso;
+        state.watchedAdsHourlyHour = "";
+        renderWatchedAds();
+      },
+      onMissing: (iso) => {
+        if (iso === _localTodayIso()) {
+          if (confirm("今日尚无投流实时快照，是否立即采集一次？")) triggerSync("watched_hourly");
+        } else if (confirm(`日期 ${iso} 暂无小时粒度投流快照（平台不支持回补历史整点）。是否尝试补全 ${iso} 的单日日结数据？`)) {
+          triggerDailyBackfillDates([iso]);
+        }
+      },
+    });
+  }
+
   async function renderActiveTab() {
     $("pageTitle").textContent = TAB_TITLES[state.tab] || "喵助理";
     $("historyDateControls").classList.toggle("hidden", !["overview", "analysis", "explorer"].includes(state.tab));
@@ -2649,6 +3506,7 @@
       else if (state.tab === "watched_daily") await renderWatchedDaily();
       else if (state.tab === "watched_sku") await renderWatchedSku();
       else if (state.tab === "watched_title") await renderWatchedTitle();
+      else if (state.tab === "watched_ads") await renderWatchedAds();
       else if (state.tab === "sync") await renderSyncCenter();
       else if (state.tab === "auth") await renderAuth();
       else if (state.tab === "notify") await renderNotify();
@@ -2728,9 +3586,13 @@
 
   let guideStep = 0;
   let guideExtPath = "";
+  let guideBuiltinBrowser = null;
 
   function _guideStepsData() {
     const extPath = guideExtPath || "解压目录\\alimama\\extension\\unpacked";
+    const guideBrowserUrl = resolveBuiltinBrowserUrl(guideBuiltinBrowser);
+    const guideAlimamaHref = guideBrowserUrl || "https://one.alimama.com";
+    const guideSycmHref = guideBrowserUrl || "https://sycm.taobao.com";
     return [
       {
         tab: "1. 装取数桥插件",
@@ -2791,8 +3653,8 @@
             <li><strong>安全建议</strong>：建议使用仅带查看权限的<strong>子账号</strong>登录；工具所有接口均严格只读，不会改动任何计划或出价。</li>
           </ol>
           <div class="toolbar">
-            <a class="btn btn-primary" href="https://one.alimama.com" target="_blank" rel="noopener">打开万相台 ↗</a>
-            <a class="btn btn-primary" href="https://sycm.taobao.com" target="_blank" rel="noopener">打开生意参谋 ↗</a>
+            <a class="btn btn-primary" href="${esc(guideAlimamaHref)}" target="_blank" rel="noopener"${guideBrowserUrl ? ` title="打开 NAS 内置浏览器 (${esc(guideBrowserUrl)})"` : ""}>打开万相台 ↗</a>
+            <a class="btn btn-primary" href="${esc(guideSycmHref)}" target="_blank" rel="noopener"${guideBrowserUrl ? ` title="打开 NAS 内置浏览器 (${esc(guideBrowserUrl)})"` : ""}>打开生意参谋 ↗</a>
           </div>`,
       },
       {
@@ -2928,6 +3790,7 @@
     // Fetch real extension path & auto-open guide on first visit (when not dismissed and auth not yet ready)
     api("/api/auth/config").then((d) => {
       if (d?.extension_path) guideExtPath = d.extension_path;
+      if (d?.builtin_browser) guideBuiltinBrowser = d.builtin_browser;
       const dismissed = localStorage.getItem("miao_guide_dismissed") === "1";
       const ready = Boolean(d?.last_check?.ready);
       if (!dismissed && !ready) {

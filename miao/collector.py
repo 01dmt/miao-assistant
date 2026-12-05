@@ -89,6 +89,17 @@ CAPABILITIES: dict[str, dict[str, Any]] = {
         "fields": "全店直通车(关键词推广)、人群推广、全站推广的花费、展现、点击、直接成交笔数(alipayDirNum)、加购(cartInshopNum)、宝贝收藏(itemColInshopNum)、归因成交/ROI",
         "boundary": "全店仅需 1 次请求；通过 promo_units 映射到单条关注链接；未开启的全站推广无行不填 0。",
     },
+    "alimama.campaign_status": {
+        "id": "alimama.campaign_status",
+        "name": "万相台计划开关状态与日预算",
+        "platform": "alimama",
+        "channel": "纯 API 直调",
+        "scope": "shop",
+        "est_seconds": 2.5,
+        "dataset": "alimama.campaign_status",
+        "fields": "关键词/人群/全站三类场景下全部计划的当前开关状态（start/pause/end）与日预算",
+        "boundary": "每小时随小时报同步刷新，保证「投流」页展示最新开启状态与日预算。",
+    },
     "alimama.promo_units": {
         "id": "alimama.promo_units",
         "name": "万相台推广单元与商品映射刷新",
@@ -98,7 +109,7 @@ CAPABILITIES: dict[str, dict[str, Any]] = {
         "est_seconds": 2.5,
         "dataset": "alimama.promo_units",
         "fields": "计划 ID ↔ 单元 ID ↔ 商品 ID 关联关系（支持直通车/人群/全站新开计划自动归属到单条链接）",
-        "boundary": "新建推广计划后运行一次即可更新映射；无需每小时重复采集。",
+        "boundary": "随小时报自动刷新，新开计划当小时即可归属到对应关注商品。",
     },
 }
 
@@ -585,7 +596,7 @@ def run_sync_job(
         caps = json.loads(jrow["capabilities_json"])
         targets = _resolve_targets(conn, active_shop, jrow["target_mode"], jrow["custom_items"])
         per_item_caps = [c for c in ("sycm.item_overview", "sycm.item_flow", "sycm.item_trend", "sycm.item_sku_live") if c in caps]
-        shop_caps = [c for c in ("alimama.live_campaigns", "alimama.promo_units") if c in caps]
+        shop_caps = [c for c in ("alimama.live_campaigns", "alimama.campaign_status", "alimama.promo_units") if c in caps]
         prog["step_total"] = len(per_item_caps) * len(targets) + len(shop_caps)
         if not dry_run:
             with conn:
@@ -725,6 +736,7 @@ def run_sync_job(
                     ok_parts.append(f"SKU实时 {len(sku_rows)}行")
 
             # 5. alimama.live_campaigns (universalBP: 关键词+人群 + onebpSite: 货品全站推广)
+            seen_cids_this_run: set[str] = set()
             if "alimama.live_campaigns" in caps:
                 emit("正在采集：[万相台计划实时]")
                 try:
@@ -748,6 +760,8 @@ def run_sync_job(
                         "cartRate", "cartCost",
                     )
                     try:
+                        if delay > 0:
+                            time.sleep(max(delay, 1.8))
                         site_body = json.dumps(
                             {
                                 "bizCode": "onebpSite",
@@ -803,6 +817,7 @@ def run_sync_job(
                         metrics = {k: r[k] for k in metric_keys if k in r}
                         ad_rows.append((cid, str(r.get("campaignName") or cid), attrs, metrics))
                     _save_wh_batch(conn, active_shop, "alimama.live_campaigns", day, ad_stamp, ad_stamp, ad_rows, note=f"喵助理任务 {job_id}")
+                    seen_cids_this_run.update(cid for cid, _, _, _ in ad_rows)
                     ok_parts.append(f"万相台计划 {len(ad_rows)}条")
                     emit(done_delta=1)
                     log(f"[万相台计划实时] 成功 ({len(ad_rows)} 条，含全站 {site_added} 条)")
@@ -810,42 +825,140 @@ def run_sync_job(
                     err_parts.append("alimama.live_campaigns")
                     emit(done_delta=1)
                     log(f"[万相台计划实时] 失败：{exc}")
-                time.sleep(delay)
+                if delay > 0:
+                    time.sleep(max(delay, 2.5))
 
-            # 6. alimama.promo_units
-            if "alimama.promo_units" in caps:
-                emit("正在采集：[万相台单元映射]")
+            # 5b. alimama.campaign_status (wholesite + keyword + crowd plan status & dayBudget)
+            if "alimama.campaign_status" in caps:
+                emit("正在采集：[万相台计划状态]")
                 try:
-                    out_p = stage / "promo_units.json"
-                    payload = _call_json_cli(
-                        "alimama",
-                        ["promo-units", "--status", "start", "pause", "end"],
-                        out_file=out_p,
-                        on_retry=make_retry_cb("[万相台单元映射]"),
+                    st_total = 0
+                    st_scenes_ok = 0
+                    st_attr_keys = (
+                        "displayStatus", "onlineStatus", "gmtCreate", "gmtModified",
+                        "sceneId", "bizCode", "originalSceneName", "dayBudget",
+                        "totalBudget", "launchPeriodDisplayTime",
                     )
-                    items = payload if isinstance(payload, list) else (payload.get("data") or payload.get("list") or [])
-                    pu_rows = []
-                    for idx, r in enumerate(items):
-                        if not isinstance(r, dict):
-                            continue
-                        biz = str(r.get("biz") or r.get("scene") or "unit")
-                        agid = str(r.get("adgroup_id") or r.get("adgroupId") or idx)
-                        iid = str(r.get("item_id") or r.get("itemId") or "")
-                        cid = str(r.get("campaign_id") or r.get("campaignId") or "")
-                        eid = f"{biz}:{agid}:{iid}"
-                        attrs = {"item_id": iid, "campaign_id": cid, "adgroup_id": agid, "campaignName": r.get("campaignName") or "", "biz": biz}
-                        pu_rows.append((eid, str(r.get("title") or r.get("itemName") or iid), attrs, {}))
-                    if pu_rows:
-                        _save_wh_batch(conn, active_shop, "alimama.promo_units", day, stamp, stamp, pu_rows, status="returned", note=f"喵助理任务 {job_id}")
-                        ok_parts.append(f"推广单元映射 {len(pu_rows)}条")
-                        emit(done_delta=1)
-                        log(f"[万相台单元映射] 成功 ({len(pu_rows)} 条)")
-                    else:
-                        emit(done_delta=1)
-                except Exception as exc:
-                    err_parts.append("alimama.promo_units")
+                    for scene_idx, (scene_key, cmd_name) in enumerate((
+                        ("wholesite", "promo-wholesite"),
+                        ("keyword", "promo-keyword"),
+                        ("crowd", "promo-crowd"),
+                    )):
+                        if scene_idx > 0 and delay > 0:
+                            time.sleep(max(delay, 2.0))
+                        out_p = stage / f"status_{scene_key}.json"
+                        payload = _call_json_cli(
+                            "alimama",
+                            [cmd_name, "--status", "start", "pause", "end", "--limit", "100"],
+                            out_file=out_p,
+                            on_retry=make_retry_cb(f"[计划状态:{scene_key}]"),
+                        )
+                        d_obj = payload.get("data") if isinstance(payload, dict) else {}
+                        entries = list((d_obj or {}).get("list") or [])
+                        st_stamp = datetime.now(CN).isoformat(timespec="seconds")
+                        st_rows = []
+                        for r in entries:
+                            if not isinstance(r, dict) or r.get("campaignId") is None:
+                                continue
+                            cid = str(r["campaignId"])
+                            attrs = {k: r[k] for k in st_attr_keys if k in r and r[k] is not None}
+                            # Normalize dayBudget to float when present
+                            raw_b = attrs.get("dayBudget")
+                            if isinstance(raw_b, dict):
+                                raw_b = raw_b.get("value")
+                            if isinstance(raw_b, str):
+                                cleaned = raw_b.replace(",", "").replace("¥", "").replace("元", "").strip()
+                                try:
+                                    attrs["dayBudget"] = float(cleaned)
+                                except ValueError:
+                                    attrs.pop("dayBudget", None)
+                            elif isinstance(raw_b, (int, float)):
+                                attrs["dayBudget"] = float(raw_b)
+                            st_rows.append((cid, str(r.get("campaignName") or cid), attrs, {}))
+                            seen_cids_this_run.add(cid)
+                        st_status = "matched_count" if st_rows else "empty"
+                        _save_wh_batch(
+                            conn, active_shop, "alimama.campaign_status", day,
+                            f"{scene_key}/{st_stamp}", st_stamp, st_rows,
+                            status=st_status, note=f"喵助理任务 {job_id}",
+                        )
+                        st_total += len(st_rows)
+                        st_scenes_ok += 1
+                    ok_parts.append(f"计划状态 {st_total}条")
                     emit(done_delta=1)
-                    log(f"[万相台单元映射] 失败：{exc}")
+                    log(f"[万相台计划状态] 成功 ({st_scenes_ok} 场景，共 {st_total} 条)")
+                except Exception as exc:
+                    err_parts.append("alimama.campaign_status")
+                    emit(done_delta=1)
+                    log(f"[万相台计划状态] 失败：{exc}")
+                if delay > 0:
+                    time.sleep(max(delay, 2.5))
+
+            # 6. alimama.promo_units (on-demand during hourly sync: only fetch when new unmapped campaign IDs appear)
+            if "alimama.promo_units" in caps:
+                skip_pu = False
+                if job_id == "watched_hourly" and seen_cids_this_run:
+                    latest_pu = conn.execute(
+                        "SELECT MAX(scope) FROM warehouse_batch WHERE shop = ? AND dataset = 'alimama.promo_units'",
+                        (active_shop,),
+                    ).fetchone()
+                    latest_pu_scope = latest_pu[0] if latest_pu else None
+                    if latest_pu_scope:
+                        known_mapped = {
+                            str(r[0])
+                            for r in conn.execute(
+                                """
+                                SELECT DISTINCT json_extract(attrs, '$.campaign_id')
+                                FROM warehouse_entities
+                                WHERE shop = ? AND dataset = 'alimama.promo_units' AND scope = ?
+                                """,
+                                (active_shop, latest_pu_scope),
+                            )
+                            if r[0]
+                        }
+                        unmapped_cids = seen_cids_this_run - known_mapped
+                        if known_mapped and not unmapped_cids:
+                            skip_pu = True
+                if skip_pu:
+                    emit(done_delta=1)
+                    log("[万相台单元映射] 无新增未映射计划，跳过本次拉取（降低请求频次）")
+                else:
+                    emit("正在采集：[万相台单元映射]")
+                    try:
+                        out_p = stage / "promo_units.json"
+                        payload = _call_json_cli(
+                            "alimama",
+                            ["promo-units", "--status", "start", "pause", "end"],
+                            out_file=out_p,
+                            on_retry=make_retry_cb("[万相台单元映射]"),
+                        )
+                        items = (
+                            payload
+                            if isinstance(payload, list)
+                            else (payload.get("units") or payload.get("data") or payload.get("list") or [])
+                        )
+                        pu_rows = []
+                        for idx, r in enumerate(items):
+                            if not isinstance(r, dict):
+                                continue
+                            biz = str(r.get("biz") or r.get("scene") or "unit")
+                            agid = str(r.get("adgroup_id") or r.get("adgroupId") or idx)
+                            iid = str(r.get("item_id") or r.get("itemId") or "")
+                            cid = str(r.get("campaign_id") or r.get("campaignId") or "")
+                            eid = f"{biz}:{agid}:{iid}"
+                            attrs = {"item_id": iid, "campaign_id": cid, "adgroup_id": agid, "campaignName": r.get("campaignName") or "", "biz": biz}
+                            pu_rows.append((eid, str(r.get("title") or r.get("itemName") or iid), attrs, {}))
+                        if pu_rows:
+                            _save_wh_batch(conn, active_shop, "alimama.promo_units", day, stamp, stamp, pu_rows, status="returned", note=f"喵助理任务 {job_id}")
+                            ok_parts.append(f"推广单元映射 {len(pu_rows)}条")
+                            emit(done_delta=1)
+                            log(f"[万相台单元映射] 成功 ({len(pu_rows)} 条)")
+                        else:
+                            emit(done_delta=1)
+                    except Exception as exc:
+                        err_parts.append("alimama.promo_units")
+                        emit(done_delta=1)
+                        log(f"[万相台单元映射] 失败：{exc}")
 
             status = "ok" if not err_parts else ("partial" if ok_parts else "error")
             summary = "；".join([*ok_parts, *([f"失败({len(err_parts)}): {', '.join(err_parts)}"] if err_parts else [])]) or "无数据写入"

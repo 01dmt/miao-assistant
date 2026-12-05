@@ -207,6 +207,36 @@ class MiaoAssistantTests(unittest.TestCase):
         self.assertEqual(len(full), 5)
         self.assertEqual([h for h, _ in full], ["15:00", "15:03", "16:05", "17:05", "17:32"])
 
+    def test_builtin_browser_info(self):
+        import os
+        from unittest import mock
+        from miao import auth
+
+        # Local non-Docker environment without env/config -> disabled
+        with mock.patch.dict(os.environ, {}, clear=False), mock.patch.object(auth.Path, "exists", return_value=False):
+            os.environ.pop("MIAO_BROWSER_URL", None)
+            os.environ.pop("MIAO_BROWSER_PORT", None)
+            os.environ.pop("MIAO_BROWSER_SCHEME", None)
+            info = auth.get_builtin_browser_info(self.db_path)
+            self.assertFalse(info["enabled"])
+            self.assertEqual(info["url"], "")
+            self.assertEqual(info["port"], 4321)
+
+        # Docker environment -> enabled with default https:4321
+        with mock.patch.object(auth.Path, "exists", return_value=True):
+            info = auth.get_builtin_browser_info(self.db_path)
+            self.assertTrue(info["enabled"])
+            self.assertTrue(info["in_docker"])
+            self.assertEqual(info["scheme"], "https")
+            self.assertEqual(info["port"], 4321)
+
+        # Saved custom browser_url overrides env and enables built-in browser
+        auth.save_auth_config(self.db_path, {"browser_url": "https://10.10.10.3:4321/"})
+        with mock.patch.object(auth.Path, "exists", return_value=False):
+            info = auth.get_builtin_browser_info(self.db_path)
+            self.assertTrue(info["enabled"])
+            self.assertEqual(info["url"], "https://10.10.10.3:4321/")
+
 
 if __name__ == "__main__":
     unittest.main()

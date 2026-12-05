@@ -159,6 +159,7 @@ CREATE VIEW IF NOT EXISTS warehouse_coverage AS
 
 EXTRA_DATASETS = (
     ("alimama.live_campaigns", "万相台 / 实时报表 / 计划维度", "账户 × 采集时点 × 计划", "账户当天计划明细（直通车、人群、全站）"),
+    ("alimama.campaign_status", "万相台 / 推广计划列表", "账户 × 采集时点 × 场景 × 计划", "状态筛选 start/pause/end，仅 3 个玩法；状态不代表当前有实际消耗"),
     ("alimama.promo_units", "万相台 / 推广商品单元", "账户 × 采集时点 × 单元 × 商品", "关联计划与商品 ID"),
     ("sycm.live_item_overview", "生意参谋 / 单品实时总览", "店铺 × 采集时点 × 商品", "单条链接当日累计实时总览（直调 API，含较昨日同时段对比）"),
     ("sycm.live_item_flow", "生意参谋 / 单品实时流量来源", "店铺 × 采集时点 × 商品 × 流量来源", "无线端当日累计三级流量来源树（含手淘搜索-商品及其他、短视频等）"),
@@ -211,9 +212,9 @@ CREATE TABLE IF NOT EXISTS miao_settings (
 DEFAULT_JOBS = [
     (
         "watched_hourly",
-        "关注商品-小时报",
-        "每整点自动抓取关注商品的单品总览、实时流量来源与万相台计划实时数据",
-        ["sycm.item_overview", "sycm.item_flow", "alimama.live_campaigns"],
+        "关注商品-小时报（含投流）",
+        "每整点自动抓取关注商品的单品总览、实时流量来源，以及万相台计划实时表现、开关状态与商品映射",
+        ["sycm.item_overview", "sycm.item_flow", "alimama.live_campaigns", "alimama.campaign_status", "alimama.promo_units"],
         "watched",
         "",
         1,
@@ -255,3 +256,21 @@ def ensure_miao_schema(conn: sqlite3.Connection) -> None:
                 """,
                 (job_id, name, desc, json.dumps(caps, ensure_ascii=False), tmode, citems, sched, enabled, now),
             )
+        # Upgrade existing watched_hourly job to also refresh campaign status & promo unit mapping every hour
+        wh_row = conn.execute("SELECT capabilities_json FROM sync_jobs WHERE job_id = 'watched_hourly'").fetchone()
+        if wh_row:
+            try:
+                cur_caps = json.loads(wh_row[0])
+            except ValueError:
+                cur_caps = []
+            if isinstance(cur_caps, list):
+                changed = False
+                for req_cap in ("alimama.campaign_status", "alimama.promo_units"):
+                    if req_cap not in cur_caps:
+                        cur_caps.append(req_cap)
+                        changed = True
+                if changed:
+                    conn.execute(
+                        "UPDATE sync_jobs SET capabilities_json = ?, updated_at = ? WHERE job_id = 'watched_hourly'",
+                        (json.dumps(cur_caps, ensure_ascii=False), now),
+                    )
