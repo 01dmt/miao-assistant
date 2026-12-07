@@ -1989,9 +1989,13 @@ def get_hourly_live(
 
             def _agg_camps(camps: list[dict[str, Any]], mode_prefix: str) -> dict[str, Any]:
                 if not camps:
-                    return {"spend": None, "clicks": None, "orders": None, "dir_orders": None, "carts": None, "collects": None}
+                    return {"spend": None, "gmv": None, "roi": None, "clicks": None, "orders": None, "dir_orders": None, "carts": None, "collects": None}
+                spend = sum(c[f"{mode_prefix}_spend"] or 0 for c in camps)
+                gmv = sum(c[f"{mode_prefix}_attributed"] or 0 for c in camps)
                 return {
-                    "spend": _round(sum(c[f"{mode_prefix}_spend"] or 0 for c in camps), 2),
+                    "spend": _round(spend, 2),
+                    "gmv": _round(gmv, 2),
+                    "roi": _round(_safe_div(gmv, spend), 2) if spend > 0 else None,
                     "clicks": sum(c[f"{mode_prefix}_clicks"] or 0 for c in camps),
                     "orders": sum(c[f"{mode_prefix}_orders"] or 0 for c in camps),
                     "dir_orders": sum(c[f"{mode_prefix}_dir_orders"] or 0 for c in camps),
@@ -2026,6 +2030,8 @@ def get_hourly_live(
                         "ztc_flow_uv": fl_sum["keyword_ad"]["cum_uv"] if fl_sum else None,
                         "ztc_clicks": ztc_c["clicks"],
                         "ztc_spend": ztc_c["spend"],
+                        "ztc_gmv": ztc_c["gmv"],
+                        "ztc_roi": ztc_c["roi"],
                         "ztc_flow_pay_buyers": fl_sum["keyword_ad"]["cum_payByrCnt"] if fl_sum else None,
                         "ztc_ad_orders": ztc_c["orders"],
                         "ztc_dir_orders": ztc_c["dir_orders"],
@@ -2034,6 +2040,8 @@ def get_hourly_live(
                         "crowd_flow_uv": fl_sum["crowd_ad"]["cum_uv"] if fl_sum else None,
                         "crowd_clicks": crw_c["clicks"],
                         "crowd_spend": crw_c["spend"],
+                        "crowd_gmv": crw_c["gmv"],
+                        "crowd_roi": crw_c["roi"],
                         "crowd_flow_pay_buyers": fl_sum["crowd_ad"]["cum_payByrCnt"] if fl_sum else None,
                         "crowd_ad_orders": crw_c["orders"],
                         "crowd_dir_orders": crw_c["dir_orders"],
@@ -2041,6 +2049,8 @@ def get_hourly_live(
                         "crowd_collects": crw_c["collects"],
                         "site_clicks": sit_c["clicks"],
                         "site_spend": sit_c["spend"],
+                        "site_gmv": sit_c["gmv"],
+                        "site_roi": sit_c["roi"],
                         "site_ad_orders": sit_c["orders"],
                         "site_dir_orders": sit_c["dir_orders"],
                         "site_carts": sit_c["carts"],
@@ -2062,6 +2072,8 @@ def get_hourly_live(
                         "ztc_flow_uv": fl_sum["keyword_ad"]["delta_uv"] if fl_sum else None,
                         "ztc_clicks": ztc_d["clicks"],
                         "ztc_spend": ztc_d["spend"],
+                        "ztc_gmv": ztc_d["gmv"],
+                        "ztc_roi": ztc_d["roi"],
                         "ztc_flow_pay_buyers": fl_sum["keyword_ad"]["delta_payByrCnt"] if fl_sum else None,
                         "ztc_ad_orders": ztc_d["orders"],
                         "ztc_dir_orders": ztc_d["dir_orders"],
@@ -2070,6 +2082,8 @@ def get_hourly_live(
                         "crowd_flow_uv": fl_sum["crowd_ad"]["delta_uv"] if fl_sum else None,
                         "crowd_clicks": crw_d["clicks"],
                         "crowd_spend": crw_d["spend"],
+                        "crowd_gmv": crw_d["gmv"],
+                        "crowd_roi": crw_d["roi"],
                         "crowd_flow_pay_buyers": fl_sum["crowd_ad"]["delta_payByrCnt"] if fl_sum else None,
                         "crowd_ad_orders": crw_d["orders"],
                         "crowd_dir_orders": crw_d["dir_orders"],
@@ -2077,6 +2091,8 @@ def get_hourly_live(
                         "crowd_collects": crw_d["collects"],
                         "site_clicks": sit_d["clicks"],
                         "site_spend": sit_d["spend"],
+                        "site_gmv": sit_d["gmv"],
+                        "site_roi": sit_d["roi"],
                         "site_ad_orders": sit_d["orders"],
                         "site_dir_orders": sit_d["dir_orders"],
                         "site_carts": sit_d["carts"],

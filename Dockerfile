@@ -17,6 +17,7 @@ RUN pip install --no-cache-dir -i https://pypi.tuna.tsinghua.edu.cn/simple \
       websocket-client>=1.8 \
       "mcp~=2.3" \
       openpyxl>=3.1 \
+      'xlrd>=2.0,<3' \
       Pillow>=10.0 \
       jinja2>=3.1
 

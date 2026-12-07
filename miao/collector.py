@@ -350,6 +350,8 @@ def _run_json_cli(
 
         if proc.returncode != 0:
             error_output = proc.stderr.strip()
+            if endpoint == "item-title-export" and "invalid choice: 'item-title-export'" in error_output:
+                raise CollectionError(platform, "response", endpoint, "请更新 sycm-cli 至支持商品搜索词导出的版本")
             stdout = proc.stdout.strip()
             if not error_output and not stdout.startswith(("{", "[", "<")):
                 error_output = stdout
@@ -611,6 +613,41 @@ def save_alert_thresholds(db_path: Path, thresholds: dict[str, Any]) -> dict[str
                 (json.dumps(clean, ensure_ascii=False), now),
             )
     return clean
+
+
+def save_title_analysis_roots(
+    db_path: Path,
+    shop: str | None,
+    item_id: str,
+    roots: list[str] | None,
+) -> list[str] | None:
+    iid = str(item_id or "").strip()
+    if not iid:
+        raise ValueError("缺少商品 ID")
+    active_shop = _infer_shop(db_path, shop)
+    key = f"title_analysis_roots:{active_shop}:{iid}"
+    now = datetime.now(CN).isoformat(timespec="seconds")
+    with sqlite3.connect(db_path) as conn:
+        ensure_miao_schema(conn)
+        with conn:
+            if roots is None:
+                conn.execute("DELETE FROM miao_settings WHERE key = ?", (key,))
+                return None
+            clean: list[str] = []
+            seen: set[str] = set()
+            for raw in roots:
+                rw = str(raw or "").strip()
+                if rw and rw.lower() not in seen:
+                    seen.add(rw.lower())
+                    clean.append(rw)
+            conn.execute(
+                """
+                INSERT INTO miao_settings(key, value_json, updated_at) VALUES(?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at
+                """,
+                (key, json.dumps(clean, ensure_ascii=False), now),
+            )
+            return clean
 
 
 def _resolve_targets(conn: sqlite3.Connection, shop: str, target_mode: str, custom_items: str) -> list[tuple[str, str]]:
@@ -1778,9 +1815,21 @@ def fetch_item_title_analysis(
             "pay_rate": _num(_sku_field(w, "payRate")),
         })
 
-    # 2. Keyword lists: se_keyword (搜索词), core_keyword (品类词), prop_keyword (修饰词)
+    # The table API only returns a page. Use the official file for search terms and their metrics.
+    export = _call_json_cli(
+        "sycm", ["item-title-export", "--item-id", iid, "--date", s_str, "--end-date", e_str], db_path=db_path,
+    )
+    if not isinstance(export, dict) or not isinstance(export.get("rows"), list):
+        raise CollectionError("sycm", "response", "item-title-export", "搜索词导出未返回明细")
+    search_rows = export["rows"]
+    title_text = "".join("".join(word["word"].lower().split()) for word in words)
+    for row in search_rows:
+        keyword = "".join(row["keyword"].lower().split())
+        row["is_title"] = bool(keyword and keyword in title_text)
+
+    # The other tabs use the table API.
     kw_lists: dict[str, list[dict[str, Any]]] = {}
-    for kw_type, page_size in (("se_keyword", "100"), ("core_keyword", "50"), ("prop_keyword", "50")):
+    for kw_type in ("core_keyword", "prop_keyword"):
         if delay > 0:
             time.sleep(delay)
         try:
@@ -1794,7 +1843,7 @@ def fetch_item_title_analysis(
                     "--param", "device=0",
                     "--param", f"kwType={kw_type}",
                     "--param", "page=1",
-                    "--param", f"pageSize={page_size}",
+                    "--param", "pageSize=50",
                     "--param", "order=desc",
                     "--param", "orderBy=uv",
                     "--param", "indexCode=uv,payOrderByrCnt,payConveRate",
@@ -1814,11 +1863,12 @@ def fetch_item_title_analysis(
         "date_type": date_type,
         "words": words,
         "recommend": recommend_raw or {},
-        "se_keyword": kw_lists.get("se_keyword", []),
+        "se_keyword": search_rows,
+        "se_keyword_source": "sycm_export",
         "core_keyword": kw_lists.get("core_keyword", []),
         "prop_keyword": kw_lists.get("prop_keyword", []),
     }
-    note = f"标题分析 ({s_str} ~ {e_str}) | 搜索词 {len(bundle['se_keyword'])} / 品类词 {len(bundle['core_keyword'])} / 修饰词 {len(bundle['prop_keyword'])}"
+    note = f"标题分析 ({s_str} ~ {e_str}) | 官方导出搜索词 {len(search_rows)} / 品类词 {len(bundle['core_keyword'])} / 修饰词 {len(bundle['prop_keyword'])}"
 
     with sqlite3.connect(db_path) as conn:
         ensure_miao_schema(conn)
@@ -1829,18 +1879,6 @@ def fetch_item_title_analysis(
                 VALUES('sycm.title_analysis', '生意参谋 / 商品360 标题与选词', '店铺 × 窗口 × 商品', '含标题分词、搜索词、品类词、修饰词及官方推荐词')
                 """
             )
-            conn.execute(
-                "DELETE FROM warehouse_metric WHERE shop=? AND dataset='sycm.title_analysis' AND scope=?",
-                (active_shop, scope),
-            )
-            conn.execute(
-                "DELETE FROM warehouse_row WHERE shop=? AND dataset='sycm.title_analysis' AND scope=?",
-                (active_shop, scope),
-            )
-            conn.execute(
-                "DELETE FROM warehouse_batch WHERE shop=? AND dataset='sycm.title_analysis' AND scope=?",
-                (active_shop, scope),
-            )
         _save_wh_batch(
             conn,
             active_shop,
@@ -1848,7 +1886,7 @@ def fetch_item_title_analysis(
             e_str,
             scope,
             stamp,
-            [(iid, f"标题分析 {iid}", bundle, {"se_count": len(bundle["se_keyword"]), "word_count": len(words)})],
+            [(iid, f"标题分析 {iid}", bundle, {"se_count": len(search_rows), "word_count": len(words)})],
             status="returned",
             note=note,
         )

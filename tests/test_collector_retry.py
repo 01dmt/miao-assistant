@@ -271,6 +271,12 @@ class TestCollectorRetry(unittest.TestCase):
     def test_fetch_item_title_analysis_and_query(self) -> None:
         from miao import query as mq
 
+        search_rows = [
+            {"keyword": "吹风机", "uv": 256, "pay_buyers": 34, "pay_rate": 0.1328, "collect_buyers": 9, "cart_cnt": 28},
+            *[{"keyword": f"其他搜索词{i}", "uv": 1} for i in range(100)],
+            {"keyword": "迷你吹风机", "uv": 4, "pay_buyers": 1, "collect_buyers": 2, "cart_cnt": 3},
+        ]
+
         def fake_cli(platform, argv_tail, **kwargs):
             if argv_tail[0] == "item-title":
                 return {
@@ -280,6 +286,12 @@ class TestCollectorRetry(unittest.TestCase):
                     ],
                     "recommend": {"rec_cate_words": [{"word": "吹风机", "score": 27.0, "hot_pctile": 0.004, "compete_pctile": 0.004}]},
                 }
+            if argv_tail[0] == "item-title-export":
+                self.assertEqual(argv_tail[1:], [
+                    "--item-id", "934622231301", "--date", "2026-11-23", "--end-date", "2026-11-29",
+                ])
+                return {"rows": search_rows}
+            self.assertNotIn("kwType=se_keyword", argv_tail)
             return {
                 "code": 0,
                 "data": {
@@ -308,10 +320,12 @@ class TestCollectorRetry(unittest.TestCase):
                 conn.row_factory = sqlite3.Row
                 q = mq.get_watched_title(conn, "测试店", "934622231301", start_date="2026-11-23", end_date="2026-11-29")
             self.assertTrue(q["has_data"])
+            self.assertTrue(q["has_search_export"])
             self.assertEqual(len(q["words"]), 2)
+            self.assertEqual(len(q["se_keyword"]), 102)
             self.assertEqual(q["se_keyword"][0]["keyword"], "吹风机")
             self.assertEqual(q["se_keyword"][0]["uv"], 256.0)
-            self.assertTrue(q["se_keyword"][0]["is_title"])
+            self.assertFalse(q["se_keyword"][0]["is_title"])
 
             # Verify root_analysis pivot aggregation + extra_roots
             with sqlite3.connect(db) as conn:
@@ -321,12 +335,101 @@ class TestCollectorRetry(unittest.TestCase):
                 )
             ra = q_extra["root_analysis"]
             by_root = {r["root"]: r for r in ra["rows"]}
-            self.assertEqual(by_root["吹风机"]["uv"], 256.0)
-            self.assertEqual(by_root["吹风机"]["pay_buyers"], 34.0)
+            self.assertEqual(by_root["吹风机"]["uv"], 260.0)
+            self.assertEqual(by_root["吹风机"]["pay_buyers"], 35.0)
+            self.assertEqual(by_root["吹风机"]["collect_buyers"], 11.0)
+            self.assertEqual(by_root["吹风机"]["cart_cnt"], 31.0)
             self.assertFalse(by_root["吹风机"]["in_title"])
             self.assertEqual(by_root["2026"]["uv"], 0.0)
             self.assertIsNone(by_root["2026"]["pay_rate"])
-            self.assertEqual(ra["totals"]["uv"], 256.0)
+            self.assertEqual(ra["totals"]["uv"], 360.0)
+            self.assertEqual(q["default_roots"], ["2026", "专用"])
+            self.assertEqual(q["analysis_roots"], ["2026", "专用"])
+            self.assertFalse(q["has_custom_roots"])
+
+            # Per-item analysis roots: remove a title word, add custom roots, isolate from other items, clear, and reset
+            saved_a = collector.save_title_analysis_roots(db, "测试店", "934622231301", ["专用", "吹风机", "吹风机", "静音"])
+            self.assertEqual(saved_a, ["专用", "吹风机", "静音"])
+            with sqlite3.connect(db) as conn:
+                conn.row_factory = sqlite3.Row
+                q_custom = mq.get_watched_title(
+                    conn, "测试店", "934622231301", start_date="2026-11-23", end_date="2026-11-29"
+                )
+            self.assertTrue(q_custom["has_custom_roots"])
+            self.assertEqual(q_custom["analysis_roots"], ["专用", "吹风机", "静音"])
+            custom_by_root = {r["root"]: r for r in q_custom["root_analysis"]["rows"]}
+            self.assertEqual(set(custom_by_root.keys()), {"专用", "吹风机", "静音"})
+            self.assertTrue(custom_by_root["专用"]["in_title"])
+            self.assertFalse(custom_by_root["吹风机"]["in_title"])
+            self.assertFalse(custom_by_root["静音"]["in_title"])
+
+            # Another item keeps its own default extracted words unaffected by item A
+            def fake_cli_b(platform, argv_tail, **kwargs):
+                if argv_tail[0] == "item-title":
+                    return {"words": [{"searchWord": "旅行"}, {"searchWord": "便携"}], "recommend": {}}
+                if argv_tail[0] == "item-title-export":
+                    return {"rows": search_rows}
+                return {"code": 0, "data": {"data": []}}
+
+            with patch.object(collector, "_call_json_cli", side_effect=fake_cli_b):
+                collector.fetch_item_title_analysis(
+                    db, "934622231302", start_date="2026-11-23", end_date="2026-11-29", shop="测试店", delay=0.0
+                )
+            with sqlite3.connect(db) as conn:
+                conn.row_factory = sqlite3.Row
+                q_other = mq.get_watched_title(
+                    conn, "测试店", "934622231302", start_date="2026-11-23", end_date="2026-11-29"
+                )
+            self.assertFalse(q_other["has_custom_roots"])
+            self.assertEqual(q_other["analysis_roots"], ["旅行", "便携"])
+
+            # Clear all roots for item A (empty list stays custom)
+            collector.save_title_analysis_roots(db, "测试店", "934622231301", [])
+            with sqlite3.connect(db) as conn:
+                conn.row_factory = sqlite3.Row
+                q_empty = mq.get_watched_title(
+                    conn, "测试店", "934622231301", start_date="2026-11-23", end_date="2026-11-29"
+                )
+            self.assertTrue(q_empty["has_custom_roots"])
+            self.assertEqual(q_empty["analysis_roots"], [])
+            self.assertEqual(q_empty["root_analysis"]["rows"], [])
+            self.assertEqual(q_empty["root_analysis"]["totals"]["uv"], 360.0)
+
+            # Reset item A back to default extracted words
+            self.assertIsNone(collector.save_title_analysis_roots(db, "测试店", "934622231301", None))
+            with sqlite3.connect(db) as conn:
+                conn.row_factory = sqlite3.Row
+                q_reset = mq.get_watched_title(
+                    conn, "测试店", "934622231301", start_date="2026-11-23", end_date="2026-11-29"
+                )
+            self.assertFalse(q_reset["has_custom_roots"])
+            self.assertEqual(q_reset["analysis_roots"], ["2026", "专用"])
+
+            def fail_export(platform, argv_tail, **kwargs):
+                if argv_tail[0] == "item-title-export":
+                    raise collector.CollectionError("sycm", "response", "item-title-export", "下载失败")
+                return fake_cli(platform, argv_tail, **kwargs)
+
+            with patch.object(collector, "_call_json_cli", side_effect=fail_export):
+                with self.assertRaises(collector.CollectionError):
+                    collector.fetch_item_title_analysis(
+                        db, "934622231301", start_date="2026-11-23", end_date="2026-11-29", shop="测试店", delay=0.0
+                    )
+            with sqlite3.connect(db) as conn:
+                conn.row_factory = sqlite3.Row
+                saved = mq.get_watched_title(
+                    conn, "测试店", "934622231301", start_date="2026-11-23", end_date="2026-11-29"
+                )
+                self.assertEqual(saved["se_keyword"], q["se_keyword"])
+                conn.execute(
+                    "UPDATE warehouse_row SET attrs=json_remove(attrs, '$.se_keyword_source') WHERE dataset='sycm.title_analysis'"
+                )
+                old = mq.get_watched_title(
+                    conn, "测试店", "934622231301", start_date="2026-11-23", end_date="2026-11-29"
+                )
+                self.assertTrue(old["has_data"])
+                self.assertFalse(old["has_search_export"])
+                self.assertEqual(old["root_analysis"]["rows"], [])
 
     def test_refetch_same_sku_window_replaces_cleanly(self):
         """Re-fetching the same SKU window twice must not hit UNIQUE constraint on warehouse_row."""

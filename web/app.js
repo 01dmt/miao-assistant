@@ -1,4 +1,19 @@
 (() => {
+  const LEGACY_TITLE_EXTRA_ROOTS_KEY = "miao_title_extra_roots";
+
+  function readLegacyTitleExtraRoots() {
+    try {
+      const raw = localStorage.getItem(LEGACY_TITLE_EXTRA_ROOTS_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed)
+        ? parsed.map((root) => (typeof root === "string" ? root.trim() : "")).filter(Boolean)
+        : [];
+    } catch {
+      return [];
+    }
+  }
+
   const state = {
     meta: null,
     tab: "watched",
@@ -23,7 +38,6 @@
     titleDay: "",
     titleTab: "root_analysis", // "root_analysis" | "se_keyword" | "core_keyword" | "prop_keyword" | "words" | "recommend"
     titleSearch: "",
-    titleExtraRoots: "",
     titleExpandedRoot: "",
     titleSortKey: "uv",
     titleSortDir: "desc",
@@ -76,6 +90,7 @@
   const fmtNum = (v, d = 2) => isNum(v) ? Number(v).toLocaleString("zh-CN", { minimumFractionDigits: d, maximumFractionDigits: d }) : "—";
   const fmtPct = (v, d = 1) => isNum(v) ? (Number(v) * 100).toFixed(d) + "%" : "—";
   const fmtRate = (num, den, d = 1) => (isNum(num) && isNum(den) && Number(den) > 0 && Number(num) >= 0) ? ((Number(num) / Number(den)) * 100).toFixed(d) + "%" : "—";
+  const calcPpc = (spend, clicks) => (isNum(spend) && isNum(clicks) && Number(clicks) > 0 && Number(spend) >= 0) ? Number(spend) / Number(clicks) : null;
   const fmtCntRate = (num, den) => isNum(num) ? `<strong>${fmtInt(num)}</strong><span class="sub-code">${fmtRate(num, den, 1)}</span>` : "—";
   const shortTs = (ts) => ts ? String(ts).replace("T", " ").replace("+08:00", "") : "—";
   const fmtCell = (v, fmt) => {
@@ -445,6 +460,113 @@
     return { start: d, end: d, label: `单日 (${d})` };
   }
 
+  function downloadCsvRecords(records, filename) {
+    const csv = records.map((row) => row.map((value) => `"${String(value ?? "").replace(/"/g, '""')}"`).join(",")).join("\r\n");
+    const url = URL.createObjectURL(new Blob(["\uFEFF", csv], { type: "text/csv;charset=utf-8" }));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = filename;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  function downloadRootTable(rows, totals, filename) {
+    const columns = ["关键词（词根）", "是否标题词", "命中搜索词数", "求和项:访客", "求和项:成交", "转化", "求和项:收藏", "求和项:加购", "加购率"];
+    const integer = (value) => isNum(value) ? Math.round(Number(value)) : "";
+    const metrics = (row) => [
+      integer(row.uv), integer(row.pay_buyers), isNum(row.pay_rate) ? fmtPct(row.pay_rate, 2) : "",
+      integer(row.collect_buyers), integer(row.cart_cnt), row.uv > 0 ? fmtRate(row.cart_cnt, row.uv) : "",
+    ];
+    const records = [
+      columns,
+      ...rows.map((row) => [
+        /^[\s\uFEFF]*[=+\-@＝＋－＠]/.test(row.root) ? "'" + row.root : row.root,
+        row.in_title ? "是" : "自定义",
+        row.matched_count,
+        ...metrics(row),
+      ]),
+    ];
+    if (totals.search_term_count) {
+      records.push(["总计（生意参谋导出搜索词）", "", totals.search_term_count, ...metrics(totals)]);
+    }
+    downloadCsvRecords(records, filename);
+  }
+
+  function downloadDailyTable(rows, filename) {
+    const columns = [
+      "日期", "成交金额", "访客", "支付件数", "支付人数", "支付率",
+      "加购", "加购率", "收藏", "收藏率",
+      "搜索访客", "搜索成交", "搜索转化率", "费比", "ROI",
+      "直通车花费", "直通车ROI", "直通车PPC", "直通车点击", "直通车成交", "直通车转化率", "直通车加购", "直通车加购率", "直通车收藏", "直通车收藏率",
+      "人群花费", "人群ROI", "人群PPC", "人群点击", "人群成交", "人群转化率", "人群加购", "人群加购率", "人群收藏", "人群收藏率",
+      "全站花费", "全站ROI", "全站PPC", "全站点击", "全站成交", "全站转化率", "全站加购", "全站加购率", "全站收藏", "全站收藏率",
+    ];
+    const integer = (v) => (isNum(v) ? Math.round(Number(v)) : "");
+    const amount = (v) => (isNum(v) ? Number(v).toFixed(2) : "");
+    const rate = (num, den, d = 1) => (
+      isNum(num) && isNum(den) && Number(den) > 0 && Number(num) >= 0
+        ? ((Number(num) / Number(den)) * 100).toFixed(d) + "%"
+        : ""
+    );
+    const records = [
+      columns,
+      ...rows.map((r) => {
+        const m = r.metrics || {};
+        const { feeRatio, roi } = calcFeeAndRoi(m);
+        return [
+          r.date || "",
+          amount(m.pay_amt),
+          integer(m.uv),
+          integer(m.pay_units),
+          integer(m.pay_buyers),
+          rate(m.pay_buyers, m.uv),
+          integer(m.cart_cnt),
+          rate(m.cart_cnt, m.uv),
+          integer(m.collect_cnt),
+          rate(m.collect_cnt, m.uv),
+          integer(m.search_item_uv),
+          integer(m.search_item_pay_buyers),
+          rate(m.search_item_pay_buyers, m.search_item_uv),
+          isNum(feeRatio) ? fmtPct(feeRatio, 1) : "",
+          isNum(roi) ? Number(roi).toFixed(2) : "",
+          amount(m.ztc_spend),
+          amount(m.ztc_roi),
+          amount(calcPpc(m.ztc_spend, m.ztc_clicks)),
+          integer(m.ztc_clicks),
+          integer(m.ztc_dir_orders),
+          rate(m.ztc_dir_orders, m.ztc_clicks),
+          integer(m.ztc_carts),
+          rate(m.ztc_carts, m.ztc_clicks),
+          integer(m.ztc_collects),
+          rate(m.ztc_collects, m.ztc_clicks),
+          amount(m.crowd_spend),
+          amount(m.crowd_roi),
+          amount(calcPpc(m.crowd_spend, m.crowd_clicks)),
+          integer(m.crowd_clicks),
+          integer(m.crowd_dir_orders),
+          rate(m.crowd_dir_orders, m.crowd_clicks),
+          integer(m.crowd_carts),
+          rate(m.crowd_carts, m.crowd_clicks),
+          integer(m.crowd_collects),
+          rate(m.crowd_collects, m.crowd_clicks),
+          amount(m.site_spend),
+          amount(m.site_roi),
+          amount(calcPpc(m.site_spend, m.site_clicks)),
+          integer(m.site_clicks),
+          integer(m.site_dir_orders),
+          rate(m.site_dir_orders, m.site_clicks),
+          integer(m.site_carts),
+          rate(m.site_carts, m.site_clicks),
+          integer(m.site_collects),
+          rate(m.site_collects, m.site_clicks),
+        ];
+      }),
+    ];
+    downloadCsvRecords(records, filename);
+  }
+
   async function renderWatchedTitle() {
     const watchData = await api("/api/watched", { shop: state.shop });
     const watchedList = watchData.items || [];
@@ -453,15 +575,52 @@
     }
     const activeItem = watchedList.find((w) => w.item_id === state.hourlyFocusItemId) || null;
     const win = _resolveTitleWindow();
-    const data = await api("/api/title", {
+    let data = await api("/api/title", {
       shop: state.shop,
       item_id: state.hourlyFocusItemId,
       start: win.start,
       end: win.end,
-      extra_roots: state.titleExtraRoots || "",
     });
 
+    if (activeItem && data.has_data) {
+      const legacyRoots = readLegacyTitleExtraRoots();
+      if (legacyRoots.length) {
+        const merged = [...(data.analysis_roots || [])];
+        const seen = new Set(merged.map((root) => String(root || "").toLowerCase()));
+        let added = 0;
+        for (const root of legacyRoots) {
+          const key = root.toLowerCase();
+          if (seen.has(key)) continue;
+          seen.add(key);
+          merged.push(root);
+          added += 1;
+        }
+        try {
+          if (added > 0) {
+            await postJson("/api/title/roots", {
+              shop: data.shop || state.shop,
+              item_id: activeItem.item_id,
+              roots: merged,
+            });
+            data = await api("/api/title", {
+              shop: state.shop,
+              item_id: state.hourlyFocusItemId,
+              start: win.start,
+              end: win.end,
+            });
+          }
+          localStorage.removeItem(LEGACY_TITLE_EXTRA_ROOTS_KEY);
+        } catch {
+          // Keep legacy roots in localStorage so migration can retry on next load.
+        }
+      }
+    }
+
     const words = data.words || [];
+    const defaultRoots = data.default_roots || [];
+    const analysisRoots = data.analysis_roots || [];
+    const hasCustomRoots = Boolean(data.has_custom_roots);
+    const titleWordSet = new Set(defaultRoots.map((w) => String(w || "").toLowerCase()));
     const rec = data.recommend || {};
     const seList = data.se_keyword || [];
     const coreList = data.core_keyword || [];
@@ -510,14 +669,18 @@
       return "background:rgba(132,204,22,0.30);color:#365314;";
     };
 
-    const csvUrl = `/api/title.csv?shop=${encodeURIComponent(state.shop || "")}&item_id=${encodeURIComponent(state.hourlyFocusItemId || "")}&start=${encodeURIComponent(win.start)}&end=${encodeURIComponent(win.end)}&tab=${encodeURIComponent(activeTab)}&extra_roots=${encodeURIComponent(state.titleExtraRoots || "")}`;
+    const csvUrl = `/api/title.csv?shop=${encodeURIComponent(state.shop || "")}&item_id=${encodeURIComponent(state.hourlyFocusItemId || "")}&start=${encodeURIComponent(win.start)}&end=${encodeURIComponent(win.end)}&tab=${encodeURIComponent(activeTab)}`;
+    const needsSearchExport = !data.has_search_export && ["root_analysis", "se_keyword"].includes(activeTab);
+    const sortedRootRows = activeTab === "root_analysis"
+      ? sortList(q ? rootRows.filter((row) => String(row.root || "").toLowerCase().includes(q)) : rootRows)
+      : [];
 
     let tableHtml = "";
-    if (activeTab === "root_analysis") {
-      const filtered = q ? rootRows.filter((r) => String(r.root || "").toLowerCase().includes(q)) : rootRows;
-      const sorted = sortList(filtered);
+    if (needsSearchExport) {
+      tableHtml = `<div class="empty-state">请重新拉取标题数据，获取生意参谋官方搜索词导出。</div>`;
+    } else if (activeTab === "root_analysis") {
       const maxRate = Math.max(...rootRows.map((r) => (isNum(r.pay_rate) ? Number(r.pay_rate) : 0)), 0.2);
-      const bodyRows = sorted.map((r) => {
+      const bodyRows = sortedRootRows.map((r) => {
         const expanded = state.titleExpandedRoot === r.root;
         const mainRow = `<tr class="clickable" data-root-expand="${esc(r.root)}">
           <td>
@@ -542,7 +705,7 @@
 
       const totRow = rootTotals.search_term_count ? `
         <tr class="root-total-row">
-          <td>总计 <span class="sub-code">全量 ${fmtInt(rootTotals.search_term_count)} 条入店搜索词</span></td>
+          <td>总计 <span class="sub-code">生意参谋导出 ${fmtInt(rootTotals.search_term_count)} 条搜索词</span></td>
           <td class="num">${fmtInt(rootTotals.uv)}</td>
           <td class="num">${fmtInt(rootTotals.pay_buyers)}</td>
           <td class="num root-rate-cell" style="${rateHeatStyle(rootTotals.pay_rate, maxRate)}">${fmtPct(rootTotals.pay_rate, 2)}</td>
@@ -553,12 +716,24 @@
 
       tableHtml = `
         <div class="toolbar" style="margin-bottom:10px;">
-          <span class="card-sub">追加对比词根（逗号或空格分隔，例如：<code>吹风机 静音 学生</code>）：</span>
-          <input class="input" id="extraRootsInput" placeholder="输入标题外词根对比..." value="${esc(state.titleExtraRoots || "")}" style="width:220px;" />
-          <button class="btn" id="applyExtraRootsBtn">加入对比</button>
-          ${state.titleExtraRoots ? `<button class="btn btn-ghost" id="clearExtraRootsBtn">清空</button>` : ""}
+          <label class="card-sub" for="analysisRootsInput"><strong>分析词根管理</strong></label>
+          <input class="input" id="analysisRootsInput" placeholder="输入词根，用逗号或空格分隔" style="width:220px;" />
+          <button type="button" class="btn" id="addAnalysisRootsBtn">添加词根</button>
+          ${hasCustomRoots ? `<button type="button" class="btn btn-ghost" id="resetAnalysisRootsBtn">恢复默认分词</button>` : ""}
+          ${analysisRoots.length ? `<button type="button" class="btn btn-ghost" id="clearAnalysisRootsBtn">清空词根</button>` : ""}
+          <span class="card-sub">共 ${analysisRoots.length} 个词根 · 仅作用于当前商品</span>
         </div>
-        <div class="table-wrap">
+        <div class="title-chips root-manage-chips" role="group" aria-label="分析词根管理">
+          ${analysisRoots.length ? analysisRoots.map((root) => {
+            const isTitleWord = titleWordSet.has(String(root || "").toLowerCase());
+            return `
+              <span class="title-chip root-manage-chip ${isTitleWord ? "is-title" : "is-custom"}" title="${esc(isTitleWord ? "标题拆出词根（悬停可删除）" : "自定义添加词根（悬停可删除）")}">
+                ${esc(root)}
+                <button type="button" class="root-manage-remove" data-remove-root="${esc(root)}" aria-label="删除词根 ${esc(root)}">×</button>
+              </span>`;
+          }).join("") : `<span class="card-sub">暂无分析词根，可在上方输入添加，或点击「恢复默认分词」</span>`}
+        </div>
+        <div class="table-wrap title-table-wrap">
           <table>
             <thead><tr>
               <th>关键词（词根）</th>
@@ -570,7 +745,7 @@
               <th class="num">加购率</th>
             </tr></thead>
             <tbody>
-              ${bodyRows || `<tr><td colspan="7" class="empty-state">暂无词根分析数据</td></tr>`}
+              ${bodyRows || `<tr><td colspan="7" class="empty-state">${analysisRoots.length ? "暂无匹配的词根分析数据" : "暂无分析词根，请先添加词根或恢复默认分词"}</td></tr>`}
               ${totRow}
             </tbody>
           </table>
@@ -580,7 +755,7 @@
       const filtered = q ? src.filter((r) => String(r.keyword || "").toLowerCase().includes(q)) : src;
       const sorted = sortList(filtered);
       tableHtml = `
-        <div class="table-wrap">
+        <div class="table-wrap title-table-wrap">
           <table>
             <thead><tr>
               <th>关键词</th>
@@ -606,7 +781,7 @@
       const filtered = q ? words.filter((w) => String(w.word || "").toLowerCase().includes(q)) : words;
       const sorted = sortList(filtered);
       tableHtml = `
-        <div class="table-wrap">
+        <div class="table-wrap title-table-wrap">
           <table>
             <thead><tr>
               <th>标题分词</th>
@@ -630,7 +805,7 @@
     } else {
       const filtered = q ? recFlat.filter((r) => String(r.word || "").toLowerCase().includes(q) || String(r.group || "").includes(q)) : recFlat;
       tableHtml = `
-        <div class="table-wrap">
+        <div class="table-wrap title-table-wrap">
           <table>
             <thead><tr>
               <th>分类</th>
@@ -684,7 +859,7 @@
 
         ${data.has_data ? `
           <div style="margin-bottom:6px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
-            <span class="card-sub"><strong>标题分词热力图</strong>（红色=高引流核心词，绿色虚线=零引流待优化词，悬停看明细）</span>
+            <span class="card-sub"><strong>当前标题分词热力图</strong>（红色=高引流核心词，绿色虚线=零引流待优化词，悬停看明细）</span>
           </div>
           <div class="title-chips">${chipsHtml || `<span class="card-sub">暂无分词</span>`}</div>
 
@@ -699,7 +874,8 @@
             </div>
             <div class="toolbar">
               <input class="input" id="titleSearchInput" placeholder="搜索关键词..." value="${esc(state.titleSearch || "")}" style="width:180px;" />
-              <a class="btn" href="${csvUrl}" download>下载 CSV ↓</a>
+              ${!needsSearchExport && activeTab === "root_analysis" ? `<button type="button" class="btn" id="exportRootTableBtn">导出当前表格</button>` : ""}
+              ${!needsSearchExport && activeTab !== "root_analysis" ? `<a class="btn" href="${csvUrl}" download>下载 CSV ↓</a>` : ""}
             </div>
           </div>
 
@@ -714,6 +890,7 @@
 
     $("titleItemSelect")?.addEventListener("change", (e) => {
       state.hourlyFocusItemId = e.target.value;
+      state.titleExpandedRoot = "";
       renderWatchedTitle();
     });
     $("titlePresetToggle")?.querySelectorAll(".pill").forEach((btn) => btn.addEventListener("click", () => {
@@ -756,6 +933,9 @@
       state.titleSortDir = "desc";
       renderWatchedTitle();
     }));
+    $("exportRootTableBtn")?.addEventListener("click", () => {
+      downloadRootTable(sortedRootRows, rootTotals, `词根分析_${data.item_id}_${win.start}_${win.end}.csv`);
+    });
     $("titleSearchInput")?.addEventListener("input", (e) => {
       state.titleSearch = e.target.value;
       const pos = e.target.selectionStart;
@@ -775,24 +955,69 @@
       state.titleExpandedRoot = state.titleExpandedRoot === rw ? "" : rw;
       renderWatchedTitle();
     }));
-    $("applyExtraRootsBtn")?.addEventListener("click", () => {
-      state.titleExtraRoots = ($("extraRootsInput")?.value || "").trim();
-      renderWatchedTitle();
-    });
-    $("extraRootsInput")?.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") {
-        state.titleExtraRoots = (e.target.value || "").trim();
-        renderWatchedTitle();
+    const saveAnalysisRoots = async (nextRoots, { reset = false, keepDraft = null, focusInput = false } = {}) => {
+      if (!activeItem) return;
+      try {
+        await postJson("/api/title/roots", {
+          shop: data.shop || state.shop,
+          item_id: activeItem.item_id,
+          reset,
+          roots: reset ? undefined : nextRoots,
+        });
+        if (state.titleExpandedRoot && !reset && !nextRoots.includes(state.titleExpandedRoot)) {
+          state.titleExpandedRoot = "";
+        }
+        await renderWatchedTitle();
+        const input = $("analysisRootsInput");
+        if (input) {
+          if (keepDraft !== null) input.value = keepDraft;
+          if (focusInput) input.focus({ preventScroll: true });
+        }
+      } catch (err) {
+        alert("保存分析词根失败：" + err.message);
       }
+    };
+    const addAnalysisRoots = async () => {
+      const input = $("analysisRootsInput");
+      if (!input) return;
+      const incoming = input.value.split(/[\s,，、]+/).filter(Boolean);
+      if (!incoming.length) return;
+      const nextRoots = [...analysisRoots];
+      const seen = new Set(nextRoots.map((root) => root.toLowerCase()));
+      let added = 0;
+      for (const root of incoming) {
+        const key = root.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        nextRoots.push(root);
+        added += 1;
+      }
+      if (!added) {
+        input.value = "";
+        input.focus({ preventScroll: true });
+        return;
+      }
+      await saveAnalysisRoots(nextRoots, { keepDraft: "", focusInput: true });
+    };
+    $("addAnalysisRootsBtn")?.addEventListener("click", addAnalysisRoots);
+    $("analysisRootsInput")?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.isComposing) addAnalysisRoots();
     });
-    $("clearExtraRootsBtn")?.addEventListener("click", () => {
-      state.titleExtraRoots = "";
-      renderWatchedTitle();
+    document.querySelectorAll(".root-manage-remove").forEach((btn) => btn.addEventListener("click", async () => {
+      const draft = $("analysisRootsInput")?.value || "";
+      const nextRoots = analysisRoots.filter((root) => root !== btn.dataset.removeRoot);
+      await saveAnalysisRoots(nextRoots, { keepDraft: draft });
+    }));
+    $("clearAnalysisRootsBtn")?.addEventListener("click", () => {
+      saveAnalysisRoots([], { keepDraft: "", focusInput: true });
+    });
+    $("resetAnalysisRootsBtn")?.addEventListener("click", () => {
+      saveAnalysisRoots(null, { reset: true });
     });
 
     const doFetch = async (btnEl) => {
       if (!activeItem) return;
-      if (btnEl) { btnEl.disabled = true; btnEl.textContent = "拉取中..."; }
+      if (btnEl) { btnEl.disabled = true; btnEl.textContent = "下载搜索词并拉取标题中..."; }
       try {
         await postJson("/api/title/fetch", {
           shop: state.shop,
@@ -1118,6 +1343,7 @@
               <button class="pill ${daysOpt === "all" ? "active" : ""}" data-days="all">全部 (${allRows.length}天)</button>
             </div>
             ${activeLink ? `<button class="btn" id="dailyDrawerBtn">30天/SKU</button>` : ""}
+            ${activeLink && linkRows.length ? `<button type="button" class="btn" id="exportDailyTableBtn">导出当前表格</button>` : ""}
           </div>
         </div>
 
@@ -1186,15 +1412,15 @@
             <table>
               <thead><tr>
                 <th>日期</th>
-                <th class="num">直通车花费</th><th class="num">直通车点击</th>
+                <th class="num">直通车花费</th><th class="num">直通车ROI</th><th class="num">直通车PPC</th><th class="num">直通车点击</th>
                 <th class="num">直通车成交</th><th class="num">直通车转化率</th>
                 <th class="num">直通车加购</th><th class="num">直通车加购率</th>
                 <th class="num">直通车收藏</th><th class="num">直通车收藏率</th>
-                <th class="num">人群花费</th><th class="num">人群点击</th>
+                <th class="num">人群花费</th><th class="num">人群ROI</th><th class="num">人群PPC</th><th class="num">人群点击</th>
                 <th class="num">人群成交</th><th class="num">人群转化率</th>
                 <th class="num">人群加购</th><th class="num">人群加购率</th>
                 <th class="num">人群收藏</th><th class="num">人群收藏率</th>
-                <th class="num">全站花费</th><th class="num">全站点击</th>
+                <th class="num">全站花费</th><th class="num">全站ROI</th><th class="num">全站PPC</th><th class="num">全站点击</th>
                 <th class="num">全站成交</th><th class="num">全站转化率</th>
                 <th class="num">全站加购</th><th class="num">全站加购率</th>
                 <th class="num">全站收藏</th><th class="num">全站收藏率</th>
@@ -1206,6 +1432,8 @@
                   return `<tr class="clickable" data-daily-paid-date="${esc(r.date)}" style="${active ? "background:var(--accent-soft);" : ""}">
                     <td><strong>${esc(r.date)}</strong></td>
                     <td class="num"><strong>${fmtCny(m.ztc_spend, 2)}</strong></td>
+                    <td class="num"><strong>${isNum(m.ztc_roi) ? fmtNum(m.ztc_roi, 2) : "—"}</strong></td>
+                    <td class="num">${fmtCny(calcPpc(m.ztc_spend, m.ztc_clicks), 2)}</td>
                     <td class="num"><strong>${fmtInt(m.ztc_clicks)}</strong></td>
                     <td class="num"><strong>${fmtInt(m.ztc_dir_orders)}</strong></td>
                     <td class="num" style="color:var(--muted);">${fmtRate(m.ztc_dir_orders, m.ztc_clicks)}</td>
@@ -1214,6 +1442,8 @@
                     <td class="num"><strong>${fmtInt(m.ztc_collects)}</strong></td>
                     <td class="num" style="color:var(--muted);">${fmtRate(m.ztc_collects, m.ztc_clicks)}</td>
                     <td class="num"><strong>${fmtCny(m.crowd_spend, 2)}</strong></td>
+                    <td class="num"><strong>${isNum(m.crowd_roi) ? fmtNum(m.crowd_roi, 2) : "—"}</strong></td>
+                    <td class="num">${fmtCny(calcPpc(m.crowd_spend, m.crowd_clicks), 2)}</td>
                     <td class="num"><strong>${fmtInt(m.crowd_clicks)}</strong></td>
                     <td class="num"><strong>${fmtInt(m.crowd_dir_orders)}</strong></td>
                     <td class="num" style="color:var(--muted);">${fmtRate(m.crowd_dir_orders, m.crowd_clicks)}</td>
@@ -1222,6 +1452,8 @@
                     <td class="num"><strong>${fmtInt(m.crowd_collects)}</strong></td>
                     <td class="num" style="color:var(--muted);">${fmtRate(m.crowd_collects, m.crowd_clicks)}</td>
                     <td class="num"><strong>${fmtCny(m.site_spend, 2)}</strong></td>
+                    <td class="num"><strong>${isNum(m.site_roi) ? fmtNum(m.site_roi, 2) : "—"}</strong></td>
+                    <td class="num">${fmtCny(calcPpc(m.site_spend, m.site_clicks), 2)}</td>
                     <td class="num"><strong>${fmtInt(m.site_clicks)}</strong></td>
                     <td class="num"><strong>${fmtInt(m.site_dir_orders)}</strong></td>
                     <td class="num" style="color:var(--muted);">${fmtRate(m.site_dir_orders, m.site_clicks)}</td>
@@ -1230,7 +1462,7 @@
                     <td class="num"><strong>${fmtInt(m.site_collects)}</strong></td>
                     <td class="num" style="color:var(--muted);">${fmtRate(m.site_collects, m.site_clicks)}</td>
                   </tr>`;
-                }).join("") || `<tr><td colspan="25" class="empty-state">暂无往日付费数据</td></tr>`}
+                }).join("") || `<tr><td colspan="31" class="empty-state">暂无往日付费数据</td></tr>`}
               </tbody>
             </table>
           </div>
@@ -1274,6 +1506,15 @@
     });
     $("dailyDrawerBtn")?.addEventListener("click", () => {
       if (activeLink) openProductDrawer(activeLink.item_id, activeLink.alias || activeLink.title);
+    });
+    $("exportDailyTableBtn")?.addEventListener("click", () => {
+      if (!activeLink || !linkRows.length) return;
+      const displayRows = [...linkRows].reverse();
+      const itemLabel = String(activeLink.alias || activeLink.item_id).replace(/[\\/:*?"<>|\s]+/g, "_");
+      const rangeLabel = daysOpt === "all" ? `全部${linkRows.length}天` : `近${daysOpt}天`;
+      const firstDate = linkRows[0]?.date || "";
+      const lastDate = linkRows[linkRows.length - 1]?.date || "";
+      downloadDailyTable(displayRows, `日报_${itemLabel}_${rangeLabel}_${firstDate}_${lastDate}.csv`);
     });
     $("backfillDailyBtn")?.addEventListener("click", async () => {
       try {
@@ -1481,15 +1722,15 @@
             <table>
               <thead><tr>
                 <th>整点</th>
-                <th class="num">直通车花费</th><th class="num">直通车点击</th>
+                <th class="num">直通车花费</th><th class="num">直通车ROI</th><th class="num">直通车PPC</th><th class="num">直通车点击</th>
                 <th class="num">直通车成交</th><th class="num">直通车转化率</th>
                 <th class="num">直通车加购</th><th class="num">直通车加购率</th>
                 <th class="num">直通车收藏</th><th class="num">直通车收藏率</th>
-                <th class="num">人群花费</th><th class="num">人群点击</th>
+                <th class="num">人群花费</th><th class="num">人群ROI</th><th class="num">人群PPC</th><th class="num">人群点击</th>
                 <th class="num">人群成交</th><th class="num">人群转化率</th>
                 <th class="num">人群加购</th><th class="num">人群加购率</th>
                 <th class="num">人群收藏</th><th class="num">人群收藏率</th>
-                <th class="num">全站花费</th><th class="num">全站点击</th>
+                <th class="num">全站花费</th><th class="num">全站ROI</th><th class="num">全站PPC</th><th class="num">全站点击</th>
                 <th class="num">全站成交</th><th class="num">全站转化率</th>
                 <th class="num">全站加购</th><th class="num">全站加购率</th>
                 <th class="num">全站收藏</th><th class="num">全站收藏率</th>
@@ -1503,6 +1744,8 @@
                   return `<tr class="clickable" data-paid-hour="${esc(r.hour)}" style="${active ? "background:var(--accent-soft);" : ""}">
                     <td><strong>${esc(r.hour)}</strong></td>
                     <td class="num" style="${badZtc ? "color:var(--red);font-weight:800;" : ""}"><strong>${fmtCny(m.ztc_spend, 2)}</strong></td>
+                    <td class="num"><strong>${isNum(m.ztc_roi) ? fmtNum(m.ztc_roi, 2) : "—"}</strong></td>
+                    <td class="num">${fmtCny(calcPpc(m.ztc_spend, m.ztc_clicks), 2)}</td>
                     <td class="num"><strong>${fmtInt(m.ztc_clicks)}</strong></td>
                     <td class="num"><strong>${fmtInt(m.ztc_dir_orders)}</strong></td>
                     <td class="num" style="color:var(--muted);">${fmtRate(m.ztc_dir_orders, m.ztc_clicks)}</td>
@@ -1511,6 +1754,8 @@
                     <td class="num"><strong>${fmtInt(m.ztc_collects)}</strong></td>
                     <td class="num" style="color:var(--muted);">${fmtRate(m.ztc_collects, m.ztc_clicks)}</td>
                     <td class="num" style="${badCrw ? "color:var(--red);font-weight:800;" : ""}"><strong>${fmtCny(m.crowd_spend, 2)}</strong></td>
+                    <td class="num"><strong>${isNum(m.crowd_roi) ? fmtNum(m.crowd_roi, 2) : "—"}</strong></td>
+                    <td class="num">${fmtCny(calcPpc(m.crowd_spend, m.crowd_clicks), 2)}</td>
                     <td class="num"><strong>${fmtInt(m.crowd_clicks)}</strong></td>
                     <td class="num"><strong>${fmtInt(m.crowd_dir_orders)}</strong></td>
                     <td class="num" style="color:var(--muted);">${fmtRate(m.crowd_dir_orders, m.crowd_clicks)}</td>
@@ -1519,6 +1764,8 @@
                     <td class="num"><strong>${fmtInt(m.crowd_collects)}</strong></td>
                     <td class="num" style="color:var(--muted);">${fmtRate(m.crowd_collects, m.crowd_clicks)}</td>
                     <td class="num">${fmtCny(m.site_spend, 2)}</td>
+                    <td class="num">${isNum(m.site_roi) ? fmtNum(m.site_roi, 2) : "—"}</td>
+                    <td class="num">${fmtCny(calcPpc(m.site_spend, m.site_clicks), 2)}</td>
                     <td class="num">${fmtInt(m.site_clicks)}</td>
                     <td class="num">${fmtInt(m.site_dir_orders)}</td>
                     <td class="num" style="color:var(--muted);">${fmtRate(m.site_dir_orders, m.site_clicks)}</td>
@@ -1527,7 +1774,7 @@
                     <td class="num">${fmtInt(m.site_collects)}</td>
                     <td class="num" style="color:var(--muted);">${fmtRate(m.site_collects, m.site_clicks)}</td>
                   </tr>`;
-                }).join("") || `<tr><td colspan="25" class="empty-state">暂无数据</td></tr>`}
+                }).join("") || `<tr><td colspan="31" class="empty-state">暂无数据</td></tr>`}
               </tbody>
             </table>
           </div>

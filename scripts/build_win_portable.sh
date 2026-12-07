@@ -65,7 +65,7 @@ python3 -m pip download \
   --implementation cp \
   -i https://pypi.tuna.tsinghua.edu.cn/simple \
   -d "$WHEELS_DIR" \
-  "browser-cookie3>=0.20" "curl-cffi>=0.7" "websocket-client>=1.8" "mcp~=2.3" "openpyxl>=3.1" "Pillow>=10.0" "jinja2>=3.1"
+  "browser-cookie3>=0.20" "curl-cffi>=0.7" "websocket-client>=1.8" "mcp~=2.3" "openpyxl>=3.1" "xlrd>=2.0,<3" "Pillow>=10.0" "jinja2>=3.1"
 
 for whl in "$WHEELS_DIR"/*.whl; do
   unzip -qo "$whl" -d "$PKG/runtime/python/Lib/site-packages"

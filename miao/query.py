@@ -297,7 +297,7 @@ def get_watched_daily(
                 SELECT report_date, entity_id, metric, value
                 FROM warehouse_metric
                 WHERE shop = ? AND dataset = 'alimama.campaigns' AND report_date IN ({placeholders})
-                  AND metric IN ('charge', 'click', 'alipayDirNum', 'cartInshopNum', 'itemColInshopNum')
+                  AND metric IN ('charge', 'click', 'alipayDirNum', 'alipayInshopAmt', 'cartInshopNum', 'itemColInshopNum')
                 """,
                 (active_shop, *settled_dates),
             ):
@@ -322,9 +322,10 @@ def get_watched_daily(
                 if watched_order and iid not in watched_order:
                     continue
                 bucket = ad_by_item_day.setdefault((iid, dt), {}).setdefault(
-                    ch, {"spend": 0.0, "clicks": 0.0, "dir_orders": 0.0, "carts": 0.0, "collects": 0.0}
+                    ch, {"spend": 0.0, "gmv": 0.0, "clicks": 0.0, "dir_orders": 0.0, "carts": 0.0, "collects": 0.0}
                 )
                 bucket["spend"] += cm.get("charge", 0.0)
+                bucket["gmv"] += cm.get("alipayInshopAmt", 0.0)
                 bucket["clicks"] += cm.get("click", 0.0)
                 bucket["dir_orders"] += cm.get("alipayDirNum", 0.0)
                 bucket["carts"] += cm.get("cartInshopNum", 0.0)
@@ -402,16 +403,22 @@ def get_watched_daily(
                         "search_item_uv": search_uv,
                         "search_item_pay_buyers": search_pay,
                         "ztc_spend": round(ztc["spend"], 2) if ztc else None,
+                        "ztc_gmv": round(ztc["gmv"], 2) if ztc else None,
+                        "ztc_roi": round(ztc["gmv"] / ztc["spend"], 2) if (ztc and ztc["spend"] > 0) else None,
                         "ztc_clicks": ztc["clicks"] if ztc else None,
                         "ztc_dir_orders": ztc["dir_orders"] if ztc else None,
                         "ztc_carts": ztc["carts"] if ztc else None,
                         "ztc_collects": ztc["collects"] if ztc else None,
                         "crowd_spend": round(crw["spend"], 2) if crw else None,
+                        "crowd_gmv": round(crw["gmv"], 2) if crw else None,
+                        "crowd_roi": round(crw["gmv"] / crw["spend"], 2) if (crw and crw["spend"] > 0) else None,
                         "crowd_clicks": crw["clicks"] if crw else None,
                         "crowd_dir_orders": crw["dir_orders"] if crw else None,
                         "crowd_carts": crw["carts"] if crw else None,
                         "crowd_collects": crw["collects"] if crw else None,
                         "site_spend": round(sit["spend"], 2) if sit else None,
+                        "site_gmv": round(sit["gmv"], 2) if sit else None,
+                        "site_roi": round(sit["gmv"] / sit["spend"], 2) if (sit and sit["spend"] > 0) else None,
                         "site_clicks": sit["clicks"] if sit else None,
                         "site_dir_orders": sit["dir_orders"] if sit else None,
                         "site_carts": sit["carts"] if sit else None,
@@ -614,24 +621,55 @@ def get_watched_sku(
     }
 
 
+def _dedupe_roots(items: list[str] | None) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in items or []:
+        rw = str(item or "").strip()
+        if rw and rw.lower() not in seen:
+            seen.add(rw.lower())
+            out.append(rw)
+    return out
+
+
+def get_title_analysis_roots(conn: sqlite3.Connection, shop: str, item_id: str) -> list[str] | None:
+    iid = str(item_id or "").strip()
+    if not iid:
+        return None
+    key = f"title_analysis_roots:{shop}:{iid}"
+    try:
+        row = conn.execute("SELECT value_json FROM miao_settings WHERE key = ?", (key,)).fetchone()
+        if row:
+            saved = json.loads(row["value_json"])
+            if isinstance(saved, list):
+                return _dedupe_roots([x for x in saved if isinstance(x, str)])
+    except (sqlite3.OperationalError, ValueError, TypeError):
+        pass
+    return None
+
+
 def compute_root_word_analysis(
     words: list[dict[str, Any]],
     se_keywords: list[dict[str, Any]],
     extra_roots: list[str] | None = None,
+    custom_roots: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Pivot-table style root-word analysis: aggregate se_keyword metrics per title root word."""
+    """Pivot-table style root-word analysis: aggregate se_keyword metrics per root word."""
+    default_words = _dedupe_roots([str(w.get("word") or "") for w in (words or [])])
+    title_word_set = {w.lower() for w in default_words}
     roots: list[tuple[str, bool]] = []
     seen: set[str] = set()
-    for w in words or []:
-        rw = str(w.get("word") or "").strip()
-        if rw and rw.lower() not in seen:
-            seen.add(rw.lower())
-            roots.append((rw, True))
-    for ex in extra_roots or []:
-        rw = str(ex or "").strip()
-        if rw and rw.lower() not in seen:
-            seen.add(rw.lower())
-            roots.append((rw, False))
+    base_roots = _dedupe_roots(custom_roots) if custom_roots is not None else default_words
+    for rw in base_roots:
+        low = rw.lower()
+        if low not in seen:
+            seen.add(low)
+            roots.append((rw, low in title_word_set))
+    for rw in _dedupe_roots(extra_roots):
+        low = rw.lower()
+        if low not in seen:
+            seen.add(low)
+            roots.append((rw, low in title_word_set))
 
     rows: list[dict[str, Any]] = []
     for root_word, in_title in roots:
@@ -669,7 +707,7 @@ def compute_root_word_analysis(
             "pay_rate": (pay_sum / uv_sum) if uv_sum > 0 else None,
             "collect_buyers": clt_sum,
             "cart_cnt": cart_sum,
-            "matched_keywords": matched[:25],
+            "matched_keywords": matched,
         })
 
     rows.sort(key=lambda r: (-r["uv"], -r["pay_buyers"], r["root"]))
@@ -708,6 +746,7 @@ def get_watched_title(
     start_date: str | None = None,
     end_date: str | None = None,
     extra_roots: list[str] | None = None,
+    custom_roots: list[str] | None = None,
 ) -> dict[str, Any]:
     """Read cached title analysis & keyword lists from `sycm.title_analysis`."""
     active_shop = _default_shop(conn, shop)
@@ -754,7 +793,20 @@ def get_watched_title(
 
     words_list = bundle.get("words") or []
     se_list = bundle.get("se_keyword") or []
-    root_analysis = compute_root_word_analysis(words_list, se_list, extra_roots=extra_roots) if (words_list or se_list) else {"rows": [], "totals": {}}
+    has_search_export = bundle.get("se_keyword_source") == "sycm_export"
+    default_roots = _dedupe_roots([str(w.get("word") or "") for w in words_list])
+    saved_roots = get_title_analysis_roots(conn, active_shop, target_iid) if custom_roots is None else _dedupe_roots(custom_roots)
+    effective_roots = list(saved_roots) if saved_roots is not None else list(default_roots)
+    if extra_roots:
+        effective_roots = _dedupe_roots(effective_roots + list(extra_roots))
+    root_analysis = {"rows": [], "totals": {}}
+    if has_search_export:
+        root_analysis = compute_root_word_analysis(
+            words_list,
+            se_list,
+            extra_roots=extra_roots,
+            custom_roots=saved_roots,
+        )
 
     # Collect available single-day title analysis dates for this item
     avail_single_dates: list[str] = []
@@ -789,8 +841,12 @@ def get_watched_title(
         "observed_at": str(batch["observed_at"]) if batch is not None else None,
         "note": str(batch["note"]) if batch is not None else "",
         "words": words_list,
+        "default_roots": default_roots,
+        "analysis_roots": effective_roots,
+        "has_custom_roots": saved_roots is not None,
         "recommend": bundle.get("recommend") or {},
         "se_keyword": se_list,
+        "has_search_export": has_search_export,
         "core_keyword": bundle.get("core_keyword") or [],
         "prop_keyword": bundle.get("prop_keyword") or [],
         "root_analysis": root_analysis,

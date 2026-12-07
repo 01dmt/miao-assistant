@@ -336,6 +336,9 @@ def make_handler(
                         raw_extra = _first(qs, "extra_roots") or ""
                         extra_roots = [x.strip() for x in raw_extra.replace("，", ",").replace(" ", ",").split(",") if x.strip()]
                         tdata = mq.get_watched_title(conn, shop, iid, start_date=start, end_date=end, extra_roots=extra_roots or None)
+                        if tab in ("root_analysis", "se_keyword") and not tdata["has_search_export"]:
+                            self._send_json({"error": "请先拉取生意参谋官方搜索词导出"}, HTTPStatus.CONFLICT)
+                            return
                         if tab == "root_analysis":
                             ra = tdata.get("root_analysis") or {}
                             cols = [
@@ -555,6 +558,23 @@ def make_handler(
                         )
                     data["fetch"] = fetch_res
                     self._send_json(data)
+                elif path == "/api/title/roots":
+                    iid = str(body.get("item_id") or "").strip()
+                    shop_arg = str(body.get("shop") or "").strip() or None
+                    reset = bool(body.get("reset"))
+                    raw_roots = body.get("roots")
+                    if not reset and not isinstance(raw_roots, list):
+                        self._send_json({"error": "roots 必须为字符串数组"}, HTTPStatus.BAD_REQUEST)
+                        return
+                    saved = collector.save_title_analysis_roots(
+                        db_path, shop_arg, iid, None if reset else raw_roots
+                    )
+                    self._send_json({
+                        "ok": True,
+                        "item_id": iid,
+                        "has_custom_roots": saved is not None,
+                        "roots": saved,
+                    })
                 elif path == "/api/alerts/thresholds":
                     saved = collector.save_alert_thresholds(db_path, body.get("thresholds") or body)
                     self._send_json({"thresholds": saved})
