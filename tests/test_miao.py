@@ -2,12 +2,13 @@ import http.client
 import json
 from pathlib import Path
 import sqlite3
+import subprocess
 from tempfile import TemporaryDirectory
 import threading
 import unittest
 from unittest import mock
 
-from miao import collector, notify, query as mq, server as mserver
+from miao import auth, collector, notify, query as mq, server as mserver
 from miao.schema import ensure_miao_schema
 
 
@@ -87,6 +88,7 @@ class MiaoAssistantTests(unittest.TestCase):
             "/api/hourly",
             "/api/watched",
             "/api/jobs",
+            "/api/auth/status",
             "/api/capabilities",
             "/api/sync/status",
             "/api/auth/config",
@@ -128,6 +130,49 @@ class MiaoAssistantTests(unittest.TestCase):
         self.assertEqual(r.status, 200)
         self.assertEqual(ndata["config"]["channels"]["bark"]["server_url"], "https://bark.example.com")
         self.assertEqual(ndata["config"]["channels"]["bark"]["device_key"], "TestKey123")
+
+    def test_collection_updates_account_status_and_recovers(self):
+        def completed(code, stdout="", stderr=""):
+            return subprocess.CompletedProcess([], code, stdout, stderr)
+
+        results = [
+            completed(0, '{"data": []}'),
+            completed(1, stderr="✗ 生意参谋业务失败 code=5810: You must login system first."),
+            completed(1, stderr="✗ 网络请求失败：connection refused"),
+            completed(0, '{"code": 0, "data": []}'),
+        ]
+        with mock.patch.object(collector, "_tb_launcher", return_value=Path("/bin/true")), \
+             mock.patch.object(collector.subprocess, "run", side_effect=results):
+            collector._call_json_cli("alimama", ["report"], db_path=self.db_path)
+            with self.assertRaisesRegex(collector.CollectionError, "登录失效"):
+                collector._call_json_cli("sycm", ["report"], db_path=self.db_path)
+            connections = auth.get_auth_connections(self.db_path)
+            self.assertEqual(connections["sycm"]["category"], "login")
+            self.assertEqual(connections["sycm"]["source"], "collection")
+            self.assertTrue(connections["alimama"]["ok"])
+
+            with self.assertRaisesRegex(collector.CollectionError, "网络连接异常"):
+                collector._call_json_cli("sycm", ["report"], db_path=self.db_path, max_retries=0)
+            self.assertEqual(auth.get_auth_connections(self.db_path), connections)
+
+            collector._call_json_cli("sycm", ["report"], db_path=self.db_path)
+            self.assertTrue(auth.get_auth_connections(self.db_path)["sycm"]["ok"])
+
+    def test_manual_check_and_config_changes_supersede_old_collection_evidence(self):
+        old = "2026-01-01T00:00:00+08:00"
+        auth.record_collection_auth(self.db_path, "alimama", "login", old)
+        with mock.patch.object(auth, "_run_tb", side_effect=[
+            (0, "现在登录：测试账号"), (0, "checkAccess 通过"), (0, "probe = ok"),
+        ]):
+            auth.check_auth_status(self.db_path)
+        connections = auth.get_auth_connections(self.db_path)
+        self.assertEqual(connections["alimama"]["source"], "manual")
+        self.assertTrue(connections["alimama"]["ok"])
+        self.assertTrue(connections["sycm"]["ok"])
+
+        auth.save_auth_config(self.db_path, {"account": "另一个账号"})
+        auth.record_collection_auth(self.db_path, "alimama", "login", old)
+        self.assertEqual(auth.get_auth_connections(self.db_path), {})
 
     def test_bark_hourly_notification_success_and_failure(self):
         notify.save_notify_config(self.db_path, {

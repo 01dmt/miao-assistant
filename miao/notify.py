@@ -15,6 +15,7 @@ from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
 from . import query as mq
+from .collector import FAILURE_LABELS, PLATFORM_LABELS
 from .config import CN, DEFAULT_DB
 from .schema import ensure_miao_schema
 
@@ -572,6 +573,22 @@ def _fpct(v: Any) -> str:
 
 
 def _extract_failure_reasons(sync_result: dict[str, Any]) -> list[str]:
+    groups: dict[tuple[str, str], list[dict[str, str]]] = {}
+    for failure in sync_result.get("failures") or []:
+        key = (failure["category"], failure["platform"])
+        groups.setdefault(key, []).append(failure)
+    if groups:
+        reasons = []
+        for (category, platform), rows in sorted(groups.items()):
+            endpoints = list(dict.fromkeys(row["endpoint"] for row in rows if row["endpoint"]))
+            affected = "、".join(endpoints[:2])
+            if len(endpoints) > 2:
+                affected += f"等 {len(endpoints)} 个接口"
+            detail = rows[0]["detail"].split(" | ", 1)[0]
+            context = " · ".join(filter(None, (PLATFORM_LABELS[platform], FAILURE_LABELS[category], affected)))
+            reasons.append(f"{context}（{len(rows)} 项失败）：{detail}")
+        return reasons
+
     reasons: list[str] = []
     logs = sync_result.get("logs") or []
     for line in logs:
@@ -580,7 +597,7 @@ def _extract_failure_reasons(sync_result: dict[str, Any]) -> list[str]:
             reasons.append(s.strip())
     if not reasons and sync_result.get("summary"):
         reasons.append(str(sync_result["summary"]))
-    return reasons[:6]
+    return list(dict.fromkeys(reasons))
 
 
 def build_hourly_report_message(
@@ -593,19 +610,24 @@ def build_hourly_report_message(
     now_hm = datetime.now(CN).strftime("%H:%M")
     status = (sync_result or {}).get("status", "ok")
     summary = (sync_result or {}).get("summary", "")
+    categories = {row["category"] for row in (sync_result or {}).get("failures") or []}
+    failure_label = FAILURE_LABELS[next(iter(categories))] if len(categories) == 1 else ""
 
     if status == "error":
-        title = f"⚠️ 小时报抓取失败 · {now_hm}"
+        reason_suffix = f" · {failure_label}" if failure_label else ""
+        title = f"⚠️ 小时报抓取失败{reason_suffix} · {now_hm}"
         reasons = _extract_failure_reasons(sync_result or {})
         subtitle = (summary or "采集全部失败")[:40]
         lines: list[str] = []
         if reasons:
-            for r in reasons[:4]:
-                lines.append(f"• {r[:100]}")
+            for r in reasons[:6]:
+                lines.append(f"• {r[:180]}")
+            if len(reasons) > 6:
+                lines.append(f"• 另有 {len(reasons) - 6} 组失败，详见采集日志")
         else:
             lines.append("• 未获取到详细报错，请查看采集日志")
-        lines.append("")
-        lines.append("排查：检查浏览器取数桥是否在线，或万相台/生意参谋是否掉登录。")
+        if "login" in categories:
+            lines.append("请在取数用的浏览器中重新登录受影响的平台。")
         return title, subtitle, "\n".join(lines), "timeSensitive"
 
     with mq.connect_ro(db_path) as conn:
@@ -703,7 +725,8 @@ def build_hourly_report_message(
     hr_label = latest_hour or now_hm
     alert_tag = f" · 🚨{len(alerts)}异动" if (include_alerts and alerts) else ""
     if status == "partial":
-        title = f"⚠️ {hr_label} 小时报(部分失败){alert_tag}"
+        reason_suffix = f" · {failure_label}" if failure_label else ""
+        title = f"⚠️ {hr_label} 小时报(部分失败){reason_suffix}{alert_tag}"
     else:
         title = f"🐱 {hr_label} 小时报{alert_tag}"
 
@@ -728,7 +751,11 @@ def build_hourly_report_message(
         reasons = _extract_failure_reasons(sync_result or {})
         warn_lines = [f"⚠️ 部分接口失败：{summary}"]
         if reasons:
-            warn_lines.extend(f"• {r[:80]}" for r in reasons[:2])
+            warn_lines.extend(f"• {r[:180]}" for r in reasons[:6])
+            if len(reasons) > 6:
+                warn_lines.append(f"• 另有 {len(reasons) - 6} 组失败，详见采集日志")
+        if "login" in categories:
+            warn_lines.append("请在取数用的浏览器中重新登录受影响的平台。")
         body_sections.append("\n".join(warn_lines))
 
     if detail_blocks:

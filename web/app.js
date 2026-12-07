@@ -2208,6 +2208,40 @@
     return `${scheme}://${host}:${port}/`;
   }
 
+  function updateAuthConnections(connections) {
+    const warning = $("authNavWarning");
+    const failures = Object.values(connections).filter((connection) => !connection.ok);
+    warning.classList.toggle("hidden", !failures.length);
+    warning.title = failures.map((connection) => connection.summary).join("；");
+
+    for (const platform of ["alimama", "sycm"]) {
+      const connection = connections[platform];
+      const card = $(`authConnection-${platform}`);
+      if (!card) continue;
+      const badge = card.querySelector(".badge");
+      const badgeText = connection ? (connection.ok ? "已连通" : "异常") : "未检测";
+      if (badge.textContent !== badgeText) badge.textContent = badgeText;
+      badge.classList.toggle("green", connection?.ok === true);
+      badge.classList.toggle("red", connection?.ok === false);
+      const summary = card.querySelector(".kpi-value");
+      const summaryText = connection?.summary || "尚未检测";
+      if (summary.textContent !== summaryText) summary.textContent = summaryText;
+      const detail = card.querySelector(".kpi-sub");
+      const source = connection?.source === "collection" ? "采集结果" : "手动检测";
+      const detailText = connection ? `${source} · ${shortTs(connection.checked_at)}` : "";
+      if (detail.textContent !== detailText) detail.textContent = detailText;
+    }
+  }
+
+  async function refreshAuthConnections() {
+    try {
+      const info = await api("/api/auth/status");
+      updateAuthConnections(info.connections || {});
+    } catch {
+      // Keep the last known account state when the dashboard server is unreachable.
+    }
+  }
+
   async function renderAuth() {
     const info = await api("/api/auth/config");
     const cfg = info.config || {};
@@ -2218,14 +2252,12 @@
     const alimamaLoginHref = builtinBrowserUrl || "https://one.alimama.com";
     const sycmLoginHref = builtinBrowserUrl || "https://sycm.taobao.com";
 
-    const statusBadge = (ok) => ok ? `<span class="badge green">已连通</span>` : `<span class="badge red">未就绪</span>`;
-
     $("viewRoot").innerHTML = `
       <div class="card">
         <div class="card-header">
           <div>
             <div class="card-title">一键账号 &amp; Cookies 连接检测</div>
-            <div class="card-sub">只检测万相台与生意参谋登录态是否有效，绝不存储或回显任何 Cookie / Token 原文${last ? ` · 上次检测：${esc(shortTs(last.checked_at))}` : " · 尚未检测"}${builtinBrowserUrl ? ` · NAS 内置浏览器：${esc(builtinBrowserUrl)}` : ""}</div>
+            <div class="card-sub">账号状态随采集结果自动更新${builtinBrowserUrl ? ` · NAS 内置浏览器：${esc(builtinBrowserUrl)}` : ""}</div>
           </div>
           <div class="toolbar">
             <a class="btn" href="${esc(alimamaLoginHref)}" target="_blank" rel="noreferrer"${builtinBrowserUrl ? ` title="在 NAS 内置浏览器中登录万相台 (${esc(builtinBrowserUrl)})"` : ""}>打开万相台登录</a>
@@ -2236,20 +2268,16 @@
 
         <div class="kpi-grid">
           <div class="kpi-card">
-            <div class="kpi-label"><span>当前浏览器登录账号</span>${last?.current_account ? `<span class="badge green">已识别</span>` : `<span class="badge">待检测</span>`}</div>
+            <div class="kpi-label"><span>最近检测到的浏览器账号</span>${last?.current_account ? `<span class="badge green">已识别</span>` : `<span class="badge">待检测</span>`}</div>
             <div class="kpi-value" style="font-size:17px;">${esc(last?.current_account || "点击右上角一键检测")}</div>
             <div class="kpi-sub">取数模式：${esc(cfg.mode || "extension")}</div>
           </div>
-          <div class="kpi-card">
-            <div class="kpi-label"><span>万相台 (alimama)</span>${last ? statusBadge(last.alimama?.ok) : `<span class="badge">未检测</span>`}</div>
-            <div class="kpi-value" style="font-size:16px;">${esc(last?.alimama?.summary || "尚未检测")}</div>
-            <div class="kpi-sub">用于直通车 / 人群 / 全站实时采集</div>
-          </div>
-          <div class="kpi-card">
-            <div class="kpi-label"><span>生意参谋 (sycm)</span>${last ? statusBadge(last.sycm?.ok) : `<span class="badge">未检测</span>`}</div>
-            <div class="kpi-value" style="font-size:16px;">${esc(last?.sycm?.summary || "尚未检测")}</div>
-            <div class="kpi-sub">用于单品实时总览与搜索流量来源</div>
-          </div>
+          ${[["alimama", "万相台"], ["sycm", "生意参谋"]].map(([platform, label]) => `
+            <div class="kpi-card" id="authConnection-${platform}" aria-live="polite">
+              <div class="kpi-label"><span>${label}</span><span class="badge"></span></div>
+              <div class="kpi-value" style="font-size:16px;"></div>
+              <div class="kpi-sub"></div>
+            </div>`).join("")}
         </div>
       </div>
 
@@ -2319,6 +2347,8 @@
           <div><div class="card-sub" style="margin-bottom:4px;">生意参谋检测日志</div><div class="code-block">${esc(last.sycm?.detail || "—")}</div></div>
         </div>
       </details>` : ""}`;
+
+    updateAuthConnections(info.connections || {});
 
     const doCheck = async () => {
       const btn = $("runAuthCheckBtn");
@@ -3671,6 +3701,9 @@
 
     initUpdater();
     initGuide();
+    refreshAuthConnections();
+    setInterval(refreshAuthConnections, 15000);
+    window.addEventListener("focus", refreshAuthConnections);
 
     await loadMeta(true);
     await renderActiveTab();
@@ -3884,7 +3917,7 @@
       if (d?.extension_path) guideExtPath = d.extension_path;
       if (d?.builtin_browser) guideBuiltinBrowser = d.builtin_browser;
       const dismissed = localStorage.getItem("miao_guide_dismissed") === "1";
-      const ready = Boolean(d?.last_check?.ready);
+      const ready = ["alimama", "sycm"].every((platform) => d?.connections?.[platform]?.ok);
       if (!dismissed && !ready) {
         openGuideModal(0);
       }

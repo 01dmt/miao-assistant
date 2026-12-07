@@ -14,23 +14,100 @@ import time
 from typing import Any, Callable
 import uuid
 
-from .auth import build_tb_env
+from .auth import build_tb_env, record_collection_auth
 from .config import ALIMAMA_ROOT, CN, DEFAULT_DB, DEFAULT_EXTENSION_ID, SYCM_ROOT
 from .schema import ensure_miao_schema
 
-STOP_RE = re.compile(
-    r"滑块|验证码|操作过于频繁|请重新登录|异常请求|风控|captcha|risk control|not logged in|登录失效|未登录",
+LOGIN_RE = re.compile(
+    r"请重新登录|not logged in|you must login system first|登录(?:态|状态)?(?:已)?失效|未登录|登录页|session.expired",
+    re.I,
+)
+RISK_RE = re.compile(r"滑块|验证码|操作过于频繁|异常请求|风控|captcha|risk control", re.I)
+BRIDGE_RE = re.compile(
+    r"阶段：(连接插件|浏览器插件)|(?:取数桥|浏览器插件|插件桥)[^|]*(?:未连接|未连通|连不上|没有返回结果|超时|拒绝)|"
+    r"(?:未连接|连不上|没连上|没有连上|未能连接)[^|]*(?:取数桥|浏览器插件)",
     re.I,
 )
 
 TRANSIENT_NET_RE = re.compile(
-    r"error resolving dns|failed to lookup address|nodename nor servname|"
+    r"error resolving dns|failed to lookup address|nodename nor servname|could not resolve host|"
     r"temporary failure in name resolution|name or service not known|getaddrinfo|"
     r"timed out|connection reset|connection refused|connection aborted|"
     r"network is unreachable|broken pipe|eof occurred|remote end closed|"
-    r"tls handshake timeout",
+    r"tls handshake timeout|网络请求失败|DNS 解析失败|net::ERR_(?:NAME_NOT_RESOLVED|INTERNET_DISCONNECTED|CONNECTION_\w+)",
     re.I,
 )
+PLATFORM_UNAVAILABLE_RE = re.compile(r"HTTP\s*(?:429|5\d{2})\b|服务端超时或繁忙", re.I)
+DATA_ERROR_RE = re.compile(r"返回(?:成功，但该有的数据是空的|格式|结构)|响应格式不认识", re.I)
+DIAGNOSTIC_SECRET_RE = re.compile(
+    r"""(["']?[\w-]*(?:cookie|token|csrf|xsrf|authorization|sessionkey|password|secret|_m_h5_tk)[\w-]*["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)""",
+    re.I,
+)
+DIAGNOSTIC_HEADER_RE = re.compile(r"\b(?:set-cookie|cookie|authorization)\s*:\s*[^|]+", re.I)
+DIAGNOSTIC_URL_RE = re.compile(r"(https?://[^\s?#<>]+)[?#][^\s<>]*", re.I)
+FAILURE_LABELS = {
+    "login": "登录失效",
+    "bridge": "取数桥连接异常",
+    "network": "网络连接异常",
+    "timeout": "采集超时",
+    "risk": "平台验证或限制",
+    "unavailable": "平台服务异常",
+    "response": "数据返回异常",
+    "platform": "平台业务拒绝",
+    "unknown": "采集异常",
+}
+PLATFORM_LABELS = {"sycm": "生意参谋", "alimama": "万相台"}
+
+
+class CollectionError(RuntimeError):
+    def __init__(self, platform: str, category: str, endpoint: str, detail: str):
+        self.category = category
+        self.endpoint = endpoint
+        self.detail = _safe_diagnostic(detail)
+        super().__init__(f"{PLATFORM_LABELS[platform]} · {FAILURE_LABELS[category]} · {endpoint}：{self.detail}")
+
+
+def _safe_diagnostic(text: str) -> str:
+    text = DIAGNOSTIC_URL_RE.sub(r"\1", text)
+    text = DIAGNOSTIC_HEADER_RE.sub("[请求头已隐藏]", text)
+    return DIAGNOSTIC_SECRET_RE.sub(r"\1[已隐藏]", text)[:240]
+
+
+def _failure_category(platform: str, detail: str, code: int) -> str:
+    if LOGIN_RE.search(detail) or (platform == "sycm" and re.search(r"\bcode\s*=\s*5810\b", detail)):
+        return "login"
+    if PLATFORM_UNAVAILABLE_RE.search(detail):
+        return "unavailable"
+    if BRIDGE_RE.search(detail):
+        return "bridge"
+    if TRANSIENT_NET_RE.search(detail):
+        return "network"
+    if code == 2:
+        return "login"
+    if RISK_RE.search(detail) or code == 3:
+        return "risk"
+    if DATA_ERROR_RE.search(detail):
+        return "response"
+    if "阶段：平台返回" in detail or "业务失败" in detail:
+        return "platform"
+    return "unknown"
+
+
+def _record_collection_failure(
+    log: Callable[[str], None],
+    failures: list[dict[str, str]],
+    platform: str,
+    target: str,
+    exc: Exception,
+) -> None:
+    if isinstance(exc, CollectionError):
+        category, endpoint, detail = exc.category, exc.endpoint, exc.detail
+    else:
+        category = "response" if DATA_ERROR_RE.search(str(exc)) else "unknown"
+        endpoint, detail = "", _safe_diagnostic(str(exc))
+    failures.append({"platform": platform, "category": category, "endpoint": endpoint, "detail": detail})
+    context = " · ".join(filter(None, (PLATFORM_LABELS[platform], FAILURE_LABELS[category], endpoint)))
+    log(f"{target} 失败：{context}：{detail}")
 
 # 探明边界的原子采集能力注册表
 CAPABILITIES: dict[str, dict[str, Any]] = {
@@ -131,7 +208,8 @@ def _tb_env(db_path: Path = DEFAULT_DB) -> dict[str, str]:
 
 
 def _platform_message(payload: dict) -> str:
-    info = payload.get("info") or {}
+    info = payload.get("info")
+    info = info if isinstance(info, dict) else {}
     return " ".join(str(x) for x in (payload.get("message"), payload.get("msg"), info.get("message")) if x)
 
 
@@ -208,13 +286,47 @@ def _call_json_cli(
     platform: str,
     argv_tail: list[str],
     *,
+    db_path: Path | None = None,
     timeout: int = 60,
     out_file: Path | None = None,
     max_retries: int = 2,
     retry_delay: float = 5.0,
     on_retry: Callable[[int, int, str], None] | None = None,
 ) -> dict | list:
-    launcher = _tb_launcher(platform)
+    checked_at = datetime.now(CN).isoformat()
+    try:
+        payload = _run_json_cli(
+            platform, argv_tail, _tb_env(db_path or DEFAULT_DB), timeout=timeout,
+            out_file=out_file, max_retries=max_retries, retry_delay=retry_delay, on_retry=on_retry,
+        )
+    except CollectionError as exc:
+        if db_path is not None:
+            record_collection_auth(db_path, platform, exc.category, checked_at)
+        raise
+    if db_path is not None:
+        info = payload if isinstance(payload, dict) else {}
+        code = info.get("code")
+        if info.get("success") is not False and code in (None, 0, "0", 200, "200"):
+            record_collection_auth(db_path, platform, "ok", checked_at)
+    return payload
+
+
+def _run_json_cli(
+    platform: str,
+    argv_tail: list[str],
+    env: dict[str, str],
+    *,
+    timeout: int,
+    out_file: Path | None,
+    max_retries: int,
+    retry_delay: float,
+    on_retry: Callable[[int, int, str], None] | None,
+) -> dict | list:
+    endpoint = argv_tail[1].split("?", 1)[0] if argv_tail[0] == "api" else argv_tail[0]
+    try:
+        launcher = _tb_launcher(platform)
+    except FileNotFoundError as exc:
+        raise CollectionError(platform, "unknown", endpoint, str(exc)) from None
     base = SYCM_ROOT if platform == "sycm" else ALIMAMA_ROOT
     argv = [str(launcher), platform, *argv_tail]
     if out_file is not None:
@@ -224,7 +336,7 @@ def _call_json_cli(
     for attempt in range(max_retries + 1):
         try:
             proc = subprocess.run(
-                argv, cwd=str(base), env=_tb_env(), capture_output=True, text=True, timeout=timeout, check=False
+                argv, cwd=str(base), env=env, capture_output=True, text=True, timeout=timeout, check=False
             )
         except subprocess.TimeoutExpired:
             if attempt < max_retries:
@@ -232,35 +344,62 @@ def _call_json_cli(
                     on_retry(attempt + 1, max_retries, f"命令超时（>{timeout}s）")
                 time.sleep(retry_delay)
                 continue
-            raise RuntimeError(f"[{platform}] 命令执行超时（>{timeout}s）") from None
+            raise CollectionError(platform, "timeout", endpoint, f"命令执行超过 {timeout} 秒") from None
+        except OSError as exc:
+            raise CollectionError(platform, "unknown", endpoint, f"无法启动取数命令：{exc.strerror}") from None
 
-        combined = f"{proc.stdout}\n{proc.stderr}"
-        if STOP_RE.search(combined):
-            raise RuntimeError(f"[{platform}] 命中登录或风控提示，已停止。")
         if proc.returncode != 0:
-            tail = (proc.stderr or proc.stdout).strip().splitlines()[-2:]
-            reason = " | ".join(tail)
-            if TRANSIENT_NET_RE.search(combined) and attempt < max_retries:
+            error_output = proc.stderr.strip()
+            stdout = proc.stdout.strip()
+            if not error_output and not stdout.startswith(("{", "[", "<")):
+                error_output = stdout
+            lines = error_output.splitlines()
+            error_start = next((i for i, line in enumerate(lines) if line.lstrip().startswith("✗")), None)
+            if error_start is not None:
+                lines = lines[error_start:]
+            lines = [line.strip().removeprefix("✗ ") for line in lines if not line.strip().startswith("建议：")]
+            diagnostic = " | ".join(lines)
+            category = _failure_category(platform, diagnostic, proc.returncode)
+            reported_endpoint = re.search(r"接口：(?:[\w-]+ )?(/[\w./-]+)", diagnostic)
+            failure_endpoint = reported_endpoint.group(1) if reported_endpoint else endpoint
+            reason = " | ".join(line for line in lines if not line.startswith("接口："))
+            reason = reason or f"取数命令退出码 {proc.returncode}"
+            if category == "network" and attempt < max_retries:
                 if on_retry is not None:
-                    on_retry(attempt + 1, max_retries, reason)
+                    on_retry(attempt + 1, max_retries, _safe_diagnostic(reason))
                 time.sleep(retry_delay)
                 continue
-            raise RuntimeError(f"[{platform}] 命令失败 (code={proc.returncode}): {reason}")
+            raise CollectionError(platform, category, failure_endpoint, reason)
         break
 
     assert proc is not None
     if out_file is not None:
         if not out_file.is_file():
-            raise RuntimeError(f"[{platform}] 未生成输出文件")
-        payload = json.loads(out_file.read_text(encoding="utf-8"))
+            raise CollectionError(platform, "response", endpoint, "未生成输出文件")
+        try:
+            raw = out_file.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            raise CollectionError(platform, "response", endpoint, "输出文件不是有效的 UTF-8") from None
     else:
         raw = proc.stdout
         idx = min([i for i in (raw.find("{"), raw.find("[")) if i >= 0], default=-1)
         if idx < 0:
-            raise RuntimeError(f"[{platform}] 输出不含 JSON")
-        payload = json.loads(raw[idx:])
-    if isinstance(payload, dict) and STOP_RE.search(_platform_message(payload)):
-        raise RuntimeError(f"[{platform}] 平台返回登录/风控提示，已停止。")
+            raise CollectionError(platform, "response", endpoint, "输出不含 JSON")
+        raw = raw[idx:]
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise CollectionError(platform, "response", endpoint, f"JSON 格式异常（第 {exc.lineno} 行）") from None
+    if not isinstance(payload, (dict, list)):
+        raise CollectionError(platform, "response", endpoint, "JSON 根节点应为对象或列表")
+    if isinstance(payload, dict):
+        message = _platform_message(payload)
+        if platform == "sycm" and str(payload.get("code")) == "5810":
+            raise CollectionError(platform, "login", endpoint, "平台要求重新登录（code=5810）")
+        if LOGIN_RE.search(message):
+            raise CollectionError(platform, "login", endpoint, message)
+        if RISK_RE.search(message):
+            raise CollectionError(platform, "risk", endpoint, message)
     return payload
 
 
@@ -286,9 +425,12 @@ def _normalize_img_url(url: str | None) -> str:
     return u
 
 
-def _verify_item_via_sycm(item_id: str) -> dict[str, Any] | None:
+def _verify_item_via_sycm(db_path: Path, item_id: str) -> dict[str, Any] | None:
     """Call /cc/common/item/search.json to verify item_id and fetch title + main image URL."""
-    payload = _call_json_cli("sycm", ["api", "/cc/common/item/search.json", "--param", f"keyword={item_id}"], timeout=25)
+    payload = _call_json_cli(
+        "sycm", ["api", "/cc/common/item/search.json", "--param", f"keyword={item_id}"],
+        db_path=db_path, timeout=25,
+    )
     rows = payload if isinstance(payload, list) else (payload.get("data") if isinstance(payload, dict) else [])
     for r in rows or []:
         rid = str(r.get("itemId") or r.get("id") or "").strip()
@@ -337,7 +479,7 @@ def watch_add(
 
     if verify_live and (not title or not pict_url):
         try:
-            found = _verify_item_via_sycm(iid)
+            found = _verify_item_via_sycm(db_path, iid)
         except Exception as exc:
             if not title:
                 raise ValueError(f"本地主档未找到商品 {iid}，现场校验接口调用失败：{exc}") from None
@@ -582,8 +724,8 @@ def run_sync_job(
 
     def make_retry_cb(label: str) -> Callable[[int, int, str], None]:
         def _on_retry(attempt: int, total: int, reason: str) -> None:
-            log(f"{label} 网络/DNS 瞬断，5 秒后自动重试（第 {attempt}/{total} 次）：{reason}")
-            emit(f"等待网络恢复，重试 {label}（{attempt}/{total}）...")
+            log(f"{label} 请求超时或网络异常，5 秒后自动重试（第 {attempt}/{total} 次）：{reason}")
+            emit(f"等待重试 {label}（{attempt}/{total}）...")
         return _on_retry
 
     with sqlite3.connect(db_path) as conn:
@@ -609,6 +751,7 @@ def run_sync_job(
     log(f"任务：{jrow['name']} ({job_id}) | 能力={caps} | 目标商品={[t[0] for t in targets]}")
     ok_parts: list[str] = []
     err_parts: list[str] = []
+    failures: list[dict[str, str]] = []
 
     if dry_run:
         return {"run_id": run_id, "job_id": job_id, "status": "ok", "summary": f"[DRY-RUN] {caps} on {[t[0] for t in targets]}", "logs": logs}
@@ -630,17 +773,23 @@ def run_sync_job(
                             "sycm",
                             ["api", "/cc/live/item/sale/overview.json", "--param", f"itemId={iid}", "--param", "device=0", "--param", "dateType=today", "--param", f"dateRange={day}|{day}"],
                             on_retry=make_retry_cb(f"[单品实时总览] {iid}"),
+                            db_path=db_path,
                         )
-                        if not isinstance(payload, dict) or payload.get("code") != 0:
-                            raise RuntimeError(f"code={payload.get('code') if isinstance(payload, dict) else 'bad'}")
+                        if not isinstance(payload, dict):
+                            raise CollectionError("sycm", "response", "/cc/live/item/sale/overview.json", "预期返回对象")
+                        if payload.get("code") != 0:
+                            code = payload.get("code")
+                            raise CollectionError("sycm", "platform", "/cc/live/item/sale/overview.json", f"平台返回 code={code}")
                         dobj = payload.get("data") or {}
+                        if not isinstance(dobj, dict):
+                            raise CollectionError("sycm", "response", "/cc/live/item/sale/overview.json", "data 字段格式异常")
                         ov_rows.append((iid, title, {"item_id": iid, "updateTime": dobj.get("updateTime", "")}, dobj.get("data") or {}))
                         emit(done_delta=1)
                         log(f"[单品实时总览] {iid} 成功")
                     except Exception as exc:
                         err_parts.append(f"overview:{iid}")
                         emit(done_delta=1)
-                        log(f"[单品实时总览] {iid} 失败：{exc}")
+                        _record_collection_failure(log, failures, "sycm", f"[单品实时总览] {iid}", exc)
                     time.sleep(delay)
                 if ov_rows:
                     _save_wh_batch(conn, active_shop, "sycm.live_item_overview", day, stamp, stamp, ov_rows, note=f"喵助理任务 {job_id}")
@@ -662,6 +811,7 @@ def run_sync_job(
                                 "--param", "indexCode=uv,orderByrCnt,orderAmt,crtRate,payByrCnt,payAmt,payRate",
                             ],
                             on_retry=make_retry_cb(f"[实时流量来源] {iid}"),
+                            db_path=db_path,
                         )
                         fl_rows.extend(_flatten_flow_rows(iid, title, payload))
                         emit(done_delta=1)
@@ -669,7 +819,7 @@ def run_sync_job(
                     except Exception as exc:
                         err_parts.append(f"flow:{iid}")
                         emit(done_delta=1)
-                        log(f"[实时流量来源] {iid} 失败：{exc}")
+                        _record_collection_failure(log, failures, "sycm", f"[实时流量来源] {iid}", exc)
                     time.sleep(delay)
                 if fl_rows:
                     _save_wh_batch(conn, active_shop, "sycm.live_item_flow", day, stamp, stamp, fl_rows, note=f"喵助理任务 {job_id}")
@@ -685,6 +835,7 @@ def run_sync_job(
                             "sycm",
                             ["api", "/cc/live/item/sale/trend.json", "--param", "type=1", "--param", "dateType=today", "--param", f"dateRange={day}|{day}", "--param", "indexCode=payAmt", "--param", "device=0", "--param", f"itemId={iid}"],
                             on_retry=make_retry_cb(f"[官方24h分时] {iid}"),
+                            db_path=db_path,
                         )
                         dobj = (payload.get("data") or {}) if isinstance(payload, dict) else {}
                         today_obj = (dobj.get("data") or {}).get("today") or {}
@@ -699,7 +850,7 @@ def run_sync_job(
                     except Exception as exc:
                         err_parts.append(f"trend:{iid}")
                         emit(done_delta=1)
-                        log(f"[官方24h分时] {iid} 失败：{exc}")
+                        _record_collection_failure(log, failures, "sycm", f"[官方24h分时] {iid}", exc)
                     time.sleep(delay)
                 if tr_rows:
                     _save_wh_batch(conn, active_shop, "sycm.live_item_trend", day, stamp, stamp, tr_rows, note=f"喵助理任务 {job_id}")
@@ -717,6 +868,7 @@ def run_sync_job(
                             ["item-sku-list", "--live", "--item-id", iid, "--limit", "50", "--raw"],
                             out_file=out_p,
                             on_retry=make_retry_cb(f"[SKU实时库存] {iid}"),
+                            db_path=db_path,
                         )
                         entries = (((payload.get("data") or {}).get("data") or {}).get("data")) or []
                         for idx, r in enumerate(entries):
@@ -729,7 +881,7 @@ def run_sync_job(
                     except Exception as exc:
                         err_parts.append(f"sku:{iid}")
                         emit(done_delta=1)
-                        log(f"[SKU实时库存] {iid} 失败：{exc}")
+                        _record_collection_failure(log, failures, "sycm", f"[SKU实时库存] {iid}", exc)
                     time.sleep(delay)
                 if sku_rows:
                     _save_wh_batch(conn, active_shop, "sycm.live_item_sku", day, stamp, stamp, sku_rows, note=f"喵助理任务 {job_id}")
@@ -746,6 +898,7 @@ def run_sync_job(
                         ["report-realtime", "--date", day, "--dim", "campaign", "--limit", "100", "--all-fields"],
                         out_file=out_p,
                         on_retry=make_retry_cb("[万相台计划实时]"),
+                        db_path=db_path,
                     )
                     data = payload.get("data") if isinstance(payload, dict) else {}
                     entries = list(data.get("list") or [])
@@ -793,6 +946,7 @@ def run_sync_job(
                             "alimama",
                             ["api", "/report/query.json?bizCode=onebpSite", "--method", "POST", "--body", site_body],
                             on_retry=make_retry_cb("[万相台全站实时]"),
+                            db_path=db_path,
                         )
                         site_list = ((site_payload.get("data") if isinstance(site_payload, dict) else {}) or {}).get("list") or []
                         for sr in site_list:
@@ -804,7 +958,8 @@ def run_sync_job(
                                 seen_cids.add(scid)
                                 site_added += 1
                     except Exception as site_exc:
-                        log(f"[万相台全站实时] 补充拉取失败（已保留直通车/人群数据）：{site_exc}")
+                        err_parts.append("alimama.live_campaigns.onesite")
+                        _record_collection_failure(log, failures, "alimama", "[万相台全站实时]", site_exc)
 
                     ad_stamp = datetime.now(CN).isoformat(timespec="seconds")
                     ad_rows = []
@@ -824,7 +979,7 @@ def run_sync_job(
                 except Exception as exc:
                     err_parts.append("alimama.live_campaigns")
                     emit(done_delta=1)
-                    log(f"[万相台计划实时] 失败：{exc}")
+                    _record_collection_failure(log, failures, "alimama", "[万相台计划实时]", exc)
                 if delay > 0:
                     time.sleep(max(delay, 2.5))
 
@@ -852,6 +1007,7 @@ def run_sync_job(
                             [cmd_name, "--status", "start", "pause", "end", "--limit", "100"],
                             out_file=out_p,
                             on_retry=make_retry_cb(f"[计划状态:{scene_key}]"),
+                            db_path=db_path,
                         )
                         d_obj = payload.get("data") if isinstance(payload, dict) else {}
                         entries = list((d_obj or {}).get("list") or [])
@@ -890,7 +1046,7 @@ def run_sync_job(
                 except Exception as exc:
                     err_parts.append("alimama.campaign_status")
                     emit(done_delta=1)
-                    log(f"[万相台计划状态] 失败：{exc}")
+                    _record_collection_failure(log, failures, "alimama", "[万相台计划状态]", exc)
                 if delay > 0:
                     time.sleep(max(delay, 2.5))
 
@@ -931,6 +1087,7 @@ def run_sync_job(
                             ["promo-units", "--status", "start", "pause", "end"],
                             out_file=out_p,
                             on_retry=make_retry_cb("[万相台单元映射]"),
+                            db_path=db_path,
                         )
                         items = (
                             payload
@@ -958,7 +1115,7 @@ def run_sync_job(
                     except Exception as exc:
                         err_parts.append("alimama.promo_units")
                         emit(done_delta=1)
-                        log(f"[万相台单元映射] 失败：{exc}")
+                        _record_collection_failure(log, failures, "alimama", "[万相台单元映射]", exc)
 
             status = "ok" if not err_parts else ("partial" if ok_parts else "error")
             summary = "；".join([*ok_parts, *([f"失败({len(err_parts)}): {', '.join(err_parts)}"] if err_parts else [])]) or "无数据写入"
@@ -970,7 +1127,7 @@ def run_sync_job(
                 )
 
     emit(f"采集结束：{summary}")
-    result = {"run_id": run_id, "job_id": job_id, "status": status, "summary": summary, "logs": logs}
+    result = {"run_id": run_id, "job_id": job_id, "status": status, "summary": summary, "logs": logs, "failures": failures}
 
     # Dispatch hourly report notification if configured (never fails the sync job itself)
     try:
@@ -1171,8 +1328,8 @@ def backfill_daily_settled(
 
     def make_retry_cb(label: str) -> Callable[[int, int, str], None]:
         def _on_retry(attempt: int, total: int, reason: str) -> None:
-            log(f"{label} 网络/DNS 瞬断，5 秒后自动重试（第 {attempt}/{total} 次）：{reason}")
-            emit(f"等待网络恢复，重试 {label}（{attempt}/{total}）...")
+            log(f"{label} 请求超时或网络异常，5 秒后自动重试（第 {attempt}/{total} 次）：{reason}")
+            emit(f"等待重试 {label}（{attempt}/{total}）...")
         return _on_retry
 
     if not plan:
@@ -1191,6 +1348,7 @@ def backfill_daily_settled(
     log(f"开始补全往日日结：共 {len(plan)} 天（{plan[0][0]} ~ {plan[-1][0]}），共 {step_total} 个接口请求")
     ok_count = 0
     err_parts: list[str] = []
+    failures: list[dict[str, str]] = []
     filled_dates: list[str] = []
 
     with TemporaryDirectory(prefix="miao-daily-") as tmp:
@@ -1216,6 +1374,7 @@ def backfill_daily_settled(
                             ["item-list", "--date", d, "--limit", "50"],
                             out_file=out_p,
                             on_retry=make_retry_cb(f"[日结单品] {d}"),
+                            db_path=db_path,
                         )
                         rows = _parse_sycm_daily_items(payload)
                         if not rows:
@@ -1231,7 +1390,7 @@ def backfill_daily_settled(
                         day_ok = False
                         err_parts.append(f"sycm:{d}")
                         emit(done_delta=1)
-                        log(f"[日结单品] {d} 失败：{exc}")
+                        _record_collection_failure(log, failures, "sycm", f"[日结单品] {d}", exc)
                     time.sleep(delay)
 
                 if need_ad:
@@ -1243,6 +1402,7 @@ def backfill_daily_settled(
                             ["report-campaign", "--date", d, "--limit", "100", "--all-fields"],
                             out_file=out_p,
                             on_retry=make_retry_cb(f"[日结计划] {d}"),
+                            db_path=db_path,
                         )
                         rows = _parse_alimama_daily_campaigns(payload)
                         _save_wh_batch(
@@ -1256,7 +1416,7 @@ def backfill_daily_settled(
                         day_ok = False
                         err_parts.append(f"alimama:{d}")
                         emit(done_delta=1)
-                        log(f"[日结计划] {d} 失败：{exc}")
+                        _record_collection_failure(log, failures, "alimama", f"[日结计划] {d}", exc)
                     time.sleep(delay)
 
                 for iid in flow_iids:
@@ -1274,6 +1434,7 @@ def backfill_daily_settled(
                                 "--param", "indexCode=uv,payByrCnt,payAmt,payRate",
                             ],
                             on_retry=make_retry_cb(f"[日结流量来源] {d} {iid}"),
+                            db_path=db_path,
                         )
                         rows = _flatten_flow_rows(iid, title, payload)
                         _save_wh_batch(
@@ -1287,7 +1448,7 @@ def backfill_daily_settled(
                         day_ok = False
                         err_parts.append(f"flow:{d}:{iid}")
                         emit(done_delta=1)
-                        log(f"[日结流量来源] {d} {iid} 失败：{exc}")
+                        _record_collection_failure(log, failures, "sycm", f"[日结流量来源] {d} {iid}", exc)
                     time.sleep(max(0.4, delay * 0.5))
 
                 if day_ok:
@@ -1312,6 +1473,7 @@ def backfill_daily_settled(
         "summary": summary,
         "filled_dates": filled_dates,
         "logs": logs,
+        "failures": failures,
     }
 
 
@@ -1377,6 +1539,7 @@ def fetch_item_sku_sales(
         payload = _call_json_cli(
             "sycm",
             ["item-sku-list", "--live", "--item-id", iid, "--limit", "100", "--raw"],
+            db_path=db_path,
         )
         update_time, entries = _parse_sku_list_entries(payload)
         rows: list[tuple[str, str, dict, dict[str, Any]]] = []
@@ -1420,7 +1583,7 @@ def fetch_item_sku_sales(
             argv = ["item-sku-list", "--item-id", iid, "--date", s_str, "--limit", "100", "--raw"]
             if span > 1:
                 argv.extend(["--end-date", e_str])
-            payload = _call_json_cli("sycm", argv)
+            payload = _call_json_cli("sycm", argv, db_path=db_path)
             update_time, entries = _parse_sku_list_entries(payload)
             rows = []
             for idx, r in enumerate(entries):
@@ -1449,6 +1612,7 @@ def fetch_item_sku_sales(
                 payload = _call_json_cli(
                     "sycm",
                     ["item-sku-list", "--item-id", iid, "--date", d_iso, "--limit", "100", "--raw"],
+                    db_path=db_path,
                 )
                 _, entries = _parse_sku_list_entries(payload)
                 for idx, r in enumerate(entries):
@@ -1597,7 +1761,7 @@ def fetch_item_title_analysis(
     argv = ["item-title", "--item-id", iid, "--date", s_str, "--raw"]
     if span > 1:
         argv.extend(["--end-date", e_str])
-    title_raw = _call_json_cli("sycm", argv)
+    title_raw = _call_json_cli("sycm", argv, db_path=db_path)
     words_raw = title_raw.get("words") if isinstance(title_raw, dict) else []
     recommend_raw = title_raw.get("recommend") if isinstance(title_raw, dict) else {}
 
@@ -1635,6 +1799,7 @@ def fetch_item_title_analysis(
                     "--param", "orderBy=uv",
                     "--param", "indexCode=uv,payOrderByrCnt,payConveRate",
                 ],
+                db_path=db_path,
             )
             kw_lists[kw_type] = _parse_title_word_list(payload)
         except Exception:

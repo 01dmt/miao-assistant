@@ -272,9 +272,13 @@ def make_handler(
                     self._send_json({
                         "config": auth.get_auth_config(db_path),
                         "last_check": auth.get_last_auth_check(db_path),
+                        "connections": auth.get_auth_connections(db_path),
                         "extension_path": str(ALIMAMA_ROOT / "extension" / "unpacked"),
                         "builtin_browser": auth.get_builtin_browser_info(db_path),
                     })
+                    return
+                if path == "/api/auth/status":
+                    self._send_json({"connections": auth.get_auth_connections(db_path)})
                     return
                 if path == "/api/notify/config":
                     self._send_json({

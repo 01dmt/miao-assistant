@@ -1,7 +1,7 @@
 {
-  "version": "1.0.20",
-  "released_at": "2026-12-05",
-  "notes": "新增飞书通知渠道（支持个人自建应用私聊直推与群机器人 Webhook，可与 Bark 并行推送）；修复保存通知配置时防误清其他渠道",
+  "version": "1.0.21",
+  "released_at": "2026-12-07",
+  "notes": "细分采集失败原因并合并重复告警；账号与连接随采集结果自动更新登录状态",
   "repo": "01dmt/miao-assistant",
   "branch": "main",
   "mirrors": [

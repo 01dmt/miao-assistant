@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import datetime
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -22,6 +23,13 @@ DEFAULT_AUTH_CONFIG: dict[str, str] = {
 }
 
 _SENSITIVE_RE = re.compile(r"(cookie|token|csrf|_tb_token_)\s*[:=]\s*[^\s,;\"']{6,}", re.I)
+_PLATFORMS = {"alimama": "万相台", "sycm": "生意参谋"}
+_COLLECTION_AUTH_LABELS = {
+    "ok": "登录态有效",
+    "login": "登录失效，请重新登录",
+    "bridge": "取数桥连接异常",
+    "risk": "平台要求验证或限制取数",
+}
 
 
 def _sanitize(text: str) -> str:
@@ -65,7 +73,9 @@ def save_auth_config(db_path: Path, payload: dict[str, Any]) -> dict[str, str]:
         "shop": str(payload.get("shop", cur["shop"])).strip(),
         "browser_url": str(payload.get("browser_url", cur["browser_url"])).strip(),
     }
-    now = datetime.now(CN).isoformat(timespec="seconds")
+    if new_cfg == cur and db_path.is_file():
+        return new_cfg
+    now = datetime.now(CN).isoformat()
     with sqlite3.connect(db_path) as conn:
         ensure_miao_schema(conn)
         with conn:
@@ -109,6 +119,62 @@ def get_last_auth_check(db_path: Path = DEFAULT_DB) -> dict[str, Any] | None:
             return json.loads(row[0]) if row else None
     except (sqlite3.OperationalError, ValueError):
         return None
+
+
+def get_auth_connections(db_path: Path) -> dict[str, dict[str, Any]]:
+    """Return the latest account evidence for each platform in the current configuration."""
+    if not db_path.is_file():
+        return {}
+    with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as conn:
+        rows = {
+            key: (value, updated) for key, value, updated in conn.execute(
+                """SELECT key, value_json, updated_at FROM miao_settings
+                   WHERE key IN ('auth_config', 'auth_last_check', 'auth_collection_alimama', 'auth_collection_sycm')"""
+            )
+        }
+    config_at = rows.get("auth_config", ("", ""))[1]
+    last = json.loads(rows.get("auth_last_check", ("{}", ""))[0]) or {}
+    connections = {}
+    for platform in _PLATFORMS:
+        collection, collection_at = rows.get(f"auth_collection_{platform}", ("{}", ""))
+        manual = last.get(platform)
+        manual_at = (manual or {}).get("checked_at") or last.get("checked_at", "")
+        if collection_at and collection_at >= max(config_at, manual_at):
+            connections[platform] = json.loads(collection)
+        elif manual and manual_at >= config_at:
+            connections[platform] = {
+                "ok": manual["ok"],
+                "summary": manual["summary"],
+                "checked_at": manual_at,
+                "source": "manual",
+            }
+    return connections
+
+
+def record_collection_auth(db_path: Path, platform: str, category: str, checked_at: str) -> None:
+    """Record only outcomes that say something about the account or its connection."""
+    if category not in _COLLECTION_AUTH_LABELS or not db_path.is_file():
+        return
+    value = {
+        "ok": category == "ok",
+        "category": category,
+        "summary": _PLATFORMS[platform] + _COLLECTION_AUTH_LABELS[category],
+        "checked_at": checked_at,
+        "source": "collection",
+    }
+    try:
+        with sqlite3.connect(db_path, timeout=1) as conn:
+            conn.execute(
+                """INSERT INTO miao_settings(key, value_json, updated_at)
+                   SELECT ?, ?, ? WHERE NOT EXISTS (
+                       SELECT 1 FROM miao_settings WHERE key = 'auth_config' AND updated_at > ?
+                   )
+                   ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at
+                   WHERE excluded.updated_at >= miao_settings.updated_at""",
+                (f"auth_collection_{platform}", json.dumps(value, ensure_ascii=False), checked_at, checked_at),
+            )
+    except sqlite3.OperationalError as exc:
+        logging.getLogger(__name__).warning("无法保存采集连接状态：%s", exc)
 
 
 def build_tb_env(db_path: Path = DEFAULT_DB) -> dict[str, str]:
@@ -169,6 +235,7 @@ def _parse_account_list(text: str) -> tuple[str, list[dict[str, str]]]:
 
 def check_auth_status(db_path: Path = DEFAULT_DB) -> dict[str, Any]:
     """Run live read-only checks on browser account, alimama login, and sycm login."""
+    check_started_at = datetime.now(CN).isoformat()
     cfg = get_auth_config(db_path)
     env = build_tb_env(db_path)
 
@@ -180,13 +247,15 @@ def check_auth_status(db_path: Path = DEFAULT_DB) -> dict[str, Any]:
         current_account, saved_accounts = _parse_account_list(acc_out)
 
     # 2. Alimama doctor
+    ali_checked_at = datetime.now(CN).isoformat()
     ali_rc, ali_out = _run_tb("alimama", ["alimama", "doctor"], env, timeout=45)
     ali_ok = ali_rc == 0 and ("checkAccess 通过" in ali_out or "登录态有效" in ali_out)
     ali_summary = "万相台登录态有效" if ali_ok else "万相台未登录或取数桥未连通"
 
     # 3. SYCM doctor
+    sycm_checked_at = datetime.now(CN).isoformat()
     sycm_rc, sycm_out = _run_tb("sycm", ["sycm", "doctor"], env, timeout=45)
-    sycm_ok = sycm_rc == 0 and ("probe = ok" in sycm_out or "_tb_token_" in sycm_out)
+    sycm_ok = sycm_rc == 0 and "probe = ok" in sycm_out
     sycm_summary = "生意参谋登录态有效" if sycm_ok else "生意参谋未登录或取数桥未连通"
 
     checked_at = datetime.now(CN).isoformat(timespec="seconds")
@@ -197,8 +266,8 @@ def check_auth_status(db_path: Path = DEFAULT_DB) -> dict[str, Any]:
         "current_account": current_account,
         "saved_accounts": saved_accounts,
         "extension_path": str(ALIMAMA_ROOT / "extension" / "unpacked"),
-        "alimama": {"ok": ali_ok, "code": ali_rc, "summary": ali_summary, "detail": ali_out[-1200:]},
-        "sycm": {"ok": sycm_ok, "code": sycm_rc, "summary": sycm_summary, "detail": sycm_out[-1200:]},
+        "alimama": {"ok": ali_ok, "code": ali_rc, "summary": ali_summary, "detail": ali_out[-1200:], "checked_at": ali_checked_at},
+        "sycm": {"ok": sycm_ok, "code": sycm_rc, "summary": sycm_summary, "detail": sycm_out[-1200:], "checked_at": sycm_checked_at},
     }
 
     with sqlite3.connect(db_path) as conn:
@@ -206,10 +275,14 @@ def check_auth_status(db_path: Path = DEFAULT_DB) -> dict[str, Any]:
         with conn:
             conn.execute(
                 """
-                INSERT INTO miao_settings(key, value_json, updated_at) VALUES('auth_last_check', ?, ?)
+                INSERT INTO miao_settings(key, value_json, updated_at)
+                SELECT 'auth_last_check', ?, ? WHERE NOT EXISTS (
+                    SELECT 1 FROM miao_settings WHERE key = 'auth_config' AND updated_at > ?
+                )
                 ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at
+                WHERE excluded.updated_at >= miao_settings.updated_at
                 """,
-                (json.dumps(result, ensure_ascii=False), checked_at),
+                (json.dumps(result, ensure_ascii=False), check_started_at, check_started_at),
             )
     return result
 
@@ -222,4 +295,13 @@ def manage_account(db_path: Path, action: str, name: str = "") -> dict[str, Any]
     env = build_tb_env(db_path)
     argv = ["account", action] + ([name.strip()] if name.strip() else [])
     rc, out = _run_tb("alimama", argv, env, timeout=45)
+    if action == "use" and rc == 0:
+        cfg = get_auth_config(db_path)
+        with sqlite3.connect(db_path) as conn:
+            ensure_miao_schema(conn)
+            conn.execute(
+                """INSERT INTO miao_settings(key, value_json, updated_at) VALUES('auth_config', ?, ?)
+                   ON CONFLICT(key) DO UPDATE SET updated_at=excluded.updated_at""",
+                (json.dumps(cfg, ensure_ascii=False), datetime.now(CN).isoformat()),
+            )
     return {"ok": rc == 0, "code": rc, "output": out}

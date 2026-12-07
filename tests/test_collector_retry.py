@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from miao import collector
+from miao import collector, notify
 
 
 class TestCollectorRetry(unittest.TestCase):
@@ -62,6 +62,59 @@ class TestCollectorRetry(unittest.TestCase):
 
         self.assertIn("风控", str(ctx.exception))
         self.assertEqual(mock_run.call_count, 1)
+
+    def test_collection_failure_details_from_cli(self) -> None:
+        cases = [
+            ("sycm", 1, "", "✗ 生意参谋业务失败 code=5810: You must login system first.\n接口：/cc/test.json\n阶段：平台返回", "login", "/cc/test.json"),
+            ("alimama", 3, "", "✗ 平台返回内容里出现「请重新登录」，已立即停止，避免触发风控。\n接口：main /member/checkAccess.json\n阶段：风控检查", "login", "/member/checkAccess.json"),
+            ("sycm", 1, "", "✗ 没有连上浏览器插件。\n阶段：连接插件\n建议：如未登录，请重新登录。", "bridge", "report"),
+            ("sycm", 1, "", "✗ 服务端超时或繁忙（HTTP 504）。", "unavailable", "report"),
+            ("sycm", 1, "", "✗ 网络请求失败：connection refused", "network", "report"),
+            ("sycm", 0, '{"data":}', "", "response", "report"),
+        ]
+        with patch.object(collector, "_tb_launcher", return_value=Path("/bin/true")), \
+             patch.object(collector, "_tb_env", return_value={}):
+            for platform, code, stdout, stderr, category, endpoint in cases:
+                with self.subTest(platform=platform, category=category):
+                    proc = subprocess.CompletedProcess([], code, stdout, stderr)
+                    with patch.object(collector.subprocess, "run", return_value=proc):
+                        with self.assertRaises(collector.CollectionError) as ctx:
+                            collector._call_json_cli(platform, ["report"], max_retries=0)
+                    self.assertEqual(ctx.exception.category, category)
+                    self.assertEqual(ctx.exception.endpoint, endpoint)
+
+    def test_hourly_failure_notification_groups_by_platform(self) -> None:
+        def failed_cli(platform, argv, **kwargs):
+            if platform == "sycm":
+                raise collector.CollectionError(
+                    "sycm", "login", argv[1], "生意参谋业务失败 code=5810: You must login system first."
+                )
+            raise collector.CollectionError(
+                "alimama", "login", "/member/checkAccess.json",
+                "请重新登录 https://one.alimama.com/login?token=hidden-value",
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "miao.sqlite3"
+            collector.save_sync_job(db, {
+                "job_id": "test_failures",
+                "name": "失败分类测试",
+                "capabilities": ["sycm.item_overview", "alimama.live_campaigns"],
+                "target_mode": "custom",
+                "custom_items": "1,2,3,4,5",
+            })
+            with patch.object(collector, "_call_json_cli", side_effect=failed_cli):
+                result = collector.run_sync_job(db, "test_failures", shop="测试店", delay=0)
+            title, _, body, _ = notify.build_hourly_report_message(db, result)
+            with sqlite3.connect(db) as conn:
+                log = conn.execute("SELECT log_text FROM sync_runs WHERE run_id=?", (result["run_id"],)).fetchone()[0]
+
+        self.assertEqual(result["status"], "error")
+        self.assertIn("登录失效", title)
+        self.assertIn("生意参谋 · 登录失效 · /cc/live/item/sale/overview.json（5 项失败）", body)
+        self.assertIn("万相台 · 登录失效 · /member/checkAccess.json", body)
+        self.assertIn("code=5810", log)
+        self.assertNotIn("hidden-value", log + body)
 
     def test_backfill_daily_settled_writes_both_datasets(self) -> None:
         sycm_payload = {
