@@ -4246,20 +4246,57 @@
     $("updateBackdrop")?.classList.add("hidden");
   }
 
-  async function waitForRestartAndReload(expectedVersion) {
-    const deadline = Date.now() + 30000;
+  let currentBootId = "";
+  let pendingRestartTimer = null;
+
+  function renderAppVersionLabel(data) {
+    const el = $("appVersion");
+    if (!el || !data) return;
+    const ver = data.running_version || data.local_version || "";
+    if (!ver) return;
+    el.textContent = data.restart_pending ? `v${ver}（待重启）` : `v${ver}`;
+    el.title = data.restart_pending ? (data.restart_reason || "新版本已就绪，将在空闲时自动重启") : "";
+  }
+
+  function startPendingRestartWatch(previousBootId) {
+    if (pendingRestartTimer) return;
+    const baseBootId = previousBootId || currentBootId;
+    pendingRestartTimer = setInterval(async () => {
+      try {
+        const res = await fetch("/api/update/status", { cache: "no-store" });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data.boot_id && baseBootId && data.boot_id !== baseBootId && !data.restarting) {
+          clearInterval(pendingRestartTimer);
+          pendingRestartTimer = null;
+          window.location.reload();
+          return;
+        }
+        renderAppVersionLabel(data);
+      } catch (_) {}
+    }, 5000);
+  }
+
+  async function waitForRestartAndReload(expectedVersion, previousBootId) {
+    const deadline = Date.now() + 35000;
+    let sawDisconnect = false;
     while (Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 600));
+      await new Promise((r) => setTimeout(r, 700));
       try {
         const res = await fetch("/api/update/status", { cache: "no-store" });
         if (res.ok) {
           const data = await res.json();
-          if (!expectedVersion || data.local_version === expectedVersion || data.local_version) {
+          if (data.restarting) continue;
+          const bootChanged = Boolean(data.boot_id && previousBootId && data.boot_id !== previousBootId);
+          const upgradedFromLegacy = Boolean(!previousBootId && (sawDisconnect || data.boot_id));
+          if (bootChanged || upgradedFromLegacy) {
             window.location.reload();
             return;
           }
         }
-      } catch (_) {}
+      } catch (_) {
+        sawDisconnect = true;
+      }
     }
     updateApplying = false;
     showUpdateModal({
@@ -4282,7 +4319,9 @@
     }
     try {
       const data = await api("/api/update/status", { check: "1" });
-      if (data.local_version) $("appVersion").textContent = `v${data.local_version}`;
+      if (data.boot_id && !currentBootId) currentBootId = data.boot_id;
+      renderAppVersionLabel(data);
+      if (data.restart_pending) startPendingRestartWatch(data.boot_id || currentBootId);
       if (!data.configured) {
         setUpdateDot(false);
         if (manual) {
@@ -4330,19 +4369,35 @@
       } else {
         setUpdateDot(false);
         if (manual) {
-          showUpdateModal({
-            title: "检查更新",
-            variant: "success",
-            badge: "已是最新",
-            badgeClass: "green",
-            localVersion: data.local_version || "",
-            remoteVersion: data.remote_version || data.local_version || "",
-            releasedAt: data.released_at || "",
-            notes: data.notes || "",
-            message: `当前已是最新版本 v${data.local_version}，无需更新。`,
-            showApply: false,
-            dismissText: "知道了",
-          });
+          if (data.restart_pending) {
+            showUpdateModal({
+              title: "新版本等待重启生效",
+              variant: "info",
+              badge: "待自动重启",
+              badgeClass: "amber",
+              localVersion: data.running_version || data.local_version || "",
+              remoteVersion: data.local_version || "",
+              releasedAt: data.local_released_at || "",
+              notes: data.notes || "",
+              message: `${data.restart_reason || "新版本已下载完成"}，空闲后将自动重启并刷新页面。`,
+              showApply: false,
+              dismissText: "知道了",
+            });
+          } else {
+            showUpdateModal({
+              title: "检查更新",
+              variant: "success",
+              badge: "已是最新",
+              badgeClass: "green",
+              localVersion: data.local_version || "",
+              remoteVersion: data.remote_version || data.local_version || "",
+              releasedAt: data.released_at || "",
+              notes: data.notes || "",
+              message: `当前已是最新版本 v${data.local_version}，无需更新。`,
+              showApply: false,
+              dismissText: "知道了",
+            });
+          }
         }
       }
     } catch (err) {
@@ -4395,12 +4450,30 @@
           updated_files: data.updated_files,
         })
       );
+      const prevBootId = data.boot_id || currentBootId;
       if (data.restarting) {
         $("updateBadge").textContent = "重启中";
         $("updateBadge").className = "badge green";
         msgEl.className = "update-status-msg success";
         msgEl.textContent = `已更新至 v${data.to_version}（共 ${data.updated_files} 个文件），正在重启喵助理并自动刷新...`;
-        await waitForRestartAndReload(data.to_version);
+        await waitForRestartAndReload(data.to_version, prevBootId);
+      } else if (data.restart_pending) {
+        updateApplying = false;
+        dismissBtn.disabled = false;
+        dismissBtn.textContent = "知道了（后台自动重启）";
+        if (closeBtn) closeBtn.disabled = false;
+        applyBtn.classList.add("hidden");
+        $("updateBadge").textContent = "待自动重启";
+        $("updateBadge").className = "badge amber";
+        msgEl.className = "update-status-msg";
+        msgEl.textContent = `已更新至 v${data.to_version}（共 ${data.updated_files} 个文件）。${data.restart_reason || "当前有任务运行或临近计划任务"}，重启完成后页面将自动刷新。`;
+        renderAppVersionLabel({
+          running_version: data.from_version,
+          local_version: data.to_version,
+          restart_pending: true,
+          restart_reason: data.restart_reason,
+        });
+        startPendingRestartWatch(prevBootId);
       } else {
         window.location.reload();
       }
@@ -4450,7 +4523,9 @@
 
     api("/api/update/status")
       .then((d) => {
-        if (d.local_version) $("appVersion").textContent = `v${d.local_version}`;
+        if (d.boot_id) currentBootId = d.boot_id;
+        renderAppVersionLabel(d);
+        if (d.restart_pending) startPendingRestartWatch(d.boot_id);
       })
       .catch(() => {});
     checkForUpdates(false);

@@ -1,7 +1,7 @@
 {
-  "version": "1.0.23",
+  "version": "1.0.24",
   "released_at": "2026-12-07",
-  "notes": "修复 Windows 端采集报错 'NoneType' object has no attribute 'strip' 与日期区间含 | 被 cmd.exe 误拆管道的问题；统一子进程 UTF-8/GBK 容错解码并避免采集时黑窗闪烁",
+  "notes": "热更新升级为安全自动重启（采集运行中或临近整点/日结计划任务前 3 分钟自动延后，空闲后自动重启并按进程 boot_id 精准刷新）；识别浏览器全关导致的 No current window 并给出明确中文提示；更新包下载增加镜像防缓存",
   "repo": "01dmt/miao-assistant",
   "branch": "main",
   "mirrors": [

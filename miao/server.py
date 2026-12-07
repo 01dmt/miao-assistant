@@ -3,8 +3,9 @@ from __future__ import annotations
 
 import argparse
 import base64
+from contextlib import contextmanager
 import csv
-from datetime import datetime
+from datetime import datetime, timedelta
 import hmac
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -18,9 +19,10 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Callable
+from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 from urllib.request import urlopen
+import uuid
 import webbrowser
 
 from . import auth, collector, notify, query as mq, sysops, updater
@@ -40,6 +42,120 @@ _ACTIVE_SYNC: dict[str, object] = {
     "logs": [],
     "last_result": None,
 }
+_INFLIGHT_FETCHES = 0
+RESTART_LEAD_SECONDS = 180
+
+
+@contextmanager
+def _track_inflight_fetch():
+    global _INFLIGHT_FETCHES
+    with _SYNC_LOCK:
+        _INFLIGHT_FETCHES += 1
+    try:
+        yield
+    finally:
+        with _SYNC_LOCK:
+            _INFLIGHT_FETCHES = max(0, _INFLIGHT_FETCHES - 1)
+
+
+def _has_enabled_hourly_jobs(db_path: Path) -> bool:
+    if not db_path.is_file():
+        return False
+    try:
+        with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as conn:
+            row = conn.execute(
+                "SELECT 1 FROM sync_jobs WHERE enabled=1 AND schedule_hourly=1 LIMIT 1"
+            ).fetchone()
+            return row is not None
+    except sqlite3.OperationalError:
+        return False
+
+
+def _has_run_started_since(db_path: Path, since_iso: str) -> bool:
+    if not db_path.is_file():
+        return False
+    try:
+        with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as conn:
+            row = conn.execute(
+                "SELECT 1 FROM sync_runs WHERE started_at >= ? LIMIT 1",
+                (since_iso,),
+            ).fetchone()
+            return row is not None
+    except sqlite3.OperationalError:
+        return False
+
+
+def check_restart_safety(
+    db_path: Path,
+    now: datetime | None = None,
+    *,
+    active_sync: dict[str, object] | None = None,
+    inflight_fetches: int | None = None,
+    lead_seconds: int = RESTART_LEAD_SECONDS,
+    attempted_daily_slots: set[str] | None = None,
+    attempted_hourly_slots: set[str] | None = None,
+) -> tuple[bool, str]:
+    """Return (is_safe, reason). Defers hot-update restart while a job is running or about to start."""
+    if active_sync is None or inflight_fetches is None:
+        with _SYNC_LOCK:
+            sync_snapshot = dict(_ACTIVE_SYNC) if active_sync is None else active_sync
+            inflight = _INFLIGHT_FETCHES if inflight_fetches is None else inflight_fetches
+    else:
+        sync_snapshot = active_sync
+        inflight = inflight_fetches
+
+    if sync_snapshot.get("running"):
+        job_name = str(sync_snapshot.get("job_name") or sync_snapshot.get("job_id") or "采集任务")
+        return False, f"当前有采集任务正在运行（{job_name}），完成后将自动重启"
+
+    if inflight > 0:
+        return False, "当前有商品数据拉取正在执行，完成后将自动重启"
+
+    cur = now or datetime.now(CN)
+    lead_min = max(1, (lead_seconds + 59) // 60)
+    daily_done = attempted_daily_slots or set()
+    hourly_done = attempted_hourly_slots or set()
+
+    # 1. Hourly scheduled jobs run at 01:00 .. 23:00
+    if _has_enabled_hourly_jobs(db_path):
+        # Next upcoming :00 boundary
+        next_hour_dt = cur.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
+        if 1 <= next_hour_dt.hour <= 23:
+            delta = (next_hour_dt - cur).total_seconds()
+            if 0 < delta <= lead_seconds:
+                return (
+                    False,
+                    f"距离下一次整点计划任务（{next_hour_dt.strftime('%H:%M')}）不足 {lead_min} 分钟，任务结束后将自动重启",
+                )
+        # First 60s of an hourly trigger slot (allow cron/launchd/scheduler to kick off)
+        if 1 <= cur.hour <= 23 and cur.minute == 0:
+            slot = cur.strftime("%Y-%m-%d-%H")
+            hour_start = cur.replace(minute=0, second=0, microsecond=0).isoformat(timespec="seconds")
+            if slot not in hourly_done and not _has_run_started_since(db_path, hour_start):
+                return (
+                    False,
+                    f"正处于整点计划任务触发窗口（{cur.strftime('%H:00')}），任务结束后将自动重启",
+                )
+
+    # 2. Built-in daily settled backfill runs at 09:05 and 12:05 (only when dates are missing)
+    for target_hour in (9, 12):
+        slot = f"{cur.strftime('%Y-%m-%d')}-{target_hour:02d}"
+        if slot in daily_done:
+            continue
+        target_dt = cur.replace(hour=target_hour, minute=5, second=0, microsecond=0)
+        delta = (target_dt - cur).total_seconds()
+        if -60 <= delta <= lead_seconds:
+            try:
+                missing = collector.find_missing_daily_dates(db_path, lookback_days=7)
+            except Exception:
+                missing = []
+            if missing:
+                return (
+                    False,
+                    f"距离 {target_hour:02d}:05 自动日结补抓不足 {lead_min} 分钟，任务结束后将自动重启",
+                )
+
+    return True, ""
 
 
 def _first(qs: dict[str, list[str]], key: str, default: str | None = None) -> str | None:
@@ -152,14 +268,19 @@ def make_handler(
     db_path: Path,
     web_dir: Path = WEB_DIR,
     repo_root: Path = ROOT,
-    on_restart: Callable[[], None] | None = None,
+    on_restart: Callable[[], dict[str, Any] | None] | None = None,
     on_shutdown: Callable[[], None] | None = None,
     port: int = 4320,
     startup_dir: Path | None = None,
     desktop_dir: Path | None = None,
     password: str = "",
+    boot_id: str | None = None,
+    running_version: str | None = None,
+    get_restart_status: Callable[[], dict[str, Any]] | None = None,
 ):
     data_dir = db_path.parent
+    instance_boot_id = boot_id or uuid.uuid4().hex[:12]
+    initial_running_version = running_version or str(updater.load_local_version(repo_root).get("version") or "0.0.0")
     # Ensure Miao database & schema exist on fresh install
     db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     with sqlite3.connect(db_path) as conn:
@@ -249,18 +370,27 @@ def make_handler(
                 return
             try:
                 if path == "/api/update/status":
+                    rst = get_restart_status() if get_restart_status is not None else {}
                     if (_first(qs, "check") or "").lower() in ("1", "true", "yes"):
-                        self._send_json(updater.check_update(repo_root))
+                        payload = updater.check_update(repo_root)
                     else:
                         local = updater.load_local_version(repo_root)
-                        self._send_json({
+                        payload = {
                             "configured": bool(local.get("repo") or local.get("version_url")),
                             "has_update": False,
                             "local_version": str(local.get("version") or "0.0.0"),
                             "local_released_at": str(local.get("released_at") or ""),
                             "repo": local.get("repo") or "",
                             "branch": local.get("branch") or "main",
-                        })
+                        }
+                    payload.update({
+                        "boot_id": instance_boot_id,
+                        "running_version": initial_running_version,
+                        "restarting": bool(rst.get("restarting", False)),
+                        "restart_pending": bool(rst.get("restart_pending", False)),
+                        "restart_reason": str(rst.get("restart_reason") or ""),
+                    })
+                    self._send_json(payload)
                     return
                 if path == "/api/system/status":
                     self._send_json(sysops.get_system_status(root=repo_root, data_dir=data_dir, startup_dir=startup_dir))
@@ -535,9 +665,10 @@ def make_handler(
                     s_date = str(body.get("start") or "").strip() or None
                     e_date = str(body.get("end") or "").strip() or None
                     shop_arg = str(body.get("shop") or "").strip() or None
-                    fetch_res = collector.fetch_item_sku_sales(
-                        db_path, iid, mode=mode, start_date=s_date, end_date=e_date, shop=shop_arg
-                    )
+                    with _track_inflight_fetch():
+                        fetch_res = collector.fetch_item_sku_sales(
+                            db_path, iid, mode=mode, start_date=s_date, end_date=e_date, shop=shop_arg
+                        )
                     with sq_ro(db_path) as conn:
                         data = mq.get_watched_sku(
                             conn, shop_arg, iid, mode=mode, start_date=s_date, end_date=e_date
@@ -549,9 +680,10 @@ def make_handler(
                     s_date = str(body.get("start") or "").strip() or None
                     e_date = str(body.get("end") or "").strip() or None
                     shop_arg = str(body.get("shop") or "").strip() or None
-                    fetch_res = collector.fetch_item_title_analysis(
-                        db_path, iid, start_date=s_date, end_date=e_date, shop=shop_arg
-                    )
+                    with _track_inflight_fetch():
+                        fetch_res = collector.fetch_item_title_analysis(
+                            db_path, iid, start_date=s_date, end_date=e_date, shop=shop_arg
+                        )
                     with sq_ro(db_path) as conn:
                         data = mq.get_watched_title(
                             conn, shop_arg, iid, start_date=s_date, end_date=e_date
@@ -595,10 +727,19 @@ def make_handler(
                     should_restart = bool(body.get("restart", True))
                     result = updater.apply_update(repo_root)
                     status = HTTPStatus.OK if result.get("ok") else HTTPStatus.BAD_REQUEST
-                    result["restarting"] = bool(result.get("ok") and should_restart and on_restart is not None)
+                    result["boot_id"] = instance_boot_id
+                    result["restarting"] = False
+                    result["restart_pending"] = False
+                    result["restart_reason"] = ""
+                    if result.get("ok") and should_restart and on_restart is not None:
+                        plan = on_restart()
+                        if isinstance(plan, dict):
+                            result["restarting"] = bool(plan.get("restarting", False))
+                            result["restart_pending"] = bool(plan.get("restart_pending", False))
+                            result["restart_reason"] = str(plan.get("restart_reason") or "")
+                        else:
+                            result["restarting"] = True
                     self._send_json(result, status)
-                    if result["restarting"] and on_restart is not None:
-                        on_restart()
                 elif path == "/api/system/autostart":
                     enabled = bool(body.get("enabled", True))
                     result = sysops.set_autostart(enabled, root=repo_root, port=port, startup_dir=startup_dir)
@@ -640,35 +781,41 @@ def sq_ro(db_path: Path) -> sqlite3.Connection:
     return mq.connect_ro(db_path)
 
 
-def _start_daily_auto_scheduler(db_path: Path, stop_event: threading.Event, enable_hourly: bool = False) -> None:
+def _start_daily_auto_scheduler(
+    db_path: Path,
+    stop_event: threading.Event,
+    enable_hourly: bool = False,
+    attempted_daily_slots: set[str] | None = None,
+    attempted_hourly_slots: set[str] | None = None,
+) -> None:
     """Background daemon:
     - Always runs daily settled backfill at 09:05 (and retries at 12:05 if missing).
     - When enable_hourly=True (e.g. Docker/NAS deployment without launchd), also runs
       enabled hourly jobs at :00 each hour.
     """
-    attempted_daily_slots: set[str] = set()
-    attempted_hourly_slots: set[str] = set()
+    daily_slots = attempted_daily_slots if attempted_daily_slots is not None else set()
+    hourly_slots = attempted_hourly_slots if attempted_hourly_slots is not None else set()
 
     def loop() -> None:
         while not stop_event.wait(20.0):
             try:
                 now = datetime.now(CN)
                 slot = now.strftime("%Y-%m-%d-%H")
-                if enable_hourly and 1 <= now.hour <= 23 and 0 <= now.minute <= 4 and slot not in attempted_hourly_slots:
+                if enable_hourly and 1 <= now.hour <= 23 and 0 <= now.minute <= 4 and slot not in hourly_slots:
                     with _SYNC_LOCK:
                         busy = bool(_ACTIVE_SYNC["running"])
                     if not busy:
-                        attempted_hourly_slots.add(slot)
+                        hourly_slots.add(slot)
                         print(f"[{now.strftime('%H:%M:%S')}] 容器内置整点调度触发：{slot}:00", flush=True)
                         _trigger_async_sync(db_path, "watched_hourly")
                 if now.hour in (9, 12) and 5 <= now.minute <= 20:
-                    if slot in attempted_daily_slots:
+                    if slot in daily_slots:
                         continue
                     with _SYNC_LOCK:
                         if _ACTIVE_SYNC["running"]:
                             continue
                     missing = collector.find_missing_daily_dates(db_path, lookback_days=7)
-                    attempted_daily_slots.add(slot)
+                    daily_slots.add(slot)
                     if missing:
                         print(f"[{now.strftime('%H:%M:%S')}] 内置定时触发 {now.hour:02d}:05 日结补抓（待补 {len(missing)} 天）", flush=True)
                         _trigger_async_daily_backfill(db_path, lookback_days=7)
@@ -678,12 +825,32 @@ def _start_daily_auto_scheduler(db_path: Path, stop_event: threading.Event, enab
     threading.Thread(target=loop, name="miao-daily-scheduler", daemon=True).start()
 
 
-def _is_miao_running(port: int) -> bool:
+def _query_running_miao(port: int) -> dict[str, Any] | None:
     try:
         with urlopen(f"http://127.0.0.1:{port}/api/update/status", timeout=1.5) as resp:
-            return resp.status == 200
+            if resp.status == 200:
+                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                return data if isinstance(data, dict) else {}
     except Exception:
-        return False
+        return None
+    return None
+
+
+def _is_miao_running(port: int) -> bool:
+    info = _query_running_miao(port)
+    return info is not None and not bool(info.get("restarting"))
+
+
+def _spawn_restarted_server(restart_cmd: list[str], cwd: Path) -> None:
+    kwargs: dict[str, Any] = {"cwd": str(cwd), "close_fds": True}
+    if os.name == "nt":
+        kwargs["creationflags"] = (
+            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        )
+    else:
+        kwargs["start_new_session"] = True
+    subprocess.Popen(restart_cmd, **kwargs)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -703,13 +870,29 @@ def main(argv: list[str] | None = None) -> int:
     password = (os.environ.get("MIAO_PASSWORD") or "").strip()
     enable_hourly = (os.environ.get("MIAO_ENABLE_HOURLY_SCHEDULER") or "").strip().lower() in ("1", "true", "yes")
 
-    restart_state = {"requested": False}
+    boot_id = uuid.uuid4().hex[:12]
+    running_version = str(updater.load_local_version(ROOT).get("version") or "0.0.0")
+    restart_lock = threading.Lock()
+    restart_state: dict[str, Any] = {"requested": False, "pending": False, "reason": ""}
+    attempted_daily_slots: set[str] = set()
+    attempted_hourly_slots: set[str] = set()
     server_holder: list[ThreadingHTTPServer] = []
 
-    def request_restart() -> None:
-        if restart_state["requested"]:
-            return
-        restart_state["requested"] = True
+    def get_restart_status() -> dict[str, Any]:
+        with restart_lock:
+            return {
+                "restarting": bool(restart_state["requested"]),
+                "restart_pending": bool(restart_state["pending"] and not restart_state["requested"]),
+                "restart_reason": str(restart_state["reason"] or ""),
+            }
+
+    def trigger_immediate_restart() -> None:
+        with restart_lock:
+            if restart_state["requested"]:
+                return
+            restart_state["requested"] = True
+            restart_state["pending"] = False
+            restart_state["reason"] = ""
 
         def _shutdown() -> None:
             time.sleep(0.5)
@@ -717,6 +900,23 @@ def main(argv: list[str] | None = None) -> int:
                 server_holder[0].shutdown()
 
         threading.Thread(target=_shutdown, daemon=True).start()
+
+    def request_restart() -> dict[str, Any]:
+        safe, reason = check_restart_safety(
+            args.db,
+            attempted_daily_slots=attempted_daily_slots,
+            attempted_hourly_slots=attempted_hourly_slots,
+        )
+        if safe:
+            trigger_immediate_restart()
+            return {"restarting": True, "restart_pending": False, "restart_reason": ""}
+        with restart_lock:
+            if restart_state["requested"]:
+                return {"restarting": True, "restart_pending": False, "restart_reason": ""}
+            restart_state["pending"] = True
+            restart_state["reason"] = reason
+        print(f"[{datetime.now(CN).strftime('%H:%M:%S')}] 热更新延后自动重启：{reason}", flush=True)
+        return {"restarting": False, "restart_pending": True, "restart_reason": reason}
 
     def request_shutdown() -> None:
         def _shutdown() -> None:
@@ -728,29 +928,89 @@ def main(argv: list[str] | None = None) -> int:
 
     display_host = "127.0.0.1" if args.host in ("0.0.0.0", "") else args.host
     url = f"http://{display_host}:{args.port}/"
-    try:
-        server = ThreadingHTTPServer(
-            (args.host, args.port),
-            make_handler(
-                args.db,
-                on_restart=request_restart,
-                on_shutdown=request_shutdown,
-                port=args.port,
-                password=password,
-            ),
-        )
-    except OSError:
-        if args.host == "127.0.0.1" and _is_miao_running(args.port):
-            print(f"🐱 喵助理已在后台运行：{url}")
-            if args.open:
-                webbrowser.open(url)
-            return 0
-        raise
+    handler_cls = make_handler(
+        args.db,
+        on_restart=request_restart,
+        on_shutdown=request_shutdown,
+        port=args.port,
+        password=password,
+        boot_id=boot_id,
+        running_version=running_version,
+        get_restart_status=get_restart_status,
+    )
+    server = None
+    last_bind_err: OSError | None = None
+    for attempt in range(12):
+        try:
+            server = ThreadingHTTPServer((args.host, args.port), handler_cls)
+            break
+        except OSError as exc:
+            last_bind_err = exc
+            if args.host == "127.0.0.1":
+                existing = _query_running_miao(args.port)
+                if existing is not None and not existing.get("restarting"):
+                    print(f"🐱 喵助理已在后台运行：{url}")
+                    if args.open:
+                        webbrowser.open(url)
+                    return 0
+            if attempt < 11:
+                time.sleep(0.5)
+    if server is None:
+        assert last_bind_err is not None
+        raise last_bind_err
 
     server_holder.append(server)
     sysops.restore_keep_awake_on_startup(args.db.parent)
     scheduler_stop = threading.Event()
-    _start_daily_auto_scheduler(args.db, scheduler_stop, enable_hourly=enable_hourly)
+    _start_daily_auto_scheduler(
+        args.db,
+        scheduler_stop,
+        enable_hourly=enable_hourly,
+        attempted_daily_slots=attempted_daily_slots,
+        attempted_hourly_slots=attempted_hourly_slots,
+    )
+
+    def _safe_restart_watcher() -> None:
+        tick = 0
+        while not scheduler_stop.wait(5.0):
+            try:
+                tick += 1
+                with restart_lock:
+                    if restart_state["requested"]:
+                        return
+                    pending = bool(restart_state["pending"])
+                # Also detect external hot updates (e.g. CLI updater / git pull) every ~30s
+                if not pending and tick % 6 == 0:
+                    disk_ver = str(updater.load_local_version(ROOT).get("version") or "0.0.0")
+                    if updater.is_newer_version(disk_ver, running_version):
+                        with restart_lock:
+                            restart_state["pending"] = True
+                            pending = True
+                        print(
+                            f"[{datetime.now(CN).strftime('%H:%M:%S')}] 检测到本地代码已热更新（v{running_version} -> v{disk_ver}），等待空闲窗口自动重启",
+                            flush=True,
+                        )
+                if not pending:
+                    continue
+                safe, reason = check_restart_safety(
+                    args.db,
+                    attempted_daily_slots=attempted_daily_slots,
+                    attempted_hourly_slots=attempted_hourly_slots,
+                )
+                if safe:
+                    print(
+                        f"[{datetime.now(CN).strftime('%H:%M:%S')}] 当前无运行中任务且短期无计划任务，开始自动重启应用新版本...",
+                        flush=True,
+                    )
+                    trigger_immediate_restart()
+                    return
+                with restart_lock:
+                    restart_state["reason"] = reason
+            except Exception:
+                pass
+
+    threading.Thread(target=_safe_restart_watcher, name="miao-safe-restart", daemon=True).start()
+
     print(f"🐱 喵助理已启动：http://{args.host}:{args.port}/" + (" (已启用访问密码)" if password else ""))
     print(f"数据源：{args.db}" + (" | 内置整点采集已开启" if enable_hourly else ""))
     if args.open:
@@ -766,8 +1026,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if restart_state["requested"]:
         restart_cmd = [sys.executable, "-X", "utf8", "-m", "miao.server", *[a for a in raw_argv if a != "--open"]]
-        print(f"更新完成，正在重启喵助理：{' '.join(restart_cmd)}")
-        subprocess.Popen(restart_cmd, cwd=str(ROOT))
+        print(f"更新完成，正在重启喵助理：{' '.join(restart_cmd)}", flush=True)
+        _spawn_restarted_server(restart_cmd, ROOT)
     return 0
 
 

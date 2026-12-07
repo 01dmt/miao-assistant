@@ -68,6 +68,7 @@ class TestCollectorRetry(unittest.TestCase):
             ("sycm", 1, "", "✗ 生意参谋业务失败 code=5810: You must login system first.\n接口：/cc/test.json\n阶段：平台返回", "login", "/cc/test.json"),
             ("alimama", 3, "", "✗ 平台返回内容里出现「请重新登录」，已立即停止，避免触发风控。\n接口：main /member/checkAccess.json\n阶段：风控检查", "login", "/member/checkAccess.json"),
             ("sycm", 1, "", "✗ 没有连上浏览器插件。\n阶段：连接插件\n建议：如未登录，请重新登录。", "bridge", "report"),
+            ("sycm", 1, "", "✗ 请求失败（已重试）：Error: No current window\n接口：/flow/v3/item/source/v3.json", "bridge", "/flow/v3/item/source/v3.json"),
             ("sycm", 1, "", "✗ 服务端超时或繁忙（HTTP 504）。", "unavailable", "report"),
             ("sycm", 1, "", "✗ 网络请求失败：connection refused", "network", "report"),
             ("sycm", 0, '{"data":}', "", "response", "report"),

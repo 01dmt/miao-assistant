@@ -197,6 +197,152 @@ class TestMiaoUpdater(unittest.TestCase):
                     srv.server_close()
                     t.join(timeout=2)
 
+    def test_check_restart_safety_windows_and_active_tasks(self) -> None:
+        from datetime import datetime
+        import sqlite3
+        from miao.config import CN
+        from miao.schema import ensure_miao_schema
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "miao.sqlite3"
+            with sqlite3.connect(db) as conn:
+                ensure_miao_schema(conn)
+
+            # 1. Idle mid-hour (16:35) is safe
+            safe, reason = miao_server.check_restart_safety(
+                db, datetime(2026, 12, 7, 16, 35, 0, tzinfo=CN),
+                active_sync={"running": False}, inflight_fetches=0,
+            )
+            self.assertTrue(safe, reason)
+
+            # 2. Running sync job defers restart
+            safe, reason = miao_server.check_restart_safety(
+                db, datetime(2026, 12, 7, 16, 35, 0, tzinfo=CN),
+                active_sync={"running": True, "job_name": "往日日结补全"}, inflight_fetches=0,
+            )
+            self.assertFalse(safe)
+            self.assertIn("往日日结补全", reason)
+
+            # 3. Inflight SKU/title fetch defers restart
+            safe, reason = miao_server.check_restart_safety(
+                db, datetime(2026, 12, 7, 16, 35, 0, tzinfo=CN),
+                active_sync={"running": False}, inflight_fetches=1,
+            )
+            self.assertFalse(safe)
+            self.assertIn("拉取", reason)
+
+            # 4. Within 3 minutes of hourly scheduled job (16:58 -> 17:00) defers restart
+            safe, reason = miao_server.check_restart_safety(
+                db, datetime(2026, 12, 7, 16, 58, 0, tzinfo=CN),
+                active_sync={"running": False}, inflight_fetches=0,
+            )
+            self.assertFalse(safe)
+            self.assertIn("17:00", reason)
+
+            # 5. Inside :00 trigger minute before run starts defers; 17:01 idle is safe
+            safe, reason = miao_server.check_restart_safety(
+                db, datetime(2026, 12, 7, 17, 0, 20, tzinfo=CN),
+                active_sync={"running": False}, inflight_fetches=0,
+            )
+            self.assertFalse(safe)
+            safe, reason = miao_server.check_restart_safety(
+                db, datetime(2026, 12, 7, 17, 1, 5, tzinfo=CN),
+                active_sync={"running": False}, inflight_fetches=0,
+            )
+            self.assertTrue(safe, reason)
+
+            # 6. 23:58 is safe because 00:00 has no hourly job (next is 01:00)
+            safe, reason = miao_server.check_restart_safety(
+                db, datetime(2026, 12, 7, 23, 58, 0, tzinfo=CN),
+                active_sync={"running": False}, inflight_fetches=0,
+            )
+            self.assertTrue(safe, reason)
+
+            # 7. 09:03 defers when daily backfill has missing dates; safe once slot already attempted
+            safe, reason = miao_server.check_restart_safety(
+                db, datetime(2026, 12, 7, 9, 3, 0, tzinfo=CN),
+                active_sync={"running": False}, inflight_fetches=0,
+            )
+            self.assertFalse(safe)
+            self.assertIn("09:05", reason)
+
+            safe, reason = miao_server.check_restart_safety(
+                db, datetime(2026, 12, 7, 9, 3, 0, tzinfo=CN),
+                active_sync={"running": False}, inflight_fetches=0,
+                attempted_daily_slots={"2026-12-07-09"},
+            )
+            self.assertTrue(safe, reason)
+
+    def test_server_update_deferred_restart_status(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "miao").mkdir(parents=True)
+            (root / "miao" / "server.py").write_text("# v1\n", encoding="utf-8")
+            (root / "data").mkdir(parents=True)
+            remote_ver = {"version": "2.0.0", "released_at": "2026-12-07", "notes": "热更新"}
+            zip_payload = _make_zip_bytes(
+                {
+                    "version.json": json.dumps(remote_ver).encode("utf-8"),
+                    "miao/server.py": b"# v2\n",
+                }
+            )
+            state = {"restarting": False, "restart_pending": False, "restart_reason": ""}
+
+            def defer_restart():
+                state["restart_pending"] = True
+                state["restart_reason"] = "当前有采集任务正在运行（往日日结补全），完成后将自动重启"
+                return dict(state)
+
+            with _MockRemoteServer(
+                {
+                    "/version.json": json.dumps(remote_ver).encode("utf-8"),
+                    "/archive.zip": zip_payload,
+                }
+            ) as remote_url:
+                (root / "version.json").write_text(json.dumps({"version": "1.0.0"}), encoding="utf-8")
+                (root / "data" / "update_config.json").write_text(
+                    json.dumps({"version_url": f"{remote_url}/version.json", "zip_url": f"{remote_url}/archive.zip"}),
+                    encoding="utf-8",
+                )
+
+                handler = miao_server.make_handler(
+                    root / "data" / "miao.sqlite3",
+                    repo_root=root,
+                    on_restart=defer_restart,
+                    boot_id="boot-abc123",
+                    running_version="1.0.0",
+                    get_restart_status=lambda: dict(state),
+                )
+                srv = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+                port = srv.server_address[1]
+                t = threading.Thread(target=srv.serve_forever, daemon=True)
+                t.start()
+                try:
+                    req = Request(
+                        f"http://127.0.0.1:{port}/api/update/apply",
+                        data=json.dumps({"restart": True}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urlopen(req) as r:
+                        apply_res = json.loads(r.read().decode("utf-8"))
+                    self.assertTrue(apply_res["ok"])
+                    self.assertFalse(apply_res["restarting"])
+                    self.assertTrue(apply_res["restart_pending"])
+                    self.assertEqual(apply_res["boot_id"], "boot-abc123")
+                    self.assertIn("往日日结补全", apply_res["restart_reason"])
+
+                    with urlopen(f"http://127.0.0.1:{port}/api/update/status") as r:
+                        st = json.loads(r.read().decode("utf-8"))
+                    self.assertEqual(st["boot_id"], "boot-abc123")
+                    self.assertEqual(st["running_version"], "1.0.0")
+                    self.assertEqual(st["local_version"], "2.0.0")
+                    self.assertTrue(st["restart_pending"])
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+                    t.join(timeout=2)
+
 
 if __name__ == "__main__":
     unittest.main()

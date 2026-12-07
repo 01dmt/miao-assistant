@@ -292,7 +292,8 @@ def apply_update(root: Path = ROOT, timeout: float = 60.0) -> dict[str, Any]:
         if custom_zip_url:
             candidates = [("custom", custom_zip_url)]
         else:
-            direct_zip = f"https://github.com/{repo}/archive/refs/heads/{branch}.zip"
+            bust = int(time.time())
+            direct_zip = f"https://github.com/{repo}/archive/refs/heads/{branch}.zip?t={bust}"
             candidates = _build_candidate_urls(direct_zip, local.get("mirrors", []))
 
         source_used, zip_bytes = _fetch_with_fallback(candidates, timeout=timeout)

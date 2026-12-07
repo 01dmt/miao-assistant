@@ -25,7 +25,7 @@ LOGIN_RE = re.compile(
 RISK_RE = re.compile(r"滑块|验证码|操作过于频繁|异常请求|风控|captcha|risk control", re.I)
 BRIDGE_RE = re.compile(
     r"阶段：(连接插件|浏览器插件)|(?:取数桥|浏览器插件|插件桥)[^|]*(?:未连接|未连通|连不上|没有返回结果|超时|拒绝)|"
-    r"(?:未连接|连不上|没连上|没有连上|未能连接)[^|]*(?:取数桥|浏览器插件)",
+    r"(?:未连接|连不上|没连上|没有连上|未能连接)[^|]*(?:取数桥|浏览器插件)|no current window",
     re.I,
 )
 
@@ -372,6 +372,8 @@ def _run_json_cli(
             reported_endpoint = re.search(r"接口：(?:[\w-]+ )?(/[\w./-]+)", diagnostic)
             failure_endpoint = reported_endpoint.group(1) if reported_endpoint else endpoint
             reason = " | ".join(line for line in lines if not line.startswith("接口："))
+            if re.search(r"no current window", diagnostic, re.I):
+                reason = "浏览器所有窗口均已关闭（Error: No current window），请保持至少一个 Chrome/Edge 窗口打开后重试"
             reason = reason or f"取数命令退出码 {proc.returncode}"
             if category == "network" and attempt < max_retries:
                 if on_retry is not None:
