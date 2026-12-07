@@ -16,7 +16,7 @@ if "%ARGS%"=="" set "ARGS=--open"
 rem Prefer bundled portable Python runtime if present (zero-install ZIP distribution)
 if exist "%PARENT_DIR%\runtime\python\python.exe" (
   set "PATH=%PARENT_DIR%\runtime\python;%PARENT_DIR%\runtime\python\Scripts;%PATH%"
-  "%PARENT_DIR%\runtime\python\python.exe" -m miao.server %ARGS%
+  "%PARENT_DIR%\runtime\python\python.exe" -X utf8 -m miao.server %ARGS%
   exit /b !errorlevel!
 )
 

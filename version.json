@@ -1,7 +1,7 @@
 {
-  "version": "1.0.22",
+  "version": "1.0.23",
   "released_at": "2026-12-07",
-  "notes": "标题词根分析升级为自动下载生意参谋官方搜索词明细，新增按商品独立持久化的分析词根管理与表格导出；日报/小时报付费区新增各渠道ROI与PPC列，日报支持一键导出当前表格",
+  "notes": "修复 Windows 端采集报错 'NoneType' object has no attribute 'strip' 与日期区间含 | 被 cmd.exe 误拆管道的问题；统一子进程 UTF-8/GBK 容错解码并避免采集时黑窗闪烁",
   "repo": "01dmt/miao-assistant",
   "branch": "main",
   "mirrors": [

@@ -11,7 +11,7 @@ import sqlite3
 import subprocess
 from typing import Any
 
-from .config import ALIMAMA_ROOT, CN, DEFAULT_DB, DEFAULT_EXTENSION_ID, SYCM_ROOT
+from .config import ALIMAMA_ROOT, CN, DEFAULT_DB, DEFAULT_EXTENSION_ID, ROOT, SYCM_ROOT
 from .schema import ensure_miao_schema
 
 DEFAULT_AUTH_CONFIG: dict[str, str] = {
@@ -23,6 +23,15 @@ DEFAULT_AUTH_CONFIG: dict[str, str] = {
 }
 
 _SENSITIVE_RE = re.compile(r"(cookie|token|csrf|_tb_token_)\s*[:=]\s*[^\s,;\"']{6,}", re.I)
+_CMD_META_RE = re.compile(r'[\s|&<>()^,;=!"]')
+_TB_BOOTSTRAP = (
+    "import os, runpy, sys; "
+    "base = os.getcwd(); "
+    "pkgs = os.path.join(base, '.python-packages'); "
+    "sys.path[:0] = [p for p in (base, pkgs) if p not in sys.path]; "
+    "sys.argv = ['tb', *sys.argv[1:]]; "
+    "runpy.run_module('tb', run_name='__main__', alter_sys=True)"
+)
 _PLATFORMS = {"alimama": "万相台", "sycm": "生意参谋"}
 _COLLECTION_AUTH_LABELS = {
     "ok": "登录态有效",
@@ -195,22 +204,134 @@ def build_tb_env(db_path: Path = DEFAULT_DB) -> dict[str, str]:
     return env
 
 
+def decode_subprocess_output(data: bytes | str | None) -> str:
+    """Safely decode subprocess stdout/stderr bytes without crashing on Windows GBK/UTF-8 mismatches."""
+    if data is None:
+        return ""
+    if isinstance(data, str):
+        return data
+    if not data:
+        return ""
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    lines: list[str] = []
+    for raw_line in data.splitlines(keepends=True):
+        decoded: str | None = None
+        for enc in ("utf-8", "gbk", "cp936", "mbcs"):
+            try:
+                decoded = raw_line.decode(enc)
+                break
+            except (UnicodeDecodeError, LookupError):
+                continue
+        lines.append(decoded if decoded is not None else raw_line.decode("utf-8", errors="replace"))
+    return "".join(lines)
+
+
+def _quote_cmd_arg(arg: str) -> str:
+    """Quote an argument for Windows cmd.exe so pipes (|), spaces, and separators stay literal."""
+    if arg and not _CMD_META_RE.search(arg):
+        return arg
+    out: list[str] = ['"']
+    bs_count = 0
+    for ch in arg:
+        if ch == "\\":
+            bs_count += 1
+        elif ch == '"':
+            out.append("\\" * (bs_count * 2 + 1))
+            out.append('"')
+            bs_count = 0
+        else:
+            if bs_count:
+                out.append("\\" * bs_count)
+                bs_count = 0
+            out.append(ch)
+    if bs_count:
+        out.append("\\" * (bs_count * 2))
+    out.append('"')
+    return "".join(out)
+
+
+def _build_cmd_exe_cmdline(launcher: Path, args: list[str], *, comspec: str | None = None) -> str:
+    shell = _quote_cmd_arg(comspec or os.environ.get("COMSPEC") or "cmd.exe")
+    inner = " ".join(_quote_cmd_arg(part) for part in (str(launcher), *args))
+    return f'{shell} /d /s /c "{inner}"'
+
+
+def _find_bundled_windows_python(base: Path) -> Path | None:
+    for parent in (base.parent, ROOT.parent):
+        candidate = parent / "runtime" / "python" / "python.exe"
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def build_tb_subprocess_spec(
+    base: Path,
+    launcher: Path,
+    args: list[str],
+    env: dict[str, str],
+    *,
+    is_windows: bool | None = None,
+) -> tuple[list[str] | str, dict[str, str], dict[str, Any]]:
+    """Build (cmd, env, extra_kwargs) for invoking tb safely across macOS, Linux, and Windows.
+
+    On Windows:
+    - Prefer running bundled portable python.exe directly (bypassing cmd.exe so pipe characters like
+      dateRange=YYYY-MM-DD|YYYY-MM-DD are never split as shell pipes and embedded Python gets -X utf8).
+    - When falling back to a .cmd/.bat launcher (e.g. uv/system Python), invoke via cmd.exe /d /s /c
+      with explicit quoting around cmd metacharacters (|, &, <, >, =, ,, spaces).
+    - Pass CREATE_NO_WINDOW to avoid flashing console windows during background sync.
+    """
+    win = (os.name == "nt") if is_windows is None else is_windows
+    run_env = dict(env)
+    if not win:
+        return [str(launcher), *args], run_env, {}
+
+    extra_kwargs: dict[str, Any] = {
+        "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+    }
+    if (base / "tb" / "__main__.py").is_file():
+        bundled_py = _find_bundled_windows_python(base)
+        if bundled_py is not None:
+            run_env["TB_STATE_ROOT"] = str(base / ".runtime")
+            run_env["PYTHON_PACKAGES"] = str(base / ".python-packages")
+            py_parts = [str(base), str(base / ".python-packages")]
+            if run_env.get("PYTHONPATH"):
+                py_parts.append(run_env["PYTHONPATH"])
+            run_env["PYTHONPATH"] = os.pathsep.join(py_parts)
+            run_env["PYTHONUTF8"] = "1"
+            run_env["PYTHONIOENCODING"] = "utf-8"
+            run_env.setdefault("PYTHONWARNINGS", "ignore::SyntaxWarning")
+            cmd = [str(bundled_py), "-X", "utf8", "-W", "ignore::SyntaxWarning", "-c", _TB_BOOTSTRAP, *args]
+            return cmd, run_env, extra_kwargs
+
+    if launcher.suffix.lower() in (".cmd", ".bat"):
+        return _build_cmd_exe_cmdline(launcher, args), run_env, extra_kwargs
+
+    return [str(launcher), *args], run_env, extra_kwargs
+
+
 def _run_tb(platform: str, args: list[str], env: dict[str, str], timeout: int = 45) -> tuple[int, str]:
     launcher = _tb_launcher(platform)
     if not launcher.is_file():
         return 127, f"未找到命令行入口：{launcher}"
     base = SYCM_ROOT if platform == "sycm" else ALIMAMA_ROOT
+    cmd, run_env, extra_kwargs = build_tb_subprocess_spec(base, launcher, args, env)
     try:
         proc = subprocess.run(
-            [str(launcher), *args],
+            cmd,
             cwd=str(base),
-            env=env,
+            env=run_env,
             capture_output=True,
-            text=True,
             timeout=timeout,
             check=False,
+            **extra_kwargs,
         )
-        out = _sanitize((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()
+        stdout = decode_subprocess_output(proc.stdout)
+        stderr = decode_subprocess_output(proc.stderr)
+        out = _sanitize(stdout + ("\n" + stderr if stderr else "")).strip()
         return proc.returncode, out
     except subprocess.TimeoutExpired:
         return 124, f"检测超时（{timeout}s），请确认浏览器和取数桥插件处于开启状态。"

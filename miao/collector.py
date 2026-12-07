@@ -14,7 +14,7 @@ import time
 from typing import Any, Callable
 import uuid
 
-from .auth import build_tb_env, record_collection_auth
+from .auth import build_tb_env, build_tb_subprocess_spec, decode_subprocess_output, record_collection_auth
 from .config import ALIMAMA_ROOT, CN, DEFAULT_DB, DEFAULT_EXTENSION_ID, SYCM_ROOT
 from .schema import ensure_miao_schema
 
@@ -328,15 +328,22 @@ def _run_json_cli(
     except FileNotFoundError as exc:
         raise CollectionError(platform, "unknown", endpoint, str(exc)) from None
     base = SYCM_ROOT if platform == "sycm" else ALIMAMA_ROOT
-    argv = [str(launcher), platform, *argv_tail]
+    tb_args = [platform, *argv_tail]
     if out_file is not None:
-        argv.extend(["--out", str(out_file)])
+        tb_args.extend(["--out", str(out_file)])
+    cmd, run_env, extra_kwargs = build_tb_subprocess_spec(base, launcher, tb_args, env)
 
     proc = None
     for attempt in range(max_retries + 1):
         try:
             proc = subprocess.run(
-                argv, cwd=str(base), env=env, capture_output=True, text=True, timeout=timeout, check=False
+                cmd,
+                cwd=str(base),
+                env=run_env,
+                capture_output=True,
+                timeout=timeout,
+                check=False,
+                **extra_kwargs,
             )
         except subprocess.TimeoutExpired:
             if attempt < max_retries:
@@ -349,10 +356,10 @@ def _run_json_cli(
             raise CollectionError(platform, "unknown", endpoint, f"无法启动取数命令：{exc.strerror}") from None
 
         if proc.returncode != 0:
-            error_output = proc.stderr.strip()
+            error_output = decode_subprocess_output(proc.stderr).strip()
             if endpoint == "item-title-export" and "invalid choice: 'item-title-export'" in error_output:
                 raise CollectionError(platform, "response", endpoint, "请更新 sycm-cli 至支持商品搜索词导出的版本")
-            stdout = proc.stdout.strip()
+            stdout = decode_subprocess_output(proc.stdout).strip()
             if not error_output and not stdout.startswith(("{", "[", "<")):
                 error_output = stdout
             lines = error_output.splitlines()
@@ -383,7 +390,7 @@ def _run_json_cli(
         except UnicodeDecodeError:
             raise CollectionError(platform, "response", endpoint, "输出文件不是有效的 UTF-8") from None
     else:
-        raw = proc.stdout
+        raw = decode_subprocess_output(proc.stdout)
         idx = min([i for i in (raw.find("{"), raw.find("[")) if i >= 0], default=-1)
         if idx < 0:
             raise CollectionError(platform, "response", endpoint, "输出不含 JSON")

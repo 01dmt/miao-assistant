@@ -687,6 +687,12 @@ def _is_miao_running(port: int) -> bool:
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     p = argparse.ArgumentParser(description="启动喵助理本地数据看板服务。")
     p.add_argument("--db", type=Path, default=DEFAULT_DB)
@@ -759,7 +765,7 @@ def main(argv: list[str] | None = None) -> int:
         server.server_close()
 
     if restart_state["requested"]:
-        restart_cmd = [sys.executable, "-m", "miao.server", *[a for a in raw_argv if a != "--open"]]
+        restart_cmd = [sys.executable, "-X", "utf8", "-m", "miao.server", *[a for a in raw_argv if a != "--open"]]
         print(f"更新完成，正在重启喵助理：{' '.join(restart_cmd)}")
         subprocess.Popen(restart_cmd, cwd=str(ROOT))
     return 0

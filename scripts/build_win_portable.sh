@@ -88,7 +88,7 @@ from pathlib import Path
 snippet = (
     'for %%I in ("%SKILL_DIR%\\..") do set "BUNDLE_ROOT=%%~fI"\r\n'
     'if exist "%BUNDLE_ROOT%\\runtime\\python\\python.exe" (\r\n'
-    '  "%BUNDLE_ROOT%\\runtime\\python\\python.exe" -m tb %*\r\n'
+    '  "%BUNDLE_ROOT%\\runtime\\python\\python.exe" -X utf8 -W ignore::SyntaxWarning -m tb %*\r\n'
     '  exit /b !errorlevel!\r\n'
     ')\r\n'
 )

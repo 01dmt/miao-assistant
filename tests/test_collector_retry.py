@@ -612,6 +612,98 @@ class TestCollectorRetry(unittest.TestCase):
             self.assertEqual(by_cid.get("1001"), "onebpSearch")
             self.assertEqual(by_cid.get("84962623901"), "onebpSite")
 
+    def test_windows_subprocess_bytes_gbk_utf8_and_none_outputs(self) -> None:
+        from miao import auth
+
+        # 1. None stdout/stderr must never raise AttributeError: 'NoneType' object has no attribute 'strip'
+        none_proc = subprocess.CompletedProcess(args=["tb.cmd"], returncode=1, stdout=None, stderr=None)
+        with patch.object(collector, "_tb_launcher", return_value=Path("/bin/true")), \
+             patch.object(collector, "_tb_env", return_value={}), \
+             patch.object(collector.subprocess, "run", return_value=none_proc):
+            with self.assertRaises(collector.CollectionError) as ctx:
+                collector._call_json_cli("sycm", ["api", "/cc/live/item/sale/overview.json"], max_retries=0)
+        self.assertEqual(ctx.exception.category, "unknown")
+        self.assertIn("退出码 1", ctx.exception.detail)
+
+        # 2. GBK (cp936) stderr from Windows cmd.exe decodes cleanly instead of failing or becoming None
+        gbk_err = "'2026-12-07' 不是内部或外部命令，也不是可运行的程序或批处理文件。\r\n".encode("gbk")
+        gbk_proc = subprocess.CompletedProcess(args=["tb.cmd"], returncode=1, stdout=b"", stderr=gbk_err)
+        with patch.object(collector, "_tb_launcher", return_value=Path("/bin/true")), \
+             patch.object(collector, "_tb_env", return_value={}), \
+             patch.object(collector.subprocess, "run", return_value=gbk_proc):
+            with self.assertRaises(collector.CollectionError) as ctx:
+                collector._call_json_cli("sycm", ["api", "/cc/live/item/sale/overview.json"], max_retries=0)
+        self.assertIn("不是内部或外部命令", ctx.exception.detail)
+
+        # 3. UTF-8 bytes on stderr (✗ login error) and UTF-8 bytes on stdout (Chinese JSON) both decode cleanly
+        utf8_err = "✗ 生意参谋业务失败 code=5810: You must login system first.\n接口：/cc/live/item/sale/overview.json\n".encode("utf-8")
+        utf8_fail = subprocess.CompletedProcess(args=["tb.cmd"], returncode=1, stdout=b"", stderr=utf8_err)
+        with patch.object(collector, "_tb_launcher", return_value=Path("/bin/true")), \
+             patch.object(collector, "_tb_env", return_value={}), \
+             patch.object(collector.subprocess, "run", return_value=utf8_fail):
+            with self.assertRaises(collector.CollectionError) as ctx:
+                collector._call_json_cli("sycm", ["api", "/cc/live/item/sale/overview.json"], max_retries=0)
+        self.assertEqual(ctx.exception.category, "login")
+
+        utf8_ok = subprocess.CompletedProcess(
+            args=["tb.cmd"],
+            returncode=0,
+            stdout='{"code": 0, "data": {"title": "菲尼瑞斯点焊机"}}'.encode("utf-8"),
+            stderr=b"",
+        )
+        with patch.object(collector, "_tb_launcher", return_value=Path("/bin/true")), \
+             patch.object(collector, "_tb_env", return_value={}), \
+             patch.object(collector.subprocess, "run", return_value=utf8_ok):
+            payload = collector._call_json_cli("sycm", ["api", "/cc/live/item/sale/overview.json"], max_retries=0)
+        self.assertEqual(payload["data"]["title"], "菲尼瑞斯点焊机")
+
+        # 4. Mixed GBK + UTF-8 lines decode line-by-line cleanly
+        mixed = "系统警告：测试\r\n".encode("gbk") + "✗ 没有连上浏览器插件。\n".encode("utf-8")
+        decoded = auth.decode_subprocess_output(mixed)
+        self.assertIn("系统警告：测试", decoded)
+        self.assertIn("✗ 没有连上浏览器插件。", decoded)
+
+    def test_windows_tb_subprocess_spec_avoids_cmd_pipe_splitting(self) -> None:
+        from miao import auth
+
+        args = [
+            "sycm", "api", "/cc/live/item/sale/overview.json",
+            "--param", "itemId=1000398236411",
+            "--param", "dateRange=2026-12-07|2026-12-07",
+        ]
+
+        # 1. Portable Windows bundle: bypasses tb.cmd and runs bundled python.exe directly with -X utf8
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = Path(tmp)
+            py_exe = bundle / "runtime" / "python" / "python.exe"
+            py_exe.parent.mkdir(parents=True)
+            py_exe.write_bytes(b"")
+            base = bundle / "sycm-cli"
+            (base / "tb").mkdir(parents=True)
+            (base / "tb" / "__main__.py").write_text("", encoding="utf-8")
+            launcher = base / "scripts" / "tb.cmd"
+
+            cmd, run_env, extra = auth.build_tb_subprocess_spec(base, launcher, args, {}, is_windows=True)
+            self.assertIsInstance(cmd, list)
+            self.assertEqual(cmd[0], str(py_exe))
+            self.assertIn("-X", cmd)
+            self.assertIn("utf8", cmd)
+            self.assertIn("dateRange=2026-12-07|2026-12-07", cmd)
+            self.assertEqual(run_env["TB_STATE_ROOT"], str(base / ".runtime"))
+            self.assertEqual(run_env["PYTHONUTF8"], "1")
+            self.assertIn("creationflags", extra)
+
+        # 2. Non-portable Windows fallback (.cmd): quotes pipe-containing args and wraps with cmd.exe /d /s /c
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "my folder" / "sycm-cli"
+            launcher = base / "scripts" / "tb.cmd"
+            cmd, _, extra = auth.build_tb_subprocess_spec(base, launcher, args, {}, is_windows=True)
+            self.assertIsInstance(cmd, str)
+            self.assertIn("/d /s /c", cmd)
+            self.assertIn(f'"{launcher}"', cmd)
+            self.assertIn('"dateRange=2026-12-07|2026-12-07"', cmd)
+            self.assertIn("creationflags", extra)
+
 
 if __name__ == "__main__":
     unittest.main()
