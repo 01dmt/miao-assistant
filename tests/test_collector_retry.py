@@ -347,6 +347,13 @@ class TestCollectorRetry(unittest.TestCase):
             self.assertEqual(q["default_roots"], ["2026", "专用"])
             self.assertEqual(q["analysis_roots"], ["2026", "专用"])
             self.assertFalse(q["has_custom_roots"])
+            self.assertEqual(len(q["history_records"]), 1)
+            self.assertEqual(q["history_records"][0]["start_date"], "2026-11-23")
+            self.assertEqual(q["history_records"][0]["end_date"], "2026-11-29")
+            self.assertEqual(q["history_records"][0]["days"], 7)
+            self.assertEqual(q["history_records"][0]["word_count"], 2)
+            self.assertEqual(q["history_records"][0]["search_term_count"], 102)
+            self.assertTrue(q["history_records"][0]["has_search_export"])
 
             # Per-item analysis roots: remove a title word, add custom roots, isolate from other items, clear, and reset
             saved_a = collector.save_title_analysis_roots(db, "测试店", "934622231301", ["专用", "吹风机", "吹风机", "静音"])
@@ -431,6 +438,89 @@ class TestCollectorRetry(unittest.TestCase):
                 self.assertTrue(old["has_data"])
                 self.assertFalse(old["has_search_export"])
                 self.assertEqual(old["root_analysis"]["rows"], [])
+
+    def test_market_search_rank_fetch_skips_same_day_and_queries(self) -> None:
+        from miao import query as mq
+
+        calls: list[tuple[str, list[str]]] = []
+
+        def fake_cli(platform, argv_tail, **kwargs):
+            calls.append((platform, list(argv_tail)))
+            if len(argv_tail) >= 2 and argv_tail[1] == "/mc/common/free/getCateInfo.json":
+                return {"code": 0, "data": [[50002768, 350213, "电吹风", 2, "free", "Y", 50002768, "个人护理/保健/按摩器材"]]}
+            if len(argv_tail) >= 2 and argv_tail[1] == "/mc/mq/mkt/keyword/rank/pro.json":
+                params = dict(p.split("=", 1) for p in argv_tail if "=" in p)
+                page = int(params["page"])
+                dtype = params["dateType"]
+                rows = [
+                    {
+                        "rn": {"value": (page - 1) * 50 + i + 1},
+                        "searchWord": {"value": f"{dtype}_词_{(page - 1) * 50 + i + 1}"},
+                        "seIpvUvHits": {"value": "1万 ~ 2万"},
+                        "clickThroughRate": {"value": 0.84},
+                        "payRate": {"value": "20% ~ 25%"},
+                    }
+                    for i in range(50)
+                ]
+                return {"code": 0, "data": {"recordCount": 300, "data": rows}}
+            return {"code": 0, "data": []}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "miao.sqlite3"
+            # Seed item's cateId in sycm.daily_items
+            with sqlite3.connect(db) as conn:
+                collector.ensure_miao_schema(conn)
+                collector._save_wh_batch(
+                    conn, "测试店", "sycm.daily_items", "2026-12-07", "day", "2026-12-08T09:00:00+08:00",
+                    [("934622231301", "吹风机", {"cateId": 350213, "cateLevel1Id": 50002768}, {"payAmt": 100.0})],
+                )
+
+            with patch.object(collector, "_call_json_cli", side_effect=fake_cli):
+                r1 = collector.fetch_market_search_rank_for_item(db, "测试店", "934622231301", delay=0.0)
+            self.assertTrue(r1["ok"])
+            self.assertFalse(r1["skipped"])
+            self.assertEqual(r1["cate_id"], "350213")
+            self.assertEqual(r1["cate_name"], "个人护理/保健/按摩器材 > 电吹风")
+            self.assertEqual(r1["counts"], {"day": 300, "recent7": 300, "recent30": 300})
+            # 1 cate name lookup + 3 windows * 6 pages = 19 calls
+            self.assertEqual(len(calls), 19)
+
+            # Second fetch on the same day must skip with 0 CLI calls
+            calls.clear()
+            with patch.object(collector, "_call_json_cli", side_effect=fake_cli):
+                r2 = collector.fetch_market_search_rank_for_item(db, "测试店", "934622231301", delay=0.0)
+            self.assertTrue(r2["ok"])
+            self.assertTrue(r2["skipped"])
+            self.assertEqual(r2["reason"], "already_fetched_today")
+            self.assertEqual(len(calls), 0)
+
+            # Query via get_watched_title returns full market_search_rank
+            with sqlite3.connect(db) as conn:
+                conn.row_factory = sqlite3.Row
+                qt = mq.get_watched_title(conn, "测试店", "934622231301")
+            mr = qt["market_search_rank"]
+            self.assertTrue(mr["has_data"])
+            self.assertTrue(mr["has_today_data"])
+            self.assertEqual(mr["cate_id"], "350213")
+            self.assertEqual(mr["cate_name"], "个人护理/保健/按摩器材 > 电吹风")
+            self.assertEqual(len(mr["windows"]["day"]["rows"]), 300)
+            self.assertEqual(len(mr["windows"]["recent7"]["rows"]), 300)
+            self.assertEqual(len(mr["windows"]["recent30"]["rows"]), 300)
+            self.assertEqual(mr["windows"]["day"]["rows"][0]["keyword"], "day_词_1")
+
+            # Another item in a different category must NOT inherit 350213's search rank
+            with sqlite3.connect(db) as conn:
+                collector._save_wh_batch(
+                    conn, "测试店", "sycm.daily_items", "2026-12-07", "day", "2026-12-08T09:00:00+08:00",
+                    [("1085239740403", "挂烫机", {"cateId": 50008553, "cateLevel1Id": 50012100}, {"payAmt": 50.0})],
+                )
+            with sqlite3.connect(db) as conn:
+                conn.row_factory = sqlite3.Row
+                qt_other = mq.get_watched_title(conn, "测试店", "1085239740403")
+            mr_other = qt_other["market_search_rank"]
+            self.assertEqual(mr_other["cate_id"], "50008553")
+            self.assertFalse(mr_other["has_data"])
+            self.assertFalse(mr_other["has_today_data"])
 
     def test_refetch_same_sku_window_replaces_cleanly(self):
         """Re-fetching the same SKU window twice must not hit UNIQUE constraint on warehouse_row."""

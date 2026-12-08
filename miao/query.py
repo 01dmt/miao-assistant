@@ -1,7 +1,7 @@
 """喵助理统一语义查询层（看板与 MCP 共用，严格只读）。"""
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 import json
 from pathlib import Path
 import re
@@ -808,27 +808,151 @@ def get_watched_title(
             custom_roots=saved_roots,
         )
 
-    # Collect available single-day title analysis dates for this item
-    avail_single_dates: list[str] = []
+    # Collect cached historical title analysis snapshots and single-day dates for this item
+    history_records: list[dict[str, Any]] = []
+    avail_single_dates_set: set[str] = set()
     if target_iid:
         try:
-            prefix = f"{target_iid}:"
+            suffix = f":{target_iid}"
+            seen_scopes: set[str] = set()
             for r in conn.execute(
                 """
-                SELECT DISTINCT scope FROM warehouse_batch
-                WHERE shop = ? AND dataset = 'sycm.title_analysis' AND row_count > 0 AND scope LIKE ?
+                SELECT b.scope, b.report_date, b.observed_at, b.note, r.attrs
+                FROM warehouse_batch b
+                LEFT JOIN warehouse_row r
+                  ON r.shop = b.shop AND r.dataset = b.dataset
+                 AND r.report_date = b.report_date AND r.scope = b.scope
+                WHERE b.shop = ? AND b.dataset = 'sycm.title_analysis'
+                  AND b.row_count > 0 AND b.scope LIKE ?
+                ORDER BY b.observed_at DESC
                 """,
-                (active_shop, f"{prefix}%"),
+                (active_shop, f"%{suffix}"),
             ):
                 sc = str(r["scope"] or "")
-                rng = sc[len(prefix):]
-                if "~" in rng:
-                    a, b = rng.split("~", 1)
-                    if a and a == b:
-                        avail_single_dates.append(a)
-            avail_single_dates.sort(reverse=True)
+                if not sc.endswith(suffix) or sc in seen_scopes:
+                    continue
+                rng = sc[:-len(suffix)]
+                if "_" not in rng:
+                    continue
+                hs, he = rng.split("_", 1)
+                if len(hs) != 10 or len(he) != 10:
+                    continue
+                seen_scopes.add(sc)
+                try:
+                    d_days = (date.fromisoformat(he) - date.fromisoformat(hs)).days + 1
+                except ValueError:
+                    d_days = 0
+                if hs == he:
+                    avail_single_dates_set.add(hs)
+                rec_bundle: dict[str, Any] = {}
+                if r["attrs"]:
+                    try:
+                        rec_bundle = json.loads(r["attrs"])
+                    except ValueError:
+                        rec_bundle = {}
+                history_records.append({
+                    "scope": sc,
+                    "start_date": hs,
+                    "end_date": he,
+                    "days": d_days,
+                    "observed_at": str(r["observed_at"] or ""),
+                    "word_count": len(rec_bundle.get("words") or []),
+                    "search_term_count": len(rec_bundle.get("se_keyword") or []),
+                    "has_search_export": rec_bundle.get("se_keyword_source") == "sycm_export",
+                })
         except sqlite3.OperationalError:
             pass
+    avail_single_dates = sorted(avail_single_dates_set, reverse=True)
+
+    # Load latest cached market search rank for this item's category (or shop fallback)
+    today_iso = datetime.now(CN).date().isoformat()
+    item_cate_id = ""
+    if target_iid:
+        try:
+            crow = conn.execute(
+                """
+                SELECT attrs FROM warehouse_row
+                WHERE shop = ? AND dataset = 'sycm.daily_items' AND entity_id = ?
+                ORDER BY report_date DESC LIMIT 1
+                """,
+                (active_shop, target_iid),
+            ).fetchone()
+            if crow and crow["attrs"]:
+                cattrs = json.loads(crow["attrs"])
+                cid_val = cattrs.get("cateId") or cattrs.get("cateLevel2Id")
+                if cid_val:
+                    item_cate_id = str(cid_val).strip()
+            if not item_cate_id:
+                srow = conn.execute(
+                    "SELECT value_json FROM miao_settings WHERE key = ?",
+                    (f"item_cate:{active_shop}:{target_iid}",),
+                ).fetchone()
+                if srow and srow["value_json"]:
+                    saved_c = json.loads(srow["value_json"])
+                    if isinstance(saved_c, dict) and saved_c.get("cate_id"):
+                        item_cate_id = str(saved_c["cate_id"]).strip()
+        except (sqlite3.OperationalError, ValueError, TypeError):
+            pass
+
+    rank_batch = None
+    rank_bundle: dict[str, Any] = {}
+    try:
+        if item_cate_id:
+            rank_batch = conn.execute(
+                """
+                SELECT report_date, scope, observed_at, note
+                FROM warehouse_batch
+                WHERE shop = ? AND dataset = 'sycm.market_search_rank' AND scope = ? AND row_count > 0
+                ORDER BY report_date DESC, observed_at DESC LIMIT 1
+                """,
+                (active_shop, item_cate_id),
+            ).fetchone()
+        elif not target_iid:
+            rank_batch = conn.execute(
+                """
+                SELECT report_date, scope, observed_at, note
+                FROM warehouse_batch
+                WHERE shop = ? AND dataset = 'sycm.market_search_rank' AND row_count > 0
+                ORDER BY report_date DESC, observed_at DESC LIMIT 1
+                """,
+                (active_shop,),
+            ).fetchone()
+        if rank_batch is not None:
+            rrow = conn.execute(
+                """
+                SELECT attrs FROM warehouse_row
+                WHERE shop = ? AND dataset = 'sycm.market_search_rank'
+                  AND report_date = ? AND scope = ?
+                LIMIT 1
+                """,
+                (active_shop, str(rank_batch["report_date"]), str(rank_batch["scope"])),
+            ).fetchone()
+            if rrow and rrow["attrs"]:
+                try:
+                    rank_bundle = json.loads(rrow["attrs"])
+                except ValueError:
+                    rank_bundle = {}
+    except sqlite3.OperationalError:
+        rank_batch = None
+
+    has_today_rank = bool(
+        rank_batch is not None
+        and rank_bundle
+        and (
+            str(rank_batch["report_date"]) == yesterday_iso
+            or str(rank_batch["observed_at"] or "")[:10] == today_iso
+        )
+        and (not item_cate_id or str(rank_batch["scope"]) == item_cate_id)
+    )
+    market_search_rank = {
+        "cate_id": item_cate_id or str(rank_bundle.get("cate_id") or (rank_batch["scope"] if rank_batch else "")),
+        "cate_name": str(rank_bundle.get("cate_name") or ""),
+        "has_data": bool(rank_bundle),
+        "has_today_data": has_today_rank,
+        "data_date": str(rank_bundle.get("data_date") or (rank_batch["report_date"] if rank_batch else "")),
+        "observed_at": str(rank_batch["observed_at"]) if rank_batch is not None else None,
+        "windows": rank_bundle.get("windows") or {},
+    }
 
     return {
         "shop": active_shop,
@@ -838,6 +962,7 @@ def get_watched_title(
         "scope": scope,
         "has_data": batch is not None and bool(bundle),
         "available_single_dates": avail_single_dates,
+        "history_records": history_records,
         "observed_at": str(batch["observed_at"]) if batch is not None else None,
         "note": str(batch["note"]) if batch is not None else "",
         "words": words_list,
@@ -850,6 +975,7 @@ def get_watched_title(
         "core_keyword": bundle.get("core_keyword") or [],
         "prop_keyword": bundle.get("prop_keyword") or [],
         "root_analysis": root_analysis,
+        "market_search_rank": market_search_rank,
     }
 
 

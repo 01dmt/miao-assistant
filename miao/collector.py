@@ -1768,6 +1768,311 @@ def _parse_title_word_list(payload: dict) -> list[dict[str, Any]]:
     return out
 
 
+def _resolve_item_cate(
+    db_path: Path,
+    active_shop: str,
+    item_id: str,
+) -> tuple[str, str]:
+    """Resolve (cate_id, cate_name) for an item from local sycm.daily_items or SYCM cate API."""
+    iid = str(item_id or "").strip()
+    cate_id = ""
+    if iid and db_path.is_file():
+        try:
+            with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as conn:
+                conn.row_factory = sqlite3.Row
+                row = conn.execute(
+                    """
+                    SELECT attrs FROM warehouse_row
+                    WHERE shop = ? AND dataset = 'sycm.daily_items' AND entity_id = ?
+                    ORDER BY report_date DESC LIMIT 1
+                    """,
+                    (active_shop, iid),
+                ).fetchone()
+                if row and row["attrs"]:
+                    attrs = json.loads(row["attrs"])
+                    cid = attrs.get("cateId") or attrs.get("cateLevel2Id")
+                    if cid:
+                        cate_id = str(cid).strip()
+        except (sqlite3.OperationalError, ValueError, TypeError):
+            pass
+
+    if not cate_id and iid:
+        try:
+            now_d = datetime.now(CN).date()
+            end_d = (now_d - timedelta(days=1)).isoformat()
+            start_d = (now_d - timedelta(days=30)).isoformat()
+            payload = _call_json_cli(
+                "sycm",
+                [
+                    "api", "/cc/item/view/top.json",
+                    "--param", "dateType=recent30",
+                    "--param", f"dateRange={start_d}|{end_d}",
+                    "--param", "device=0",
+                    "--param", "page=1",
+                    "--param", "pageSize=10",
+                    "--param", "order=desc",
+                    "--param", "orderBy=payAmt",
+                    "--param", f"keyword={iid}",
+                    "--param", "indexCode=payAmt",
+                ],
+                db_path=db_path,
+            )
+            rows = (payload.get("data") or {}).get("data") if isinstance(payload, dict) else None
+            if isinstance(rows, list):
+                for r in rows:
+                    if not isinstance(r, dict):
+                        continue
+                    rid = str((r.get("item") or {}).get("itemId") or "").strip()
+                    if rid == iid:
+                        cid = _sku_field(r, "cateId") or _sku_field(r, "cateLevel2Id")
+                        if cid is not None and str(cid).strip():
+                            cate_id = str(int(cid) if isinstance(cid, float) and cid.is_integer() else cid).strip()
+                            break
+        except Exception:
+            pass
+
+    if not cate_id:
+        if iid and db_path.is_file():
+            try:
+                with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as conn:
+                    row = conn.execute(
+                        "SELECT value_json FROM miao_settings WHERE key = ?",
+                        (f"item_cate:{active_shop}:{iid}",),
+                    ).fetchone()
+                    if row and row[0]:
+                        saved = json.loads(row[0])
+                        if isinstance(saved, dict) and saved.get("cate_id"):
+                            return str(saved["cate_id"]).strip(), str(saved.get("cate_name") or "").strip()
+            except (sqlite3.OperationalError, ValueError, TypeError):
+                pass
+        return "", ""
+
+    return cate_id, ""
+
+
+def _resolve_market_cate_name(db_path: Path, cate_id: str) -> str:
+    cid = str(cate_id or "").strip()
+    if not cid:
+        return ""
+    try:
+        payload = _call_json_cli(
+            "sycm",
+            ["api", "/mc/common/free/getCateInfo.json", "--param", "marketVersion=free"],
+            db_path=db_path,
+        )
+        rows = payload.get("data") if isinstance(payload, dict) else None
+        if isinstance(rows, list):
+            for entry in rows:
+                if isinstance(entry, list) and len(entry) >= 3 and str(entry[1]).strip() == cid:
+                    leaf = str(entry[2] or "").strip()
+                    root_name = str(entry[7] or "").strip() if len(entry) >= 8 else ""
+                    if root_name and leaf and root_name not in leaf:
+                        return f"{root_name} > {leaf}"
+                    return leaf or root_name
+    except Exception:
+        pass
+    try:
+        payload = _call_json_cli("sycm", ["api", "/qos/common/cate.json"], db_path=db_path)
+        rows = payload.get("data") if isinstance(payload, dict) else None
+        if isinstance(rows, list):
+            parents = {str(e[1]): str(e[2]) for e in rows if isinstance(e, list) and len(e) >= 4 and int(e[3]) == 1}
+            for entry in rows:
+                if isinstance(entry, list) and len(entry) >= 3 and str(entry[1]).strip() == cid:
+                    leaf = str(entry[2] or "").strip()
+                    pname = parents.get(str(entry[0]), "")
+                    return f"{pname} > {leaf}" if pname else leaf
+    except Exception:
+        pass
+    return f"类目 {cid}"
+
+
+def _parse_market_search_rank_rows(payload: Any) -> tuple[int | None, list[dict[str, Any]]]:
+    data_box = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data_box, dict):
+        return None, []
+    rec_cnt = data_box.get("recordCount")
+    raw_rows = data_box.get("data") or []
+    out: list[dict[str, Any]] = []
+    for it in raw_rows:
+        if not isinstance(it, dict):
+            continue
+        kw = str(_sku_field(it, "searchWord") or "").strip()
+        if not kw:
+            continue
+        rn = _num(_sku_field(it, "rn"))
+        out.append({
+            "rank": int(round(rn)) if rn is not None else None,
+            "keyword": kw,
+            "popularity": str(_sku_field(it, "seIpvUvHits") or "").strip(),
+            "click_rate": _num(_sku_field(it, "clickThroughRate")),
+            "pay_rate": str(_sku_field(it, "payRate") or "").strip(),
+        })
+    return (int(rec_cnt) if rec_cnt is not None else None), out
+
+
+def fetch_market_search_rank_for_item(
+    db_path: Path = DEFAULT_DB,
+    shop: str | None = None,
+    item_id: str = "",
+    *,
+    cate_id: str | None = None,
+    force: bool = False,
+    delay: float = 0.25,
+) -> dict[str, Any]:
+    """Fetch SYCM free market search rank (day / recent7 / recent30, 6 pages x 50 rows).
+
+    Skips automatically if today's settled snapshot for this category already exists in DB,
+    unless force=True.
+    """
+    active_shop = _infer_shop(db_path, shop)
+    now_dt = datetime.now(CN)
+    today_iso = now_dt.date().isoformat()
+    yesterday_dt = now_dt.date() - timedelta(days=1)
+    yesterday_iso = yesterday_dt.isoformat()
+
+    cid = str(cate_id or "").strip()
+    cname = ""
+    if not cid:
+        cid, cname = _resolve_item_cate(db_path, active_shop, item_id)
+    if not cid:
+        return {"ok": False, "skipped": True, "reason": "no_cate_id", "error": "暂未识别该商品所属叶子类目"}
+
+    if not force and db_path.is_file():
+        try:
+            with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as conn:
+                conn.row_factory = sqlite3.Row
+                existing = conn.execute(
+                    """
+                    SELECT report_date, observed_at, note
+                    FROM warehouse_batch
+                    WHERE shop = ? AND dataset = 'sycm.market_search_rank'
+                      AND scope = ? AND row_count > 0
+                      AND (report_date = ? OR substr(observed_at, 1, 10) = ?)
+                    ORDER BY observed_at DESC LIMIT 1
+                    """,
+                    (active_shop, cid, yesterday_iso, today_iso),
+                ).fetchone()
+                if existing is not None:
+                    return {
+                        "ok": True,
+                        "skipped": True,
+                        "reason": "already_fetched_today",
+                        "cate_id": cid,
+                        "data_date": str(existing["report_date"]),
+                        "observed_at": str(existing["observed_at"]),
+                        "note": str(existing["note"] or ""),
+                    }
+        except sqlite3.OperationalError:
+            pass
+
+    if not cname:
+        cname = _resolve_market_cate_name(db_path, cid)
+
+    s7 = (yesterday_dt - timedelta(days=6)).isoformat()
+    s30 = (yesterday_dt - timedelta(days=29)).isoformat()
+    window_specs = [
+        ("day", "日", yesterday_iso, yesterday_iso),
+        ("recent7", "近 7 天", s7, yesterday_iso),
+        ("recent30", "近 30 天", s30, yesterday_iso),
+    ]
+
+    windows_out: dict[str, dict[str, Any]] = {}
+    counts: dict[str, int] = {}
+    for date_type, label, s_str, e_str in window_specs:
+        rows: list[dict[str, Any]] = []
+        rec_total: int | None = None
+        for page_num in range(1, 7):
+            if delay > 0 and (page_num > 1 or windows_out):
+                time.sleep(delay)
+            payload = _call_json_cli(
+                "sycm",
+                [
+                    "api", "/mc/mq/mkt/keyword/rank/pro.json",
+                    "--param", f"dateRange={s_str}|{e_str}",
+                    "--param", f"dateType={date_type}",
+                    "--param", "pageSize=50",
+                    "--param", f"page={page_num}",
+                    "--param", "order=desc",
+                    "--param", "orderBy=seIpvUvHits",
+                    "--param", "kwType=search",
+                    "--param", "rankType=hot",
+                    "--param", f"cateId={cid}",
+                    "--param", "keyWord=",
+                    "--param", "device=0",
+                    "--param", "marketVersion=free",
+                ],
+                db_path=db_path,
+            )
+            page_total, page_rows = _parse_market_search_rank_rows(payload)
+            if rec_total is None and page_total is not None:
+                rec_total = page_total
+            rows.extend(page_rows)
+            if len(page_rows) < 50:
+                break
+        windows_out[date_type] = {
+            "label": label,
+            "start_date": s_str,
+            "end_date": e_str,
+            "record_count": rec_total if rec_total is not None else len(rows),
+            "rows": rows,
+        }
+        counts[date_type] = len(rows)
+
+    stamp = now_dt.isoformat(timespec="seconds")
+    bundle = {
+        "cate_id": cid,
+        "cate_name": cname,
+        "data_date": yesterday_iso,
+        "fetched_date": today_iso,
+        "windows": windows_out,
+    }
+    note = (
+        f"市场搜索排行 {cname} ({yesterday_iso}) | "
+        f"日 {counts['day']} / 近7天 {counts['recent7']} / 近30天 {counts['recent30']}"
+    )
+
+    with sqlite3.connect(db_path) as conn:
+        ensure_miao_schema(conn)
+        with conn:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO dataset_catalog
+                VALUES('sycm.market_search_rank', '生意参谋 / 市场搜索排行', '店铺 × 日期 × 类目', '市场普惠版搜索词人气榜（日 / 近7天 / 近30天，每周期最多 6 页 × 50 条）')
+                """
+            )
+        _save_wh_batch(
+            conn,
+            active_shop,
+            "sycm.market_search_rank",
+            yesterday_iso,
+            cid,
+            stamp,
+            [(cid, f"搜索排行 {cname}", bundle, {"day_count": counts["day"], "recent7_count": counts["recent7"], "recent30_count": counts["recent30"]})],
+            status="returned",
+            note=note,
+        )
+        if item_id:
+            with conn:
+                conn.execute(
+                    """
+                    INSERT INTO miao_settings(key, value_json, updated_at) VALUES(?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at
+                    """,
+                    (f"item_cate:{active_shop}:{str(item_id).strip()}", json.dumps({"cate_id": cid, "cate_name": cname}, ensure_ascii=False), stamp),
+                )
+
+    return {
+        "ok": True,
+        "skipped": False,
+        "cate_id": cid,
+        "cate_name": cname,
+        "data_date": yesterday_iso,
+        "observed_at": stamp,
+        "counts": counts,
+        "note": note,
+    }
+
+
 def fetch_item_title_analysis(
     db_path: Path = DEFAULT_DB,
     item_id: str = "",
@@ -1900,6 +2205,14 @@ def fetch_item_title_analysis(
             note=note,
         )
 
+    market_rank_res: dict[str, Any]
+    try:
+        market_rank_res = fetch_market_search_rank_for_item(
+            db_path, active_shop, iid, delay=min(delay, 0.25) if delay > 0 else 0.0
+        )
+    except Exception as exc:
+        market_rank_res = {"ok": False, "skipped": False, "error": str(exc)}
+
     return {
         "ok": True,
         "shop": active_shop,
@@ -1907,6 +2220,7 @@ def fetch_item_title_analysis(
         "scope": scope,
         "observed_at": stamp,
         "note": note,
+        "market_search_rank": market_rank_res,
     }
 
 

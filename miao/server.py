@@ -25,7 +25,7 @@ from urllib.request import urlopen
 import uuid
 import webbrowser
 
-from . import auth, collector, notify, query as mq, sysops, updater
+from . import ai, auth, collector, notify, query as mq, sysops, updater
 from .config import ALIMAMA_ROOT, CN, DEFAULT_DB, ROOT
 from .schema import ensure_miao_schema
 
@@ -417,6 +417,58 @@ def make_handler(
                         "channels_meta": notify.CHANNELS_META,
                     })
                     return
+                if path == "/api/ai/config":
+                    self._send_json({
+                        "config": ai.get_ai_config(db_path),
+                        "default_prompts": ai.get_default_prompts(),
+                        "last_test": ai.get_last_ai_test(db_path),
+                        "deepseek_models": list(ai.DEEPSEEK_MODELS),
+                        "password_protected": bool(password),
+                    })
+                    return
+                if path == "/api/title/ai_report":
+                    shop_arg = _first(qs, "shop") or ""
+                    iid = _first(qs, "item_id") or ""
+                    s_date = _first(qs, "start") or ""
+                    e_date = _first(qs, "end") or ""
+                    if not shop_arg and db_path.exists():
+                        with sq_ro(db_path) as conn:
+                            meta_info = mq.get_meta(conn, None)
+                            shop_arg = str(meta_info.get("active_shop") or "")
+                    cfg = ai.get_ai_config(db_path)
+                    provs = cfg.get("providers") or {}
+                    ds = provs.get("deepseek") or {}
+                    oc = provs.get("openai_compat") or {}
+                    ai_ready = bool(ds.get("has_api_key") or (oc.get("has_api_key") and oc.get("base_url") and oc.get("model")))
+                    eff_prov = ai._pick_effective_provider(db_path)
+                    eff_model = str(((provs.get(eff_prov) or {}).get("model")) or "")
+                    cached = ai.get_cached_title_ai_report(db_path, shop_arg, iid, s_date, e_date)
+                    self._send_json({
+                        "has_report": cached is not None,
+                        "report": cached,
+                        "ai_ready": ai_ready,
+                        "effective_provider": eff_prov,
+                        "effective_model": eff_model,
+                    })
+                    return
+                if path == "/api/title/ai_payload":
+                    shop_arg = _first(qs, "shop") or None
+                    iid = _first(qs, "item_id") or ""
+                    s_date = _first(qs, "start") or None
+                    e_date = _first(qs, "end") or None
+                    cfg = ai.get_ai_config(db_path)
+                    extra_brands = str((cfg.get("prompts") or {}).get("title_search_brand_excludes") or "")
+                    full = ai.build_title_ai_payload(
+                        db_path,
+                        iid,
+                        shop=shop_arg,
+                        start_date=s_date,
+                        end_date=e_date,
+                        extra_brand_excludes=extra_brands,
+                    )
+                    pub = {k: v for k, v in full.items() if k != "_meta_internal"}
+                    self._send_json({"ok": True, "payload": pub})
+                    return
                 if path == "/api/sync/status":
                     with sq_ro(db_path) as conn:
                         runs = mq.list_sync_runs(conn, limit=15)
@@ -707,6 +759,33 @@ def make_handler(
                         "has_custom_roots": saved is not None,
                         "roots": saved,
                     })
+                elif path == "/api/title/search_rank/fetch":
+                    iid = str(body.get("item_id") or "").strip()
+                    shop_arg = str(body.get("shop") or "").strip() or None
+                    cate_id_arg = str(body.get("cate_id") or "").strip() or None
+                    force = bool(body.get("force", False))
+                    res = collector.fetch_market_search_rank_for_item(
+                        db_path, shop_arg, iid, cate_id=cate_id_arg, force=force
+                    )
+                    status = HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST
+                    self._send_json(res, status)
+                elif path == "/api/title/ai_analyze":
+                    iid = str(body.get("item_id") or "").strip()
+                    shop_arg = str(body.get("shop") or "").strip() or None
+                    s_date = str(body.get("start_date") or "").strip() or None
+                    e_date = str(body.get("end_date") or "").strip() or None
+                    prov = str(body.get("provider") or "").strip() or None
+                    force = bool(body.get("force", True))
+                    report = ai.analyze_title_search(
+                        db_path,
+                        iid,
+                        shop=shop_arg,
+                        start_date=s_date,
+                        end_date=e_date,
+                        provider=prov,
+                        force=force,
+                    )
+                    self._send_json(report)
                 elif path == "/api/alerts/thresholds":
                     saved = collector.save_alert_thresholds(db_path, body.get("thresholds") or body)
                     self._send_json({"thresholds": saved})
@@ -723,6 +802,22 @@ def make_handler(
                 elif path == "/api/notify/test":
                     mode = str(body.get("mode") or "ping").strip()
                     self._send_json(notify.send_test_notification(db_path, mode=mode))
+                elif path == "/api/ai/config":
+                    saved = ai.save_ai_config(db_path, body)
+                    self._send_json({
+                        "ok": True,
+                        "config": saved,
+                        "last_test": ai.get_last_ai_test(db_path),
+                    })
+                elif path == "/api/ai/test":
+                    provider = str(body.get("provider") or "").strip() or None
+                    overrides = body.get("overrides") if isinstance(body.get("overrides"), dict) else None
+                    res = ai.test_ai_connection(db_path, provider=provider, overrides=overrides)
+                    self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+                elif path == "/api/ai/models":
+                    provider = str(body.get("provider") or "").strip() or None
+                    overrides = body.get("overrides") if isinstance(body.get("overrides"), dict) else None
+                    self._send_json(ai.list_provider_models(db_path, provider=provider, overrides=overrides))
                 elif path == "/api/update/apply":
                     should_restart = bool(body.get("restart", True))
                     result = updater.apply_update(repo_root)

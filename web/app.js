@@ -34,13 +34,31 @@
     skuEnd: "",
     skuSortKey: "pay_amt",
     skuSortDir: "desc",
-    titlePreset: "7", // "1" | "7" | "30" | "custom_day"
+    titlePreset: "7", // "1" | "7" | "30" | "custom_day" | "history"
     titleDay: "",
+    titleHistoryStart: "",
+    titleHistoryEnd: "",
+    titleShowHistory: false,
     titleTab: "root_analysis", // "root_analysis" | "se_keyword" | "core_keyword" | "prop_keyword" | "words" | "recommend"
     titleSearch: "",
     titleExpandedRoot: "",
     titleSortKey: "uv",
     titleSortDir: "desc",
+    marketRankPeriod: "day", // "day" | "recent7" | "recent30"
+    marketRankSearch: "",
+    marketRankSyncing: false,
+    marketRankError: "",
+    marketRankAutoTried: {},
+    titleAiLoading: false,
+    titleAiError: "",
+    titleAiReportKey: "",
+    titleAiReport: null,
+    titleAiReady: false,
+    titleAiModelHint: "",
+    titleAiCollapsed: false,
+    titleAiPayloadPreview: null,
+    titleAiShowPayload: false,
+    aiOcModels: [],
     watchedAdsMode: "live", // "live" | "day" | "history"
     watchedAdsDay: "",
     watchedAdsRangePreset: "7", // "7" | "14" | "30" | "all" | "custom"
@@ -76,6 +94,7 @@
     sync: "采集中心 · 自定义任务与能力边界",
     auth: "账号与 Cookies 连接检测",
     notify: "通知渠道 · Bark 与小时报推送",
+    ai: "AI 配置 · DeepSeek 官方与自定义 OpenAI 兼容",
     overview: "经营总览",
     analysis: "商品与广告复盘",
     explorer: "全量数据浏览器",
@@ -446,8 +465,127 @@
     state.syncPollTimer = setInterval(poll, 800);
   }
 
+  function switchToTab(tabName, scrollToId = "") {
+    state.tab = tabName;
+    $("mainNav")?.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.tab === tabName));
+    const p = renderActiveTab();
+    if (scrollToId) {
+      Promise.resolve(p).then(() => {
+        setTimeout(() => {
+          const el = $(scrollToId);
+          if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
+        }, 60);
+      });
+    }
+  }
+
+  function renderSafeMarkdown(mdText) {
+    const raw = String(mdText || "").replace(/\r\n/g, "\n").trim();
+    if (!raw) return "";
+    const fmtInline = (s) => {
+      let out = esc(s);
+      out = out.replace(/`([^`]+)`/g, "<code>$1</code>");
+      out = out.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+      return out;
+    };
+    const lines = raw.split("\n");
+    const html = [];
+    let i = 0;
+    while (i < lines.length) {
+      const line = lines[i];
+      if (!line.trim()) { i += 1; continue; }
+      // Fenced code block
+      if (line.trim().startsWith("```")) {
+        const codeLines = [];
+        i += 1;
+        while (i < lines.length && !lines[i].trim().startsWith("```")) {
+          codeLines.push(lines[i]);
+          i += 1;
+        }
+        i += 1;
+        html.push(`<pre class="ai-md-pre"><code>${esc(codeLines.join("\n"))}</code></pre>`);
+        continue;
+      }
+      // Horizontal rule
+      if (/^---+$/.test(line.trim())) {
+        html.push("<hr />");
+        i += 1;
+        continue;
+      }
+      // Headings
+      const hm = line.match(/^(#{1,4})\s+(.+)$/);
+      if (hm) {
+        const lvl = Math.min(4, Math.max(3, hm[1].length + 1));
+        html.push(`<h${lvl}>${fmtInline(hm[2])}</h${lvl}>`);
+        i += 1;
+        continue;
+      }
+      // Markdown pipe table
+      if (line.includes("|") && i + 1 < lines.length && /^\s*\|?[\s:-]+\|[\s|:-]*$/.test(lines[i + 1])) {
+        const parseRow = (ln) => ln.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
+        const headers = parseRow(line);
+        i += 2;
+        const bodyRows = [];
+        while (i < lines.length && lines[i].includes("|") && lines[i].trim()) {
+          bodyRows.push(parseRow(lines[i]));
+          i += 1;
+        }
+        html.push(
+          `<div class="table-wrap" style="margin:10px 0;"><table><thead><tr>${headers.map((h) => `<th>${fmtInline(h)}</th>`).join("")}</tr></thead>`
+          + `<tbody>${bodyRows.map((row) => `<tr>${headers.map((_, ci) => `<td>${fmtInline(row[ci] || "")}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`
+        );
+        continue;
+      }
+      // Blockquote
+      if (line.trim().startsWith(">")) {
+        const qLines = [];
+        while (i < lines.length && lines[i].trim().startsWith(">")) {
+          qLines.push(lines[i].trim().replace(/^>\s?/, ""));
+          i += 1;
+        }
+        html.push(`<blockquote>${qLines.map((q) => fmtInline(q)).join("<br />")}</blockquote>`);
+        continue;
+      }
+      // Unordered list
+      if (/^\s*[-*•]\s+/.test(line)) {
+        const items = [];
+        while (i < lines.length && /^\s*[-*•]\s+/.test(lines[i])) {
+          items.push(lines[i].replace(/^\s*[-*•]\s+/, ""));
+          i += 1;
+        }
+        html.push(`<ul>${items.map((it) => `<li>${fmtInline(it)}</li>`).join("")}</ul>`);
+        continue;
+      }
+      // Ordered list
+      if (/^\s*\d+[.)、]\s+/.test(line)) {
+        const items = [];
+        while (i < lines.length && /^\s*\d+[.)、]\s+/.test(lines[i])) {
+          items.push(lines[i].replace(/^\s*\d+[.)、]\s+/, ""));
+          i += 1;
+        }
+        html.push(`<ol>${items.map((it) => `<li>${fmtInline(it)}</li>`).join("")}</ol>`);
+        continue;
+      }
+      // Paragraph
+      const pLines = [];
+      while (i < lines.length && lines[i].trim() && !lines[i].trim().startsWith("#") && !lines[i].trim().startsWith("```") && !lines[i].trim().startsWith(">") && !/^\s*[-*•]\s+/.test(lines[i]) && !/^\s*\d+[.)、]\s+/.test(lines[i])) {
+        pLines.push(lines[i].trim());
+        i += 1;
+      }
+      html.push(`<p>${pLines.map((pl) => fmtInline(pl)).join("<br />")}</p>`);
+    }
+    return html.join("\n");
+  }
+
   function _resolveTitleWindow() {
     const p = state.titlePreset || "7";
+    if (p === "history" && state.titleHistoryStart && state.titleHistoryEnd) {
+      const start = state.titleHistoryStart;
+      const end = state.titleHistoryEnd;
+      const days = Math.max(1, Math.round((new Date(end) - new Date(start)) / 86400000) + 1);
+      const label = start === end ? `历史单日 (${start})` : `历史 · ${days} 天 (${start} ~ ${end})`;
+      return { start, end, label };
+    }
     if (p === "1" || p === "7" || p === "30") {
       const n = Number(p);
       const end = _isoDaysAgo(1);
@@ -491,6 +629,22 @@
     if (totals.search_term_count) {
       records.push(["总计（生意参谋导出搜索词）", "", totals.search_term_count, ...metrics(totals)]);
     }
+    downloadCsvRecords(records, filename);
+  }
+
+  function downloadMarketRankTable(rows, dateRangeLabel, filename) {
+    const columns = ["排名", "搜索词", "搜索人气", "点击率", "支付转化率", "统计区间"];
+    const records = [
+      columns,
+      ...rows.map((row) => [
+        isNum(row.rank) ? Math.round(Number(row.rank)) : "",
+        /^[\s\uFEFF]*[=+\-@＝＋－＠]/.test(String(row.keyword || "")) ? "'" + row.keyword : (row.keyword || ""),
+        row.popularity || "",
+        isNum(row.click_rate) ? fmtPct(row.click_rate, 0) : "",
+        row.pay_rate || "",
+        dateRangeLabel || "",
+      ]),
+    ];
     downloadCsvRecords(records, filename);
   }
 
@@ -617,6 +771,46 @@
     }
 
     const words = data.words || [];
+    const aiReportKey = `${data.shop || state.shop || ""}:${state.hourlyFocusItemId || ""}:${win.start}_${win.end}`;
+    if (activeItem && state.titleAiReportKey !== aiReportKey) {
+      state.titleAiReportKey = aiReportKey;
+      state.titleAiReport = null;
+      state.titleAiError = "";
+      state.titleAiShowPayload = false;
+      state.titleAiPayloadPreview = null;
+      try {
+        const aiInfo = await api("/api/title/ai_report", {
+          shop: data.shop || state.shop,
+          item_id: activeItem.item_id,
+          start: win.start,
+          end: win.end,
+        });
+        state.titleAiReady = Boolean(aiInfo.ai_ready);
+        state.titleAiModelHint = aiInfo.effective_model || "";
+        state.titleAiReport = aiInfo.has_report ? aiInfo.report : null;
+      } catch {
+        // Ignore report cache lookup errors so main title view always renders
+      }
+    }
+    const aiReport = state.titleAiReport;
+    const historyRecords = data.history_records || [];
+    const latestHistory = historyRecords[0] || null;
+    const marketRank = data.market_search_rank || { has_data: false, has_today_data: false, windows: {} };
+    const rankWindows = marketRank.windows || {};
+    const rankPeriod = ["day", "recent7", "recent30"].includes(state.marketRankPeriod) ? state.marketRankPeriod : "day";
+    const activeRankWin = rankWindows[rankPeriod] || {};
+    const activeRankRows = activeRankWin.rows || [];
+    const rankQuery = (state.marketRankSearch || "").trim().toLowerCase();
+    const filteredRankRows = rankQuery
+      ? activeRankRows.filter((r) => String(r.keyword || "").toLowerCase().includes(rankQuery))
+      : activeRankRows;
+    const rankDayCount = (rankWindows.day?.rows || []).length;
+    const rank7Count = (rankWindows.recent7?.rows || []).length;
+    const rank30Count = (rankWindows.recent30?.rows || []).length;
+    const rankDateLabel = activeRankWin.start_date
+      ? (activeRankWin.start_date === activeRankWin.end_date ? activeRankWin.start_date : `${activeRankWin.start_date} ~ ${activeRankWin.end_date}`)
+      : (marketRank.data_date || "");
+    const rankCateLabel = marketRank.cate_name || (marketRank.cate_id ? `类目 ${marketRank.cate_id}` : "");
     const defaultRoots = data.default_roots || [];
     const analysisRoots = data.analysis_roots || [];
     const hasCustomRoots = Boolean(data.has_custom_roots);
@@ -853,9 +1047,56 @@
               <button class="pill ${state.titlePreset === "custom_day" ? "active" : ""}" data-preset="custom_day">指定单日</button>
             </div>
             ${state.titlePreset === "custom_day" ? renderCalendarTrigger("titleDayCal", win.start) : ""}
+            <button type="button" class="btn ${state.titleShowHistory ? "btn-primary" : ""}" id="titleHistoryToggleBtn" ${!activeItem ? "disabled" : ""}>历史分析 (${historyRecords.length})</button>
+            <button type="button" class="btn ${aiReport ? "btn-ai-ready" : "btn-ai"}" id="runTitleAiBtn" ${!activeItem || !data.has_data || state.titleAiLoading ? "disabled" : ""}>${state.titleAiLoading ? "AI 诊断中..." : (aiReport ? "AI 重新诊断" : "AI 优化诊断")}</button>
             <button class="btn btn-primary" id="fetchTitleBtn" ${!activeItem ? "disabled" : ""}>${data.has_data ? "重新拉取标题数据" : "拉取标题数据"}</button>
           </div>
         </div>
+
+        ${state.titleShowHistory ? `
+          <div class="title-history-panel">
+            <div class="title-history-head">
+              <div>
+                <strong>历史分析记录</strong>
+                <span class="card-sub" style="margin-left:8px;">共 ${historyRecords.length} 条本地缓存 · 点击「进入查看」即可载入该历史区间并自动沿用当前商品的分析词根</span>
+              </div>
+              <button type="button" class="btn btn-ghost" id="titleHistoryCloseBtn">收起</button>
+            </div>
+            ${historyRecords.length ? `
+              <div class="table-wrap" style="max-height:280px;">
+                <table>
+                  <thead><tr>
+                    <th>分析区间</th>
+                    <th>拉取时间</th>
+                    <th class="num">标题分词</th>
+                    <th class="num">搜索词条数</th>
+                    <th>数据来源</th>
+                    <th class="num">操作</th>
+                  </tr></thead>
+                  <tbody>
+                    ${historyRecords.map((rec) => {
+                      const isCurrent = rec.start_date === win.start && rec.end_date === win.end;
+                      const rangeText = rec.start_date === rec.end_date ? rec.start_date : `${rec.start_date} ~ ${rec.end_date}`;
+                      const dayBadge = rec.days === 1 ? "单日" : `${rec.days} 天`;
+                      return `<tr style="${isCurrent ? "background:var(--accent-soft);" : ""}">
+                        <td>
+                          <strong>${esc(rangeText)}</strong>
+                          <span class="badge blue" style="margin-left:6px;">${esc(dayBadge)}</span>
+                          ${isCurrent ? `<span class="badge green" style="margin-left:4px;">当前查看</span>` : ""}
+                        </td>
+                        <td style="color:var(--muted);">${esc(shortTs(rec.observed_at))}</td>
+                        <td class="num">${fmtInt(rec.word_count)}</td>
+                        <td class="num">${fmtInt(rec.search_term_count)}</td>
+                        <td>${rec.has_search_export ? `<span class="badge green">官方导出</span>` : `<span class="badge amber">旧版接口</span>`}</td>
+                        <td class="num">
+                          <button type="button" class="btn ${isCurrent ? "btn-ghost" : "btn-primary"}" data-open-history-start="${esc(rec.start_date)}" data-open-history-end="${esc(rec.end_date)}">${isCurrent ? "当前已打开" : "进入查看"}</button>
+                        </td>
+                      </tr>`;
+                    }).join("")}
+                  </tbody>
+                </table>
+              </div>` : `<div class="card-sub">该商品暂无历史分析缓存，请先点击「拉取标题数据」。</div>`}
+          </div>` : ""}
 
         ${data.has_data ? `
           <div style="margin-bottom:6px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
@@ -883,7 +1124,182 @@
         ` : `
           <div class="empty-state">
             <div style="margin-bottom:10px;">本地尚未缓存「${esc(win.label)}」的标题与搜索词数据</div>
-            <button class="btn btn-primary" id="emptyFetchTitleBtn" ${!activeItem ? "disabled" : ""}>立即从商品 360 拉取标题与搜索词</button>
+            <div class="toolbar" style="justify-content:center;">
+              <button class="btn btn-primary" id="emptyFetchTitleBtn" ${!activeItem ? "disabled" : ""}>立即从商品 360 拉取标题与搜索词</button>
+              ${latestHistory ? `<button type="button" class="btn" id="emptyOpenLatestHistoryBtn">查看最近历史分析 (${esc(latestHistory.start_date === latestHistory.end_date ? latestHistory.start_date : `${latestHistory.start_date} ~ ${latestHistory.end_date}`)})</button>` : ""}
+              ${historyRecords.length > 1 ? `<button type="button" class="btn btn-ghost" id="emptyShowHistoryBtn">全部历史分析 (${historyRecords.length})</button>` : ""}
+            </div>
+          </div>
+        `}
+      </div>
+
+      ${(state.titleAiLoading || state.titleAiError || aiReport) ? `
+      <div class="card ai-report-card" style="margin-top:16px;" id="titleAiReportCard">
+        <div class="card-header">
+          <div>
+            <div class="card-title">
+              AI 搜索词与标题优化诊断
+              ${state.titleAiLoading ? `<span class="badge amber">AI 分析中...</span>` : ""}
+              ${!state.titleAiLoading && aiReport ? `<span class="badge green">${esc(aiReport.model || aiReport.provider || "AI")}</span>` : ""}
+              ${!state.titleAiLoading && aiReport?.latency_ms ? `<span class="badge">${(aiReport.latency_ms / 1000).toFixed(1)}s</span>` : ""}
+              ${!state.titleAiLoading && aiReport?.market_has_data ? `<span class="badge blue">含市场排行 ${esc(aiReport.market_rank_date || "")}</span>` : ""}
+            </div>
+            <div class="card-sub">
+              ${state.titleAiLoading
+                ? `正在聚合近 7 天 / 30 天搜索词与市场排行（日 / 7 天 / 30 天）并调用 ${esc(state.titleAiModelHint || "AI 模型")} 生成优化报告，约需 5~25 秒...`
+                : (aiReport
+                    ? `生成于 ${esc(shortTs(aiReport.generated_at))} · 区间 ${esc(aiReport.start_date)} ~ ${esc(aiReport.end_date)}${aiReport.usage?.total_tokens ? ` · Tokens ${fmtInt(aiReport.usage.total_tokens)}` : ""}${aiReport.payload_chars ? ` · 喂入简报 ${fmtInt(aiReport.payload_chars)} 字符` : ""}`
+                    : "可在 AI 配置页面随时自定义系统提示词与生成参数")}
+            </div>
+          </div>
+          <div class="toolbar">
+            ${aiReport ? `<button type="button" class="btn btn-ghost" id="toggleAiPayloadBtn">${state.titleAiShowPayload ? "隐藏喂入数据" : "查看喂入数据"}</button>` : ""}
+            <button type="button" class="btn btn-ghost" id="goAiPromptConfigBtn">配置提示词</button>
+            ${aiReport ? `<button type="button" class="btn" id="copyTitleAiReportBtn">复制报告</button>` : ""}
+            ${aiReport ? `<button type="button" class="btn btn-ghost" id="toggleTitleAiCollapseBtn">${state.titleAiCollapsed ? "展开报告" : "收起"}</button>` : ""}
+            <button type="button" class="btn btn-primary" id="rerunTitleAiBtn" ${!activeItem || !data.has_data || state.titleAiLoading ? "disabled" : ""}>${state.titleAiLoading ? "分析中..." : "重新生成"}</button>
+          </div>
+        </div>
+        ${state.titleAiError ? `
+          <div class="ai-error-box">
+            <strong>AI 分析失败：</strong>${esc(state.titleAiError)}
+            <button type="button" class="btn btn-ghost" style="margin-left:10px;" id="aiErrorGoCfgBtn">去检查 AI 配置</button>
+          </div>` : ""}
+        ${state.titleAiShowPayload && state.titleAiPayloadPreview ? `
+          <div class="ai-payload-box">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+              <span class="card-sub"><strong>实际喂给 AI 的精简结构化数据（JSON）</strong> — 调试提示词时可直接复制参考</span>
+              <button type="button" class="btn btn-ghost" id="copyAiPayloadBtn">复制 JSON</button>
+            </div>
+            <pre class="ai-payload-pre">${esc(JSON.stringify(state.titleAiPayloadPreview, null, 2))}</pre>
+          </div>` : ""}
+        ${!state.titleAiCollapsed && aiReport ? `
+          ${(() => {
+            const ra = aiReport.root_actions || {};
+            const addList = ra.add || [];
+            const remList = ra.remove || [];
+            const tryList = ra.try || [];
+            if (!addList.length && !remList.length && !tryList.length) return "";
+            const renderChips = (list, cls) => list.map((item) => {
+              const tip = [item.reason, item.source].filter(Boolean).join("｜");
+              return `<span class="ai-root-pill ${cls}" title="${esc(tip || item.root)}">${esc(item.root)}</span>`;
+            }).join("");
+            return `
+              <div class="ai-root-summary">
+                <div class="card-sub" style="margin-bottom:8px;"><strong>词根优化结论速览</strong>（悬停标签查看数据依据，下方完整报告含详细来源表）</div>
+                ${addList.length ? `<div class="ai-root-row"><span class="ai-root-label is-add">建议添加</span><div class="ai-root-pills">${renderChips(addList, "is-add")}</div></div>` : ""}
+                ${remList.length ? `<div class="ai-root-row"><span class="ai-root-label is-del">建议删除</span><div class="ai-root-pills">${renderChips(remList, "is-del")}</div></div>` : ""}
+                ${tryList.length ? `<div class="ai-root-row"><span class="ai-root-label is-try">建议尝试</span><div class="ai-root-pills">${renderChips(tryList, "is-try")}</div></div>` : ""}
+              </div>`;
+          })()}
+          ${(aiReport.validated_titles && aiReport.validated_titles.length) ? `
+            <div style="margin-bottom:14px;">
+              <div class="card-sub" style="margin-bottom:8px;"><strong>候选标题自动校验（淘宝 60 字节上限 · 合规词 · 词根变动与覆盖来源）</strong></div>
+              <div class="ai-cand-grid">
+                ${aiReport.validated_titles.map((c) => {
+                  const issues = [];
+                  if (!c.ok_length) issues.push(`超长 ${c.tb_bytes - 60} 字节`);
+                  if (c.has_orphan_bracket) issues.push("未闭合【");
+                  if (c.forbidden_hits?.length) issues.push("违禁词:" + c.forbidden_hits.join("/"));
+                  if (c.brand_hits?.length) issues.push("竞品词:" + c.brand_hits.join("/"));
+                  const deltaPop = Number(c.pop7_delta || 0);
+                  const deltaBadge = deltaPop > 0
+                    ? `<span class="badge green">7d覆盖人气 +${fmtInt(deltaPop)}</span>`
+                    : (deltaPop < 0 ? `<span class="badge amber">7d覆盖人气 ${fmtInt(deltaPop)}</span>` : "");
+                  const redundantBadge = c.redundant_hints?.length
+                    ? `<span class="badge amber" title="仅作提醒供运营权衡：前后共用可自然省字；词中重复（如吹风机+大风力）建议兼顾中文可读性与字序，自行决定是否压缩">重复字提示：${esc(c.redundant_hints.join("、"))}</span>`
+                    : "";
+                  const addRoots = c.added_roots || [];
+                  const delRoots = c.deleted_roots || [];
+                  const tryRoots = c.tried_roots || [];
+                  return `
+                    <div class="ai-cand-card ${issues.length ? "has-issue" : ""}">
+                      <div class="ai-cand-head">
+                        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                          <span class="badge blue">方案 ${c.index}</span>
+                          <span class="badge ${c.ok_length ? "green" : "red"}">${c.tb_bytes}/60 字节 ${c.ok_length ? "✓" : "超限"}</span>
+                          ${issues.length ? `<span class="badge red">${esc(issues.join(" · "))}</span>` : `<span class="badge green">合规通过</span>`}
+                          ${redundantBadge}
+                          ${deltaBadge}
+                        </div>
+                        <button type="button" class="btn btn-ghost" data-copy-title="${esc(c.title)}">复制标题</button>
+                      </div>
+                      <div class="ai-cand-title">${esc(c.title)}</div>
+                      ${(addRoots.length || delRoots.length || tryRoots.length) ? `
+                        <div class="ai-cand-roots">
+                          ${addRoots.length ? `<div class="ai-cand-root-line"><span class="ai-root-label is-add">添加</span><div class="ai-root-pills">${addRoots.map((r) => `<span class="ai-root-pill is-add">${esc(r)}</span>`).join("")}</div></div>` : ""}
+                          ${tryRoots.length ? `<div class="ai-cand-root-line"><span class="ai-root-label is-try">尝试</span><div class="ai-root-pills">${tryRoots.map((r) => `<span class="ai-root-pill is-try">${esc(r)}</span>`).join("")}</div></div>` : ""}
+                          ${delRoots.length ? `<div class="ai-cand-root-line"><span class="ai-root-label is-del">删除</span><div class="ai-root-pills">${delRoots.map((r) => `<span class="ai-root-pill is-del">${esc(r)}</span>`).join("")}</div></div>` : ""}
+                        </div>` : ""}
+                      ${(c.gained_keywords?.length || c.lost_keywords?.length) ? `
+                        <div class="ai-cand-sources">
+                          ${c.gained_keywords?.length ? `<div class="ai-cand-src-line"><span class="ai-src-tag is-add">新增来源</span><span>${esc(c.gained_keywords.join(" · "))}</span></div>` : ""}
+                          ${c.lost_keywords?.length ? `<div class="ai-cand-src-line"><span class="ai-src-tag is-del">舍弃来源</span><span>${esc(c.lost_keywords.join(" · "))}</span></div>` : ""}
+                        </div>` : ""}
+                    </div>`;
+                }).join("")}
+              </div>
+            </div>` : ""}
+          <div class="ai-md">${renderSafeMarkdown(aiReport.content)}</div>
+        ` : ""}
+      </div>` : ""}
+
+      <div class="card" style="margin-top:16px;" id="marketSearchRankCard">
+        <div class="card-header">
+          <div>
+            <div class="card-title">
+              搜索排行
+              ${rankCateLabel ? `<span class="badge blue">${esc(rankCateLabel)}</span>` : ""}
+              ${rankDateLabel ? `<span class="badge">${esc(rankDateLabel)}</span>` : ""}
+              ${state.marketRankSyncing
+                ? `<span class="badge amber">正在同步今日排行...</span>`
+                : (marketRank.has_today_data ? `<span class="badge green">今日已同步</span>` : "")}
+            </div>
+            <div class="card-sub">
+              市场（普惠版）搜索人气榜 · 日 / 近 7 天 / 近 30 天各最多 300 条（点击标题分析自动同步当日数据，已有缓存自动跳过）
+              ${marketRank.observed_at ? ` · 最近拉取 ${esc(shortTs(marketRank.observed_at))}` : ""}
+              ${state.marketRankError ? ` · <span style="color:var(--red);">同步失败：${esc(state.marketRankError)}</span>` : ""}
+            </div>
+          </div>
+          <div class="toolbar">
+            <div class="preset-group" id="marketRankPeriodToggle">
+              <button class="pill ${rankPeriod === "day" ? "active" : ""}" data-rank-period="day">日 (${rankDayCount})</button>
+              <button class="pill ${rankPeriod === "recent7" ? "active" : ""}" data-rank-period="recent7">近 7 天 (${rank7Count})</button>
+              <button class="pill ${rankPeriod === "recent30" ? "active" : ""}" data-rank-period="recent30">近 30 天 (${rank30Count})</button>
+            </div>
+            <input class="input" id="marketRankSearchInput" placeholder="搜索排行词..." value="${esc(state.marketRankSearch || "")}" style="width:170px;" />
+            ${filteredRankRows.length ? `<button type="button" class="btn" id="exportMarketRankBtn">导出当前表格</button>` : ""}
+            <button type="button" class="btn" id="fetchMarketRankBtn" ${!activeItem || state.marketRankSyncing ? "disabled" : ""}>${state.marketRankSyncing ? "同步中..." : (marketRank.has_data ? "重新拉取排行" : "立即拉取排行")}</button>
+          </div>
+        </div>
+        ${marketRank.has_data ? `
+          <div class="table-wrap" style="max-height:640px;">
+            <table>
+              <thead><tr>
+                <th class="num" style="width:72px;">排名</th>
+                <th>搜索词</th>
+                <th class="num">搜索人气</th>
+                <th class="num">点击率</th>
+                <th class="num">支付转化率</th>
+              </tr></thead>
+              <tbody>
+                ${filteredRankRows.map((r) => `<tr>
+                  <td class="num"><strong>${isNum(r.rank) ? fmtInt(r.rank) : "—"}</strong></td>
+                  <td><strong>${esc(r.keyword)}</strong></td>
+                  <td class="num">${esc(r.popularity || "—")}</td>
+                  <td class="num">${isNum(r.click_rate) ? fmtPct(r.click_rate, 0) : "—"}</td>
+                  <td class="num">${esc(r.pay_rate || "—")}</td>
+                </tr>`).join("") || `<tr><td colspan="5" class="empty-state">${activeRankRows.length ? "暂无匹配的搜索词" : "当前周期暂无排行数据"}</td></tr>`}
+              </tbody>
+            </table>
+          </div>
+          <div class="card-sub" style="margin-top:8px;">当前展示 ${fmtInt(filteredRankRows.length)} / ${fmtInt(activeRankRows.length)} 条</div>
+        ` : `
+          <div class="empty-state">
+            ${state.marketRankSyncing
+              ? `<div>正在同步今日市场搜索排行（日 / 近 7 天 / 近 30 天，各 6 页 × 50 条），请稍候...</div>`
+              : `<div style="margin-bottom:10px;">本地尚未缓存该类目的市场搜索排行数据</div>
+                 <button type="button" class="btn btn-primary" id="emptyFetchMarketRankBtn" ${!activeItem ? "disabled" : ""}>立即拉取搜索排行（日 / 7天 / 30天）</button>`}
           </div>
         `}
       </div>`;
@@ -891,12 +1307,40 @@
     $("titleItemSelect")?.addEventListener("change", (e) => {
       state.hourlyFocusItemId = e.target.value;
       state.titleExpandedRoot = "";
+      if (state.titlePreset === "history") state.titlePreset = "7";
       renderWatchedTitle();
     });
     $("titlePresetToggle")?.querySelectorAll(".pill").forEach((btn) => btn.addEventListener("click", () => {
       state.titlePreset = btn.dataset.preset;
       renderWatchedTitle();
     }));
+    const openHistoryRange = (start, end) => {
+      if (!start || !end) return;
+      state.titlePreset = "history";
+      state.titleHistoryStart = start;
+      state.titleHistoryEnd = end;
+      state.titleShowHistory = false;
+      state.titleExpandedRoot = "";
+      renderWatchedTitle();
+    };
+    $("titleHistoryToggleBtn")?.addEventListener("click", () => {
+      state.titleShowHistory = !state.titleShowHistory;
+      renderWatchedTitle();
+    });
+    $("titleHistoryCloseBtn")?.addEventListener("click", () => {
+      state.titleShowHistory = false;
+      renderWatchedTitle();
+    });
+    document.querySelectorAll("[data-open-history-start]").forEach((btn) => btn.addEventListener("click", () => {
+      openHistoryRange(btn.dataset.openHistoryStart, btn.dataset.openHistoryEnd);
+    }));
+    $("emptyOpenLatestHistoryBtn")?.addEventListener("click", () => {
+      if (latestHistory) openHistoryRange(latestHistory.start_date, latestHistory.end_date);
+    });
+    $("emptyShowHistoryBtn")?.addEventListener("click", () => {
+      state.titleShowHistory = true;
+      renderWatchedTitle();
+    });
     if (state.titlePreset === "custom_day") {
       mountCalendarPicker("titleDayCal", {
         value: win.start,
@@ -1033,6 +1477,140 @@
     };
     $("fetchTitleBtn")?.addEventListener("click", (e) => doFetch(e.target));
     $("emptyFetchTitleBtn")?.addEventListener("click", (e) => doFetch(e.target));
+
+    const runTitleAiAnalyze = async () => {
+      if (!activeItem || !data.has_data || state.titleAiLoading) return;
+      state.titleAiLoading = true;
+      state.titleAiError = "";
+      state.titleAiCollapsed = false;
+      renderWatchedTitle();
+      try {
+        const report = await postJson("/api/title/ai_analyze", {
+          shop: data.shop || state.shop,
+          item_id: activeItem.item_id,
+          start_date: win.start,
+          end_date: win.end,
+          force: true,
+        });
+        state.titleAiLoading = false;
+        state.titleAiReport = report;
+        state.titleAiError = "";
+        if (state.tab === "watched_title") await renderWatchedTitle();
+      } catch (err) {
+        state.titleAiLoading = false;
+        state.titleAiError = err.message || String(err);
+        if (state.tab === "watched_title") await renderWatchedTitle();
+      }
+    };
+    $("runTitleAiBtn")?.addEventListener("click", runTitleAiAnalyze);
+    $("rerunTitleAiBtn")?.addEventListener("click", runTitleAiAnalyze);
+    $("goAiPromptConfigBtn")?.addEventListener("click", () => switchToTab("ai", "aiPromptConfigCard"));
+    $("aiErrorGoCfgBtn")?.addEventListener("click", () => switchToTab("ai"));
+    $("toggleTitleAiCollapseBtn")?.addEventListener("click", () => {
+      state.titleAiCollapsed = !state.titleAiCollapsed;
+      renderWatchedTitle();
+    });
+    $("toggleAiPayloadBtn")?.addEventListener("click", async () => {
+      if (state.titleAiShowPayload) {
+        state.titleAiShowPayload = false;
+        renderWatchedTitle();
+        return;
+      }
+      try {
+        const res = await api("/api/title/ai_payload", {
+          shop: data.shop || state.shop,
+          item_id: activeItem.item_id,
+          start: win.start,
+          end: win.end,
+        });
+        state.titleAiPayloadPreview = res.payload || null;
+        state.titleAiShowPayload = true;
+        renderWatchedTitle();
+      } catch (err) {
+        alert("获取喂入数据失败：" + err.message);
+      }
+    });
+    $("copyAiPayloadBtn")?.addEventListener("click", async (e) => {
+      if (!state.titleAiPayloadPreview) return;
+      try {
+        await navigator.clipboard.writeText(JSON.stringify(state.titleAiPayloadPreview, null, 2));
+        e.target.textContent = "已复制 ✓";
+        setTimeout(() => { e.target.textContent = "复制 JSON"; }, 1600);
+      } catch {
+        alert("复制失败，请手动选中复制");
+      }
+    });
+    $("copyTitleAiReportBtn")?.addEventListener("click", async (e) => {
+      if (!aiReport?.content) return;
+      try {
+        await navigator.clipboard.writeText(aiReport.content);
+        e.target.textContent = "已复制 ✓";
+        setTimeout(() => { e.target.textContent = "复制报告"; }, 1600);
+      } catch {
+        alert("复制失败，请手动选中复制");
+      }
+    });
+    document.querySelectorAll("[data-copy-title]").forEach((btn) => btn.addEventListener("click", async () => {
+      const txt = btn.dataset.copyTitle || "";
+      if (!txt) return;
+      try {
+        await navigator.clipboard.writeText(txt);
+        const prev = btn.textContent;
+        btn.textContent = "已复制 ✓";
+        setTimeout(() => { btn.textContent = prev; }, 1600);
+      } catch {
+        prompt("请手动复制标题：", txt);
+      }
+    }));
+
+    const triggerMarketRankFetch = async (forceFetch = false) => {
+      if (!activeItem || state.marketRankSyncing) return;
+      state.marketRankSyncing = true;
+      state.marketRankError = "";
+      renderWatchedTitle();
+      try {
+        const res = await postJson("/api/title/search_rank/fetch", {
+          shop: data.shop || state.shop,
+          item_id: activeItem.item_id,
+          cate_id: marketRank.cate_id || undefined,
+          force: forceFetch,
+        });
+        state.marketRankSyncing = false;
+        state.marketRankError = res && res.ok === false ? (res.error || "未知错误") : "";
+        if (state.tab === "watched_title") await renderWatchedTitle();
+      } catch (err) {
+        state.marketRankSyncing = false;
+        state.marketRankError = err.message || String(err);
+        if (state.tab === "watched_title") await renderWatchedTitle();
+      }
+    };
+
+    $("marketRankPeriodToggle")?.querySelectorAll(".pill").forEach((btn) => btn.addEventListener("click", () => {
+      state.marketRankPeriod = btn.dataset.rankPeriod;
+      renderWatchedTitle();
+    }));
+    $("marketRankSearchInput")?.addEventListener("input", (e) => {
+      state.marketRankSearch = e.target.value;
+      const pos = e.target.selectionStart;
+      renderWatchedTitle().then(() => {
+        const el = $("marketRankSearchInput");
+        if (el) { el.focus(); el.setSelectionRange(pos, pos); }
+      });
+    });
+    $("exportMarketRankBtn")?.addEventListener("click", () => {
+      const pName = rankPeriod === "day" ? "日" : rankPeriod === "recent7" ? "近7天" : "近30天";
+      const safeCate = String(rankCateLabel || marketRank.cate_id || "类目").replace(/[\\/:*?"<>|\s>]+/g, "_");
+      const safeDate = String(rankDateLabel || "").replace(/\s*~\s*/g, "_");
+      downloadMarketRankTable(filteredRankRows, rankDateLabel, `搜索排行_${safeCate}_${pName}_${safeDate}.csv`);
+    });
+    $("fetchMarketRankBtn")?.addEventListener("click", () => triggerMarketRankFetch(true));
+    $("emptyFetchMarketRankBtn")?.addEventListener("click", () => triggerMarketRankFetch(true));
+
+    const autoSyncKey = `${_isoDaysAgo(0)}:${marketRank.cate_id || activeItem?.item_id || ""}`;
+    if (activeItem && !marketRank.has_today_data && !state.marketRankSyncing && !state.marketRankAutoTried[autoSyncKey]) {
+      state.marketRankAutoTried[autoSyncKey] = true;
+      triggerMarketRankFetch(false);
+    }
   }
 
   function _isoDaysAgo(daysAgo) {
@@ -2949,6 +3527,391 @@
     $("testHourlyPreviewBtn").addEventListener("click", () => runTest("hourly_preview", "testHourlyPreviewBtn"));
   }
 
+  async function renderAiConfig() {
+    const info = await api("/api/ai/config");
+    const cfg = info.config || {};
+    const promptsCfg = cfg.prompts || {};
+    const defaultPrompts = info.default_prompts || {};
+    const provs = cfg.providers || {};
+    const ds = provs.deepseek || {};
+    const oc = provs.openai_compat || {};
+    const activeProv = cfg.active_provider === "openai_compat" ? "openai_compat" : "deepseek";
+    const lastTest = info.last_test || null;
+    const dsModels = info.deepseek_models || [
+      { id: "deepseek-chat", label: "deepseek-chat（DeepSeek-V3 通用对话）" },
+      { id: "deepseek-reasoner", label: "deepseek-reasoner（DeepSeek-R1 深度推理）" },
+    ];
+    const dsPresetIds = new Set(dsModels.map((m) => m.id));
+    const dsModelCustom = ds.model && !dsPresetIds.has(ds.model) ? ds.model : "";
+    const dsReady = Boolean(ds.enabled && ds.has_api_key && ds.model);
+    const ocReady = Boolean(oc.enabled && oc.has_api_key && oc.base_url && oc.model);
+    const activeReady = activeProv === "deepseek" ? dsReady : ocReady;
+
+    const lastTestBadge = !lastTest
+      ? `<span class="badge">尚未测试</span>`
+      : lastTest.ok
+        ? `<span class="badge green">连通正常</span>`
+        : `<span class="badge red">测试失败</span>`;
+
+    $("viewRoot").innerHTML = `
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <div class="card-title">AI 模型接入配置 <span class="badge green">本地加密存储 · 永不回显明文</span></div>
+            <div class="card-sub">支持 DeepSeek 官方 API 与自定义 OpenAI 兼容接口（如 OpenRouter / OneAPI / NewAPI / 局域网自建网关）</div>
+          </div>
+          <div class="toolbar">
+            <div class="preset-group" id="aiActiveProvToggle">
+              <button type="button" class="pill ${activeProv === "deepseek" ? "active" : ""}" data-ai-prov="deepseek">默认：DeepSeek 官方</button>
+              <button type="button" class="pill ${activeProv === "openai_compat" ? "active" : ""}" data-ai-prov="openai_compat">默认：${esc(oc.provider_name || "自定义 OpenAI 兼容")}</button>
+            </div>
+            <button type="button" class="btn btn-primary" id="saveAllAiCfgBtn">保存全部配置</button>
+          </div>
+        </div>
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <div class="kpi-label"><span>当前默认 AI 引擎</span>${activeReady ? `<span class="badge green">已就绪</span>` : `<span class="badge amber">待完善</span>`}</div>
+            <div class="kpi-value" style="font-size:16px;">${activeProv === "deepseek" ? "DeepSeek 官方" : esc(oc.provider_name || "自定义 OpenAI 兼容")}</div>
+            <div class="kpi-sub">模型：${esc((activeProv === "deepseek" ? ds.model : oc.model) || "未填写")}</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label"><span>DeepSeek 官方接入</span>${dsReady ? `<span class="badge green">已启用</span>` : (ds.has_api_key ? `<span class="badge blue">密钥已存</span>` : `<span class="badge">未配置</span>`)}</div>
+            <div class="kpi-value" style="font-size:15px;">${esc(ds.has_api_key ? ds.api_key_masked : "未填写 API Key")}</div>
+            <div class="kpi-sub">锁定官方域名 api.deepseek.com · ${esc(ds.model || "deepseek-chat")}</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label"><span>自定义 OpenAI 兼容</span>${ocReady ? `<span class="badge green">已启用</span>` : (oc.has_api_key ? `<span class="badge blue">密钥已存</span>` : `<span class="badge">未配置</span>`)}</div>
+            <div class="kpi-value" style="font-size:15px;">${esc(oc.base_url || "未填写 Base URL")}</div>
+            <div class="kpi-sub">${esc(oc.has_api_key ? `密钥 ${oc.api_key_masked}` : "未填写密钥")} · 模型：${esc(oc.model || "未填")}</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label"><span>最近一次连通性测试</span>${lastTestBadge}</div>
+            <div class="kpi-value" style="font-size:15px;">${lastTest ? `${esc(lastTest.provider === "deepseek" ? "DeepSeek" : "自定义")} · ${fmtInt(lastTest.latency_ms)}ms` : "暂无记录"}</div>
+            <div class="kpi-sub">${esc(lastTest ? (lastTest.ok ? `${shortTs(lastTest.tested_at)} · 回复：${lastTest.reply_preview || "OK"}` : `${shortTs(lastTest.tested_at)} · ${lastTest.error || "连接失败"}`) : "填写配置后可点击卡片右下角测试连通")}</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <div class="card-title">DeepSeek 官方接入</div>
+              <div class="card-sub">直连官方 <code>https://api.deepseek.com</code>（固定 HTTPS，不支持重定向劫持）</div>
+            </div>
+            <label style="display:flex;align-items:center;gap:6px;font-size:13px;font-weight:600;cursor:pointer;">
+              <input type="checkbox" id="aiDsEnabledChk" ${ds.enabled ? "checked" : ""} /> 启用
+            </label>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:12px;">
+            <label class="card-sub">官方 API 地址（已锁定）
+              <input class="input" value="https://api.deepseek.com" disabled style="width:100%;margin-top:4px;opacity:0.75;" />
+            </label>
+            <label class="card-sub">
+              <div style="display:flex;justify-content:space-between;align-items:center;">
+                <span>DeepSeek API Key</span>
+                ${ds.has_api_key ? `<span class="badge green">已加密保存：${esc(ds.api_key_masked)}</span>` : `<span class="badge">未设置</span>`}
+              </div>
+              <div style="display:flex;gap:8px;margin-top:4px;">
+                <input class="input" type="password" autocomplete="new-password" spellcheck="false" id="aiDsKeyInput" style="flex:1;" placeholder="${ds.has_api_key ? "留空保持现有密钥不变，输入新密钥将覆盖" : "粘贴 DeepSeek 官方 API Key（sk-...）"}" />
+                ${ds.has_api_key ? `<button type="button" class="btn btn-ghost" id="aiDsClearKeyBtn">清除密钥</button>` : ""}
+              </div>
+            </label>
+            <div class="grid-2" style="gap:10px;">
+              <label class="card-sub">官方模型
+                <select class="select" id="aiDsModelSel" style="width:100%;margin-top:4px;">
+                  ${dsModels.map((m) => `<option value="${esc(m.id)}" ${ds.model === m.id ? "selected" : ""}>${esc(m.label)}</option>`).join("")}
+                  <option value="__custom__" ${dsModelCustom ? "selected" : ""}>自定义模型 ID</option>
+                </select>
+              </label>
+              <label class="card-sub">超时时间（秒，5~120）
+                <input class="input" type="number" min="5" max="120" id="aiDsTimeoutInput" style="width:100%;margin-top:4px;" value="${esc(ds.timeout_sec || 30)}" />
+              </label>
+            </div>
+            <label class="card-sub ${dsModelCustom ? "" : "hidden"}" id="aiDsCustomModelWrap">自定义 DeepSeek 模型 ID
+              <input class="input" id="aiDsCustomModelInput" style="width:100%;margin-top:4px;" value="${esc(dsModelCustom)}" placeholder="例如 deepseek-chat" />
+            </label>
+            <div class="toolbar" style="justify-content:flex-end;margin-top:4px;">
+              <button type="button" class="btn" id="aiDsTestBtn">测试 DeepSeek 连通</button>
+              <button type="button" class="btn btn-primary" id="aiDsSaveBtn">保存 DeepSeek 配置</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <div class="card-title">自定义 OpenAI 兼容接入</div>
+              <div class="card-sub">兼容所有 <code>/v1/chat/completions</code> 协议接入商、中转站与局域网自建网关</div>
+            </div>
+            <label style="display:flex;align-items:center;gap:6px;font-size:13px;font-weight:600;cursor:pointer;">
+              <input type="checkbox" id="aiOcEnabledChk" ${oc.enabled ? "checked" : ""} /> 启用
+            </label>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:12px;">
+            <div class="grid-2" style="gap:10px;">
+              <label class="card-sub">接入商名称（备注）
+                <input class="input" id="aiOcNameInput" style="width:100%;margin-top:4px;" value="${esc(oc.provider_name || "自定义 OpenAI 兼容")}" placeholder="例如 OpenRouter / OneAPI / 局域网网关" />
+              </label>
+              <label class="card-sub">超时时间（秒，5~120）
+                <input class="input" type="number" min="5" max="120" id="aiOcTimeoutInput" style="width:100%;margin-top:4px;" value="${esc(oc.timeout_sec || 30)}" />
+              </label>
+            </div>
+            <label class="card-sub">API Base URL（公网强制 HTTPS；本机或局域网私有 IP 允许 HTTP）
+              <input class="input" id="aiOcUrlInput" spellcheck="false" style="width:100%;margin-top:4px;" value="${esc(oc.base_url || "")}" placeholder="例如 https://api.openai.com/v1 或 http://10.10.10.3:8317/v1" />
+            </label>
+            <label class="card-sub">
+              <div style="display:flex;justify-content:space-between;align-items:center;">
+                <span>API Key</span>
+                ${oc.has_api_key ? `<span class="badge green">已加密保存：${esc(oc.api_key_masked)}</span>` : `<span class="badge">未设置</span>`}
+              </div>
+              <div style="display:flex;gap:8px;margin-top:4px;">
+                <input class="input" type="password" autocomplete="new-password" spellcheck="false" id="aiOcKeyInput" style="flex:1;" placeholder="${oc.has_api_key ? "留空保持现有密钥不变，输入新密钥将覆盖" : "粘贴接入商提供的 API Key"}" />
+                ${oc.has_api_key ? `<button type="button" class="btn btn-ghost" id="aiOcClearKeyBtn">清除密钥</button>` : ""}
+              </div>
+            </label>
+            <label class="card-sub">模型名称（Model ID）
+              <div style="display:flex;gap:8px;margin-top:4px;">
+                <input class="input" id="aiOcModelInput" spellcheck="false" style="flex:1;" value="${esc(oc.model || "")}" placeholder="例如 gpt-4o-mini / claude-sonnet-4-5 / qwen-plus" />
+                <button type="button" class="btn" id="aiOcFetchModelsBtn">拉取模型列表</button>
+              </div>
+              <div id="aiOcModelSelectWrap" class="${state.aiOcModels.length ? "" : "hidden"}" style="margin-top:6px;">
+                <select class="select" id="aiOcModelSelect" style="width:100%;">
+                  <option value="">-- 从已拉取的 ${state.aiOcModels.length} 个模型中选择 --</option>
+                  ${state.aiOcModels.map((id) => `<option value="${esc(id)}" ${oc.model === id ? "selected" : ""}>${esc(id)}</option>`).join("")}
+                </select>
+              </div>
+            </label>
+            <div class="toolbar" style="justify-content:flex-end;margin-top:4px;">
+              <button type="button" class="btn" id="aiOcTestBtn">测试自定义连通</button>
+              <button type="button" class="btn btn-primary" id="aiOcSaveBtn">保存自定义配置</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card" id="aiPromptConfigCard">
+        <div class="card-header">
+          <div>
+            <div class="card-title">AI 分析提示词配置 <span class="badge blue">标题与搜索词优化</span></div>
+            <div class="card-sub">自定义「标题与选词 → AI 优化诊断」使用的系统提示词、用户模板、生成参数与额外竞品品牌过滤词（自动持久化保存）</div>
+          </div>
+          <div class="toolbar">
+            <button type="button" class="btn btn-ghost" id="aiPromptResetBtn">恢复默认提示词</button>
+            <button type="button" class="btn btn-primary" id="aiPromptSaveBtn">保存提示词配置</button>
+          </div>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:12px;">
+          <div class="grid-3" style="gap:10px;">
+            <label class="card-sub">Temperature（创造性，0.0~1.0，建议 0.2）
+              <input class="input" type="number" step="0.05" min="0" max="1" id="aiPromptTempInput" style="width:100%;margin-top:4px;" value="${esc(promptsCfg.title_search_temperature ?? 0.2)}" />
+            </label>
+            <label class="card-sub">最大输出 Token（512~32768，思考模型建议 ≥16384）
+              <input class="input" type="number" step="512" min="512" max="32768" id="aiPromptMaxTokInput" style="width:100%;margin-top:4px;" value="${esc(promptsCfg.title_search_max_tokens ?? 8192)}" />
+            </label>
+            <label class="card-sub">额外竞品品牌过滤词（可选，逗号分隔）
+              <input class="input" id="aiPromptBrandExclInput" style="width:100%;margin-top:4px;" value="${esc(promptsCfg.title_search_brand_excludes || "")}" placeholder="如：某小众品牌,型号前缀（自动补充到品牌剥离规则）" />
+            </label>
+          </div>
+          <label class="card-sub">
+            <div style="display:flex;justify-content:space-between;align-items:center;">
+              <span><strong>系统提示词（System Prompt）</strong> — 定义运营专家角色、60 字节合规规则与输出结构</span>
+              <span class="badge" id="aiSysPromptLenBadge">${fmtInt((promptsCfg.title_search_system_prompt || defaultPrompts.title_search_system_prompt || "").length)} 字</span>
+            </div>
+            <textarea class="input ai-prompt-textarea" id="aiSysPromptInput" rows="12" spellcheck="false">${esc(promptsCfg.title_search_system_prompt || defaultPrompts.title_search_system_prompt || "")}</textarea>
+          </label>
+          <label class="card-sub">
+            <div style="display:flex;justify-content:space-between;align-items:center;">
+              <span><strong>用户提示词模板（User Prompt）</strong> — 使用 <code>{{DATA_JSON}}</code> 占位符插入精简后的结构化数据（不写也会自动附在末尾）</span>
+              <span class="badge" id="aiUserPromptLenBadge">${fmtInt((promptsCfg.title_search_user_prompt || defaultPrompts.title_search_user_prompt || "").length)} 字</span>
+            </div>
+            <textarea class="input ai-prompt-textarea" id="aiUserPromptInput" rows="5" spellcheck="false">${esc(promptsCfg.title_search_user_prompt || defaultPrompts.title_search_user_prompt || "")}</textarea>
+          </label>
+          <div class="card-sub" style="line-height:1.6;">
+            提示：保持方案标题格式为 <code>- **候选标题**：&#96;完整标题&#96;</code> 时，系统会自动触发 Python 校验（淘宝 60 字节上限、极限违禁词、竞品词与市场覆盖人气增减）并在报告上方展示快捷复制卡片。
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header" style="margin-bottom:6px;">
+          <div class="card-title">安全保护说明</div>
+          ${info.password_protected
+            ? `<span class="badge green">看板已开启访问密码保护</span>`
+            : `<span class="badge amber">局域网/公网部署建议设置 MIAO_PASSWORD</span>`}
+        </div>
+        <div class="card-sub" style="line-height:1.7;">
+          1. <strong>本地加密落库</strong>：API Key 使用本机独立密钥文件（<code>data/.ai_secret.key</code>，仅当前用户可读 <code>0600</code>）经 Encrypt-then-MAC 加密后存入数据库，不在 Git 仓库中留存。<br />
+          2. <strong>永不回显明文</strong>：查询接口与前端页面绝不返回明文 API Key，异常日志自动脱敏；修改配置时输入框留空会自动沿用已有加密密钥。<br />
+          3. <strong>防 SSRF 与令牌防泄漏</strong>：公网自定义地址强制 <code>https://</code>，禁止云元数据及保留链路地址，请求禁用 301/302 重定向以防 <code>Authorization</code> 令牌被劫持；切换自定义域名时必须重新确认 API Key。
+        </div>
+      </div>`;
+
+    let selectedActiveProv = activeProv;
+    $("aiActiveProvToggle")?.querySelectorAll(".pill").forEach((btn) => btn.addEventListener("click", () => {
+      selectedActiveProv = btn.dataset.aiProv;
+      $("aiActiveProvToggle").querySelectorAll(".pill").forEach((p) => p.classList.toggle("active", p === btn));
+    }));
+    $("aiDsModelSel")?.addEventListener("change", (e) => {
+      $("aiDsCustomModelWrap")?.classList.toggle("hidden", e.target.value !== "__custom__");
+    });
+
+    const readDsForm = () => {
+      const sel = $("aiDsModelSel")?.value || "deepseek-chat";
+      const model = sel === "__custom__" ? ($("aiDsCustomModelInput")?.value || "").trim() : sel;
+      const out = {
+        enabled: Boolean($("aiDsEnabledChk")?.checked),
+        model: model || "deepseek-chat",
+        timeout_sec: Number($("aiDsTimeoutInput")?.value || 30),
+      };
+      const k = ($("aiDsKeyInput")?.value || "").trim();
+      if (k) out.api_key = k;
+      return out;
+    };
+
+    const readOcForm = () => {
+      const out = {
+        enabled: Boolean($("aiOcEnabledChk")?.checked),
+        provider_name: ($("aiOcNameInput")?.value || "").trim() || "自定义 OpenAI 兼容",
+        base_url: ($("aiOcUrlInput")?.value || "").trim(),
+        model: ($("aiOcModelInput")?.value || "").trim(),
+        timeout_sec: Number($("aiOcTimeoutInput")?.value || 30),
+      };
+      const k = ($("aiOcKeyInput")?.value || "").trim();
+      if (k) out.api_key = k;
+      return out;
+    };
+
+    const readPromptsForm = () => ({
+      title_search_system_prompt: ($("aiSysPromptInput")?.value || "").trim(),
+      title_search_user_prompt: ($("aiUserPromptInput")?.value || "").trim(),
+      title_search_temperature: Number($("aiPromptTempInput")?.value ?? 0.2),
+      title_search_max_tokens: Number($("aiPromptMaxTokInput")?.value ?? 8192),
+      title_search_brand_excludes: ($("aiPromptBrandExclInput")?.value || "").trim(),
+    });
+
+    $("aiSysPromptInput")?.addEventListener("input", (e) => {
+      if ($("aiSysPromptLenBadge")) $("aiSysPromptLenBadge").textContent = `${fmtInt(e.target.value.length)} 字`;
+    });
+    $("aiUserPromptInput")?.addEventListener("input", (e) => {
+      if ($("aiUserPromptLenBadge")) $("aiUserPromptLenBadge").textContent = `${fmtInt(e.target.value.length)} 字`;
+    });
+
+    const saveAiConfig = async (payload, okMsg) => {
+      try {
+        await postJson("/api/ai/config", payload);
+        if (okMsg) alert(okMsg);
+        await renderAiConfig();
+      } catch (err) {
+        alert("保存 AI 配置失败：" + err.message);
+      }
+    };
+
+    $("saveAllAiCfgBtn")?.addEventListener("click", () => saveAiConfig({
+      active_provider: selectedActiveProv,
+      providers: { deepseek: readDsForm(), openai_compat: readOcForm() },
+      prompts: readPromptsForm(),
+    }, "AI 模型与提示词配置已保存"));
+
+    $("aiPromptSaveBtn")?.addEventListener("click", () => saveAiConfig({
+      prompts: readPromptsForm(),
+    }, "AI 分析提示词配置已保存"));
+
+    $("aiPromptResetBtn")?.addEventListener("click", () => {
+      if (!confirm("确定要恢复为系统默认的标题与搜索词分析提示词吗？")) return;
+      saveAiConfig({ reset_prompts: true }, "已恢复默认提示词配置");
+    });
+
+    $("aiDsSaveBtn")?.addEventListener("click", () => saveAiConfig({
+      active_provider: selectedActiveProv,
+      providers: { deepseek: readDsForm() },
+    }, "DeepSeek 官方配置已加密保存"));
+
+    $("aiOcSaveBtn")?.addEventListener("click", () => saveAiConfig({
+      active_provider: selectedActiveProv,
+      providers: { openai_compat: readOcForm() },
+    }, "自定义 OpenAI 兼容配置已加密保存"));
+
+    $("aiDsClearKeyBtn")?.addEventListener("click", () => {
+      if (!confirm("确定要清除已保存的 DeepSeek API Key 吗？")) return;
+      saveAiConfig({ providers: { deepseek: { clear_api_key: true } } }, "已清除 DeepSeek API Key");
+    });
+
+    $("aiOcClearKeyBtn")?.addEventListener("click", () => {
+      if (!confirm("确定要清除已保存的自定义 API Key 吗？")) return;
+      saveAiConfig({ providers: { openai_compat: { clear_api_key: true } } }, "已清除自定义 API Key");
+    });
+
+    const runAiTest = async (provKey, btnId) => {
+      const btn = $(btnId);
+      const oldText = btn ? btn.textContent : "";
+      if (btn) { btn.disabled = true; btn.textContent = "测试中..."; }
+      try {
+        const overrides = provKey === "deepseek" ? readDsForm() : readOcForm();
+        const res = await postJson("/api/ai/test", { provider: provKey, overrides });
+        alert(`连通成功！\n模型：${res.model}\n耗时：${res.latency_ms}ms\n回复：${res.reply_preview || "OK"}`);
+        await renderAiConfig();
+      } catch (err) {
+        alert("连通测试失败：" + err.message);
+        await renderAiConfig();
+      } finally {
+        if (btn) { btn.disabled = false; btn.textContent = oldText; }
+      }
+    };
+
+    $("aiDsTestBtn")?.addEventListener("click", () => runAiTest("deepseek", "aiDsTestBtn"));
+    $("aiOcTestBtn")?.addEventListener("click", () => runAiTest("openai_compat", "aiOcTestBtn"));
+
+    $("aiOcModelSelect")?.addEventListener("change", (e) => {
+      if (e.target.value && $("aiOcModelInput")) {
+        $("aiOcModelInput").value = e.target.value;
+      }
+    });
+    $("aiOcModelInput")?.addEventListener("input", (e) => {
+      const sel = $("aiOcModelSelect");
+      if (!sel) return;
+      const v = e.target.value.trim();
+      sel.value = state.aiOcModels.includes(v) ? v : "";
+    });
+
+    $("aiOcFetchModelsBtn")?.addEventListener("click", async () => {
+      const btn = $("aiOcFetchModelsBtn");
+      const oldText = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = "拉取中...";
+      try {
+        const res = await postJson("/api/ai/models", { provider: "openai_compat", overrides: readOcForm() });
+        const list = res.models || [];
+        state.aiOcModels = list;
+        const wrap = $("aiOcModelSelectWrap");
+        const sel = $("aiOcModelSelect");
+        const curVal = ($("aiOcModelInput")?.value || "").trim();
+        if (sel && wrap) {
+          if (list.length) {
+            sel.innerHTML = `<option value="">-- 从已拉取的 ${list.length} 个模型中选择 --</option>`
+              + list.map((id) => `<option value="${esc(id)}" ${curVal === id ? "selected" : ""}>${esc(id)}</option>`).join("");
+            wrap.classList.remove("hidden");
+            if (!curVal && $("aiOcModelInput")) {
+              $("aiOcModelInput").value = list[0];
+              sel.value = list[0];
+            }
+            sel.focus();
+          } else {
+            wrap.classList.add("hidden");
+          }
+        }
+        if (!list.length) {
+          alert("接口连通成功，但未返回模型列表，请手动填写模型 ID。");
+        }
+      } catch (err) {
+        alert("拉取模型列表失败：" + err.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = oldText;
+      }
+    });
+  }
+
   async function renderSettings() {
     const [sys, upd] = await Promise.all([
       api("/api/system/status"),
@@ -3879,6 +4842,7 @@
       else if (state.tab === "sync") await renderSyncCenter();
       else if (state.tab === "auth") await renderAuth();
       else if (state.tab === "notify") await renderNotify();
+      else if (state.tab === "ai") await renderAiConfig();
       else if (state.tab === "overview") await renderOverview();
       else if (state.tab === "analysis") await renderAnalysis();
       else if (state.tab === "explorer") await renderExplorer();
