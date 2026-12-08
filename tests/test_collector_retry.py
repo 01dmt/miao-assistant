@@ -795,6 +795,36 @@ class TestCollectorRetry(unittest.TestCase):
             self.assertIn('"dateRange=2026-12-07|2026-12-07"', cmd)
             self.assertIn("creationflags", extra)
 
+    def test_verify_item_via_sycm_handles_nested_dict_string_and_error_payloads(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "miao.sqlite3"
+            # 1. Nested dict under data.data (previously iterated dict keys -> 'str' has no attribute 'get')
+            nested_payload = {
+                "code": 0,
+                "data": {"data": [{"id": "893508827681", "title": "测试商品", "pictUrl": "//img.alicdn.com/a.jpg"}]},
+            }
+            with patch.object(collector, "_call_json_cli", return_value=nested_payload) as mock_cli:
+                found = collector._verify_item_via_sycm(db, "893508827681")
+            self.assertIsNotNone(found)
+            self.assertEqual(found["title"], "测试商品")
+            self.assertEqual(found["pict_url"], "https://img.alicdn.com/a.jpg")
+            self.assertIn("--referer", mock_cli.call_args[0][1])
+
+            # 2. String payload in data (e.g. error text) raises clean CollectionError instead of AttributeError
+            str_payload = {"code": 0, "data": "系统繁忙，请稍后再试"}
+            with patch.object(collector, "_call_json_cli", return_value=str_payload):
+                with self.assertRaises(collector.CollectionError) as ctx:
+                    collector._verify_item_via_sycm(db, "893508827681")
+            self.assertIn("系统繁忙", str(ctx.exception))
+
+            # 3. Non-zero platform code raises CollectionError with platform message
+            err_payload = {"code": 5001, "message": "无权限访问该商品", "data": "forbidden"}
+            with patch.object(collector, "_call_json_cli", return_value=err_payload):
+                with self.assertRaises(collector.CollectionError) as ctx:
+                    collector._verify_item_via_sycm(db, "893508827681")
+            self.assertEqual(ctx.exception.category, "platform")
+            self.assertIn("无权限访问该商品", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

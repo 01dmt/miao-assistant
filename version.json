@@ -1,7 +1,7 @@
 {
-  "version": "1.0.25",
+  "version": "1.0.26",
   "released_at": "2026-12-08",
-  "notes": "标题与选词新增历史分析回看入口、按商品叶子类目独立缓存的市场搜索排行（日/近7天/近30天各300条，当日自动去重跳过）；新增安全加密的 AI 模型接入配置（DeepSeek 官方 + 自定义 OpenAI 兼容）与可配置提示词，支持标题与搜索词 AI 优化诊断（添加/删除/尝试三维度、淘宝打散单字共用压缩、60字节与合规自动校验、本地报告缓存）",
+  "notes": "修复添加关注商品现场校验接口在生意参谋返回嵌套对象或字符串 data 时报 'str' object has no attribute 'get' 的问题，并补齐 item_archives Referer 与平台错误透传",
   "repo": "01dmt/miao-assistant",
   "branch": "main",
   "mirrors": [

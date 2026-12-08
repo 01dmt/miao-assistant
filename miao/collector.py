@@ -436,14 +436,63 @@ def _normalize_img_url(url: str | None) -> str:
     return u
 
 
+def _extract_sycm_search_rows(payload: Any) -> list[dict[str, Any]]:
+    endpoint = "/cc/common/item/search.json"
+    if isinstance(payload, list):
+        return [r for r in payload if isinstance(r, dict)]
+    if not isinstance(payload, dict):
+        raise CollectionError("sycm", "response", endpoint, "接口返回格式异常（预期对象或列表）")
+    code = payload.get("code")
+    if code not in (None, 0, "0", 200, "200"):
+        msg = _platform_message(payload) or f"平台返回 code={code}"
+        category = _failure_category("sycm", msg, 1)
+        if category == "unknown":
+            category = "platform"
+        raise CollectionError("sycm", category, endpoint, msg)
+
+    raw_data = payload.get("data")
+    if isinstance(raw_data, str):
+        text = raw_data.strip()
+        if text.startswith(("[", "{")):
+            try:
+                raw_data = json.loads(text)
+            except json.JSONDecodeError:
+                raise CollectionError("sycm", "response", endpoint, f"返回数据格式异常：{text[:80]}") from None
+        else:
+            category = _failure_category("sycm", text, 1)
+            if category == "unknown":
+                category = "response"
+            raise CollectionError("sycm", category, endpoint, text or "返回数据为空")
+
+    if isinstance(raw_data, list):
+        return [r for r in raw_data if isinstance(r, dict)]
+    if isinstance(raw_data, dict):
+        for key in ("data", "list", "items", "dataSource", "rows"):
+            nested = raw_data.get(key)
+            if isinstance(nested, list):
+                return [r for r in nested if isinstance(r, dict)]
+        if raw_data.get("itemId") is not None or raw_data.get("id") is not None:
+            return [raw_data]
+        return []
+    return []
+
+
 def _verify_item_via_sycm(db_path: Path, item_id: str) -> dict[str, Any] | None:
     """Call /cc/common/item/search.json to verify item_id and fetch title + main image URL."""
     payload = _call_json_cli(
-        "sycm", ["api", "/cc/common/item/search.json", "--param", f"keyword={item_id}"],
-        db_path=db_path, timeout=25,
+        "sycm",
+        [
+            "api",
+            "/cc/common/item/search.json",
+            "--param",
+            f"keyword={item_id}",
+            "--referer",
+            "https://sycm.taobao.com/cc/item_archives",
+        ],
+        db_path=db_path,
+        timeout=25,
     )
-    rows = payload if isinstance(payload, list) else (payload.get("data") if isinstance(payload, dict) else [])
-    for r in rows or []:
+    for r in _extract_sycm_search_rows(payload):
         rid = str(r.get("itemId") or r.get("id") or "").strip()
         if rid == item_id:
             return {
