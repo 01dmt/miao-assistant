@@ -14,6 +14,7 @@ import time
 from typing import Any, Callable
 import uuid
 
+from . import browser as managed_browser
 from .auth import build_tb_env, build_tb_subprocess_spec, decode_subprocess_output, record_collection_auth
 from .config import ALIMAMA_ROOT, CN, DEFAULT_DB, DEFAULT_EXTENSION_ID, SYCM_ROOT
 from .schema import ensure_miao_schema
@@ -22,7 +23,10 @@ LOGIN_RE = re.compile(
     r"请重新登录|not logged in|you must login system first|登录(?:态|状态)?(?:已)?失效|未登录|登录页|session.expired",
     re.I,
 )
-RISK_RE = re.compile(r"滑块|验证码|操作过于频繁|异常请求|风控|captcha|risk control", re.I)
+RISK_RE = re.compile(
+    r"滑块|验证码|操作过于频繁|异常请求|风控|captcha|risk control|_____tmd_____|/punish\b|rgv587_flag",
+    re.I,
+)
 BRIDGE_RE = re.compile(
     r"阶段：(连接插件|浏览器插件)|(?:取数桥|浏览器插件|插件桥)[^|]*(?:未连接|未连通|连不上|没有返回结果|超时|拒绝)|"
     r"(?:未连接|连不上|没连上|没有连上|未能连接)[^|]*(?:取数桥|浏览器插件)|no current window",
@@ -213,6 +217,19 @@ def _platform_message(payload: dict) -> str:
     return " ".join(str(x) for x in (payload.get("message"), payload.get("msg"), info.get("message")) if x)
 
 
+def _is_punish_payload(payload: dict) -> bool:
+    """Detect Taobao/Alibaba Baxia TMD slider-verification intercept payloads."""
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+    for container in (payload, data):
+        if container.get("rgv587_flag"):
+            return True
+        for k in ("url", "redirect", "redirectUrl"):
+            val = container.get(k)
+            if isinstance(val, str) and ("_____tmd_____" in val or "/punish" in val.lower()):
+                return True
+    return False
+
+
 def _num(v: Any) -> float | None:
     if isinstance(v, dict):
         v = v.get("value")
@@ -294,15 +311,23 @@ def _call_json_cli(
     on_retry: Callable[[int, int, str], None] | None = None,
 ) -> dict | list:
     checked_at = datetime.now(CN).isoformat()
+    effective_db = db_path or DEFAULT_DB
+    endpoint = argv_tail[1].split("?", 1)[0] if argv_tail and argv_tail[0] == "api" and len(argv_tail) > 1 else (argv_tail[0] if argv_tail else "")
+    mgr = managed_browser.get_manager()
     try:
+        wake = mgr.ensure_ready_for_collection(effective_db)
+        if not wake.get("ready"):
+            raise CollectionError(platform, "bridge", endpoint, str(wake.get("error") or "专用后台浏览器未就绪"))
         payload = _run_json_cli(
-            platform, argv_tail, _tb_env(db_path or DEFAULT_DB), timeout=timeout,
+            platform, argv_tail, _tb_env(effective_db), timeout=timeout,
             out_file=out_file, max_retries=max_retries, retry_delay=retry_delay, on_retry=on_retry,
         )
     except CollectionError as exc:
         if db_path is not None:
             record_collection_auth(db_path, platform, exc.category, checked_at)
         raise
+    finally:
+        mgr.mark_activity()
     if db_path is not None:
         info = payload if isinstance(payload, dict) else {}
         code = info.get("code")
@@ -409,6 +434,14 @@ def _run_json_cli(
             raise CollectionError(platform, "login", endpoint, "平台要求重新登录（code=5810）")
         if LOGIN_RE.search(message):
             raise CollectionError(platform, "login", endpoint, message)
+        if _is_punish_payload(payload):
+            site = "生意参谋" if platform == "sycm" else "万相台"
+            raise CollectionError(
+                platform,
+                "risk",
+                endpoint,
+                f"触发平台滑块验证（_____tmd_____/punish），请在 Chrome/Edge 打开{site}完成滑块验证后重试",
+            )
         if RISK_RE.search(message):
             raise CollectionError(platform, "risk", endpoint, message)
     return payload

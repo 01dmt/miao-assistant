@@ -837,7 +837,19 @@ class TestCollectorRetry(unittest.TestCase):
             with patch.object(collector, "_call_json_cli", return_value=weird_dict):
                 with self.assertRaises(collector.CollectionError) as ctx:
                     collector._verify_item_via_sycm(db, "893508827681")
+            self.assertEqual(ctx.exception.category, "risk")
             self.assertIn("rgv587_flag", str(ctx.exception))
+
+            # 5b. Baxia _____tmd_____/punish payload from CLI is classified as risk with clear Chinese guidance
+            punish_json = '{"code": 0, "data": {"url": "https://sycm.taobao.com:443//cc/common/item/search.json/_____tmd_____/punish?x5secdata=abc"}}'
+            punish_proc = subprocess.CompletedProcess([], 0, punish_json.encode("utf-8"), b"")
+            with patch.object(collector, "_tb_launcher", return_value=Path("/bin/true")), \
+                 patch.object(collector, "_tb_env", return_value={}), \
+                 patch.object(collector.subprocess, "run", return_value=punish_proc):
+                with self.assertRaises(collector.CollectionError) as ctx:
+                    collector._call_json_cli("sycm", ["api", "/cc/common/item/search.json"], max_retries=0)
+            self.assertEqual(ctx.exception.category, "risk")
+            self.assertIn("滑块验证", ctx.exception.detail)
 
             # 6. Empty search list falls back to live overview check (succeeds if item belongs to current shop)
             def fallback_ok(platform, argv, **kwargs):
