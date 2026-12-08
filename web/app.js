@@ -3067,15 +3067,35 @@
     }
   }
 
-  async function renderAuth() {
+  async function renderAuth(managedBrowserOverride = null) {
     const info = await api("/api/auth/config");
     const cfg = info.config || {};
     const last = info.last_check || null;
     const builtinBrowser = info.builtin_browser || {};
+    const mb = managedBrowserOverride || info.managed_browser || {};
+    const mbCfg = mb.config || {};
     const builtinBrowserUrl = resolveBuiltinBrowserUrl(builtinBrowser);
     const autoBuiltinBrowserUrl = resolveBuiltinBrowserUrl(builtinBrowser, true);
     const alimamaLoginHref = builtinBrowserUrl || "https://one.alimama.com";
     const sycmLoginHref = builtinBrowserUrl || "https://sycm.taobao.com";
+
+    const mbBadge = mb.running
+      ? (mb.visible
+        ? `<span class="badge amber">登录窗口已显示${mb.pid ? ` · PID ${esc(mb.pid)}` : ""}</span>`
+        : `<span class="badge green">后台隐身运行中${mb.pid ? ` · PID ${esc(mb.pid)}` : ""}</span>`)
+      : (mbCfg.enabled
+        ? (mbCfg.idle_release
+          ? `<span class="badge">省内存待命 · 采集自动唤醒</span>`
+          : `<span class="badge amber">已启用 · 未启动</span>`)
+        : `<span class="badge">未启用</span>`);
+    const mbExtBadge = mb.extension_installed
+      ? (mb.extension_enabled
+        ? `<span class="badge green">已安装${mb.extension_version ? ` v${esc(mb.extension_version)}` : ""}</span>`
+        : `<span class="badge amber">已安装但被停用</span>`)
+      : `<span class="badge amber">未安装（首次需加载一次）</span>`;
+    const mbBrowserLabel = mb.resolved_browser === "edge"
+      ? "Microsoft Edge"
+      : (mb.resolved_browser === "chrome" ? "Google Chrome" : (mb.resolved_binary || "未检测到浏览器"));
 
     $("viewRoot").innerHTML = `
       <div class="card">
@@ -3104,6 +3124,102 @@
               <div class="kpi-sub"></div>
             </div>`).join("")}
         </div>
+      </div>
+
+      <div class="card" id="managedBrowserCard">
+        <div class="card-header">
+          <div>
+            <div class="card-title" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <span>免开日常浏览器 · 专用后台浏览器</span>
+              ${mbBadge}
+            </div>
+            <div class="card-sub">
+              使用独立 Edge/Chrome 目录后台隐身运行，与日常浏览器彻底隔离（不占任务栏，随便关自己浏览器也不断采；热更新自动保留登录态）
+            </div>
+          </div>
+          <div class="toolbar">
+            <button class="btn ${!mb.extension_installed || !mb.running ? "btn-primary" : ""}" id="mbShowBtn">${mb.extension_installed ? "弹出登录窗口" : "打开首次配置窗口"}</button>
+            ${mb.running ? `<button class="btn btn-primary" id="mbHideBtn">隐藏到后台${mbCfg.enabled ? "" : "并启用"}</button>` : ""}
+            ${!mb.running && mb.extension_installed ? `<button class="btn" id="mbStartHiddenBtn">后台隐身启动</button>` : ""}
+            ${mb.running ? `<button class="btn" id="mbStopBtn">优雅关闭</button>` : ""}
+            <button class="btn" id="mbRefreshBtn">刷新状态</button>
+          </div>
+        </div>
+
+        <div class="kpi-grid" style="margin-bottom:12px;">
+          <div class="kpi-card">
+            <div class="kpi-label"><span>专用浏览器内核</span><span class="badge">${mb.supported ? "Windows 隐身支持" : esc(mb.platform || "桌面端")}</span></div>
+            <div class="kpi-value" style="font-size:15px;">${esc(mbBrowserLabel)}</div>
+            <div class="kpi-sub" title="${esc(mb.profile_dir || "")}">独立目录：data/browser-profile${mb.memory_mb != null ? ` · 约 ${esc(mb.memory_mb)} MB` : ""}</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label"><span>专用目录取数桥插件</span>${mbExtBadge}</div>
+            <div class="kpi-value" style="font-size:15px;">${mb.extension_installed ? (mb.extension_enabled ? "已就绪" : "请启用扩展") : "待首次加载"}</div>
+            <div class="kpi-sub">
+              <button type="button" class="btn" id="mbCopyExtPathBtn" style="padding:2px 8px;font-size:12px;">复制插件目录路径</button>
+            </div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label"><span>专属实例绑定（防多浏览器冲突）</span>${mb.effective_binding ? `<span class="badge green">已绑定</span>` : `<span class="badge">自动匹配</span>`}</div>
+            <div class="kpi-value" style="font-size:15px;">${esc(mb.effective_binding || "尚未识别")}</div>
+            <div class="kpi-sub">
+              <button type="button" class="btn" id="mbBindBtn" style="padding:2px 8px;font-size:12px;">重新识别绑定</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="grid-2" style="gap:12px;">
+          <div style="display:flex;flex-direction:column;gap:8px;">
+            <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
+              <input type="checkbox" id="mbEnabledChk" ${mbCfg.enabled ? "checked" : ""} />
+              <span><strong>启用专用后台浏览器接管采集</strong>（采集/检测前自动唤醒并绑定专用实例）</span>
+            </label>
+            <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
+              <input type="checkbox" id="mbAutoStartChk" ${mbCfg.auto_start !== false ? "checked" : ""} />
+              <span>随喵助理启动自动隐身运行（仅后台常驻模式生效）</span>
+            </label>
+            <label class="card-sub">运行策略
+              <select class="select" id="mbIdleModeSel" style="width:100%;margin-top:4px;">
+                <option value="resident" ${!mbCfg.idle_release ? "selected" : ""}>后台常驻（默认推荐 · 约 100~200MB，秒连采集，登录态最稳）</option>
+                <option value="ondemand" ${mbCfg.idle_release ? "selected" : ""}>省内存按需模式（闲置自动优雅关闭，下次采集前自动隐身唤醒）</option>
+              </select>
+            </label>
+            <div id="mbIdleMinWrap" style="display:${mbCfg.idle_release ? "flex" : "none"};align-items:center;gap:8px;font-size:13px;">
+              <span>闲置释放阈值（分钟）：</span>
+              <input class="input" id="mbIdleMinInput" type="number" min="3" max="120" value="${esc(mbCfg.idle_minutes || 10)}" style="width:90px;" />
+              <span class="card-sub">整点计划任务前 3 分钟内不会关闭</span>
+            </div>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:8px;">
+            <label class="card-sub">浏览器选择
+              <select class="select" id="mbBrowserSel" style="width:100%;margin-top:4px;">
+                <option value="auto" ${(mbCfg.browser || "auto") === "auto" ? "selected" : ""}>自动（Windows 优先系统自带 Edge，其次 Chrome）</option>
+                <option value="edge" ${mbCfg.browser === "edge" ? "selected" : ""}>Microsoft Edge</option>
+                <option value="chrome" ${mbCfg.browser === "chrome" ? "selected" : ""}>Google Chrome</option>
+                <option value="custom" ${mbCfg.browser === "custom" ? "selected" : ""}>自定义浏览器路径</option>
+              </select>
+            </label>
+            <div id="mbCustomPathWrap" style="display:${mbCfg.browser === "custom" || mbCfg.binary_path ? "block" : "none"};">
+              <label class="card-sub">浏览器可执行文件路径
+                <input class="input" id="mbBinaryInput" style="width:100%;margin-top:4px;" value="${esc(mbCfg.binary_path || "")}" placeholder="如 C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe" />
+              </label>
+            </div>
+            <div class="toolbar" style="margin-top:4px;">
+              <button class="btn btn-primary" id="mbSaveBtn">保存后台浏览器设置</button>
+              <span class="card-sub" id="mbStatusHint">${mb.last_error ? esc(mb.last_error) : ""}</span>
+            </div>
+          </div>
+        </div>
+
+        <details style="margin-top:10px;" ${!mb.extension_installed ? "open" : ""}>
+          <summary style="cursor:pointer;font-size:13px;font-weight:600;">首次配置只需 1 分钟（之后即可彻底关掉日常浏览器）</summary>
+          <div class="code-block" style="margin-top:8px;">1. 点击上方「打开首次配置窗口」，会弹出独立的专用 Edge/Chrome 窗口（已自动开启开发人员模式）。
+2. 在扩展页点击「加载解压缩的扩展」，选择目录：
+   ${esc(mb.extension_path || info.extension_path || "")}
+   然后在旁边已自动打开的标签页登录「万相台」与「生意参谋」。
+3. 登录完成后，不要点浏览器右上角 × 关闭，回到这里点「隐藏到后台并启用」——窗口会立刻从桌面和任务栏隐藏，定时采集照常全自动运行！
+   （以后若收到登录过期提示，点「弹出登录窗口」扫一次码再点「隐藏到后台」即可，全程不重启进程、不掉登录。）</div>
+        </details>
       </div>
 
       <div class="grid-2">
@@ -3211,6 +3327,90 @@
       alert(r.ok ? `已切换到账号：${name}` : `切换失败：${r.output}`);
       await doCheck();
     }));
+
+    // Dedicated managed background browser controls
+    $("mbIdleModeSel")?.addEventListener("change", (e) => {
+      const wrap = $("mbIdleMinWrap");
+      if (wrap) wrap.style.display = e.target.value === "ondemand" ? "flex" : "none";
+    });
+    $("mbBrowserSel")?.addEventListener("change", (e) => {
+      const wrap = $("mbCustomPathWrap");
+      if (wrap) wrap.style.display = e.target.value === "custom" ? "block" : "none";
+    });
+    $("mbCopyExtPathBtn")?.addEventListener("click", async (e) => {
+      const p = mb.extension_path || info.extension_path || "";
+      if (!p) return;
+      try {
+        await navigator.clipboard.writeText(p);
+        const btn = e.currentTarget;
+        const old = btn.textContent;
+        btn.textContent = "已复制路径 ✓";
+        setTimeout(() => { btn.textContent = old; }, 1600);
+      } catch {
+        prompt("请手动复制插件目录路径：", p);
+      }
+    });
+    const runMbAction = async (payload, btnEl, busyLabel) => {
+      const old = btnEl?.textContent;
+      if (btnEl) { btnEl.disabled = true; btnEl.textContent = busyLabel; }
+      try {
+        const res = await postJson("/api/browser/action", payload);
+        if (res.message) {
+          const hint = $("mbStatusHint");
+          if (hint) hint.textContent = res.message;
+        }
+        await renderAuth();
+      } catch (err) {
+        alert("操作失败：" + err.message);
+        if (btnEl) { btnEl.disabled = false; btnEl.textContent = old; }
+      }
+    };
+    $("mbShowBtn")?.addEventListener("click", (e) => runMbAction({ action: mb.extension_installed ? "show" : "setup" }, e.currentTarget, "正在打开窗口..."));
+    $("mbHideBtn")?.addEventListener("click", (e) => runMbAction({ action: "hide", enable: !mbCfg.enabled }, e.currentTarget, "正在隐藏..."));
+    $("mbStartHiddenBtn")?.addEventListener("click", (e) => runMbAction({ action: "start_hidden" }, e.currentTarget, "正在隐身启动..."));
+    $("mbStopBtn")?.addEventListener("click", (e) => runMbAction({ action: "stop" }, e.currentTarget, "正在优雅关闭..."));
+    $("mbBindBtn")?.addEventListener("click", (e) => runMbAction({ action: "refresh_binding" }, e.currentTarget, "识别中..."));
+    $("mbRefreshBtn")?.addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      btn.textContent = "刷新中...";
+      try {
+        const st = await api("/api/browser/status?memory=1");
+        await renderAuth(st);
+      } catch (err) {
+        alert("刷新失败：" + err.message);
+        btn.disabled = false;
+        btn.textContent = "刷新状态";
+      }
+    });
+    $("mbSaveBtn")?.addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      btn.textContent = "保存中...";
+      try {
+        const enabled = Boolean($("mbEnabledChk")?.checked);
+        const auto_start = Boolean($("mbAutoStartChk")?.checked);
+        const idle_release = ($("mbIdleModeSel")?.value === "ondemand");
+        const idle_minutes = Number($("mbIdleMinInput")?.value || 10);
+        const browserSel = $("mbBrowserSel")?.value || "auto";
+        const binary_path = ($("mbBinaryInput")?.value || "").trim();
+        await postJson("/api/browser/config", {
+          enabled,
+          auto_start,
+          idle_release,
+          idle_minutes,
+          browser: browserSel,
+          binary_path: browserSel === "custom" ? binary_path : "",
+          start_now: enabled && !idle_release,
+        });
+        alert("专用后台浏览器设置已保存");
+        await renderAuth();
+      } catch (err) {
+        alert("保存失败：" + err.message);
+        btn.disabled = false;
+        btn.textContent = "保存后台浏览器设置";
+      }
+    });
   }
 
   async function renderNotify() {

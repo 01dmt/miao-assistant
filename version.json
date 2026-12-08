@@ -1,7 +1,7 @@
 {
-  "version": "1.0.28",
+  "version": "1.0.29",
   "released_at": "2026-12-08",
-  "notes": "识别淘宝/生意参谋 _____tmd_____/punish 与 rgv587_flag 滑块风控拦截，统一归类为「平台验证或限制」、自动更新账号状态并给出明确的浏览器滑块验证恢复指引",
+  "notes": "Windows 新增免开日常浏览器的「专用后台浏览器」模式（独立 Edge/Chrome Profile + Win32 原生隐身/弹出登录窗切换、自动实例绑定、支持后台常驻与省内存按需唤醒双策略）；新增 Windows 无黑框静默启动（pythonw.exe + 日志自动落盘）与右下角系统托盘猫猫图标（左键打开看板、右键切换登录窗/查看日志/优雅退出）",
   "repo": "01dmt/miao-assistant",
   "branch": "main",
   "mirrors": [

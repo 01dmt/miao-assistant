@@ -25,7 +25,7 @@ from urllib.request import urlopen
 import uuid
 import webbrowser
 
-from . import ai, auth, collector, notify, query as mq, sysops, updater
+from . import ai, auth, browser, collector, notify, query as mq, sysops, tray, updater
 from .config import ALIMAMA_ROOT, CN, DEFAULT_DB, ROOT
 from .schema import ensure_miao_schema
 
@@ -405,10 +405,15 @@ def make_handler(
                         "connections": auth.get_auth_connections(db_path),
                         "extension_path": str(ALIMAMA_ROOT / "extension" / "unpacked"),
                         "builtin_browser": auth.get_builtin_browser_info(db_path),
+                        "managed_browser": browser.get_manager().get_status(db_path),
                     })
                     return
                 if path == "/api/auth/status":
                     self._send_json({"connections": auth.get_auth_connections(db_path)})
+                    return
+                if path == "/api/browser/status":
+                    inc_mem = (_first(qs, "memory") or "").lower() in ("1", "true", "yes")
+                    self._send_json(browser.get_manager().get_status(db_path, include_memory=inc_mem))
                     return
                 if path == "/api/notify/config":
                     self._send_json({
@@ -796,6 +801,41 @@ def make_handler(
                     self._send_json(auth.check_auth_status(db_path))
                 elif path == "/api/auth/account":
                     self._send_json(auth.manage_account(db_path, str(body.get("action") or ""), str(body.get("name") or "")))
+                elif path == "/api/browser/config":
+                    saved = browser.save_browser_config(db_path, body)
+                    mgr = browser.get_manager()
+                    if saved.get("enabled") and body.get("start_now") and not saved.get("idle_release"):
+                        ext = browser.inspect_profile_extension(browser.get_profile_dir(db_path))
+                        if ext.get("installed") and ext.get("enabled") and not mgr.is_running(db_path):
+                            mgr.start(db_path, visible=False)
+                    self._send_json({"ok": True, "config": saved, "status": mgr.get_status(db_path)})
+                elif path == "/api/browser/action":
+                    action = str(body.get("action") or "").strip().lower()
+                    mgr = browser.get_manager()
+                    if action == "setup":
+                        res = mgr.open_setup_or_login(db_path, force_setup=True)
+                    elif action in ("show", "login"):
+                        res = mgr.open_setup_or_login(db_path, force_setup=False)
+                    elif action == "start_hidden":
+                        res = mgr.start(db_path, visible=False)
+                    elif action == "hide":
+                        res = mgr.hide(db_path, auto_bind=True)
+                        if res.get("ok") and body.get("enable"):
+                            browser.save_browser_config(db_path, {"enabled": True})
+                            res["status"] = mgr.get_status(db_path)
+                    elif action == "stop":
+                        res = mgr.stop(db_path, reason="manual")
+                    elif action == "refresh_binding":
+                        inst = mgr._maybe_persist_instance_binding(db_path, browser.get_profile_dir(db_path))
+                        res = {
+                            "ok": True,
+                            "instance_id": inst,
+                            "message": f"已识别并绑定专用浏览器实例：{inst}" if inst else "暂未在专用浏览器中检测到取数桥实例编号（请先加载插件并保持启动几秒后重试）",
+                            "status": mgr.get_status(db_path),
+                        }
+                    else:
+                        raise ValueError(f"不支持的专用浏览器操作：{action}")
+                    self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
                 elif path == "/api/notify/config":
                     saved = notify.save_notify_config(db_path, body)
                     self._send_json({"config": saved})
@@ -853,6 +893,10 @@ def make_handler(
                     if not body.get("confirm"):
                         self._send_json({"ok": False, "error": "缺少确认参数 confirm=true"}, HTTPStatus.BAD_REQUEST)
                         return
+                    try:
+                        browser.get_manager().stop(db_path, reason="shutdown")
+                    except Exception:
+                        pass
                     killed_others = sysops.cleanup_other_miao_processes()
                     self._send_json({
                         "ok": True,
@@ -936,6 +980,52 @@ def _is_miao_running(port: int) -> bool:
     return info is not None and not bool(info.get("restarting"))
 
 
+def _resolve_restart_python(executable: str, *, keep_console: bool = False, is_windows: bool | None = None) -> str:
+    """On Windows, prefer pythonw.exe for silent background restart when not in --console mode."""
+    win = (os.name == "nt") if is_windows is None else is_windows
+    if not win or keep_console:
+        return executable
+    exe_path = Path(executable)
+    if exe_path.name.lower() == "python.exe":
+        pyw = exe_path.with_name("pythonw.exe")
+        if pyw.is_file():
+            return str(pyw)
+    return executable
+
+
+def _configure_stdio(log_file: Path, *, keep_console: bool = False) -> Any:
+    """Ensure UTF-8 stdio and redirect to server.log when running under pythonw.exe or hidden console on Windows."""
+    opened_log = None
+    need_log_redirect = (sys.stdout is None or sys.stderr is None)
+    if os.name == "nt" and not keep_console and not need_log_redirect:
+        if tray.hide_own_console_window():
+            need_log_redirect = True
+    if need_log_redirect:
+        try:
+            log_file.parent.mkdir(parents=True, exist_ok=True)
+            opened_log = open(log_file, "a", encoding="utf-8", errors="replace", buffering=1)
+            sys.stdout = opened_log
+            sys.stderr = opened_log
+            return opened_log
+        except OSError:
+            try:
+                opened_log = open(os.devnull, "w", encoding="utf-8")
+                if sys.stdout is None:
+                    sys.stdout = opened_log
+                if sys.stderr is None:
+                    sys.stderr = opened_log
+                return opened_log
+            except OSError:
+                return None
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+    return None
+
+
 def _spawn_restarted_server(restart_cmd: list[str], cwd: Path) -> None:
     kwargs: dict[str, Any] = {"cwd": str(cwd), "close_fds": True}
     if os.name == "nt":
@@ -949,19 +1039,19 @@ def _spawn_restarted_server(restart_cmd: list[str], cwd: Path) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    for stream in (sys.stdout, sys.stderr):
-        if hasattr(stream, "reconfigure"):
-            try:
-                stream.reconfigure(encoding="utf-8", errors="replace")
-            except Exception:
-                pass
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     p = argparse.ArgumentParser(description="启动喵助理本地数据看板服务。")
     p.add_argument("--db", type=Path, default=DEFAULT_DB)
     p.add_argument("--host", default=os.environ.get("MIAO_HOST") or "127.0.0.1")
     p.add_argument("--port", type=int, default=int(os.environ.get("MIAO_PORT") or "4320"))
     p.add_argument("--open", action="store_true")
+    p.add_argument("--console", action="store_true", help="Windows 下保留控制台黑框用于调试")
+    p.add_argument("--no-tray", action="store_true", help="禁用 Windows 右下角系统托盘图标")
     args = p.parse_args(raw_argv)
+    keep_console = bool(args.console) or (os.environ.get("MIAO_CONSOLE") or "").strip().lower() in ("1", "true", "yes")
+    disable_tray = bool(args.no_tray) or (os.environ.get("MIAO_NO_TRAY") or "").strip().lower() in ("1", "true", "yes")
+    log_file = args.db.parent / "logs" / "server.log"
+    stdio_handle = _configure_stdio(log_file, keep_console=keep_console)
     password = (os.environ.get("MIAO_PASSWORD") or "").strip()
     enable_hourly = (os.environ.get("MIAO_ENABLE_HOURLY_SCHEDULER") or "").strip().lower() in ("1", "true", "yes")
 
@@ -1056,6 +1146,7 @@ def main(argv: list[str] | None = None) -> int:
 
     server_holder.append(server)
     sysops.restore_keep_awake_on_startup(args.db.parent)
+    browser.on_server_startup(args.db)
     scheduler_stop = threading.Event()
     _start_daily_auto_scheduler(
         args.db,
@@ -1075,6 +1166,22 @@ def main(argv: list[str] | None = None) -> int:
                         return
                     pending = bool(restart_state["pending"])
                 # Also detect external hot updates (e.g. CLI updater / git pull) every ~30s
+                # and check dedicated browser idle-memory release policy
+                if tick % 6 == 0:
+                    try:
+                        safe_idle, _ = check_restart_safety(
+                            args.db,
+                            attempted_daily_slots=attempted_daily_slots,
+                            attempted_hourly_slots=attempted_hourly_slots,
+                        )
+                        rel = browser.get_manager().maybe_idle_release(args.db, is_busy=not safe_idle)
+                        if rel.get("released"):
+                            print(
+                                f"[{datetime.now(CN).strftime('%H:%M:%S')}] 专用后台浏览器闲置已超时，已优雅关闭释放内存（下次采集自动隐身唤醒）",
+                                flush=True,
+                            )
+                    except Exception:
+                        pass
                 if not pending and tick % 6 == 0:
                     disk_ver = str(updater.load_local_version(ROOT).get("version") or "0.0.0")
                     if updater.is_newer_version(disk_ver, running_version):
@@ -1106,8 +1213,35 @@ def main(argv: list[str] | None = None) -> int:
 
     threading.Thread(target=_safe_restart_watcher, name="miao-safe-restart", daemon=True).start()
 
-    print(f"🐱 喵助理已启动：http://{args.host}:{args.port}/" + (" (已启用访问密码)" if password else ""))
-    print(f"数据源：{args.db}" + (" | 内置整点采集已开启" if enable_hourly else ""))
+    tray_icon: tray.WindowsTrayIcon | None = None
+    if os.name == "nt" and not disable_tray:
+        def _quit_from_tray() -> None:
+            try:
+                browser.get_manager().stop(args.db, reason="shutdown")
+            except Exception:
+                pass
+            try:
+                sysops.cleanup_other_miao_processes()
+            except Exception:
+                pass
+            request_shutdown()
+
+        tray_icon = tray.WindowsTrayIcon(
+            url=url,
+            tooltip=f"喵助理 v{running_version} 运行中 · 端口 {args.port}",
+            root=ROOT,
+            data_dir=args.db.parent,
+            log_file=log_file,
+            on_open_web=lambda: webbrowser.open(url),
+            on_show_browser=lambda: browser.get_manager().open_setup_or_login(args.db),
+            on_hide_browser=lambda: browser.get_manager().hide(args.db, auto_bind=True),
+            get_browser_state=lambda: browser.get_manager().get_status(args.db),
+            on_quit=_quit_from_tray,
+        )
+        tray_icon.start()
+
+    print(f"🐱 喵助理已启动：http://{args.host}:{args.port}/" + (" (已启用访问密码)" if password else ""), flush=True)
+    print(f"数据源：{args.db}" + (" | 内置整点采集已开启" if enable_hourly else ""), flush=True)
     if args.open:
         webbrowser.open(url)
     try:
@@ -1115,14 +1249,23 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         print("\n喵助理服务已停止。")
     finally:
+        if tray_icon is not None:
+            tray_icon.stop()
         scheduler_stop.set()
         sysops._KEEP_AWAKE_MGR.stop()
         server.server_close()
 
     if restart_state["requested"]:
-        restart_cmd = [sys.executable, "-X", "utf8", "-m", "miao.server", *[a for a in raw_argv if a != "--open"]]
+        restart_py = _resolve_restart_python(sys.executable, keep_console=keep_console)
+        restart_cmd = [restart_py, "-X", "utf8", "-m", "miao.server", *[a for a in raw_argv if a != "--open"]]
         print(f"更新完成，正在重启喵助理：{' '.join(restart_cmd)}", flush=True)
         _spawn_restarted_server(restart_cmd, ROOT)
+    if stdio_handle is not None:
+        try:
+            stdio_handle.flush()
+            stdio_handle.close()
+        except Exception:
+            pass
     return 0
 
 

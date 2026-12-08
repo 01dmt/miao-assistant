@@ -11,6 +11,7 @@ import sqlite3
 import subprocess
 from typing import Any
 
+from . import browser as managed_browser
 from .config import ALIMAMA_ROOT, CN, DEFAULT_DB, DEFAULT_EXTENSION_ID, ROOT, SYCM_ROOT
 from .schema import ensure_miao_schema
 
@@ -201,6 +202,9 @@ def build_tb_env(db_path: Path = DEFAULT_DB) -> dict[str, str]:
         env["TB_ACCOUNT"] = cfg["account"]
     else:
         env.pop("TB_ACCOUNT", None)
+    binding = managed_browser.get_manager().get_effective_binding(db_path)
+    if binding:
+        env["TB_BROWSER"] = binding
     return env
 
 
@@ -358,26 +362,43 @@ def check_auth_status(db_path: Path = DEFAULT_DB) -> dict[str, Any]:
     """Run live read-only checks on browser account, alimama login, and sycm login."""
     check_started_at = datetime.now(CN).isoformat()
     cfg = get_auth_config(db_path)
+    mgr = managed_browser.get_manager()
+    wake = mgr.ensure_ready_for_collection(db_path)
+    if not wake.get("ready"):
+        err_msg = str(wake.get("error") or "专用后台浏览器未就绪")
+        checked_at = datetime.now(CN).isoformat(timespec="seconds")
+        return {
+            "checked_at": checked_at,
+            "config": cfg,
+            "ready": False,
+            "current_account": "",
+            "saved_accounts": [],
+            "extension_path": str(ALIMAMA_ROOT / "extension" / "unpacked"),
+            "alimama": {"ok": False, "code": 1, "summary": "专用后台浏览器未就绪", "detail": err_msg, "checked_at": checked_at},
+            "sycm": {"ok": False, "code": 1, "summary": "专用后台浏览器未就绪", "detail": err_msg, "checked_at": checked_at},
+        }
     env = build_tb_env(db_path)
+    try:
+        # 1. Account list (only meaningful in extension/auto mode)
+        current_account = ""
+        saved_accounts: list[dict[str, str]] = []
+        acc_rc, acc_out = _run_tb("alimama", ["account", "list"], env, timeout=25)
+        if acc_rc == 0:
+            current_account, saved_accounts = _parse_account_list(acc_out)
 
-    # 1. Account list (only meaningful in extension/auto mode)
-    current_account = ""
-    saved_accounts: list[dict[str, str]] = []
-    acc_rc, acc_out = _run_tb("alimama", ["account", "list"], env, timeout=25)
-    if acc_rc == 0:
-        current_account, saved_accounts = _parse_account_list(acc_out)
+        # 2. Alimama doctor
+        ali_checked_at = datetime.now(CN).isoformat()
+        ali_rc, ali_out = _run_tb("alimama", ["alimama", "doctor"], env, timeout=45)
+        ali_ok = ali_rc == 0 and ("checkAccess 通过" in ali_out or "登录态有效" in ali_out)
+        ali_summary = "万相台登录态有效" if ali_ok else "万相台未登录或取数桥未连通"
 
-    # 2. Alimama doctor
-    ali_checked_at = datetime.now(CN).isoformat()
-    ali_rc, ali_out = _run_tb("alimama", ["alimama", "doctor"], env, timeout=45)
-    ali_ok = ali_rc == 0 and ("checkAccess 通过" in ali_out or "登录态有效" in ali_out)
-    ali_summary = "万相台登录态有效" if ali_ok else "万相台未登录或取数桥未连通"
-
-    # 3. SYCM doctor
-    sycm_checked_at = datetime.now(CN).isoformat()
-    sycm_rc, sycm_out = _run_tb("sycm", ["sycm", "doctor"], env, timeout=45)
-    sycm_ok = sycm_rc == 0 and "probe = ok" in sycm_out
-    sycm_summary = "生意参谋登录态有效" if sycm_ok else "生意参谋未登录或取数桥未连通"
+        # 3. SYCM doctor
+        sycm_checked_at = datetime.now(CN).isoformat()
+        sycm_rc, sycm_out = _run_tb("sycm", ["sycm", "doctor"], env, timeout=45)
+        sycm_ok = sycm_rc == 0 and "probe = ok" in sycm_out
+        sycm_summary = "生意参谋登录态有效" if sycm_ok else "生意参谋未登录或取数桥未连通"
+    finally:
+        mgr.mark_activity()
 
     checked_at = datetime.now(CN).isoformat(timespec="seconds")
     result = {
@@ -413,9 +434,16 @@ def manage_account(db_path: Path, action: str, name: str = "") -> dict[str, Any]
         raise ValueError("action 仅支持 save / use / check / list")
     if action in ("save", "use") and not name.strip():
         raise ValueError(f"执行 {action} 需要提供账号名称")
+    mgr = managed_browser.get_manager()
+    wake = mgr.ensure_ready_for_collection(db_path)
+    if not wake.get("ready"):
+        return {"ok": False, "code": 1, "output": str(wake.get("error") or "专用后台浏览器未就绪")}
     env = build_tb_env(db_path)
     argv = ["account", action] + ([name.strip()] if name.strip() else [])
-    rc, out = _run_tb("alimama", argv, env, timeout=45)
+    try:
+        rc, out = _run_tb("alimama", argv, env, timeout=45)
+    finally:
+        mgr.mark_activity()
     if action == "use" and rc == 0:
         cfg = get_auth_config(db_path)
         with sqlite3.connect(db_path) as conn:
