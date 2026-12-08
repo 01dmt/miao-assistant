@@ -2831,9 +2831,10 @@
       btn.disabled = true;
       btn.textContent = "校验商品ID中...";
       try {
-        await postJson("/api/watched", { action: "add", shop: state.shop, item_id: iid, alias });
+        const res = await postJson("/api/watched", { action: "add", shop: state.shop, item_id: iid, alias });
+        if (!state.shop && res?.added?.shop) state.shop = res.added.shop;
         state.hourlyFocusItemId = iid;
-        renderSyncCenter();
+        await renderSyncCenter();
       } catch (err) {
         alert(err.message);
         btn.disabled = false;

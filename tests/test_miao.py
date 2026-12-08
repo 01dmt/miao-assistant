@@ -103,6 +103,30 @@ class MiaoAssistantTests(unittest.TestCase):
             self.assertEqual(r.status, 200, ep)
             self.assertIsInstance(data, dict)
 
+        # Adding a watched item on a brand-new empty DB (shop="") must be immediately visible in /api/watched
+        with mock.patch.object(
+            collector,
+            "_verify_item_via_sycm",
+            return_value={"item_id": "893508827681", "title": "测试新品", "pict_url": "", "price": 99, "stock": 10},
+        ):
+            c.request(
+                "POST",
+                "/api/watched",
+                body=json.dumps({"action": "add", "shop": "", "item_id": "893508827681", "alias": "新品"}),
+                headers={"Content-Type": "application/json"},
+            )
+            r = c.getresponse()
+            add_res = json.loads(r.read().decode("utf-8"))
+            self.assertEqual(r.status, 200)
+            self.assertEqual(add_res["added"]["shop"], "默认店铺")
+            self.assertEqual([x["item_id"] for x in add_res["items"]], ["893508827681"])
+
+        c.request("GET", "/api/watched?shop=")
+        r = c.getresponse()
+        watch_list = json.loads(r.read().decode("utf-8"))
+        self.assertEqual(r.status, 200)
+        self.assertEqual([x["item_id"] for x in watch_list["items"]], ["893508827681"])
+
         c.request(
             "POST",
             "/api/auth/config",

@@ -1,7 +1,7 @@
 {
-  "version": "1.0.32",
+  "version": "1.0.33",
   "released_at": "2026-12-08",
-  "notes": "修复专用后台浏览器无法识别取数桥实例编号的问题：Chromium/Edge LevelDB 日志中 8 位 instanceId 的 JSON 长度字节恰为 0x0a（换行符），正则补齐 re.DOTALL 并新增 Windows 共享模式文件读取与自动持久化绑定",
+  "notes": "修复全新空库（首次尚未采集过数据时）添加关注商品后列表不显示的 Bug：统一查询侧默认店铺回退逻辑（含 watched_items 与「默认店铺」），添加成功后立即可见",
   "repo": "01dmt/miao-assistant",
   "branch": "main",
   "mirrors": [

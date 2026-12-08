@@ -171,10 +171,18 @@ def _default_shop(conn: sqlite3.Connection, shop: str | None) -> str:
     if shop:
         return shop
     row = conn.execute("SELECT shop FROM warehouse_batch LIMIT 1").fetchone()
-    if row:
+    if row and row["shop"]:
         return row["shop"]
     row = conn.execute("SELECT shop_name FROM live_item_batch LIMIT 1").fetchone()
-    return row["shop_name"] if row else ""
+    if row and row["shop_name"]:
+        return row["shop_name"]
+    try:
+        row = conn.execute("SELECT shop FROM watched_items WHERE enabled = 1 LIMIT 1").fetchone()
+        if row and row["shop"]:
+            return row["shop"]
+    except sqlite3.OperationalError:
+        pass
+    return "默认店铺"
 
 
 def _date_bounds(conn: sqlite3.Connection, shop: str) -> tuple[str | None, str | None]:
@@ -200,6 +208,12 @@ def get_meta(conn: sqlite3.Connection, shop: str | None = None) -> dict[str, Any
     for r in conn.execute("SELECT DISTINCT shop_name FROM live_item_batch ORDER BY shop_name"):
         if r["shop_name"] not in shops:
             shops.append(r["shop_name"])
+    try:
+        for r in conn.execute("SELECT DISTINCT shop FROM watched_items WHERE enabled = 1 ORDER BY shop"):
+            if r["shop"] and r["shop"] not in shops:
+                shops.append(r["shop"])
+    except sqlite3.OperationalError:
+        pass
     active_shop = _default_shop(conn, shop)
     min_d, max_d = _date_bounds(conn, active_shop)
 

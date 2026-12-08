@@ -748,7 +748,7 @@ def make_handler(
                     if action == "add":
                         rec = collector.watch_add(db_path, shop, iid, str(body.get("alias") or ""))
                         with sq_ro(db_path) as conn:
-                            out = mq.list_watched_items(conn, shop)
+                            out = mq.list_watched_items(conn, rec.get("shop") or shop)
                         out["added"] = rec
                         self._send_json(out)
                     elif action == "remove":
