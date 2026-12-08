@@ -26,7 +26,13 @@ class TestMiaoAiSecurityAndConfig(unittest.TestCase):
             saved = ai.save_ai_config(db, {
                 "active_provider": "deepseek",
                 "providers": {
-                    "deepseek": {"enabled": True, "api_key": secret_ds, "model": "deepseek-reasoner"},
+                    "deepseek": {
+                        "enabled": True,
+                        "api_key": secret_ds,
+                        "model": "deepseek-v4-pro",
+                        "thinking_mode": "enabled",
+                        "reasoning_effort": "max",
+                    },
                     "openai_compat": {
                         "enabled": True,
                         "provider_name": "局域网网关",
@@ -67,10 +73,13 @@ class TestMiaoAiSecurityAndConfig(unittest.TestCase):
 
             # Saving without api_key preserves existing encrypted secret
             saved2 = ai.save_ai_config(db, {
-                "providers": {"deepseek": {"model": "deepseek-chat"}}
+                "providers": {"deepseek": {"model": "deepseek-flash", "thinking_mode": "disabled", "reasoning_effort": "low"}}
             })
             self.assertTrue(saved2["providers"]["deepseek"]["has_api_key"])
             self.assertEqual(saved2["providers"]["deepseek"]["api_key_masked"], "sk-••••7654")
+            self.assertEqual(saved2["providers"]["deepseek"]["model"], "deepseek-flash")
+            self.assertEqual(saved2["providers"]["deepseek"]["thinking_mode"], "disabled")
+            self.assertEqual(saved2["providers"]["deepseek"]["reasoning_effort"], "low")
 
             # Explicit clear_api_key removes stored key
             saved3 = ai.save_ai_config(db, {

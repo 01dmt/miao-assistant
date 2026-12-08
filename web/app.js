@@ -58,6 +58,7 @@
     titleAiCollapsed: false,
     titleAiPayloadPreview: null,
     titleAiShowPayload: false,
+    aiDsModels: [],
     aiOcModels: [],
     watchedAdsMode: "live", // "live" | "day" | "history"
     watchedAdsDay: "",
@@ -3740,12 +3741,22 @@
     const activeProv = cfg.active_provider === "openai_compat" ? "openai_compat" : "deepseek";
     const lastTest = info.last_test || null;
     const dsModels = info.deepseek_models || [
-      { id: "deepseek-chat", label: "deepseek-chat（DeepSeek-V3 通用对话）" },
-      { id: "deepseek-reasoner", label: "deepseek-reasoner（DeepSeek-R1 深度推理）" },
+      { id: "deepseek-flash", label: "deepseek-flash（DeepSeek-V4.1-Flash · 官方主力）" },
+      { id: "deepseek-v4-pro", label: "deepseek-v4-pro（DeepSeek-V4-Pro · 旗舰推理）" },
     ];
+    const dsMergedModels = [...dsModels];
     const dsPresetIds = new Set(dsModels.map((m) => m.id));
-    const dsModelCustom = ds.model && !dsPresetIds.has(ds.model) ? ds.model : "";
-    const dsReady = Boolean(ds.enabled && ds.has_api_key && ds.model);
+    for (const liveId of state.aiDsModels || []) {
+      if (!dsPresetIds.has(liveId)) {
+        dsPresetIds.add(liveId);
+        dsMergedModels.push({ id: liveId, label: `${liveId}（官方实时拉取）` });
+      }
+    }
+    const dsCurModel = ds.model || "deepseek-flash";
+    const dsModelCustom = dsCurModel && !dsPresetIds.has(dsCurModel) ? dsCurModel : "";
+    const dsThinkingMode = ds.thinking_mode === "disabled" ? "disabled" : "enabled";
+    const dsEffort = ["low", "high", "max"].includes(ds.reasoning_effort) ? ds.reasoning_effort : "high";
+    const dsReady = Boolean(ds.enabled && ds.has_api_key && dsCurModel);
     const ocReady = Boolean(oc.enabled && oc.has_api_key && oc.base_url && oc.model);
     const activeReady = activeProv === "deepseek" ? dsReady : ocReady;
 
@@ -3779,7 +3790,7 @@
           <div class="kpi-card">
             <div class="kpi-label"><span>DeepSeek 官方接入</span>${dsReady ? `<span class="badge green">已启用</span>` : (ds.has_api_key ? `<span class="badge blue">密钥已存</span>` : `<span class="badge">未配置</span>`)}</div>
             <div class="kpi-value" style="font-size:15px;">${esc(ds.has_api_key ? ds.api_key_masked : "未填写 API Key")}</div>
-            <div class="kpi-sub">锁定官方域名 api.deepseek.com · ${esc(ds.model || "deepseek-chat")}</div>
+            <div class="kpi-sub">api.deepseek.com · ${esc(dsCurModel)} · ${dsThinkingMode === "enabled" ? `思考(${dsEffort})` : "非思考"}</div>
           </div>
           <div class="kpi-card">
             <div class="kpi-label"><span>自定义 OpenAI 兼容</span>${ocReady ? `<span class="badge green">已启用</span>` : (oc.has_api_key ? `<span class="badge blue">密钥已存</span>` : `<span class="badge">未配置</span>`)}</div>
@@ -3819,20 +3830,36 @@
                 ${ds.has_api_key ? `<button type="button" class="btn btn-ghost" id="aiDsClearKeyBtn">清除密钥</button>` : ""}
               </div>
             </label>
-            <div class="grid-2" style="gap:10px;">
-              <label class="card-sub">官方模型
-                <select class="select" id="aiDsModelSel" style="width:100%;margin-top:4px;">
-                  ${dsModels.map((m) => `<option value="${esc(m.id)}" ${ds.model === m.id ? "selected" : ""}>${esc(m.label)}</option>`).join("")}
+            <label class="card-sub">官方模型（DeepSeek V4 系列；也可点击拉取最新官方列表）
+              <div style="display:flex;gap:8px;margin-top:4px;">
+                <select class="select" id="aiDsModelSel" style="flex:1;">
+                  ${dsMergedModels.map((m) => `<option value="${esc(m.id)}" ${dsCurModel === m.id ? "selected" : ""}>${esc(m.label)}</option>`).join("")}
                   <option value="__custom__" ${dsModelCustom ? "selected" : ""}>自定义模型 ID</option>
+                </select>
+                <button type="button" class="btn" id="aiDsFetchModelsBtn">拉取模型列表</button>
+              </div>
+            </label>
+            <label class="card-sub ${dsModelCustom ? "" : "hidden"}" id="aiDsCustomModelWrap">自定义 DeepSeek 模型 ID
+              <input class="input" id="aiDsCustomModelInput" style="width:100%;margin-top:4px;" value="${esc(dsModelCustom)}" placeholder="例如 deepseek-flash / deepseek-v4-pro" />
+            </label>
+            <div class="grid-3" style="gap:10px;">
+              <label class="card-sub">思考模式（Thinking）
+                <select class="select" id="aiDsThinkingSel" style="width:100%;margin-top:4px;">
+                  <option value="enabled" ${dsThinkingMode === "enabled" ? "selected" : ""}>开启（官方默认）</option>
+                  <option value="disabled" ${dsThinkingMode === "disabled" ? "selected" : ""}>关闭（快速直出）</option>
+                </select>
+              </label>
+              <label class="card-sub">思考强度（Effort）
+                <select class="select" id="aiDsEffortSel" style="width:100%;margin-top:4px;" ${dsThinkingMode === "disabled" ? "disabled" : ""}>
+                  <option value="low" ${dsEffort === "low" ? "selected" : ""}>low（快速省Token）</option>
+                  <option value="high" ${dsEffort === "high" ? "selected" : ""}>high（官方默认）</option>
+                  <option value="max" ${dsEffort === "max" ? "selected" : ""}>max（极限深度）</option>
                 </select>
               </label>
               <label class="card-sub">超时时间（秒，5~120）
-                <input class="input" type="number" min="5" max="120" id="aiDsTimeoutInput" style="width:100%;margin-top:4px;" value="${esc(ds.timeout_sec || 30)}" />
+                <input class="input" type="number" min="5" max="120" id="aiDsTimeoutInput" style="width:100%;margin-top:4px;" value="${esc(ds.timeout_sec || 60)}" />
               </label>
             </div>
-            <label class="card-sub ${dsModelCustom ? "" : "hidden"}" id="aiDsCustomModelWrap">自定义 DeepSeek 模型 ID
-              <input class="input" id="aiDsCustomModelInput" style="width:100%;margin-top:4px;" value="${esc(dsModelCustom)}" placeholder="例如 deepseek-chat" />
-            </label>
             <div class="toolbar" style="justify-content:flex-end;margin-top:4px;">
               <button type="button" class="btn" id="aiDsTestBtn">测试 DeepSeek 连通</button>
               <button type="button" class="btn btn-primary" id="aiDsSaveBtn">保存 DeepSeek 配置</button>
@@ -3957,14 +3984,19 @@
     $("aiDsModelSel")?.addEventListener("change", (e) => {
       $("aiDsCustomModelWrap")?.classList.toggle("hidden", e.target.value !== "__custom__");
     });
+    $("aiDsThinkingSel")?.addEventListener("change", (e) => {
+      if ($("aiDsEffortSel")) $("aiDsEffortSel").disabled = e.target.value === "disabled";
+    });
 
     const readDsForm = () => {
-      const sel = $("aiDsModelSel")?.value || "deepseek-chat";
+      const sel = $("aiDsModelSel")?.value || "deepseek-flash";
       const model = sel === "__custom__" ? ($("aiDsCustomModelInput")?.value || "").trim() : sel;
       const out = {
         enabled: Boolean($("aiDsEnabledChk")?.checked),
-        model: model || "deepseek-chat",
-        timeout_sec: Number($("aiDsTimeoutInput")?.value || 30),
+        model: model || "deepseek-flash",
+        thinking_mode: $("aiDsThinkingSel")?.value || "enabled",
+        reasoning_effort: $("aiDsEffortSel")?.value || "high",
+        timeout_sec: Number($("aiDsTimeoutInput")?.value || 60),
       };
       const k = ($("aiDsKeyInput")?.value || "").trim();
       if (k) out.api_key = k;
@@ -4063,6 +4095,29 @@
 
     $("aiDsTestBtn")?.addEventListener("click", () => runAiTest("deepseek", "aiDsTestBtn"));
     $("aiOcTestBtn")?.addEventListener("click", () => runAiTest("openai_compat", "aiOcTestBtn"));
+
+    $("aiDsFetchModelsBtn")?.addEventListener("click", async () => {
+      const btn = $("aiDsFetchModelsBtn");
+      const oldText = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = "拉取中...";
+      try {
+        const res = await postJson("/api/ai/models", { provider: "deepseek", overrides: readDsForm() });
+        const list = res.models || [];
+        state.aiDsModels = list;
+        if (list.length) {
+          alert(`已拉取 DeepSeek 官方模型（${list.length} 个）：\n${list.join("\n")}`);
+          await renderAiConfig();
+        } else {
+          alert("未获取到模型列表，请检查 DeepSeek API Key 是否有效。");
+        }
+      } catch (err) {
+        alert("拉取 DeepSeek 官方模型失败：" + err.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = oldText;
+      }
+    });
 
     $("aiOcModelSelect")?.addEventListener("change", (e) => {
       if (e.target.value && $("aiOcModelInput")) {

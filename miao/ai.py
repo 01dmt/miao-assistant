@@ -30,9 +30,11 @@ from .schema import ensure_miao_schema
 
 DEEPSEEK_OFFICIAL_BASE_URL = "https://api.deepseek.com"
 DEEPSEEK_MODELS = (
-    {"id": "deepseek-chat", "label": "deepseek-chat（DeepSeek-V3 通用对话）"},
-    {"id": "deepseek-reasoner", "label": "deepseek-reasoner（DeepSeek-R1 深度推理）"},
+    {"id": "deepseek-flash", "label": "deepseek-flash（DeepSeek-V4.1-Flash · 官方主力）"},
+    {"id": "deepseek-v4-pro", "label": "deepseek-v4-pro（DeepSeek-V4-Pro · 旗舰推理）"},
 )
+DEEPSEEK_THINKING_MODES = ("enabled", "disabled")
+DEEPSEEK_REASONING_EFFORTS = ("low", "high", "max")
 
 _ENC_PREFIX = "enc:v1:"
 _MAX_RESPONSE_BYTES = 256 * 1024
@@ -122,8 +124,10 @@ DEFAULT_AI_CONFIG: dict[str, Any] = {
             "enabled": False,
             "base_url": DEEPSEEK_OFFICIAL_BASE_URL,
             "api_key_enc": "",
-            "model": "deepseek-chat",
-            "timeout_sec": 30,
+            "model": "deepseek-flash",
+            "thinking_mode": "enabled",
+            "reasoning_effort": "high",
+            "timeout_sec": 60,
         },
         "openai_compat": {
             "enabled": False,
@@ -364,6 +368,10 @@ def _merge_raw_config(raw: dict[str, Any] | None) -> dict[str, Any]:
                 ds["enabled"] = bool(ds_in["enabled"])
             if ds_in.get("model"):
                 ds["model"] = str(ds_in["model"]).strip()[:120]
+            if ds_in.get("thinking_mode") in DEEPSEEK_THINKING_MODES:
+                ds["thinking_mode"] = str(ds_in["thinking_mode"])
+            if ds_in.get("reasoning_effort") in DEEPSEEK_REASONING_EFFORTS:
+                ds["reasoning_effort"] = str(ds_in["reasoning_effort"])
             if ds_in.get("api_key_enc"):
                 ds["api_key_enc"] = str(ds_in["api_key_enc"]).strip()
             if ds_in.get("timeout_sec") is not None:
@@ -371,6 +379,11 @@ def _merge_raw_config(raw: dict[str, Any] | None) -> dict[str, Any]:
                     ds["timeout_sec"] = max(5, min(120, int(ds_in["timeout_sec"])))
                 except (TypeError, ValueError):
                     pass
+            # Auto-migrate untouched legacy default deepseek-chat -> deepseek-flash
+            if not ds.get("api_key_enc") and not ds.get("enabled") and ds.get("model") == "deepseek-chat":
+                ds["model"] = "deepseek-flash"
+                if ds.get("timeout_sec") == 30:
+                    ds["timeout_sec"] = 60
             ds["base_url"] = DEEPSEEK_OFFICIAL_BASE_URL
         oc_in = provs.get("openai_compat")
         if isinstance(oc_in, dict):
@@ -443,11 +456,14 @@ def sanitize_ai_config(db_path: Path, raw_cfg: dict[str, Any]) -> dict[str, Any]
         item: dict[str, Any] = {
             "enabled": bool(src.get("enabled")),
             "base_url": DEEPSEEK_OFFICIAL_BASE_URL if key == "deepseek" else str(src.get("base_url") or ""),
-            "model": str(src.get("model") or ("deepseek-chat" if key == "deepseek" else "")),
-            "timeout_sec": int(src.get("timeout_sec") or 30),
+            "model": str(src.get("model") or ("deepseek-flash" if key == "deepseek" else "")),
+            "timeout_sec": int(src.get("timeout_sec") or (60 if key == "deepseek" else 30)),
             "has_api_key": bool(plain),
             "api_key_masked": mask_api_key(plain) if plain else "",
         }
+        if key == "deepseek":
+            item["thinking_mode"] = str(src.get("thinking_mode") or "enabled")
+            item["reasoning_effort"] = str(src.get("reasoning_effort") or "high")
         if key == "openai_compat":
             item["provider_name"] = str(src.get("provider_name") or "自定义 OpenAI 兼容")
         out["providers"][key] = item
@@ -520,7 +536,17 @@ def save_ai_config(db_path: Path, payload: dict[str, Any]) -> dict[str, Any]:
             if key == "deepseek":
                 target["base_url"] = DEEPSEEK_OFFICIAL_BASE_URL
                 if not target["model"]:
-                    target["model"] = "deepseek-chat"
+                    target["model"] = "deepseek-flash"
+                if "thinking_mode" in p_in and p_in["thinking_mode"] is not None:
+                    tm = str(p_in["thinking_mode"]).strip().lower()
+                    if tm not in DEEPSEEK_THINKING_MODES:
+                        raise ValueError("DeepSeek 思考模式仅支持 enabled 或 disabled")
+                    target["thinking_mode"] = tm
+                if "reasoning_effort" in p_in and p_in["reasoning_effort"] is not None:
+                    ef = str(p_in["reasoning_effort"]).strip().lower()
+                    if ef not in DEEPSEEK_REASONING_EFFORTS:
+                        raise ValueError("DeepSeek 思考强度仅支持 low、high 或 max")
+                    target["reasoning_effort"] = ef
             else:
                 if "provider_name" in p_in and p_in["provider_name"] is not None:
                     target["provider_name"] = (str(p_in["provider_name"]).strip() or "自定义 OpenAI 兼容")[:60]
@@ -602,8 +628,8 @@ def _resolve_provider_runtime(
 
     model = str(ov.get("model") if ov.get("model") is not None else src.get("model") or "").strip()
     if not model and prov_key == "deepseek":
-        model = "deepseek-chat"
-    timeout_sec = max(5, min(120, int(ov.get("timeout_sec") or src.get("timeout_sec") or 30)))
+        model = "deepseek-flash"
+    timeout_sec = max(5, min(120, int(ov.get("timeout_sec") or src.get("timeout_sec") or (60 if prov_key == "deepseek" else 30))))
     return prov_key, base_url, api_key, model, timeout_sec
 
 
@@ -688,6 +714,7 @@ def chat_completion(
     temperature: float = 0.2,
     max_tokens: int = 1024,
     timeout_override: int | None = None,
+    thinking_override: str | None = None,
 ) -> dict[str, Any]:
     prov_key, base_url, api_key, model, timeout_sec = _resolve_provider_runtime(db_path, provider, overrides)
     if timeout_override is not None:
@@ -695,13 +722,25 @@ def chat_completion(
     if not model:
         raise ValueError("请先填写模型名称（Model ID）")
     url = _chat_completions_url(base_url)
-    max_tok_cap = 8192 if (prov_key == "deepseek" and not model.lower().startswith("deepseek-reasoner")) else 32768
+    model_l = model.lower()
+    max_tok_cap = 8192 if (prov_key == "deepseek" and model_l == "deepseek-chat") else 32768
     payload: dict[str, Any] = {
         "model": model,
         "messages": messages,
         "max_tokens": max(1, min(max_tok_cap, int(max_tokens))),
     }
-    if not model.lower().startswith("deepseek-reasoner"):
+    if prov_key == "deepseek":
+        raw_ds = (_get_raw_ai_config(db_path).get("providers") or {}).get("deepseek") or {}
+        ov = overrides if isinstance(overrides, dict) else {}
+        tm = str(thinking_override or ov.get("thinking_mode") or raw_ds.get("thinking_mode") or "enabled").strip().lower()
+        ef = str(ov.get("reasoning_effort") or raw_ds.get("reasoning_effort") or "high").strip().lower()
+        if tm in DEEPSEEK_THINKING_MODES:
+            payload["thinking"] = {"type": tm}
+        if tm == "enabled" and ef in DEEPSEEK_REASONING_EFFORTS:
+            payload["reasoning_effort"] = ef
+        if tm == "disabled" and not model_l.startswith("deepseek-reasoner"):
+            payload["temperature"] = temperature
+    elif not model_l.startswith("deepseek-reasoner"):
         payload["temperature"] = temperature
     resp = _http_json(url, method="POST", api_key=api_key, body=payload, timeout_sec=timeout_sec)
     choices = resp.get("choices") if isinstance(resp, dict) else None
@@ -737,7 +776,8 @@ def test_ai_connection(
             provider=provider,
             overrides=overrides,
             temperature=0.0,
-            max_tokens=16,
+            max_tokens=32,
+            thinking_override="disabled" if prov_label == "deepseek" else None,
         )
         elapsed_ms = int(round((time.monotonic() - t0) * 1000))
         out = {

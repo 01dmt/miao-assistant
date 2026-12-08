@@ -1,7 +1,7 @@
 {
-  "version": "1.0.30",
+  "version": "1.0.31",
   "released_at": "2026-12-08",
-  "notes": "本地环境（Windows 绿色版与未装 launchd 的 Mac）默认自动开启内置整点调度，按小时自动抓取已启用的关注商品定时任务并防重复执行；采集中心顶部状态徽章同步区分内置调度与系统 launchd",
+  "notes": "升级 DeepSeek 官方接入为 V4 系列最新模型（deepseek-flash / deepseek-v4-pro），新增官方思考模式（thinking）与思考强度（low/high/max）配置及官方模型列表一键拉取，优化连通测试与输出 Token 上限",
   "repo": "01dmt/miao-assistant",
   "branch": "main",
   "mirrors": [
