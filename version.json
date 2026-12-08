@@ -1,7 +1,7 @@
 {
-  "version": "1.0.34",
+  "version": "1.0.35",
   "released_at": "2026-12-08",
-  "notes": "修复专用后台浏览器在采集/拉取数据时被 chrome.tabs.create 重新弹回屏幕的问题：Windows 隐藏升级为三重隐身（屏外坐标 -32000 + WS_EX_TOOLWINDOW 不进任务栏 + WS_EX_NOACTIVATE + alpha=0 透明），采集全程彻底零弹窗零闪烁",
+  "notes": "专用后台浏览器点击「隐藏到后台」时自动关闭万相台、生意参谋等重网页标签页并保留 1 个极简 about:blank 空白页省内存（同时不关闭浏览器进程、不掉登录态）",
   "repo": "01dmt/miao-assistant",
   "branch": "main",
   "mirrors": [

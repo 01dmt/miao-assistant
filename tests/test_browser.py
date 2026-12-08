@@ -252,6 +252,86 @@ class TestManagedBrowser(unittest.TestCase):
             httpd.shutdown()
             httpd.server_close()
 
+    def test_cleanup_heavy_tabs_keeps_one_blank_tab(self) -> None:
+        from http.server import BaseHTTPRequestHandler
+
+        tabs = [
+            {"id": "tab-sycm", "type": "page", "url": "https://sycm.taobao.com/portal/home.htm"},
+            {"id": "tab-ali", "type": "page", "url": "https://one.alimama.com/index.html"},
+            {"id": "sw-1", "type": "service_worker", "url": "chrome-extension://gifden/background.js"},
+        ]
+        events: list[tuple[str, str]] = []
+
+        class DevToolsMock(BaseHTTPRequestHandler):
+            def log_message(self_h, fmt, *args):
+                pass
+
+            def do_GET(self_h):
+                events.append(("GET", self_h.path))
+                if self_h.path == "/json/list":
+                    body = json.dumps(tabs).encode("utf-8")
+                    self_h.send_response(200)
+                    self_h.send_header("Content-Length", str(len(body)))
+                    self_h.end_headers()
+                    self_h.wfile.write(body)
+                elif self_h.path.startswith("/json/close/"):
+                    tid = self_h.path.split("/json/close/", 1)[1]
+                    tabs[:] = [t for t in tabs if t["id"] != tid]
+                    body = b"Target is closing"
+                    self_h.send_response(200)
+                    self_h.send_header("Content-Length", str(len(body)))
+                    self_h.end_headers()
+                    self_h.wfile.write(body)
+                else:
+                    self_h.send_response(404)
+                    self_h.end_headers()
+
+            def do_PUT(self_h):
+                events.append(("PUT", self_h.path))
+                if self_h.path.startswith("/json/new"):
+                    new_tab = {"id": "tab-blank", "type": "page", "url": "about:blank"}
+                    tabs.append(new_tab)
+                    body = json.dumps(new_tab).encode("utf-8")
+                    self_h.send_response(200)
+                    self_h.send_header("Content-Length", str(len(body)))
+                    self_h.end_headers()
+                    self_h.wfile.write(body)
+                else:
+                    self_h.send_response(404)
+                    self_h.end_headers()
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), DevToolsMock)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            res = browser.cleanup_heavy_tabs(port)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["closed"], 2)
+            self.assertEqual(res["kept_blank"], 1)
+            # Only the new about:blank page + service_worker remain
+            remaining_pages = [x for x in tabs if x["type"] == "page"]
+            self.assertEqual(remaining_pages, [{"id": "tab-blank", "type": "page", "url": "about:blank"}])
+            # PUT /json/new happened BEFORE any /json/close/
+            put_idx = next(i for i, (m, p) in enumerate(events) if m == "PUT" and p.startswith("/json/new"))
+            first_close = next(i for i, (m, p) in enumerate(events) if p.startswith("/json/close/"))
+            self.assertLess(put_idx, first_close)
+
+            # Second call is a no-op
+            res2 = browser.cleanup_heavy_tabs(port)
+            self.assertTrue(res2["ok"])
+            self.assertEqual(res2["closed"], 0)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # Verify build_launch_args binds remote-debugging strictly to 127.0.0.1
+        args = browser.build_launch_args(
+            r"C:\Edge\msedge.exe", browser.get_profile_dir(self.db), debug_port=19222
+        )
+        self.assertIn("--remote-debugging-port=19222", args)
+        self.assertIn("--remote-debugging-address=127.0.0.1", args)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -24,12 +24,16 @@ import platform
 import re
 import shutil
 import signal
+import socket
 import sqlite3
 import subprocess
 import sys
 import threading
 import time
 from typing import Any
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote
+from urllib.request import Request, urlopen
 
 from .config import ALIMAMA_ROOT, CN, DATA_DIR, DEFAULT_DB, DEFAULT_EXTENSION_ID
 from .schema import ensure_miao_schema
@@ -454,6 +458,7 @@ def build_launch_args(
     browser_id: str = "edge",
     visible: bool = False,
     urls: list[str] | None = None,
+    debug_port: int | None = None,
 ) -> list[str]:
     """Build Chrome/Edge command-line arguments for the dedicated profile."""
     args = [
@@ -468,6 +473,9 @@ def build_launch_args(
         "--restore-last-session",
         "--window-size=1120,760",
     ]
+    if debug_port and int(debug_port) > 0:
+        args.append(f"--remote-debugging-port={int(debug_port)}")
+        args.append("--remote-debugging-address=127.0.0.1")
     if not visible:
         args.append(f"--window-position={CLOAK_POS},{CLOAK_POS}")
     if browser_id == "edge":
@@ -477,6 +485,89 @@ def build_launch_args(
     elif not visible and not (profile_dir / "Default" / "Sessions").is_dir():
         args.append("about:blank")
     return args
+
+
+def _pick_free_local_port() -> int:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            return int(s.getsockname()[1])
+    except OSError:
+        return 0
+
+
+def _read_devtools_active_port(profile_dir: Path) -> int | None:
+    p = profile_dir / "DevToolsActivePort"
+    if not p.is_file():
+        return None
+    try:
+        first_line = p.read_text(encoding="utf-8", errors="ignore").splitlines()[0].strip()
+        port = int(first_line)
+        return port if 1024 <= port <= 65535 else None
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def cleanup_heavy_tabs(debug_port: int, *, timeout: float = 2.5) -> dict[str, Any]:
+    """Close heavy webpage tabs (e.g. SYCM / Alimama / New Tab) and keep exactly 1 about:blank tab.
+
+    Uses Chromium's localhost-only DevTools HTTP endpoints (/json/list, PUT /json/new?about:blank,
+    GET /json/close/<id>). Always ensures at least 1 about:blank tab exists before closing anything
+    so the browser window and process stay alive.
+    """
+    if not debug_port or int(debug_port) <= 0:
+        return {"ok": False, "closed": 0, "reason": "no_debug_port"}
+    base = f"http://127.0.0.1:{int(debug_port)}"
+    try:
+        with urlopen(Request(f"{base}/json/list", method="GET"), timeout=timeout) as resp:
+            targets = json.loads(resp.read().decode("utf-8", errors="ignore"))
+    except (URLError, HTTPError, OSError, ValueError) as exc:
+        return {"ok": False, "closed": 0, "reason": str(exc)}
+
+    if not isinstance(targets, list):
+        return {"ok": False, "closed": 0, "reason": "invalid_targets"}
+
+    pages = [t for t in targets if isinstance(t, dict) and t.get("type") == "page" and t.get("id")]
+    if not pages:
+        return {"ok": True, "closed": 0, "kept_blank": 0}
+
+    blank_tabs = [t for t in pages if str(t.get("url") or "").strip().lower() == "about:blank"]
+    heavy_tabs = [t for t in pages if str(t.get("url") or "").strip().lower() != "about:blank"]
+    extra_blanks = blank_tabs[1:] if len(blank_tabs) > 1 else []
+    to_close = [*heavy_tabs, *extra_blanks]
+    if not to_close:
+        return {"ok": True, "closed": 0, "kept_blank": len(blank_tabs)}
+
+    # Guarantee 1 about:blank tab exists before closing any heavy tab
+    if not blank_tabs:
+        created_id = ""
+        for method in ("PUT", "GET"):
+            try:
+                req = Request(f"{base}/json/new?{quote('about:blank', safe='')}", method=method)
+                with urlopen(req, timeout=timeout) as resp:
+                    created = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                if isinstance(created, dict) and created.get("id"):
+                    created_id = str(created["id"])
+                    break
+            except HTTPError as exc:
+                if exc.code in (400, 405) and method == "PUT":
+                    continue
+                return {"ok": False, "closed": 0, "reason": f"new_tab_http_{exc.code}"}
+            except (URLError, OSError, ValueError) as exc:
+                return {"ok": False, "closed": 0, "reason": str(exc)}
+        if not created_id:
+            return {"ok": False, "closed": 0, "reason": "failed_to_open_blank"}
+
+    closed = 0
+    for tab in to_close:
+        tid = str(tab["id"])
+        try:
+            with urlopen(Request(f"{base}/json/close/{quote(tid, safe='')}", method="GET"), timeout=timeout) as resp:
+                resp.read()
+            closed += 1
+        except (URLError, HTTPError, OSError):
+            continue
+    return {"ok": True, "closed": closed, "kept_blank": 1}
 
 
 def _extensions_page_url(browser_id: str) -> str:
@@ -773,34 +864,67 @@ class ManagedBrowserManager:
         self._proc: subprocess.Popen | None = None
         self._tracked_pid: int | None = None
         self._tracked_profile: Path | None = None
+        self._debug_port: int | None = None
         self._visible: bool = False
         self._last_activity: float = 0.0
         self._last_error: str = ""
         self._started_at: str = ""
 
-    def _load_persisted_pid(self, profile_dir: Path) -> int | None:
+    def _load_persisted_state(self, profile_dir: Path) -> dict[str, Any]:
         sf = _state_file(profile_dir)
         if not sf.is_file():
-            return None
+            return {}
         try:
             data = json.loads(sf.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError, TypeError):
+            return {}
+
+    def _load_persisted_pid(self, profile_dir: Path) -> int | None:
+        data = self._load_persisted_state(profile_dir)
+        try:
             pid = int(data.get("pid") or 0)
             return pid if pid > 0 else None
-        except (OSError, ValueError, TypeError):
+        except (ValueError, TypeError):
             return None
 
-    def _save_persisted_state(self, profile_dir: Path, pid: int | None, visible: bool) -> None:
+    def _resolve_debug_port(self, profile_dir: Path) -> int | None:
+        if self._debug_port and self._tracked_profile == profile_dir:
+            return self._debug_port
+        port = _read_devtools_active_port(profile_dir)
+        if port:
+            self._debug_port = port
+            return port
+        data = self._load_persisted_state(profile_dir)
+        try:
+            saved_port = int(data.get("debug_port") or 0)
+            if 1024 <= saved_port <= 65535:
+                self._debug_port = saved_port
+                return saved_port
+        except (ValueError, TypeError):
+            pass
+        return None
+
+    def _save_persisted_state(
+        self,
+        profile_dir: Path,
+        pid: int | None,
+        visible: bool,
+        debug_port: int | None = None,
+    ) -> None:
         sf = _state_file(profile_dir)
         try:
             profile_dir.mkdir(parents=True, exist_ok=True)
             if pid is None:
                 sf.unlink(missing_ok=True)
             else:
+                port_val = debug_port if debug_port is not None else self._debug_port
                 sf.write_text(
                     json.dumps(
                         {
                             "pid": pid,
                             "visible": visible,
+                            "debug_port": port_val or 0,
                             "updated_at": datetime.now(CN).isoformat(timespec="seconds"),
                         },
                         ensure_ascii=False,
@@ -928,7 +1052,10 @@ class ManagedBrowserManager:
                 }
 
             prepare_dedicated_profile(profile_dir, is_running=False)
-            cmd = build_launch_args(binary, profile_dir, browser_id=bid, visible=visible, urls=urls)
+            debug_port = _pick_free_local_port() or None
+            cmd = build_launch_args(
+                binary, profile_dir, browser_id=bid, visible=visible, urls=urls, debug_port=debug_port
+            )
             try:
                 proc = self._spawn_process(cmd, visible=visible)
             except OSError as exc:
@@ -938,11 +1065,12 @@ class ManagedBrowserManager:
             self._proc = proc
             self._tracked_pid = int(proc.pid)
             self._tracked_profile = profile_dir
+            self._debug_port = debug_port
             self._started_at = datetime.now(CN).isoformat(timespec="seconds")
             self._last_activity = time.monotonic()
             self._last_error = ""
             self._visible = visible
-            self._save_persisted_state(profile_dir, int(proc.pid), visible)
+            self._save_persisted_state(profile_dir, int(proc.pid), visible, debug_port=debug_port)
 
             if not visible and os.name == "nt":
                 self._hide_until_ready(profile_dir, {int(proc.pid)}, timeout=8.0)
@@ -967,24 +1095,38 @@ class ManagedBrowserManager:
         urls.extend(["https://one.alimama.com/index.html", "https://sycm.taobao.com/"])
         return self.start(db_path, visible=True, urls=urls)
 
-    def hide(self, db_path: Path = DEFAULT_DB, *, auto_bind: bool = True) -> dict[str, Any]:
+    def hide(self, db_path: Path = DEFAULT_DB, *, auto_bind: bool = True, cleanup_tabs: bool = True) -> dict[str, Any]:
         with self._lock:
             profile_dir = get_profile_dir(db_path)
             pids = self._active_pids(profile_dir)
             if not pids:
                 return {"ok": False, "error": "专用浏览器当前未运行", "status": self.get_status(db_path)}
             affected = _win_set_windows_visible(set(pids), False) if os.name == "nt" else 0
+            closed_tabs = 0
+            if cleanup_tabs:
+                debug_port = self._resolve_debug_port(profile_dir)
+                if debug_port:
+                    clean_res = cleanup_heavy_tabs(debug_port)
+                    closed_tabs = int(clean_res.get("closed") or 0)
+                    if os.name == "nt":
+                        _win_set_windows_visible(set(pids), False)
             self._visible = False
             self._last_activity = time.monotonic()
             self._save_persisted_state(profile_dir, pids[0], False)
             if auto_bind:
                 self._maybe_persist_instance_binding(db_path, profile_dir)
-            msg = (
-                "专用浏览器已隐藏到后台继续运行（不占任务栏，不掉登录）"
-                if os.name == "nt"
-                else "已标记为后台模式（非 Windows 平台请手动最小化浏览器窗口）"
-            )
-            return {"ok": True, "affected_windows": affected, "message": msg, "status": self.get_status(db_path)}
+            if os.name == "nt":
+                tab_note = f"，已自动关闭 {closed_tabs} 个网页标签仅保留 1 个空白页省内存" if closed_tabs > 0 else ""
+                msg = f"专用浏览器已隐藏到后台继续运行（不占任务栏，不掉登录{tab_note}）"
+            else:
+                msg = "已标记为后台模式（非 Windows 平台请手动最小化浏览器窗口）"
+            return {
+                "ok": True,
+                "affected_windows": affected,
+                "closed_tabs": closed_tabs,
+                "message": msg,
+                "status": self.get_status(db_path),
+            }
 
     def stop(self, db_path: Path = DEFAULT_DB, *, reason: str = "manual") -> dict[str, Any]:
         with self._lock:
@@ -1042,6 +1184,7 @@ class ManagedBrowserManager:
 
             self._proc = None
             self._tracked_pid = None
+            self._debug_port = None
             self._visible = False
             self._save_persisted_state(profile_dir, None, False)
             label = "闲置超时自动释放内存" if reason == "idle_release" else "已优雅关闭专用浏览器"
