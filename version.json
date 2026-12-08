@@ -1,7 +1,7 @@
 {
-  "version": "1.0.31",
+  "version": "1.0.32",
   "released_at": "2026-12-08",
-  "notes": "升级 DeepSeek 官方接入为 V4 系列最新模型（deepseek-flash / deepseek-v4-pro），新增官方思考模式（thinking）与思考强度（low/high/max）配置及官方模型列表一键拉取，优化连通测试与输出 Token 上限",
+  "notes": "修复专用后台浏览器无法识别取数桥实例编号的问题：Chromium/Edge LevelDB 日志中 8 位 instanceId 的 JSON 长度字节恰为 0x0a（换行符），正则补齐 re.DOTALL 并新增 Windows 共享模式文件读取与自动持久化绑定",
   "repo": "01dmt/miao-assistant",
   "branch": "main",
   "mirrors": [

@@ -99,11 +99,18 @@ class TestManagedBrowser(unittest.TestCase):
         self.assertEqual(ext["version"], "0.9.0")
         self.assertEqual(ext["extension_id"], "gifdenhgccikkfbodclkdbohicghfhco")
 
-        # Fake LevelDB log containing instanceId
+        # Real LevelDB WAL .log encodes len('"deadbeef"') = 10 = 0x0a ('\n') right after key 'instanceId'
         ldb_dir = profile_dir / "Default" / "Local Extension Settings" / "gifdenhgccikkfbodclkdbohicghfhco"
         ldb_dir.mkdir(parents=True, exist_ok=True)
-        (ldb_dir / "000003.log").write_bytes(b'\x00\x01instanceId\x01"deadbeef"\x00')
+        (ldb_dir / "000003.log").write_bytes(b'\x01\x0ainstanceId\x0a"deadbeef"\x00')
         self.assertEqual(browser.detect_profile_instance_id(profile_dir), "deadbeef")
+
+        # Real compacted LevelDB .ldb binary header also matches
+        (ldb_dir / "000003.log").unlink()
+        (ldb_dir / "000074.ldb").write_bytes(b'instanceId\x01\x01\x018h\x00\x00"61192b24"\x00')
+        self.assertEqual(browser.detect_profile_instance_id(profile_dir), "61192b24")
+        (ldb_dir / "000074.ldb").unlink()
+        (ldb_dir / "000003.log").write_bytes(b'\x01\x0ainstanceId\x0a"deadbeef"\x00')
 
         # When disabled, build_tb_env should NOT set TB_BROWSER
         with mock.patch.dict("os.environ", {}, clear=True):

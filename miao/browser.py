@@ -56,7 +56,7 @@ SW_RESTORE = 9
 GW_OWNER = 4
 WM_CLOSE = 0x0010
 
-_INSTANCE_ID_RE = re.compile(rb'instanceId.{0,32}?"([0-9a-f]{8})"')
+_INSTANCE_ID_RE = re.compile(rb'instanceId.{0,48}?"([0-9a-f]{8})"', re.DOTALL)
 _KNOWN_EXT_IDS = (DEFAULT_EXTENSION_ID, "gifdenhgccikkfbodclkdbohicghfhco")
 
 
@@ -308,6 +308,48 @@ def inspect_profile_extension(profile_dir: Path, extension_ids: tuple[str, ...] 
     return result
 
 
+def _read_bytes_shared(fpath: Path, max_bytes: int = 8 * 1024 * 1024) -> bytes:
+    """Read file bytes even when Windows Chromium/Edge holds an active LevelDB handle."""
+    try:
+        return fpath.read_bytes()
+    except OSError:
+        if os.name != "nt":
+            raise
+    kernel32 = ctypes.windll.kernel32
+    GENERIC_READ = 0x80000000
+    FILE_SHARE_ALL = 0x00000001 | 0x00000002 | 0x00000004
+    OPEN_EXISTING = 3
+    FILE_ATTRIBUTE_NORMAL = 0x00000080
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    handle = kernel32.CreateFileW(
+        str(fpath),
+        GENERIC_READ,
+        FILE_SHARE_ALL,
+        None,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        None,
+    )
+    if handle in (0, None, INVALID_HANDLE_VALUE):
+        raise OSError(f"无法读取文件：{fpath}")
+    try:
+        chunks: list[bytes] = []
+        total = 0
+        buf = ctypes.create_string_buffer(65536)
+        read_len = wintypes.DWORD(0)
+        while total < max_bytes:
+            ok = kernel32.ReadFile(handle, buf, len(buf), ctypes.byref(read_len), None)
+            if not ok or read_len.value == 0:
+                break
+            chunks.append(buf.raw[: read_len.value])
+            total += read_len.value
+        return b"".join(chunks)
+    finally:
+        kernel32.CloseHandle(handle)
+
+
 def detect_profile_instance_id(profile_dir: Path, extension_ids: tuple[str, ...] = _KNOWN_EXT_IDS) -> str:
     """Read the extension's chrome.storage.local `instanceId` from the dedicated profile (read-only)."""
     ext_info = inspect_profile_extension(profile_dir, extension_ids)
@@ -330,9 +372,9 @@ def detect_profile_instance_id(profile_dir: Path, extension_ids: tuple[str, ...]
             key=lambda p: p.stat().st_mtime,
             reverse=True,
         )
-        for fpath in files[:8]:
+        for fpath in files[:16]:
             try:
-                raw = fpath.read_bytes()
+                raw = _read_bytes_shared(fpath)
             except OSError:
                 continue
             matches = _INSTANCE_ID_RE.findall(raw)
@@ -1024,6 +1066,11 @@ class ManagedBrowserManager:
             bid, binary = resolve_browser_binary(cfg, detected=detected)
             ext = inspect_profile_extension(profile_dir)
             detected_inst = detect_profile_instance_id(profile_dir)
+            if detected_inst and cfg.get("enabled") and cfg.get("bind_instance") != detected_inst:
+                try:
+                    cfg = save_browser_config(db_path, {"bind_instance": detected_inst})
+                except Exception:
+                    pass
             pids = self._active_pids(profile_dir)
             running = bool(pids)
             if running and os.name == "nt":
