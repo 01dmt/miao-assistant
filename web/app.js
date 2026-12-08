@@ -2596,8 +2596,10 @@
           </div>
           <div class="toolbar">
             ${scheduler.hourly_builtin_enabled
-              ? `<span class="badge green">内置整点调度已开启</span>`
-              : `<span class="badge">本地环境 · 内置整点调度未开启</span>`}
+              ? `<span class="badge green">自动整点调度已开启</span>`
+              : scheduler.hourly_scheduler_source === "launchd"
+                ? `<span class="badge green">系统 launchd 整点调度已启用</span>`
+                : `<span class="badge">整点调度已手动关闭</span>`}
             <button class="btn" id="openNewJobBtn">+ 新建定时任务</button>
             <button class="btn btn-primary" id="syncWatchedNowBtn">立即采集关注商品</button>
           </div>

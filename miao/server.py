@@ -58,28 +58,74 @@ def _track_inflight_fetch():
             _INFLIGHT_FETCHES = max(0, _INFLIGHT_FETCHES - 1)
 
 
-def _has_enabled_hourly_jobs(db_path: Path) -> bool:
-    if not db_path.is_file():
+def _has_macos_launchd_hourly() -> bool:
+    """Return True when macOS external launchd hourly agent plist is installed."""
+    if sys.platform != "darwin":
         return False
+    plist = Path.home() / "Library" / "LaunchAgents" / "com.miao-assistant.hourly-sync.plist"
+    return plist.is_file()
+
+
+def resolve_builtin_hourly_scheduler(
+    env: dict[str, str] | None = None,
+    *,
+    has_external_launchd: bool | None = None,
+) -> tuple[bool, str]:
+    """Decide whether the built-in hourly scheduler should run.
+
+    1. Explicit MIAO_ENABLE_HOURLY_SCHEDULER env var wins (1/true/yes/on vs 0/false/no/off).
+    2. If macOS external launchd plist is installed, stay off by default to avoid duplicate runs.
+    3. Otherwise (Windows, Docker/NAS, Linux, or macOS without launchd), enable by default so
+       watched items are collected automatically every hour out of the box.
+    """
+    environ = os.environ if env is None else env
+    raw = (environ.get("MIAO_ENABLE_HOURLY_SCHEDULER") or "").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True, "env"
+    if raw in ("0", "false", "no", "off"):
+        return False, "env_disabled"
+    ext = _has_macos_launchd_hourly() if has_external_launchd is None else has_external_launchd
+    if ext:
+        return False, "launchd"
+    return True, "builtin_default"
+
+
+def _list_enabled_hourly_job_ids(db_path: Path) -> list[str]:
+    if not db_path.is_file():
+        return []
     try:
         with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as conn:
-            row = conn.execute(
-                "SELECT 1 FROM sync_jobs WHERE enabled=1 AND schedule_hourly=1 LIMIT 1"
-            ).fetchone()
-            return row is not None
+            rows = conn.execute(
+                """
+                SELECT job_id FROM sync_jobs
+                WHERE enabled=1 AND schedule_hourly=1
+                ORDER BY CASE WHEN job_id='watched_hourly' THEN 0 ELSE 1 END, job_id
+                """
+            ).fetchall()
+            return [str(r[0]) for r in rows if r and r[0]]
     except sqlite3.OperationalError:
-        return False
+        return []
 
 
-def _has_run_started_since(db_path: Path, since_iso: str) -> bool:
+def _has_enabled_hourly_jobs(db_path: Path) -> bool:
+    return bool(_list_enabled_hourly_job_ids(db_path))
+
+
+def _has_run_started_since(db_path: Path, since_iso: str, job_id: str | None = None) -> bool:
     if not db_path.is_file():
         return False
     try:
         with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as conn:
-            row = conn.execute(
-                "SELECT 1 FROM sync_runs WHERE started_at >= ? LIMIT 1",
-                (since_iso,),
-            ).fetchone()
+            if job_id:
+                row = conn.execute(
+                    "SELECT 1 FROM sync_runs WHERE job_id = ? AND started_at >= ? LIMIT 1",
+                    (job_id, since_iso),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT 1 FROM sync_runs WHERE started_at >= ? LIMIT 1",
+                    (since_iso,),
+                ).fetchone()
             return row is not None
     except sqlite3.OperationalError:
         return False
@@ -176,37 +222,50 @@ def _int_param(qs: dict[str, list[str]], key: str, default: int) -> int:
         return default
 
 
-def _trigger_async_sync(db_path: Path, job_id: str) -> dict:
+def _trigger_async_sync(db_path: Path, job_id: str, *, trigger: str = "ui") -> dict:
+    return _trigger_async_sync_jobs(db_path, [job_id], trigger=trigger)
+
+
+def _trigger_async_sync_jobs(db_path: Path, job_ids: list[str], *, trigger: str = "ui") -> dict:
+    clean_ids = [j for j in job_ids if j]
+    if not clean_ids:
+        return {"accepted": False, "running": False, "job_id": None, "message": "没有可执行的采集任务"}
+    first_id = clean_ids[0]
     with _SYNC_LOCK:
         if _ACTIVE_SYNC["running"]:
             return {"accepted": False, "running": True, "job_id": _ACTIVE_SYNC["job_id"], "message": "已有采集任务在运行中，请稍候..."}
         _ACTIVE_SYNC.update({
             "running": True,
-            "job_id": job_id,
-            "job_name": job_id,
+            "job_id": first_id,
+            "job_name": first_id,
             "step_done": 0,
             "step_total": 0,
             "current_step": "正在准备采集任务...",
             "logs": [],
         })
 
-    def on_progress(ev: dict) -> None:
-        with _SYNC_LOCK:
-            _ACTIVE_SYNC["job_name"] = ev.get("job_name") or job_id
-            _ACTIVE_SYNC["step_done"] = ev.get("step_done", 0)
-            _ACTIVE_SYNC["step_total"] = ev.get("step_total", 0)
-            _ACTIVE_SYNC["current_step"] = ev.get("current_step", "")
-            _ACTIVE_SYNC["logs"] = ev.get("logs", [])
+    def make_progress(jid: str):
+        def on_progress(ev: dict) -> None:
+            with _SYNC_LOCK:
+                _ACTIVE_SYNC["job_id"] = jid
+                _ACTIVE_SYNC["job_name"] = ev.get("job_name") or jid
+                _ACTIVE_SYNC["step_done"] = ev.get("step_done", 0)
+                _ACTIVE_SYNC["step_total"] = ev.get("step_total", 0)
+                _ACTIVE_SYNC["current_step"] = ev.get("current_step", "")
+                _ACTIVE_SYNC["logs"] = ev.get("logs", [])
+        return on_progress
 
     def worker() -> None:
         try:
-            res = collector.run_sync_job(db_path, job_id, trigger="ui", progress_cb=on_progress)
-            with _SYNC_LOCK:
-                _ACTIVE_SYNC["last_result"] = res
-                _ACTIVE_SYNC["logs"] = res.get("logs", [])[-30:]
-        except Exception as exc:
-            with _SYNC_LOCK:
-                _ACTIVE_SYNC["last_result"] = {"job_id": job_id, "status": "error", "summary": str(exc)}
+            for jid in clean_ids:
+                try:
+                    res = collector.run_sync_job(db_path, jid, trigger=trigger, progress_cb=make_progress(jid))
+                    with _SYNC_LOCK:
+                        _ACTIVE_SYNC["last_result"] = res
+                        _ACTIVE_SYNC["logs"] = res.get("logs", [])[-30:]
+                except Exception as exc:
+                    with _SYNC_LOCK:
+                        _ACTIVE_SYNC["last_result"] = {"job_id": jid, "status": "error", "summary": str(exc)}
         finally:
             with _SYNC_LOCK:
                 _ACTIVE_SYNC["running"] = False
@@ -214,7 +273,7 @@ def _trigger_async_sync(db_path: Path, job_id: str) -> dict:
                 _ACTIVE_SYNC["current_step"] = ""
 
     threading.Thread(target=worker, daemon=True).start()
-    return {"accepted": True, "running": True, "job_id": job_id, "message": "已开始采集，实时进度同步中..."}
+    return {"accepted": True, "running": True, "job_id": first_id, "message": "已开始采集，实时进度同步中..."}
 
 
 def _trigger_async_daily_backfill(db_path: Path, lookback_days: int = 30, dates: list[str] | None = None) -> dict:
@@ -623,11 +682,13 @@ def make_handler(
                     elif path == "/api/watched":
                         self._send_json(mq.list_watched_items(conn, shop))
                     elif path == "/api/jobs":
+                        hourly_enabled, hourly_source = resolve_builtin_hourly_scheduler()
                         self._send_json({
                             "jobs": mq.list_sync_jobs(conn),
                             "capabilities": collector.list_capabilities(),
                             "scheduler": {
-                                "hourly_builtin_enabled": (os.environ.get("MIAO_ENABLE_HOURLY_SCHEDULER") or "").strip().lower() in ("1", "true", "yes"),
+                                "hourly_builtin_enabled": hourly_enabled,
+                                "hourly_scheduler_source": hourly_source,
                                 "hourly_window": "01:00–23:00 每小时整点（0 点不抓）",
                                 "daily_times": ["09:05", "12:05"],
                                 "daily_lookback_days": 7,
@@ -944,9 +1005,15 @@ def _start_daily_auto_scheduler(
                     with _SYNC_LOCK:
                         busy = bool(_ACTIVE_SYNC["running"])
                     if not busy:
+                        hour_start = now.replace(minute=0, second=0, microsecond=0).isoformat(timespec="seconds")
+                        due_ids = [
+                            jid for jid in _list_enabled_hourly_job_ids(db_path)
+                            if not _has_run_started_since(db_path, hour_start, job_id=jid)
+                        ]
                         hourly_slots.add(slot)
-                        print(f"[{now.strftime('%H:%M:%S')}] 容器内置整点调度触发：{slot}:00", flush=True)
-                        _trigger_async_sync(db_path, "watched_hourly")
+                        if due_ids:
+                            print(f"[{now.strftime('%H:%M:%S')}] 内置整点调度触发：{slot}:00（任务={due_ids}）", flush=True)
+                            _trigger_async_sync_jobs(db_path, due_ids, trigger="schedule")
                 if now.hour in (9, 12) and 5 <= now.minute <= 20:
                     if slot in daily_slots:
                         continue
@@ -1053,7 +1120,7 @@ def main(argv: list[str] | None = None) -> int:
     log_file = args.db.parent / "logs" / "server.log"
     stdio_handle = _configure_stdio(log_file, keep_console=keep_console)
     password = (os.environ.get("MIAO_PASSWORD") or "").strip()
-    enable_hourly = (os.environ.get("MIAO_ENABLE_HOURLY_SCHEDULER") or "").strip().lower() in ("1", "true", "yes")
+    enable_hourly, _hourly_source = resolve_builtin_hourly_scheduler()
 
     boot_id = uuid.uuid4().hex[:12]
     running_version = str(updater.load_local_version(ROOT).get("version") or "0.0.0")

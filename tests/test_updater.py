@@ -343,6 +343,24 @@ class TestMiaoUpdater(unittest.TestCase):
                     srv.server_close()
                     t.join(timeout=2)
 
+    def test_builtin_hourly_scheduler_defaults_on_without_launchd(self) -> None:
+        self.assertEqual(
+            miao_server.resolve_builtin_hourly_scheduler({}, has_external_launchd=False),
+            (True, "builtin_default"),
+        )
+        self.assertEqual(
+            miao_server.resolve_builtin_hourly_scheduler({}, has_external_launchd=True),
+            (False, "launchd"),
+        )
+        self.assertEqual(
+            miao_server.resolve_builtin_hourly_scheduler({"MIAO_ENABLE_HOURLY_SCHEDULER": "1"}, has_external_launchd=True),
+            (True, "env"),
+        )
+        self.assertEqual(
+            miao_server.resolve_builtin_hourly_scheduler({"MIAO_ENABLE_HOURLY_SCHEDULER": "0"}, has_external_launchd=False),
+            (False, "env_disabled"),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

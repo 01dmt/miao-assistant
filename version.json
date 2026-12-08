@@ -1,7 +1,7 @@
 {
-  "version": "1.0.29",
+  "version": "1.0.30",
   "released_at": "2026-12-08",
-  "notes": "Windows 新增免开日常浏览器的「专用后台浏览器」模式（独立 Edge/Chrome Profile + Win32 原生隐身/弹出登录窗切换、自动实例绑定、支持后台常驻与省内存按需唤醒双策略）；新增 Windows 无黑框静默启动（pythonw.exe + 日志自动落盘）与右下角系统托盘猫猫图标（左键打开看板、右键切换登录窗/查看日志/优雅退出）",
+  "notes": "本地环境（Windows 绿色版与未装 launchd 的 Mac）默认自动开启内置整点调度，按小时自动抓取已启用的关注商品定时任务并防重复执行；采集中心顶部状态徽章同步区分内置调度与系统 launchd",
   "repo": "01dmt/miao-assistant",
   "branch": "main",
   "mirrors": [
