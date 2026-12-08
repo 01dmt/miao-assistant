@@ -3421,14 +3421,24 @@
     const info = await api("/api/notify/config");
     const cfg = info.config || {};
     const hr = cfg.hourly_report || {};
-    const bark = (cfg.channels && cfg.channels.bark) || {};
-    const feishu = (cfg.channels && cfg.channels.feishu) || {};
-    const feishuMode = feishu.mode === "webhook" ? "webhook" : "app";
-    const feishuReady = feishuMode === "app"
-      ? Boolean(feishu.app_id && feishu.app_secret && feishu.receive_id)
-      : Boolean(feishu.webhook_url);
+    const instances = Array.isArray(cfg.channel_instances) ? [...cfg.channel_instances] : [];
+    const scenesMeta = info.scenes_meta || [];
     const last = info.last_result;
-    const channels = info.channels_meta || [];
+
+    const CHANNEL_ICONS = { bark: "🔔", feishu: "✈️", dingtalk: "⚡" };
+    const SCENE_ICONS = {
+      hourly_report: "📊",
+      daily_summary: "📅",
+      hourly_alert: "🚨",
+      sync_failure: "⚠️",
+    };
+
+    const channelTypeLabel = (inst) => {
+      if (inst.type === "bark") return "Bark";
+      if (inst.type === "feishu") return (inst.config?.mode === "webhook") ? "飞书群机器人" : "飞书自建应用";
+      if (inst.type === "dingtalk") return "钉钉机器人";
+      return inst.type || "";
+    };
 
     const lastBadge = !last
       ? `<span class="badge">尚未推送</span>`
@@ -3438,297 +3448,505 @@
           ? `<span class="badge green">推送成功</span>`
           : `<span class="badge red">推送失败</span>`;
 
+    const persistConfig = async (nextInstances, extra = {}) => {
+      const payload = {
+        enabled: extra.enabled !== undefined ? extra.enabled : Boolean($("notifyGlobalChk")?.checked ?? cfg.enabled),
+        hourly_report: {
+          ...hr,
+          only_scheduled: extra.only_scheduled !== undefined ? extra.only_scheduled : Boolean($("hrOnlySchedChk")?.checked ?? hr.only_scheduled),
+        },
+        channel_instances: nextInstances,
+      };
+      return postJson("/api/notify/config", payload);
+    };
+
+    const closeModal = () => {
+      const m = $("notifyModalRoot");
+      if (m) m.innerHTML = "";
+    };
+
+    const openAddChannelModal = () => {
+      const root = $("notifyModalRoot");
+      if (!root) return;
+      root.innerHTML = `
+        <div class="notify-modal-backdrop" id="notifyModalBackdrop">
+          <div class="notify-modal" style="width:min(440px,94vw);">
+            <div class="notify-modal-head">
+              <div>
+                <div class="card-title">添加通知渠道</div>
+                <div class="card-sub">支持同类型添加多个实例（如多个手机或群聊）</div>
+              </div>
+              <button type="button" class="btn btn-ghost" id="notifyModalClose">关闭</button>
+            </div>
+            <div class="notify-modal-body">
+              <button type="button" class="notify-scene-card" data-add-type="bark">
+                <span class="notify-ch-icon bark">🔔</span>
+                <div class="notify-scene-info">
+                  <div class="notify-scene-title">Bark</div>
+                  <div class="notify-scene-sub">iPhone / Mac 秒级弹窗，支持官方与自建服务端</div>
+                </div>
+                <span class="notify-scene-arrow">›</span>
+              </button>
+              <button type="button" class="notify-scene-card" data-add-type="feishu">
+                <span class="notify-ch-icon feishu">✈️</span>
+                <div class="notify-scene-info">
+                  <div class="notify-scene-title">飞书</div>
+                  <div class="notify-scene-sub">自建应用私聊直推 / 群机器人 Webhook（安卓必达）</div>
+                </div>
+                <span class="notify-scene-arrow">›</span>
+              </button>
+              <button type="button" class="notify-scene-card" data-add-type="dingtalk">
+                <span class="notify-ch-icon dingtalk">⚡</span>
+                <div class="notify-scene-info">
+                  <div class="notify-scene-title">钉钉机器人</div>
+                  <div class="notify-scene-sub">群自定义 Webhook，支持加签与关键词，免企业认证</div>
+                </div>
+                <span class="notify-scene-arrow">›</span>
+              </button>
+            </div>
+          </div>
+        </div>`;
+      $("notifyModalClose")?.addEventListener("click", closeModal);
+      $("notifyModalBackdrop")?.addEventListener("click", (e) => { if (e.target.id === "notifyModalBackdrop") closeModal(); });
+      root.querySelectorAll("button[data-add-type]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const t = btn.dataset.addType;
+          const defaults = {
+            bark: { name: "Bark 推送", config: { server_url: "https://api.day.app", device_key: "", group: "喵助理", level: "active", sound: "", url: "", icon: "" } },
+            feishu: { name: "飞书通知", config: { mode: "app", app_id: "", app_secret: "", receive_id: "", receive_id_type: "auto", webhook_url: "", secret: "", url: "" } },
+            dingtalk: { name: "钉钉机器人", config: { webhook_url: "", secret: "", keyword: "", url: "" } },
+          }[t];
+          openChannelEditModal({
+            id: `${t}_${Date.now().toString(36)}`,
+            name: defaults.name,
+            type: t,
+            enabled: true,
+            scenes: scenesMeta.map((s) => s.id),
+            config: { ...defaults.config },
+          }, true);
+        });
+      });
+    };
+
+    const openChannelEditModal = (inst, isNew = false) => {
+      const root = $("notifyModalRoot");
+      if (!root) return;
+      const c = inst.config || {};
+      let curFeishuMode = c.mode === "webhook" ? "webhook" : "app";
+      const selectedScenes = new Set(inst.scenes || []);
+
+      let fieldsHtml = "";
+      if (inst.type === "bark") {
+        fieldsHtml = `
+          <label class="card-sub">Device Key（支持直接粘贴完整 Bark 链接自动识别）
+            <input class="input" id="mBarkKey" style="width:100%;margin-top:4px;" value="${esc(c.device_key || "")}" placeholder="粘贴 Bark Device Key 或完整推送 URL" />
+          </label>
+          <label class="card-sub">Bark 服务器地址
+            <input class="input" id="mBarkServer" style="width:100%;margin-top:4px;" value="${esc(c.server_url || "https://api.day.app")}" placeholder="https://api.day.app" />
+          </label>
+          <div class="grid-2" style="gap:10px;">
+            <label class="card-sub">消息分组（group）
+              <input class="input" id="mBarkGroup" style="width:100%;margin-top:4px;" value="${esc(c.group || "喵助理")}" />
+            </label>
+            <label class="card-sub">提醒级别
+              <select class="select" id="mBarkLevel" style="width:100%;margin-top:4px;">
+                <option value="active" ${(c.level || "active") === "active" ? "selected" : ""}>active（标准亮屏）</option>
+                <option value="timeSensitive" ${c.level === "timeSensitive" ? "selected" : ""}>timeSensitive（时效性）</option>
+                <option value="passive" ${c.level === "passive" ? "selected" : ""}>passive（静默）</option>
+              </select>
+            </label>
+          </div>
+          <div class="grid-2" style="gap:10px;">
+            <label class="card-sub">提示音（可选）
+              <input class="input" id="mBarkSound" style="width:100%;margin-top:4px;" value="${esc(c.sound || "")}" placeholder="留空使用默认铃声" />
+            </label>
+            <label class="card-sub">点击跳转链接（可选）
+              <input class="input" id="mBarkUrl" style="width:100%;margin-top:4px;" value="${esc(c.url || "")}" placeholder="http://127.0.0.1:4320/" />
+            </label>
+          </div>
+          <label class="card-sub">通知图标 URL（可选 HTTPS 图片链接）
+            <input class="input" id="mBarkIcon" style="width:100%;margin-top:4px;" value="${esc(c.icon || "")}" placeholder="https://..." />
+          </label>`;
+      } else if (inst.type === "feishu") {
+        fieldsHtml = `
+          <div class="toolbar">
+            <div class="preset-group" id="mFeishuModeToggle">
+              <button type="button" class="pill ${curFeishuMode === "app" ? "active" : ""}" data-fmode="app">个人/自建应用（私聊直推）</button>
+              <button type="button" class="pill ${curFeishuMode === "webhook" ? "active" : ""}" data-fmode="webhook">群机器人（Webhook）</button>
+            </div>
+          </div>
+          <div id="mFeishuAppBox" class="${curFeishuMode === "app" ? "" : "hidden"}" style="display:flex;flex-direction:column;gap:10px;">
+            <div class="grid-2" style="gap:10px;">
+              <label class="card-sub">App ID
+                <input class="input" id="mFsAppId" style="width:100%;margin-top:4px;" value="${esc(c.app_id || "")}" placeholder="cli_xxxxxxxxxxxxxxxx" />
+              </label>
+              <label class="card-sub">App Secret
+                <input class="input" type="password" id="mFsAppSecret" style="width:100%;margin-top:4px;" value="${esc(c.app_secret || "")}" placeholder="粘贴应用 App Secret" />
+              </label>
+            </div>
+            <div class="grid-2" style="gap:10px;">
+              <label class="card-sub">接收者 ID（open_id / user_id / 企业邮箱 / 群 chat_id）
+                <input class="input" id="mFsReceiveId" style="width:100%;margin-top:4px;" value="${esc(c.receive_id || "")}" placeholder="ou_xxxx 或 user_id" />
+              </label>
+              <label class="card-sub">ID 类型
+                <select class="select" id="mFsReceiveType" style="width:100%;margin-top:4px;">
+                  <option value="auto" ${(c.receive_id_type || "auto") === "auto" ? "selected" : ""}>自动识别</option>
+                  <option value="open_id" ${c.receive_id_type === "open_id" ? "selected" : ""}>open_id</option>
+                  <option value="user_id" ${c.receive_id_type === "user_id" ? "selected" : ""}>user_id</option>
+                  <option value="email" ${c.receive_id_type === "email" ? "selected" : ""}>email</option>
+                  <option value="chat_id" ${c.receive_id_type === "chat_id" ? "selected" : ""}>chat_id</option>
+                </select>
+              </label>
+            </div>
+          </div>
+          <div id="mFeishuWhBox" class="${curFeishuMode === "webhook" ? "" : "hidden"}" style="display:flex;flex-direction:column;gap:10px;">
+            <label class="card-sub">飞书群机器人 Webhook 地址
+              <input class="input" id="mFsWebhook" style="width:100%;margin-top:4px;" value="${esc(c.webhook_url || "")}" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." />
+            </label>
+            <label class="card-sub">签名校验密钥 Secret（可选）
+              <input class="input" type="password" id="mFsSecret" style="width:100%;margin-top:4px;" value="${esc(c.secret || "")}" placeholder="留空不启用签名校验" />
+            </label>
+          </div>
+          <label class="card-sub">卡片底部跳转链接（可选）
+            <input class="input" id="mFsUrl" style="width:100%;margin-top:4px;" value="${esc(c.url || "")}" placeholder="http://10.10.10.3:4320/" />
+          </label>`;
+      } else {
+        fieldsHtml = `
+          <label class="card-sub">钉钉群机器人 Webhook 地址
+            <input class="input" id="mDtWebhook" style="width:100%;margin-top:4px;" value="${esc(c.webhook_url || "")}" placeholder="https://oapi.dingtalk.com/robot/send?access_token=..." />
+          </label>
+          <div class="grid-2" style="gap:10px;">
+            <label class="card-sub">加签密钥 Secret（推荐，SEC...）
+              <input class="input" type="password" id="mDtSecret" style="width:100%;margin-top:4px;" value="${esc(c.secret || "")}" placeholder="SECxxxxxxxxxxxxxxxx（可选）" />
+            </label>
+            <label class="card-sub">自定义关键词（可选）
+              <input class="input" id="mDtKeyword" style="width:100%;margin-top:4px;" value="${esc(c.keyword || "")}" placeholder="如：喵助理" />
+            </label>
+          </div>
+          <label class="card-sub">卡片底部跳转链接（可选）
+            <input class="input" id="mDtUrl" style="width:100%;margin-top:4px;" value="${esc(c.url || "")}" placeholder="http://10.10.10.3:4320/" />
+          </label>`;
+      }
+
+      root.innerHTML = `
+        <div class="notify-modal-backdrop" id="notifyModalBackdrop">
+          <div class="notify-modal">
+            <div class="notify-modal-head">
+              <div style="display:flex;align-items:center;gap:10px;">
+                <span class="notify-ch-icon ${esc(inst.type)}">${CHANNEL_ICONS[inst.type] || "🔔"}</span>
+                <div>
+                  <div class="card-title">${isNew ? "新建" : "配置"}${esc(channelTypeLabel(inst))}</div>
+                  <div class="card-sub">可自定义名称、参数及该渠道接收的通知类型</div>
+                </div>
+              </div>
+              <button type="button" class="btn btn-ghost" id="notifyModalClose">关闭</button>
+            </div>
+            <div class="notify-modal-body">
+              <div class="grid-2" style="gap:10px;align-items:end;">
+                <label class="card-sub">渠道显示名称
+                  <input class="input" id="mChName" style="width:100%;margin-top:4px;" value="${esc(inst.name || "")}" placeholder="如：我的手机 / 运营群" />
+                </label>
+                <label style="display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600;cursor:pointer;padding-bottom:6px;">
+                  <input type="checkbox" id="mChEnabled" ${inst.enabled ? "checked" : ""} /> 启用此渠道
+                </label>
+              </div>
+              ${fieldsHtml}
+              <div>
+                <div class="card-sub" style="margin-bottom:6px;font-weight:600;color:var(--text);">订阅的通知类型（勾选此渠道要接收的消息）</div>
+                <div class="notify-scene-check-grid">
+                  ${scenesMeta.map((sc) => `
+                    <label class="notify-scene-check">
+                      <input type="checkbox" name="mChScene" value="${esc(sc.id)}" ${selectedScenes.has(sc.id) ? "checked" : ""} />
+                      <div>
+                        <div style="font-weight:600;">${SCENE_ICONS[sc.id] || "🔔"} ${esc(sc.name)}</div>
+                        <div style="font-size:11px;color:var(--muted);">${esc(sc.short)}</div>
+                      </div>
+                    </label>`).join("")}
+                </div>
+              </div>
+            </div>
+            <div class="notify-modal-foot">
+              <button type="button" class="btn" id="mChTestBtn">保存并测试此渠道</button>
+              <button type="button" class="btn btn-primary" id="mChSaveBtn">保存</button>
+            </div>
+          </div>
+        </div>`;
+
+      $("notifyModalClose")?.addEventListener("click", closeModal);
+      $("notifyModalBackdrop")?.addEventListener("click", (e) => { if (e.target.id === "notifyModalBackdrop") closeModal(); });
+      $("mFeishuModeToggle")?.querySelectorAll("button[data-fmode]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          curFeishuMode = btn.dataset.fmode;
+          $("mFeishuModeToggle").querySelectorAll("button[data-fmode]").forEach((b) => b.classList.toggle("active", b.dataset.fmode === curFeishuMode));
+          $("mFeishuAppBox")?.classList.toggle("hidden", curFeishuMode !== "app");
+          $("mFeishuWhBox")?.classList.toggle("hidden", curFeishuMode !== "webhook");
+        });
+      });
+
+      const readModalInstance = () => {
+        const scenes = [...root.querySelectorAll('input[name="mChScene"]:checked')].map((el) => el.value);
+        let nextCfg = {};
+        if (inst.type === "bark") {
+          nextCfg = {
+            device_key: $("mBarkKey").value.trim(),
+            server_url: $("mBarkServer").value.trim() || "https://api.day.app",
+            group: $("mBarkGroup").value.trim() || "喵助理",
+            level: $("mBarkLevel").value,
+            sound: $("mBarkSound").value.trim(),
+            url: $("mBarkUrl").value.trim(),
+            icon: $("mBarkIcon").value.trim(),
+          };
+        } else if (inst.type === "feishu") {
+          nextCfg = {
+            mode: curFeishuMode,
+            app_id: $("mFsAppId").value.trim(),
+            app_secret: $("mFsAppSecret").value.trim(),
+            receive_id: $("mFsReceiveId").value.trim(),
+            receive_id_type: $("mFsReceiveType").value,
+            webhook_url: $("mFsWebhook").value.trim(),
+            secret: $("mFsSecret").value.trim(),
+            url: $("mFsUrl").value.trim(),
+          };
+        } else {
+          nextCfg = {
+            webhook_url: $("mDtWebhook").value.trim(),
+            secret: $("mDtSecret").value.trim(),
+            keyword: $("mDtKeyword").value.trim(),
+            url: $("mDtUrl").value.trim(),
+          };
+        }
+        return {
+          id: inst.id,
+          name: $("mChName").value.trim() || inst.name,
+          type: inst.type,
+          enabled: $("mChEnabled").checked,
+          scenes,
+          config: nextCfg,
+        };
+      };
+
+      const saveOne = async () => {
+        const updated = readModalInstance();
+        const nextList = isNew
+          ? [...instances, updated]
+          : instances.map((x) => (x.id === updated.id ? updated : x));
+        await persistConfig(nextList);
+        return updated;
+      };
+
+      $("mChSaveBtn")?.addEventListener("click", async () => {
+        await saveOne();
+        closeModal();
+        await renderNotify();
+      });
+
+      $("mChTestBtn")?.addEventListener("click", async () => {
+        const btn = $("mChTestBtn");
+        btn.disabled = true; btn.textContent = "测试中...";
+        try {
+          const updated = await saveOne();
+          const r = await postJson("/api/notify/test", { mode: "ping", channel_id: updated.id });
+          const first = (r.results || [])[0];
+          if (r.ok) alert(`渠道「${updated.name}」测试推送成功！请查收消息。`);
+          else alert(`测试失败：${(first && first.error) || r.reason || "请检查配置"}`);
+          closeModal();
+          await renderNotify();
+        } catch (err) {
+          alert("测试失败：" + err.message);
+          btn.disabled = false; btn.textContent = "保存并测试此渠道";
+        }
+      });
+    };
+
+    const openScenePreviewModal = async (sceneId) => {
+      const root = $("notifyModalRoot");
+      if (!root) return;
+      root.innerHTML = `
+        <div class="notify-modal-backdrop" id="notifyModalBackdrop">
+          <div class="notify-modal">
+            <div class="notify-modal-head"><div class="card-title">加载预览中...</div></div>
+            <div class="notify-modal-body"><div class="empty-state">正在用本地真实数据生成推送预览...</div></div>
+          </div>
+        </div>`;
+      try {
+        const prev = await api("/api/notify/preview", { scene: sceneId });
+        const meta = prev.meta || {};
+        const subs = prev.subscribers || [];
+        root.innerHTML = `
+          <div class="notify-modal-backdrop" id="notifyModalBackdrop">
+            <div class="notify-modal">
+              <div class="notify-modal-head">
+                <div style="display:flex;align-items:center;gap:10px;">
+                  <span class="notify-scene-icon ${esc(meta.tone || "blue")}">${SCENE_ICONS[sceneId] || "🔔"}</span>
+                  <div>
+                    <div class="card-title">${esc(meta.name || sceneId)} · 实时推送预览</div>
+                    <div class="card-sub">${esc(meta.description || "")}</div>
+                  </div>
+                </div>
+                <button type="button" class="btn btn-ghost" id="notifyModalClose">关闭</button>
+              </div>
+              <div class="notify-modal-body">
+                <div class="card-sub">
+                  已订阅此类型的启用渠道：
+                  ${subs.length
+                    ? subs.map((s) => `<span class="badge green">${esc(s.name)} (${esc(s.type)})</span>`).join(" ")
+                    : `<span class="badge amber">暂无启用渠道订阅此类型（点击上方渠道卡片勾选即可）</span>`}
+                </div>
+                <div style="border:1px solid var(--border);border-radius:10px;padding:12px 14px;background:var(--bg);">
+                  <div style="font-size:14px;font-weight:700;margin-bottom:4px;">${esc(prev.title || "—")}</div>
+                  ${prev.subtitle ? `<div style="font-size:12.5px;font-weight:600;color:var(--accent);margin-bottom:8px;">${esc(prev.subtitle)}</div>` : ""}
+                  <div class="code-block" style="max-height:300px;overflow:auto;margin:0;white-space:pre-wrap;">${esc(prev.body || "—")}</div>
+                </div>
+              </div>
+              <div class="notify-modal-foot">
+                <button type="button" class="btn btn-primary" id="mSceneSendBtn" ${subs.length ? "" : "disabled"}>立即试推到订阅渠道 (${subs.length})</button>
+                <button type="button" class="btn" id="mSceneCloseBtn">关闭</button>
+              </div>
+            </div>
+          </div>`;
+        $("notifyModalClose")?.addEventListener("click", closeModal);
+        $("mSceneCloseBtn")?.addEventListener("click", closeModal);
+        $("notifyModalBackdrop")?.addEventListener("click", (e) => { if (e.target.id === "notifyModalBackdrop") closeModal(); });
+        $("mSceneSendBtn")?.addEventListener("click", async () => {
+          const btn = $("mSceneSendBtn");
+          btn.disabled = true; btn.textContent = "推送中...";
+          try {
+            const r = await postJson("/api/notify/test", { scene: sceneId });
+            const okNames = (r.results || []).filter((x) => x.ok).map((x) => x.channel_name || x.channel).join("、");
+            if (r.ok) alert(`「${meta.name}」试推成功（${okNames}）！`);
+            else if (r.partial) alert(`部分成功（${okNames}），详情请看下方回执。`);
+            else alert(`试推未成功：${r.reason || (r.results || []).map((x) => `${x.channel_name}: ${x.error}`).join("; ")}`);
+            closeModal();
+            await renderNotify();
+          } catch (err) {
+            alert("试推失败：" + err.message);
+            btn.disabled = false; btn.textContent = `立即试推到订阅渠道 (${subs.length})`;
+          }
+        });
+      } catch (err) {
+        root.innerHTML = `<div class="notify-modal-backdrop" id="notifyModalBackdrop"><div class="notify-modal"><div class="notify-modal-body"><div class="empty-state">加载预览失败：${esc(err.message)}</div></div></div></div>`;
+        $("notifyModalBackdrop")?.addEventListener("click", closeModal);
+      }
+    };
+
     $("viewRoot").innerHTML = `
       <div class="card">
         <div class="card-header">
           <div>
-            <div class="card-title">通知总控与推送状态</div>
-            <div class="card-sub">支持配置外部推送渠道；首版聚焦「小时报抓取通知」：失败立即告知原因，成功推送关注商品小时数据简报</div>
+            <div class="card-title">通知渠道</div>
+            <div class="card-sub">设置消息发送渠道与订阅的通知类型（点击卡片编辑参数或单独测试，支持同类型多实例）</div>
           </div>
           <div class="toolbar">
-            <button class="btn" id="testNotifyPingBtn">发送测试通知</button>
-            <button class="btn btn-primary" id="testHourlyPreviewBtn">立即推送当前小时简报</button>
-          </div>
-        </div>
-        <div class="kpi-grid">
-          <div class="kpi-card">
-            <div class="kpi-label"><span>全局通知总开关</span>${cfg.enabled ? `<span class="badge green">已开启</span>` : `<span class="badge">未开启</span>`}</div>
-            <div class="kpi-value" style="font-size:16px;">${cfg.enabled ? "自动推送生效中" : "已关闭（仅支持手动测试）"}</div>
-            <div class="kpi-sub">可在下方随时启停所有自动推送</div>
-          </div>
-          <div class="kpi-card">
-            <div class="kpi-label"><span>Bark 推送渠道</span>${bark.enabled && bark.device_key ? `<span class="badge green">已启用</span>` : `<span class="badge amber">待配置</span>`}</div>
-            <div class="kpi-value" style="font-size:16px;">${esc(bark.device_key ? `${bark.server_url || "https://api.day.app"}` : "未填写 Device Key")}</div>
-            <div class="kpi-sub">分组：${esc(bark.group || "喵助理")} · 级别：${esc(bark.level || "active")}</div>
-          </div>
-          <div class="kpi-card">
-            <div class="kpi-label"><span>飞书推送渠道</span>${feishu.enabled && feishuReady ? `<span class="badge green">已启用</span>` : `<span class="badge amber">待配置</span>`}</div>
-            <div class="kpi-value" style="font-size:16px;">${feishuReady ? (feishuMode === "app" ? "自建应用（个人直推）" : "群机器人（Webhook）") : "未完成配置"}</div>
-            <div class="kpi-sub">${feishuMode === "app" ? (feishu.receive_id ? `接收者：${esc(feishu.receive_id.slice(0, 18))}` : "填写 App ID / Secret / 接收者 ID") : (feishu.secret ? "已开启签名校验" : "未设签名校验")}</div>
-          </div>
-          <div class="kpi-card">
-            <div class="kpi-label"><span>最近一次推送</span>${lastBadge}</div>
-            <div class="kpi-value" style="font-size:15px;">${esc(last ? shortTs(last.sent_at) : "暂无记录")}</div>
-            <div class="kpi-sub">${esc(last ? (last.title || last.reason || "—") : "点击右上角可立即测试连通性")}</div>
-          </div>
-        </div>
-      </div>
-
-      <div class="grid-2">
-        <div class="card">
-          <div class="card-header">
-            <div>
-              <div class="card-title">Bark 推送配置（iOS / macOS）</div>
-              <div class="card-sub">打开手机 Bark App 复制推送链接或 Device Key 粘贴到下方即可（支持直接粘贴完整链接自动识别）</div>
-            </div>
-            <label style="display:flex;align-items:center;gap:6px;font-size:13px;font-weight:600;cursor:pointer;">
-              <input type="checkbox" id="barkEnabledChk" ${bark.enabled ? "checked" : ""} /> 启用 Bark
+            <label class="toggle-chip ${cfg.enabled ? "active" : ""}" title="总开关：关闭后不会触发任何自动推送，仍可手动测试">
+              <input type="checkbox" id="notifyGlobalChk" ${cfg.enabled ? "checked" : ""} />
+              <span>${cfg.enabled ? "全局自动推送：开" : "全局自动推送：关"}</span>
             </label>
-          </div>
-          <div style="display:flex;flex-direction:column;gap:10px;">
-            <label class="card-sub">Device Key（或直接粘贴完整 Bark 推送链接，如 https://api.day.app/你的Key/）
-              <input class="input" id="barkKeyInput" style="width:100%;margin-top:4px;" value="${esc(bark.device_key || "")}" placeholder="粘贴 Bark Device Key 或完整推送 URL" />
-            </label>
-            <label class="card-sub">Bark 服务器地址（默认官方 api.day.app，自建可改）
-              <input class="input" id="barkServerInput" style="width:100%;margin-top:4px;" value="${esc(bark.server_url || "https://api.day.app")}" placeholder="https://api.day.app" />
-            </label>
-            <div class="grid-2" style="gap:10px;">
-              <label class="card-sub">消息分组（group）
-                <input class="input" id="barkGroupInput" style="width:100%;margin-top:4px;" value="${esc(bark.group || "喵助理")}" placeholder="喵助理" />
-              </label>
-              <label class="card-sub">默认提醒级别（失败将自动提权为时效性提醒）
-                <select class="select" id="barkLevelSel" style="width:100%;margin-top:4px;">
-                  <option value="active" ${(bark.level || "active") === "active" ? "selected" : ""}>active（标准亮屏提醒）</option>
-                  <option value="timeSensitive" ${bark.level === "timeSensitive" ? "selected" : ""}>timeSensitive（时效性通知，可穿透专注模式）</option>
-                  <option value="passive" ${bark.level === "passive" ? "selected" : ""}>passive（静默写入通知中心）</option>
-                </select>
-              </label>
-            </div>
-            <div class="grid-2" style="gap:10px;">
-              <label class="card-sub">提示音（可选，如 minuet / bell / glass）
-                <input class="input" id="barkSoundInput" style="width:100%;margin-top:4px;" value="${esc(bark.sound || "")}" placeholder="留空使用默认铃声" />
-              </label>
-              <label class="card-sub">点击通知跳转链接（可选）
-                <input class="input" id="barkUrlInput" style="width:100%;margin-top:4px;" value="${esc(bark.url || "")}" placeholder="http://127.0.0.1:4320/" />
-              </label>
-            </div>
-            <label class="card-sub">通知图标 URL（Bark <code>icon</code>，需手机可访问的公网 HTTPS 图片链接）
-              <div style="display:flex;align-items:center;gap:8px;margin-top:4px;">
-                <img src="${esc(bark.icon || "/icon.png")}" alt="图标预览" style="width:32px;height:32px;border-radius:8px;object-fit:cover;border:1px solid var(--border);background:#fff;flex-shrink:0;" />
-                <input class="input" id="barkIconInput" style="flex:1;" value="${esc(bark.icon || "")}" placeholder="将项目 web/icon.png 上传图床 / GitHub 后粘贴 https://... 链接" />
-              </div>
+            <label class="toggle-chip ${hr.only_scheduled ? "active" : ""}" title="勾选后仅整点自动调度时推送，手动点「立即采集」不推送">
+              <input type="checkbox" id="hrOnlySchedChk" ${hr.only_scheduled ? "checked" : ""} />
+              <span>仅定时采集推送</span>
             </label>
           </div>
         </div>
 
-        <div class="card">
-          <div class="card-header">
-            <div>
-              <div class="card-title">飞书推送配置（安卓 / iOS / 桌面）</div>
-              <div class="card-sub">支持「个人/自建应用私聊直推」与「群自定义机器人」，可与 Bark 并行推送</div>
-            </div>
-            <label style="display:flex;align-items:center;gap:6px;font-size:13px;font-weight:600;cursor:pointer;">
-              <input type="checkbox" id="feishuEnabledChk" ${feishu.enabled ? "checked" : ""} /> 启用飞书
-            </label>
-          </div>
-          <div style="display:flex;flex-direction:column;gap:10px;">
-            <div class="toolbar">
-              <div class="preset-group" id="feishuModeToggle">
-                <button type="button" class="pill ${feishuMode === "app" ? "active" : ""}" data-fmode="app">个人/自建应用（私聊直推）</button>
-                <button type="button" class="pill ${feishuMode === "webhook" ? "active" : ""}" data-fmode="webhook">群机器人（Webhook）</button>
+        <div class="notify-channel-grid">
+          ${instances.map((inst) => `
+            <div class="notify-ch-card" data-edit-ch="${esc(inst.id)}">
+              <div class="notify-ch-top">
+                <span class="notify-ch-icon ${esc(inst.type)}">${CHANNEL_ICONS[inst.type] || "🔔"}</span>
+                <div class="notify-ch-meta">
+                  <div class="notify-ch-name" title="${esc(inst.name)}">${esc(inst.name)}</div>
+                  <div class="notify-ch-type">${esc(channelTypeLabel(inst))}</div>
+                </div>
+                <button type="button" class="notify-ch-del" data-del-ch="${esc(inst.id)}" title="删除此渠道">×</button>
               </div>
-            </div>
-
-            <div id="feishuAppFields" class="${feishuMode === "app" ? "" : "hidden"}" style="display:flex;flex-direction:column;gap:10px;">
-              <div class="card-sub">飞书开放平台创建企业自建应用 → 开启「机器人」能力并开通 <code>im:message:send_as_bot</code> 权限 → 发布版本后填入下方即可私聊发给自己</div>
-              <div class="grid-2" style="gap:10px;">
-                <label class="card-sub">App ID
-                  <input class="input" id="feishuAppIdInput" style="width:100%;margin-top:4px;" value="${esc(feishu.app_id || "")}" placeholder="cli_xxxxxxxxxxxxxxxx" />
-                </label>
-                <label class="card-sub">App Secret
-                  <input class="input" type="password" id="feishuAppSecretInput" style="width:100%;margin-top:4px;" value="${esc(feishu.app_secret || "")}" placeholder="粘贴应用 App Secret" />
-                </label>
+              <div class="notify-ch-foot">
+                <span class="notify-status-dot ${inst.enabled ? "on" : ""}"><i></i>${inst.enabled ? "已启用" : "已停用"}</span>
+                <span class="notify-scene-pill">🔔 ${(inst.scenes || []).length} 个类型 ›</span>
               </div>
-              <div class="grid-2" style="gap:10px;">
-                <label class="card-sub">接收者 ID（填你的 <code>open_id</code> / 飞书邮箱 / <code>user_id</code> / 群 <code>chat_id</code>）
-                  <input class="input" id="feishuReceiveIdInput" style="width:100%;margin-top:4px;" value="${esc(feishu.receive_id || "")}" placeholder="如 ou_xxxx 或你的飞书登录邮箱" />
-                </label>
-                <label class="card-sub">接收者 ID 类型
-                  <select class="select" id="feishuReceiveTypeSel" style="width:100%;margin-top:4px;">
-                    <option value="auto" ${(feishu.receive_id_type || "auto") === "auto" ? "selected" : ""}>自动识别（ou_=open_id / @=邮箱 / oc_=群）</option>
-                    <option value="open_id" ${feishu.receive_id_type === "open_id" ? "selected" : ""}>open_id（个人）</option>
-                    <option value="email" ${feishu.receive_id_type === "email" ? "selected" : ""}>email（飞书邮箱）</option>
-                    <option value="user_id" ${feishu.receive_id_type === "user_id" ? "selected" : ""}>user_id（员工 ID）</option>
-                    <option value="chat_id" ${feishu.receive_id_type === "chat_id" ? "selected" : ""}>chat_id（指定群）</option>
-                  </select>
-                </label>
-              </div>
-            </div>
+            </div>`).join("") || `<div class="empty-state" style="grid-column:1/-1;padding:24px;">尚未添加通知渠道，点击下方「+」添加 Bark、飞书或钉钉。</div>`}
+        </div>
 
-            <div id="feishuWebhookFields" class="${feishuMode === "webhook" ? "" : "hidden"}" style="display:flex;flex-direction:column;gap:10px;">
-              <div class="card-sub">飞书群 → 设置 → 群机器人 → 添加自定义机器人 → 复制 Webhook 地址粘贴到下方</div>
-              <label class="card-sub">飞书机器人 Webhook 地址
-                <input class="input" id="feishuWebhookInput" style="width:100%;margin-top:4px;" value="${esc(feishu.webhook_url || "")}" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." />
-              </label>
-              <label class="card-sub">签名校验密钥 Secret（可选；若开启「签名校验」则必填，否则留空）
-                <input class="input" id="feishuSecretInput" style="width:100%;margin-top:4px;" value="${esc(feishu.secret || "")}" placeholder="留空表示不启用签名校验" />
-              </label>
-            </div>
-
-            <label class="card-sub">卡片底部「打开喵助理看板」跳转链接（可选）
-              <input class="input" id="feishuUrlInput" style="width:100%;margin-top:4px;" value="${esc(feishu.url || "")}" placeholder="例如 http://10.10.10.3:4320/（留空不显示按钮）" />
-            </label>
-          </div>
+        <div class="toolbar" style="margin-top:14px;">
+          <button type="button" class="btn btn-primary" id="notifySaveGlobalBtn">保存</button>
+          <button type="button" class="btn notify-add-btn" id="notifyAddChBtn" title="添加通知渠道">+</button>
         </div>
       </div>
 
       <div class="card">
         <div class="card-header">
           <div>
-            <div class="card-title">小时报抓取通知规则</div>
-            <div class="card-sub">控制整点关注商品抓取完成后的推送时机与简报内容（对所有已启用渠道生效）</div>
+            <div class="card-title">通知类型</div>
+            <div class="card-sub">目前支持推送的消息类型，点击任意卡片查看基于当前数据的实时预览并可一键试推</div>
           </div>
         </div>
-        <div style="display:flex;flex-direction:column;gap:12px;">
-          <label style="display:flex;align-items:center;gap:8px;font-size:13.5px;font-weight:600;cursor:pointer;">
-            <input type="checkbox" id="notifyGlobalChk" ${cfg.enabled ? "checked" : ""} /> 开启全局自动通知
-          </label>
-          <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
-            <input type="checkbox" id="hrEnabledChk" ${hr.enabled !== false ? "checked" : ""} /> 启用「小时报抓取通知」
-          </label>
-          <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
-            <input type="checkbox" id="hrSuccessChk" ${hr.notify_on_success !== false ? "checked" : ""} /> 抓取成功 → 推送关注商品数据简报（本时增量 + 日累计 + 付费/费比/ROI）
-          </label>
-          <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
-            <input type="checkbox" id="hrFailureChk" ${hr.notify_on_failure !== false ? "checked" : ""} /> 抓取失败 / 部分失败 → 立即推送失败原因（自动标红 / 时效性提醒）
-          </label>
-          <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
-            <input type="checkbox" id="hrAlertsChk" ${hr.include_alerts !== false ? "checked" : ""} /> 简报底部附带当前小时异动提醒
-          </label>
-          <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
-            <input type="checkbox" id="hrOnlySchedChk" ${hr.only_scheduled ? "checked" : ""} /> 仅在整点自动定时采集时推送（勾选后手动点「立即采集」不推送）
-          </label>
-          <div class="toolbar" style="margin-top:6px;">
-            <button class="btn btn-primary" id="saveNotifyCfgBtn">保存通知配置</button>
-            <button class="btn" id="saveAndTestNotifyBtn">保存并发送测试通知</button>
-          </div>
+        <div class="notify-scene-grid">
+          ${scenesMeta.map((sc) => {
+            const subCnt = instances.filter((x) => x.enabled && (x.scenes || []).includes(sc.id)).length;
+            return `
+              <button type="button" class="notify-scene-card" data-preview-scene="${esc(sc.id)}">
+                <span class="notify-scene-icon ${esc(sc.tone || "blue")}">${SCENE_ICONS[sc.id] || "🔔"}</span>
+                <div class="notify-scene-info">
+                  <div class="notify-scene-title">${esc(sc.name)}</div>
+                  <div class="notify-scene-sub">${esc(sc.short)} · ${subCnt} 个渠道</div>
+                </div>
+                <span class="notify-scene-arrow">›</span>
+              </button>`;
+          }).join("")}
         </div>
       </div>
 
-      <div class="grid-2">
-        <div class="card">
-          <div class="card-header">
-            <div>
-              <div class="card-title">支持的通知渠道</div>
-              <div class="card-sub">统一通知调度架构，后续可平滑扩展更多企业 IM 渠道</div>
-            </div>
-          </div>
-          <div class="table-wrap">
-            <table>
-              <thead><tr><th>渠道</th><th>状态</th><th>说明</th></tr></thead>
-              <tbody>
-                ${channels.map((ch) => `<tr>
-                  <td><strong>${esc(ch.name)}</strong></td>
-                  <td>${ch.status === "supported" ? `<span class="badge green">已支持</span>` : `<span class="badge">规划中</span>`}</td>
-                  <td style="color:var(--muted);">${esc(ch.description)}</td>
-                </tr>`).join("")}
-              </tbody>
-            </table>
-          </div>
-        </div>
-
-        <div class="card">
-          <div class="card-header">
-            <div>
-              <div class="card-title">最近一次推送详情</div>
-              <div class="card-sub">${last ? `${shortTs(last.sent_at)} · 事件：${esc(last.event || "—")}` : "尚未产生推送记录"}</div>
-            </div>
-            ${lastBadge}
-          </div>
+      <details class="card">
+        <summary style="cursor:pointer;display:flex;align-items:center;justify-content:space-between;gap:10px;list-style:none;">
+          <span style="font-weight:700;font-size:13px;">最近一次推送回执 ${last ? `（${shortTs(last.sent_at)} · ${esc(last.title || last.reason || "")}）` : "（暂无记录）"}</span>
+          ${lastBadge}
+        </summary>
+        <div style="margin-top:12px;">
           ${last ? `
             <div style="font-weight:700;margin-bottom:2px;">${esc(last.title || "—")}</div>
             ${last.subtitle ? `<div style="font-size:12.5px;font-weight:600;color:var(--accent);margin-bottom:6px;">${esc(last.subtitle)}</div>` : ""}
-            <div class="code-block" style="max-height:220px;overflow:auto;">${esc(last.body || last.reason || "—")}</div>
-            ${(last.results || []).length ? `<div class="card-sub" style="margin-top:8px;">渠道回执：${last.results.map((r) => `${r.channel}: ${r.ok ? "成功" : "失败(" + (r.error || "未知错误") + ")"}`).join(" | ")}</div>` : ""}
-          ` : `<div class="empty-state" style="padding:24px;">填写 Bark Device Key 后，点击上方「发送测试通知」或「立即推送当前小时简报」即可看到推送预览与回执。</div>`}
+            <div class="code-block" style="max-height:220px;overflow:auto;white-space:pre-wrap;">${esc(last.body || last.reason || "—")}</div>
+            ${(last.results || []).length ? `<div class="card-sub" style="margin-top:8px;">渠道回执：${last.results.map((r) => `${r.channel_name || r.channel}: ${r.ok ? "成功" : "失败(" + (r.error || "未知错误") + ")"}`).join(" | ")}</div>` : ""}
+          ` : `<div class="empty-state" style="padding:18px;">尚未产生推送记录</div>`}
         </div>
-      </div>`;
+      </details>
 
-    let curFeishuMode = feishuMode;
-    $("feishuModeToggle")?.querySelectorAll("button[data-fmode]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        curFeishuMode = btn.dataset.fmode;
-        $("feishuModeToggle").querySelectorAll("button[data-fmode]").forEach((b) => b.classList.toggle("active", b.dataset.fmode === curFeishuMode));
-        $("feishuAppFields")?.classList.toggle("hidden", curFeishuMode !== "app");
-        $("feishuWebhookFields")?.classList.toggle("hidden", curFeishuMode !== "webhook");
-      });
-    });
+      <div id="notifyModalRoot"></div>`;
 
-    const collectPayload = () => ({
-      enabled: $("notifyGlobalChk").checked,
-      hourly_report: {
-        enabled: $("hrEnabledChk").checked,
-        notify_on_success: $("hrSuccessChk").checked,
-        notify_on_failure: $("hrFailureChk").checked,
-        include_alerts: $("hrAlertsChk").checked,
-        only_scheduled: $("hrOnlySchedChk").checked,
-      },
-      channels: {
-        bark: {
-          enabled: $("barkEnabledChk").checked,
-          server_url: $("barkServerInput").value.trim() || "https://api.day.app",
-          device_key: $("barkKeyInput").value.trim(),
-          group: $("barkGroupInput").value.trim() || "喵助理",
-          level: $("barkLevelSel").value,
-          sound: $("barkSoundInput").value.trim(),
-          url: $("barkUrlInput").value.trim(),
-          icon: $("barkIconInput").value.trim(),
-        },
-        feishu: {
-          enabled: $("feishuEnabledChk").checked,
-          mode: curFeishuMode,
-          app_id: $("feishuAppIdInput").value.trim(),
-          app_secret: $("feishuAppSecretInput").value.trim(),
-          receive_id: $("feishuReceiveIdInput").value.trim(),
-          receive_id_type: $("feishuReceiveTypeSel").value,
-          webhook_url: $("feishuWebhookInput").value.trim(),
-          secret: $("feishuSecretInput").value.trim(),
-          url: $("feishuUrlInput").value.trim(),
-        },
-      },
-    });
-
-    const saveCfg = async () => {
-      const payload = collectPayload();
-      return postJson("/api/notify/config", payload);
-    };
-
-    const runTest = async (mode, btnId) => {
-      const btn = $(btnId);
-      const oldText = btn ? btn.textContent : "";
-      if (btn) { btn.disabled = true; btn.textContent = "推送中..."; }
-      try {
-        await saveCfg();
-        const r = await postJson("/api/notify/test", { mode });
-        const chNames = (r.results || []).filter((x) => x.ok).map((x) => x.channel).join("、");
-        if (r.ok) alert(`推送成功（${chNames || "已发送"}）！请查看手机通知。`);
-        else if (r.partial) alert(`部分渠道推送成功（${chNames}），详情请看下方回执。`);
-        else alert("推送未成功：" + (r.reason || (r.results && r.results.map((x) => `${x.channel}: ${x.error}`).join("; ")) || "请检查通知渠道配置"));
-        await renderNotify();
-      } catch (err) {
-        alert("推送失败：" + err.message);
-        if (btn) { btn.disabled = false; btn.textContent = oldText; }
-      }
-    };
-
-    $("saveNotifyCfgBtn").addEventListener("click", async () => {
-      await saveCfg();
+    $("notifyAddChBtn")?.addEventListener("click", openAddChannelModal);
+    $("notifySaveGlobalBtn")?.addEventListener("click", async () => {
+      await persistConfig(instances);
       alert("通知配置已保存");
       await renderNotify();
     });
-    $("saveAndTestNotifyBtn").addEventListener("click", () => runTest("ping", "saveAndTestNotifyBtn"));
-    $("testNotifyPingBtn").addEventListener("click", () => runTest("ping", "testNotifyPingBtn"));
-    $("testHourlyPreviewBtn").addEventListener("click", () => runTest("hourly_preview", "testHourlyPreviewBtn"));
+    $("notifyGlobalChk")?.addEventListener("change", async (e) => {
+      await persistConfig(instances, { enabled: e.target.checked });
+      await renderNotify();
+    });
+    $("hrOnlySchedChk")?.addEventListener("change", async (e) => {
+      await persistConfig(instances, { only_scheduled: e.target.checked });
+      await renderNotify();
+    });
+
+    document.querySelectorAll("div[data-edit-ch]").forEach((card) => {
+      card.addEventListener("click", (e) => {
+        if (e.target.closest("button[data-del-ch]")) return;
+        const found = instances.find((x) => x.id === card.dataset.editCh);
+        if (found) openChannelEditModal(found, false);
+      });
+    });
+    document.querySelectorAll("button[data-del-ch]").forEach((btn) => {
+      btn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        const target = instances.find((x) => x.id === btn.dataset.delCh);
+        if (!target || !confirm(`确定删除渠道「${target.name}」吗？`)) return;
+        const nextList = instances.filter((x) => x.id !== target.id);
+        await persistConfig(nextList);
+        await renderNotify();
+      });
+    });
+    document.querySelectorAll("button[data-preview-scene]").forEach((btn) => {
+      btn.addEventListener("click", () => openScenePreviewModal(btn.dataset.previewScene));
+    });
   }
 
   async function renderAiConfig() {

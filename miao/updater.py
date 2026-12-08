@@ -26,6 +26,7 @@ from .config import ROOT
 
 VERSION_FILE = "version.json"
 LOCAL_OVERRIDE_REL = Path("data") / "update_config.json"
+COMPONENTS_REV_REL = Path("data") / ".components_rev"
 
 DEFAULT_MIRRORS = [
     "https://ghfast.top/",
@@ -273,12 +274,107 @@ def _copy_tree_safe(src_root: Path, dst_root: Path) -> int:
     return updated_count
 
 
+def _read_installed_components_rev(root: Path, local_version: dict[str, Any]) -> str:
+    marker = root / COMPONENTS_REV_REL
+    if marker.is_file():
+        try:
+            val = marker.read_text(encoding="utf-8").strip()
+            if val:
+                return val
+        except OSError:
+            pass
+    return str(local_version.get("components_rev") or "").strip()
+
+
+def _write_installed_components_rev(root: Path, rev: str) -> None:
+    if not rev:
+        return
+    marker = root / COMPONENTS_REV_REL
+    try:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(rev + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _sync_sibling_components(
+    root: Path,
+    components_zip_url: str,
+    mirrors: list[str],
+    *,
+    timeout: float = 90.0,
+) -> dict[str, Any]:
+    """Download and safely update sibling sycm-cli / alimama / bundled site-packages (portable/Docker only)."""
+    parent = root.resolve().parent
+    sycm_dst = parent / "sycm-cli"
+    alimama_dst = parent / "alimama"
+    site_pkgs_dst = parent / "runtime" / "python" / "Lib" / "site-packages"
+
+    can_update_sycm = sycm_dst.is_dir() and not (sycm_dst / ".git").exists()
+    can_update_alimama = alimama_dst.is_dir() and not (alimama_dst / ".git").exists()
+    can_update_pkgs = site_pkgs_dst.is_dir()
+    if not (can_update_sycm or can_update_alimama or can_update_pkgs):
+        return {"skipped": True, "updated_files": 0, "targets": []}
+
+    sep = "&" if "?" in components_zip_url else "?"
+    bust_url = f"{components_zip_url}{sep}t={int(time.time())}"
+    candidates = _build_candidate_urls(bust_url, mirrors)
+    source_used, zip_bytes = _fetch_with_fallback(candidates, timeout=timeout)
+
+    updated_total = 0
+    targets_updated: list[str] = []
+    with tempfile.TemporaryDirectory(prefix="miao-comp-") as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        zip_file = tmp_path / "components.zip"
+        zip_file.write_bytes(zip_bytes)
+        if not zipfile.is_zipfile(zip_file):
+            raise ValueError("下载的组件更新包不是有效的 ZIP 文件")
+
+        extract_dir = tmp_path / "extracted"
+        extract_dir.mkdir()
+        with zipfile.ZipFile(zip_file, "r") as zf:
+            for member in zf.infolist():
+                m_path = Path(member.filename)
+                if m_path.is_absolute() or ".." in m_path.parts:
+                    raise ValueError(f"组件更新包包含非法路径：{member.filename}")
+            zf.extractall(extract_dir)
+
+        top_entries = [p for p in extract_dir.iterdir() if p.name != "__MACOSX"]
+        if len(top_entries) == 1 and top_entries[0].is_dir() and not any(
+            (extract_dir / name).is_dir() for name in ("sycm-cli", "alimama", "runtime-packages")
+        ):
+            comp_root = top_entries[0]
+        else:
+            comp_root = extract_dir
+
+        if can_update_sycm and (comp_root / "sycm-cli").is_dir():
+            n = _copy_tree_safe(comp_root / "sycm-cli", sycm_dst)
+            updated_total += n
+            targets_updated.append(f"sycm-cli({n})")
+        if can_update_alimama and (comp_root / "alimama").is_dir():
+            n = _copy_tree_safe(comp_root / "alimama", alimama_dst)
+            updated_total += n
+            targets_updated.append(f"alimama({n})")
+        if can_update_pkgs and (comp_root / "runtime-packages").is_dir():
+            n = _copy_tree_safe(comp_root / "runtime-packages", site_pkgs_dst)
+            updated_total += n
+            targets_updated.append(f"runtime-packages({n})")
+
+    return {
+        "skipped": False,
+        "updated_files": updated_total,
+        "targets": targets_updated,
+        "source_used": source_used,
+    }
+
+
 def apply_update(root: Path = ROOT, timeout: float = 60.0) -> dict[str, Any]:
     if not _APPLY_LOCK.acquire(blocking=False):
         return {"ok": False, "error": "已有更新任务正在进行中，请稍候..."}
 
     try:
         local = load_local_version(root)
+        prev_comp_rev = _read_installed_components_rev(root, local)
         repo = local["repo"]
         branch = local["branch"]
         custom_zip_url = str(local.get("zip_url") or "").strip()
@@ -327,12 +423,33 @@ def apply_update(root: Path = ROOT, timeout: float = 60.0) -> dict[str, Any]:
             updated_files = _copy_tree_safe(src_root, root)
 
         new_local = load_local_version(root)
+        new_comp_rev = str(new_local.get("components_rev") or "").strip()
+        comp_zip_url = str(new_local.get("components_zip_url") or "").strip()
+        components_updated = 0
+        components_targets: list[str] = []
+        components_warning = ""
+        if new_comp_rev and comp_zip_url and new_comp_rev != prev_comp_rev:
+            try:
+                comp_res = _sync_sibling_components(
+                    root, comp_zip_url, new_local.get("mirrors", []), timeout=max(timeout, 90.0)
+                )
+                components_updated = int(comp_res.get("updated_files") or 0)
+                components_targets = list(comp_res.get("targets") or [])
+                _write_installed_components_rev(root, new_comp_rev)
+            except Exception as exc:
+                components_warning = f"主程序已更新，但底层组件同步失败（下次更新将自动重试）：{exc}"
+        elif new_comp_rev:
+            _write_installed_components_rev(root, new_comp_rev)
+
         return {
             "ok": True,
             "from_version": str(local.get("version") or "0.0.0"),
             "to_version": str(new_local.get("version") or local.get("version") or "0.0.0"),
             "notes": str(new_local.get("notes") or ""),
-            "updated_files": updated_files,
+            "updated_files": updated_files + components_updated,
+            "components_updated": components_updated,
+            "components_targets": components_targets,
+            "components_warning": components_warning,
             "source_used": source_used,
             "restart_required": True,
             "updated_at": _now_iso(),

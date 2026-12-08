@@ -479,7 +479,12 @@ def make_handler(
                         "config": notify.get_notify_config(db_path),
                         "last_result": notify.get_last_notify_result(db_path),
                         "channels_meta": notify.CHANNELS_META,
+                        "scenes_meta": notify.NOTIFY_SCENES,
                     })
+                    return
+                if path == "/api/notify/preview":
+                    scene = _first(qs, "scene", "hourly_report") or "hourly_report"
+                    self._send_json(notify.build_scene_preview(db_path, scene))
                     return
                 if path == "/api/ai/config":
                     self._send_json({
@@ -902,7 +907,9 @@ def make_handler(
                     self._send_json({"config": saved})
                 elif path == "/api/notify/test":
                     mode = str(body.get("mode") or "ping").strip()
-                    self._send_json(notify.send_test_notification(db_path, mode=mode))
+                    channel_id = str(body.get("channel_id") or "").strip() or None
+                    scene = str(body.get("scene") or "").strip() or None
+                    self._send_json(notify.send_test_notification(db_path, mode=mode, channel_id=channel_id, scene=scene))
                 elif path == "/api/ai/config":
                     saved = ai.save_ai_config(db_path, body)
                     self._send_json({

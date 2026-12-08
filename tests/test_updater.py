@@ -361,6 +361,64 @@ class TestMiaoUpdater(unittest.TestCase):
             (False, "env_disabled"),
         )
 
+    def test_apply_update_syncs_sibling_components_and_runtime_packages(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = Path(tmp)
+            root = bundle / "miao-assistant"
+            sycm_dir = bundle / "sycm-cli"
+            alimama_dir = bundle / "alimama"
+            site_pkgs = bundle / "runtime" / "python" / "Lib" / "site-packages"
+            (root / "miao").mkdir(parents=True)
+            (root / "miao" / "server.py").write_text("# v1\n", encoding="utf-8")
+            (root / "data").mkdir(parents=True)
+            (sycm_dir / "tb").mkdir(parents=True)
+            (sycm_dir / "tb" / "old.py").write_text("# old\n", encoding="utf-8")
+            (sycm_dir / ".runtime").mkdir(parents=True)
+            (sycm_dir / ".runtime" / "session.json").write_text('{"keep":true}', encoding="utf-8")
+            (alimama_dir / "extension" / "unpacked").mkdir(parents=True)
+            site_pkgs.mkdir(parents=True)
+
+            comp_zip = _make_zip_bytes(
+                {
+                    "sycm-cli/tb/title_export.py": b"# new title export\n",
+                    "sycm-cli/.runtime/session.json": b"MUST_NOT_OVERWRITE",
+                    "alimama/extension/unpacked/manifest.json": b'{"version":"0.9.1"}',
+                    "runtime-packages/xlrd/__init__.py": b"__version__ = '2.0.2'\n",
+                },
+                prefix="",
+            )
+
+            with _MockRemoteServer({"/components.zip": comp_zip}) as comp_srv:
+                remote_ver = {
+                    "version": "1.0.36",
+                    "released_at": "2026-12-08",
+                    "notes": "含底层组件同步",
+                    "components_rev": "2026-12-08-1",
+                    "components_zip_url": f"{comp_srv}/components.zip",
+                    "mirrors": [],
+                }
+                main_zip = _make_zip_bytes(
+                    {
+                        "version.json": json.dumps(remote_ver).encode("utf-8"),
+                        "miao/server.py": b"# v1.0.36\n",
+                    }
+                )
+                with _MockRemoteServer({"/main.zip": main_zip}) as main_srv:
+                    (root / "version.json").write_text(json.dumps({"version": "1.0.35"}), encoding="utf-8")
+                    (root / "data" / "update_config.json").write_text(
+                        json.dumps({"zip_url": f"{main_srv}/main.zip", "mirrors": []}),
+                        encoding="utf-8",
+                    )
+                    res = updater.apply_update(root)
+
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["components_updated"], 3)
+            self.assertEqual((sycm_dir / "tb" / "title_export.py").read_text(encoding="utf-8"), "# new title export\n")
+            self.assertEqual((sycm_dir / ".runtime" / "session.json").read_text(encoding="utf-8"), '{"keep":true}')
+            self.assertEqual((alimama_dir / "extension" / "unpacked" / "manifest.json").read_text(encoding="utf-8"), '{"version":"0.9.1"}')
+            self.assertIn("2.0.2", (site_pkgs / "xlrd" / "__init__.py").read_text(encoding="utf-8"))
+            self.assertEqual((root / "data" / ".components_rev").read_text(encoding="utf-8").strip(), "2026-12-08-1")
+
 
 if __name__ == "__main__":
     unittest.main()

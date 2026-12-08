@@ -11,8 +11,9 @@ import sqlite3
 import time
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlparse
+from urllib.parse import quote_plus, urlparse
 from urllib.request import Request, urlopen
+import uuid
 
 from . import query as mq
 from .collector import FAILURE_LABELS, PLATFORM_LABELS
@@ -22,29 +23,60 @@ from .schema import ensure_miao_schema
 CHANNELS_META: list[dict[str, Any]] = [
     {
         "id": "bark",
-        "name": "Bark（iOS / macOS 推送）",
+        "name": "Bark",
+        "label": "Bark（iOS / macOS）",
         "status": "supported",
         "description": "通过 Bark App 秒级推送到 iPhone / Mac，支持官方 api.day.app 与自建服务端。",
     },
     {
-        "id": "wecom",
-        "name": "企业微信机器人",
-        "status": "planned",
-        "description": "预留渠道，后续版本支持群机器人 Webhook。",
-    },
-    {
         "id": "feishu",
-        "name": "飞书推送（自建应用 / 群机器人）",
+        "name": "飞书",
+        "label": "飞书（自建应用 / 群机器人）",
         "status": "supported",
         "description": "支持飞书自建应用私聊直推个人（App ID + Secret）与群自定义机器人 Webhook，安卓不杀后台 100% 必达。",
     },
     {
         "id": "dingtalk",
-        "name": "钉钉机器人",
-        "status": "planned",
-        "description": "预留渠道，后续版本支持钉钉加签 Webhook。",
+        "name": "钉钉",
+        "label": "钉钉机器人（群 Webhook）",
+        "status": "supported",
+        "description": "通过钉钉群自定义机器人 Webhook 推送 Markdown/卡片消息，支持加签（SEC）与自定义关键词，免企业认证。",
     },
 ]
+
+NOTIFY_SCENES: list[dict[str, Any]] = [
+    {
+        "id": "hourly_report",
+        "name": "小时简报",
+        "short": "整点增量与日累计",
+        "description": "每整点抓取成功后推送各关注商品的本时增量、当日累计、付费渠道花费与费比/ROI。",
+        "tone": "blue",
+    },
+    {
+        "id": "daily_summary",
+        "name": "日报总结",
+        "short": "昨日正式日结汇总",
+        "description": "每日自动补全昨日正式日结后，汇总推送各关注商品昨日支付额、访客、转化、付费花费与 ROI。",
+        "tone": "green",
+    },
+    {
+        "id": "hourly_alert",
+        "name": "异动告警",
+        "short": "流量/转化/费比阈值触发",
+        "description": "当关注商品出现手淘搜索起量、转化骤降或广告费比超标等异动时，立即单独推送异动明细。",
+        "tone": "amber",
+    },
+    {
+        "id": "sync_failure",
+        "name": "采集失败 / 掉登录",
+        "short": "抓取异常第一时间提醒",
+        "description": "整点采集失败、部分接口报错或 Cookie 失效需要重新登录时，自动提权标红提醒。",
+        "tone": "red",
+    },
+]
+
+ALL_SCENE_IDS: list[str] = [s["id"] for s in NOTIFY_SCENES]
+DEFAULT_INSTANCE_SCENES: list[str] = ["hourly_report", "hourly_alert", "sync_failure", "daily_summary"]
 
 DEFAULT_NOTIFY_CONFIG: dict[str, Any] = {
     "enabled": False,
@@ -55,6 +87,7 @@ DEFAULT_NOTIFY_CONFIG: dict[str, Any] = {
         "only_scheduled": False,
         "include_alerts": True,
     },
+    "channel_instances": [],
     "channels": {
         "bark": {
             "enabled": False,
@@ -77,8 +110,145 @@ DEFAULT_NOTIFY_CONFIG: dict[str, Any] = {
             "secret": "",
             "url": "",
         },
+        "dingtalk": {
+            "enabled": False,
+            "webhook_url": "",
+            "secret": "",
+            "keyword": "",
+            "url": "",
+        },
     },
 }
+
+
+def _normalize_bark_cfg(bark_in: dict[str, Any] | None) -> dict[str, Any]:
+    b = dict(DEFAULT_NOTIFY_CONFIG["channels"]["bark"])
+    if not isinstance(bark_in, dict):
+        return b
+    if "enabled" in bark_in:
+        b["enabled"] = bool(bark_in["enabled"])
+    for k in ("server_url", "device_key", "group", "sound", "level", "icon", "url"):
+        if k in bark_in and bark_in[k] is not None:
+            b[k] = str(bark_in[k]).strip()
+    if not b["server_url"]:
+        b["server_url"] = "https://api.day.app"
+    if b["level"] not in ("active", "timeSensitive", "passive", "critical"):
+        b["level"] = "active"
+    if b["device_key"].startswith(("http://", "https://")):
+        parsed = urlparse(b["device_key"])
+        parts = [p for p in parsed.path.split("/") if p]
+        if parsed.scheme and parsed.netloc and parts:
+            b["server_url"] = f"{parsed.scheme}://{parsed.netloc}"
+            b["device_key"] = parts[0]
+    return b
+
+
+def _normalize_feishu_cfg(feishu_in: dict[str, Any] | None) -> dict[str, Any]:
+    f = dict(DEFAULT_NOTIFY_CONFIG["channels"]["feishu"])
+    if not isinstance(feishu_in, dict):
+        return f
+    if "enabled" in feishu_in:
+        f["enabled"] = bool(feishu_in["enabled"])
+    for k in ("mode", "app_id", "app_secret", "receive_id", "receive_id_type", "webhook_url", "secret", "url"):
+        if k in feishu_in and feishu_in[k] is not None:
+            f[k] = str(feishu_in[k]).strip()
+    if f["mode"] not in ("app", "webhook"):
+        f["mode"] = "webhook" if (f["webhook_url"] and not f["app_id"]) else "app"
+    if f["receive_id_type"] not in ("auto", "open_id", "user_id", "union_id", "email", "chat_id"):
+        f["receive_id_type"] = "auto"
+    return f
+
+
+def _normalize_dingtalk_cfg(dt_in: dict[str, Any] | None) -> dict[str, Any]:
+    dt = dict(DEFAULT_NOTIFY_CONFIG["channels"]["dingtalk"])
+    if not isinstance(dt_in, dict):
+        return dt
+    if "enabled" in dt_in:
+        dt["enabled"] = bool(dt_in["enabled"])
+    for k in ("webhook_url", "secret", "keyword", "url"):
+        if k in dt_in and dt_in[k] is not None:
+            dt[k] = str(dt_in[k]).strip()
+    return dt
+
+
+def _normalize_channel_instance(raw: dict[str, Any]) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    ctype = str(raw.get("type") or "").strip().lower()
+    if ctype not in ("bark", "feishu", "dingtalk"):
+        return None
+    cid = str(raw.get("id") or "").strip() or f"{ctype}_{uuid.uuid4().hex[:8]}"
+    default_names = {"bark": "Bark 推送", "feishu": "飞书通知", "dingtalk": "钉钉机器人"}
+    name = str(raw.get("name") or "").strip() or default_names[ctype]
+    enabled = bool(raw.get("enabled", True))
+    raw_scenes = raw.get("scenes")
+    if isinstance(raw_scenes, list):
+        scenes = [str(s) for s in raw_scenes if str(s) in ALL_SCENE_IDS]
+    else:
+        scenes = list(DEFAULT_INSTANCE_SCENES)
+    raw_cfg = raw.get("config") if isinstance(raw.get("config"), dict) else {}
+    if ctype == "bark":
+        norm_cfg = _normalize_bark_cfg({**raw_cfg, "enabled": enabled})
+    elif ctype == "feishu":
+        norm_cfg = _normalize_feishu_cfg({**raw_cfg, "enabled": enabled})
+    else:
+        norm_cfg = _normalize_dingtalk_cfg({**raw_cfg, "enabled": enabled})
+    norm_cfg.pop("enabled", None)
+    return {
+        "id": cid,
+        "name": name,
+        "type": ctype,
+        "enabled": enabled,
+        "scenes": scenes,
+        "config": norm_cfg,
+    }
+
+
+def _migrate_legacy_channels_to_instances(channels: dict[str, Any], hr: dict[str, Any]) -> list[dict[str, Any]]:
+    instances: list[dict[str, Any]] = []
+    default_scenes: list[str] = []
+    if hr.get("notify_on_success", True):
+        default_scenes.append("hourly_report")
+    if hr.get("include_alerts", True):
+        default_scenes.append("hourly_alert")
+    if hr.get("notify_on_failure", True):
+        default_scenes.append("sync_failure")
+    default_scenes.append("daily_summary")
+
+    b = channels.get("bark") or {}
+    if b.get("device_key") or b.get("enabled"):
+        b_cfg = dict(b); b_cfg.pop("enabled", None)
+        instances.append({
+            "id": "bark_default",
+            "name": b.get("group") or "Bark 推送",
+            "type": "bark",
+            "enabled": bool(b.get("enabled")),
+            "scenes": list(default_scenes),
+            "config": b_cfg,
+        })
+    f = channels.get("feishu") or {}
+    if f.get("app_id") or f.get("webhook_url") or f.get("enabled"):
+        f_cfg = dict(f); f_cfg.pop("enabled", None)
+        instances.append({
+            "id": "feishu_default",
+            "name": "飞书个人应用" if f.get("mode", "app") == "app" else "飞书群机器人",
+            "type": "feishu",
+            "enabled": bool(f.get("enabled")),
+            "scenes": list(default_scenes),
+            "config": f_cfg,
+        })
+    dt = channels.get("dingtalk") or {}
+    if dt.get("webhook_url") or dt.get("enabled"):
+        dt_cfg = dict(dt); dt_cfg.pop("enabled", None)
+        instances.append({
+            "id": "dingtalk_default",
+            "name": "钉钉机器人",
+            "type": "dingtalk",
+            "enabled": bool(dt.get("enabled")),
+            "scenes": list(default_scenes),
+            "config": dt_cfg,
+        })
+    return instances
 
 
 def _deep_merge_notify_config(raw: dict[str, Any] | None) -> dict[str, Any]:
@@ -94,37 +264,29 @@ def _deep_merge_notify_config(raw: dict[str, Any] | None) -> dict[str, Any]:
                 cfg["hourly_report"][k] = bool(hr[k])
     chs = raw.get("channels")
     if isinstance(chs, dict):
-        bark_in = chs.get("bark")
-        if isinstance(bark_in, dict):
-            b = cfg["channels"]["bark"]
-            if "enabled" in bark_in:
-                b["enabled"] = bool(bark_in["enabled"])
-            for k in ("server_url", "device_key", "group", "sound", "level", "icon", "url"):
-                if k in bark_in and bark_in[k] is not None:
-                    b[k] = str(bark_in[k]).strip()
-            if not b["server_url"]:
-                b["server_url"] = "https://api.day.app"
-            if b["level"] not in ("active", "timeSensitive", "passive", "critical"):
-                b["level"] = "active"
-            # Support pasting full Bark URL like https://api.day.app/<device_key>/ into device_key
-            if b["device_key"].startswith(("http://", "https://")):
-                parsed = urlparse(b["device_key"])
-                parts = [p for p in parsed.path.split("/") if p]
-                if parsed.scheme and parsed.netloc and parts:
-                    b["server_url"] = f"{parsed.scheme}://{parsed.netloc}"
-                    b["device_key"] = parts[0]
-        feishu_in = chs.get("feishu")
-        if isinstance(feishu_in, dict):
-            f = cfg["channels"]["feishu"]
-            if "enabled" in feishu_in:
-                f["enabled"] = bool(feishu_in["enabled"])
-            for k in ("mode", "app_id", "app_secret", "receive_id", "receive_id_type", "webhook_url", "secret", "url"):
-                if k in feishu_in and feishu_in[k] is not None:
-                    f[k] = str(feishu_in[k]).strip()
-            if f["mode"] not in ("app", "webhook"):
-                f["mode"] = "webhook" if (f["webhook_url"] and not f["app_id"]) else "app"
-            if f["receive_id_type"] not in ("auto", "open_id", "user_id", "union_id", "email", "chat_id"):
-                f["receive_id_type"] = "auto"
+        if "bark" in chs:
+            cfg["channels"]["bark"] = _normalize_bark_cfg(chs.get("bark"))
+        if "feishu" in chs:
+            cfg["channels"]["feishu"] = _normalize_feishu_cfg(chs.get("feishu"))
+        if "dingtalk" in chs:
+            cfg["channels"]["dingtalk"] = _normalize_dingtalk_cfg(chs.get("dingtalk"))
+
+    if "channel_instances" in raw and isinstance(raw["channel_instances"], list):
+        insts: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for item in raw["channel_instances"]:
+            norm = _normalize_channel_instance(item)
+            if norm and norm["id"] not in seen_ids:
+                seen_ids.add(norm["id"])
+                insts.append(norm)
+        cfg["channel_instances"] = insts
+        # Sync first instance of each type back into legacy channels dict for backwards compatibility
+        for ctype in ("bark", "feishu", "dingtalk"):
+            first = next((x for x in insts if x["type"] == ctype), None)
+            if first:
+                cfg["channels"][ctype] = {**first["config"], "enabled": first["enabled"]}
+    else:
+        cfg["channel_instances"] = _migrate_legacy_channels_to_instances(cfg["channels"], cfg["hourly_report"])
     return cfg
 
 
@@ -144,12 +306,13 @@ def get_notify_config(db_path: Path = DEFAULT_DB) -> dict[str, Any]:
 def save_notify_config(db_path: Path, payload: dict[str, Any]) -> dict[str, Any]:
     existing = get_notify_config(db_path)
     merged_in = json.loads(json.dumps(payload)) if isinstance(payload, dict) else {}
-    # Preserve any existing channel config omitted by an older client payload
-    in_chs = merged_in.get("channels")
-    if isinstance(in_chs, dict):
-        for ch_key, ch_val in (existing.get("channels") or {}).items():
-            if ch_key not in in_chs:
-                in_chs[ch_key] = ch_val
+    # If caller sends legacy `channels` without `channel_instances`, preserve omitted channels
+    if "channel_instances" not in merged_in:
+        in_chs = merged_in.get("channels")
+        if isinstance(in_chs, dict):
+            for ch_key, ch_val in (existing.get("channels") or {}).items():
+                if ch_key not in in_chs:
+                    in_chs[ch_key] = ch_val
     cfg = _deep_merge_notify_config(merged_in)
     now = datetime.now(CN).isoformat(timespec="seconds")
     with sqlite3.connect(db_path) as conn:
@@ -487,6 +650,141 @@ def _feishu_is_configured(feishu_cfg: dict[str, Any]) -> bool:
     return bool(feishu_cfg.get("webhook_url"))
 
 
+def _dingtalk_sign(timestamp_ms: str, secret: str) -> str:
+    """Compute DingTalk custom bot webhook HMAC-SHA256 signature (URL-encoded)."""
+    string_to_sign = f"{timestamp_ms}\n{secret}"
+    hmac_code = hmac.new(
+        secret.encode("utf-8"),
+        string_to_sign.encode("utf-8"),
+        digestmod=hashlib.sha256,
+    ).digest()
+    return quote_plus(base64.b64encode(hmac_code))
+
+
+def send_dingtalk(
+    dt_cfg: dict[str, Any],
+    title: str,
+    body: str,
+    *,
+    subtitle: str | None = None,
+    level: str | None = None,
+    timeout: int = 10,
+) -> dict[str, Any]:
+    """Send a Markdown or ActionCard notification via DingTalk custom bot webhook."""
+    webhook_url = str(dt_cfg.get("webhook_url") or "").strip()
+    if not webhook_url:
+        return {"channel": "dingtalk", "ok": False, "error": "未配置钉钉机器人 Webhook 地址"}
+    if not webhook_url.startswith(("http://", "https://")):
+        return {"channel": "dingtalk", "ok": False, "error": "钉钉 Webhook 地址必须以 https:// 开头"}
+
+    secret = str(dt_cfg.get("secret") or "").strip()
+    endpoint = webhook_url
+    if secret:
+        ts_ms = str(int(round(time.time() * 1000)))
+        sign = _dingtalk_sign(ts_ms, secret)
+        sep = "&" if "?" in endpoint else "?"
+        endpoint = f"{endpoint}{sep}timestamp={ts_ms}&sign={sign}"
+
+    keyword = str(dt_cfg.get("keyword") or "").strip()
+    eff_title = title
+    if keyword and keyword not in title and keyword not in body:
+        eff_title = f"[{keyword}] {title}"
+
+    md_lines = [f"### {eff_title}"]
+    if subtitle:
+        md_lines.append(f"**{subtitle}**")
+    if body:
+        # DingTalk Markdown requires two trailing spaces before single newline for line breaks
+        md_lines.append(body.replace("\n", "  \n"))
+    md_text = "\n\n".join(md_lines)
+
+    jump_url = str(dt_cfg.get("url") or "").strip()
+    if jump_url:
+        payload: dict[str, Any] = {
+            "msgtype": "actionCard",
+            "actionCard": {
+                "title": eff_title,
+                "text": md_text,
+                "singleTitle": "打开喵助理看板",
+                "singleURL": jump_url,
+            },
+        }
+    else:
+        payload = {
+            "msgtype": "markdown",
+            "markdown": {
+                "title": eff_title,
+                "text": md_text,
+            },
+        }
+
+    req = Request(
+        endpoint,
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers={"Content-Type": "application/json; charset=utf-8", "User-Agent": "miao-assistant/1.0"},
+        method="POST",
+    )
+    try:
+        with urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            try:
+                data = json.loads(raw)
+            except ValueError:
+                data = {"raw": raw}
+            errcode = data.get("errcode", 0) if isinstance(data, dict) else 0
+            ok = resp.status == 200 and errcode == 0
+            msg = (data.get("errmsg") or "ok") if isinstance(data, dict) else raw
+            return {
+                "channel": "dingtalk",
+                "ok": ok,
+                "http_status": resp.status,
+                "message": msg,
+                "error": None if ok else f"errcode={errcode}: {msg}",
+            }
+    except HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")[:300]
+        return {"channel": "dingtalk", "ok": False, "http_status": exc.code, "error": f"HTTP {exc.code}: {detail}"}
+    except URLError as exc:
+        return {"channel": "dingtalk", "ok": False, "error": f"网络错误：{exc.reason}"}
+    except Exception as exc:
+        return {"channel": "dingtalk", "ok": False, "error": str(exc)}
+
+
+def _send_instance(
+    inst: dict[str, Any],
+    title: str,
+    body: str,
+    *,
+    subtitle: str | None = None,
+    level: str | None = None,
+) -> dict[str, Any]:
+    ctype = inst.get("type")
+    cfg = inst.get("config") or {}
+    if ctype == "bark":
+        res = send_bark(cfg, title, body, subtitle=subtitle, level=level)
+    elif ctype == "feishu":
+        res = send_feishu(cfg, title, body, subtitle=subtitle, level=level)
+    elif ctype == "dingtalk":
+        res = send_dingtalk(cfg, title, body, subtitle=subtitle, level=level)
+    else:
+        res = {"channel": str(ctype), "ok": False, "error": f"不支持的渠道类型：{ctype}"}
+    res["channel_id"] = inst.get("id")
+    res["channel_name"] = inst.get("name") or ctype
+    return res
+
+
+def _instance_is_configured(inst: dict[str, Any]) -> bool:
+    ctype = inst.get("type")
+    cfg = inst.get("config") or {}
+    if ctype == "bark":
+        return bool(cfg.get("device_key"))
+    if ctype == "feishu":
+        return _feishu_is_configured(cfg)
+    if ctype == "dingtalk":
+        return bool(cfg.get("webhook_url"))
+    return False
+
+
 def dispatch_notification(
     db_path: Path,
     title: str,
@@ -495,29 +793,46 @@ def dispatch_notification(
     subtitle: str | None = None,
     level: str | None = None,
     event: str = "manual",
+    scene: str | None = None,
+    channel_id: str | None = None,
     force: bool = False,
 ) -> dict[str, Any]:
-    """Dispatch a notification to all enabled channels."""
+    """Dispatch a notification to matching enabled channel instances."""
     cfg = get_notify_config(db_path)
     if not force and not cfg.get("enabled"):
         return {"ok": False, "skipped": True, "reason": "全局通知开关未开启", "results": []}
 
-    results: list[dict[str, Any]] = []
-    channels = cfg.get("channels") or {}
-    bark_cfg = channels.get("bark") or {}
-    feishu_cfg = channels.get("feishu") or {}
+    instances = cfg.get("channel_instances") or []
+    targets: list[dict[str, Any]] = []
+    if channel_id:
+        match = next((x for x in instances if x.get("id") == channel_id), None)
+        if match:
+            targets.append(match)
+    else:
+        enabled_list = [x for x in instances if x.get("enabled")]
+        for inst in enabled_list:
+            if scene and scene not in (inst.get("scenes") or []):
+                continue
+            targets.append(inst)
+        # On manual forced ping when no channel is enabled yet, fallback to any configured channel
+        if force and not targets and not scene and not enabled_list:
+            targets = [x for x in instances if _instance_is_configured(x)]
 
-    if bark_cfg.get("enabled") or (force and bark_cfg.get("device_key") and not feishu_cfg.get("enabled")):
-        results.append(send_bark(bark_cfg, title, body, subtitle=subtitle, level=level))
-    if feishu_cfg.get("enabled") or (force and _feishu_is_configured(feishu_cfg) and not bark_cfg.get("enabled")):
-        results.append(send_feishu(feishu_cfg, title, body, subtitle=subtitle, level=level))
+    results = [_send_instance(inst, title, body, subtitle=subtitle, level=level) for inst in targets]
 
     if not results:
+        scene_name = next((s["name"] for s in NOTIFY_SCENES if s["id"] == scene), scene or "")
+        reason = (
+            f"未找到指定渠道（{channel_id}）"
+            if channel_id
+            else (f"没有已启用的渠道订阅「{scene_name}」" if scene else "未启用任何通知渠道（请先添加并启用渠道）")
+        )
         out = {
             "ok": False,
             "skipped": True,
-            "reason": "未启用任何通知渠道（请先开启并配置 Bark 或飞书机器人）",
+            "reason": reason,
             "event": event,
+            "scene": scene or "",
             "sent_at": datetime.now(CN).isoformat(timespec="seconds"),
             "title": title,
             "subtitle": subtitle or "",
@@ -534,6 +849,7 @@ def dispatch_notification(
         "partial": ok_any and not ok_all,
         "skipped": False,
         "event": event,
+        "scene": scene or "",
         "sent_at": datetime.now(CN).isoformat(timespec="seconds"),
         "title": title,
         "subtitle": subtitle or "",
@@ -771,6 +1087,152 @@ def build_hourly_report_message(
     return title, subtitle, "\n\n".join(body_sections), level_override
 
 
+def build_daily_summary_message(db_path: Path, report_date: str | None = None) -> tuple[str, str, str, str | None]:
+    """Build a settled daily briefing for watched items using the latest settled day."""
+    daily: dict[str, Any] = {}
+    try:
+        with mq.connect_ro(db_path) as conn:
+            daily = mq.get_watched_daily(conn)
+    except Exception:
+        daily = {}
+
+    board = [b for b in (daily.get("link_daily_board") or []) if b.get("watched")]
+    if not board:
+        board = (daily.get("link_daily_board") or [])[:3]
+
+    # Find target date (latest date across watched items)
+    target_date = report_date or ""
+    if not target_date:
+        all_dates = sorted({r["date"] for b in board for r in (b.get("rows") or []) if r.get("date")})
+        target_date = all_dates[-1] if all_dates else ""
+
+    if not target_date:
+        return (
+            "📅 日报总结 · 暂无正式日结数据",
+            "请先执行一次日结补全",
+            "当前本地库尚未有关注商品的正式日结数据；每日 09:05 / 12:05 会自动补抓昨日日结。",
+            None,
+        )
+
+    tot_gmv = tot_uv = tot_pay = tot_paid = 0.0
+    lines: list[str] = []
+    for link in board[:5]:
+        row = next((r for r in (link.get("rows") or []) if r.get("date") == target_date), None)
+        if not row:
+            continue
+        m = row.get("metrics") or {}
+        label = link.get("alias") or (link.get("title") or link.get("item_id"))[:12]
+        gmv = float(m.get("pay_amt") or 0)
+        uv = int(round(float(m.get("uv") or 0)))
+        pay = int(round(float(m.get("pay_buyers") or 0)))
+        ztc = max(0.0, float(m.get("ztc_spend") or 0))
+        crw = max(0.0, float(m.get("crowd_spend") or 0))
+        sit = max(0.0, float(m.get("site_spend") or 0))
+        paid = ztc + crw + sit
+        tot_gmv += gmv; tot_uv += uv; tot_pay += pay; tot_paid += paid
+        fee_str = _fpct(paid / gmv) if (gmv > 0 and paid > 0) else "—"
+        roi_str = f"{gmv / paid:.2f}" if (paid > 0 and gmv > 0) else "—"
+        cvr_str = _fpct(pay / uv) if uv > 0 else "—"
+        ch_parts = []
+        if ztc > 0: ch_parts.append(f"直{_fm(ztc)}")
+        if crw > 0: ch_parts.append(f"人{_fm(crw)}")
+        if sit > 0: ch_parts.append(f"全{_fm(sit)}")
+        lines.append(
+            f"▸ {label}  {_fm(gmv)} · {_fi(uv)}访 · {_fi(pay)}付(转化{cvr_str})\n"
+            f"  付费{_fm(paid)}（{' / '.join(ch_parts) if ch_parts else '无付费'}） · 费比{fee_str} · 综合ROI {roi_str}"
+        )
+
+    tot_fee = _fpct(tot_paid / tot_gmv) if (tot_gmv > 0 and tot_paid > 0) else "—"
+    tot_roi = f"{tot_gmv / tot_paid:.2f}" if (tot_paid > 0 and tot_gmv > 0) else "—"
+    title = f"📅 {target_date} 日报总结"
+    subtitle = f"合计 {_fm(tot_gmv)} · {_fi(tot_uv)}访 · {_fi(tot_pay)}付 · 费{_fm(tot_paid)} · 费比{tot_fee} · ROI {tot_roi}"
+    body = "\n\n".join(lines) if lines else f"{target_date} 暂无关注商品日结明细。"
+    return title, subtitle, body, None
+
+
+def build_hourly_alert_message(db_path: Path) -> tuple[str, str, str, str | None]:
+    """Build an alert-only notification for active hourly anomalies."""
+    hourly: dict[str, Any] = {}
+    try:
+        with mq.connect_ro(db_path) as conn:
+            hourly = mq.get_hourly_live(conn)
+    except Exception:
+        hourly = {}
+
+    alerts = hourly.get("alerts") or []
+    report_date = hourly.get("report_date") or datetime.now(CN).strftime("%Y-%m-%d")
+    if not alerts:
+        return (
+            "🚨 异动告警 · 当前暂无触发异动",
+            f"{report_date} 各关注商品指标均在阈值内",
+            "示例格式（触发时自动推送）：\n• 188主推 · 18:00 手淘搜索-商品及其他起量（+65%）\n• 138 · 18:00 付费费比偏高（38.2% > 阈值 30%）",
+            None,
+        )
+    lines = [f"• {a.get('title')}" + (f"\n  {a.get('detail')}" if a.get("detail") else "") for a in alerts[:8]]
+    return (
+        f"🚨 异动告警 · 发现 {len(alerts)} 项异常",
+        f"{report_date} 关注商品触发阈值提醒",
+        "\n".join(lines),
+        "timeSensitive",
+    )
+
+
+def build_sync_failure_preview(db_path: Path) -> tuple[str, str, str, str | None]:
+    """Build a failure / login-expired alert preview (uses recent failed run if available)."""
+    last_fail = None
+    try:
+        with mq.connect_ro(db_path) as conn:
+            runs = mq.list_sync_runs(conn, limit=15)
+            last_fail = next((r for r in runs if r.get("status") in ("error", "partial")), None)
+    except Exception:
+        last_fail = None
+
+    if last_fail:
+        fake_res = {
+            "status": last_fail.get("status") or "error",
+            "summary": last_fail.get("summary") or "采集任务异常",
+            "logs": (last_fail.get("log_text") or "").splitlines(),
+        }
+        return build_hourly_report_message(db_path, sync_result=fake_res, include_alerts=False)
+
+    return (
+        "🚨 喵助理 · 采集失败 / 掉登录告警（示例）",
+        "示例：Cookie 失效或接口异常",
+        "任务：关注商品整点核心监控\n失败原因：\n• [万相台计划实时] 失败：阶段：登录检查 | 请在浏览器中重新登录万相台\n\n处理建议：打开「账号与连接」刷新登录态，再点右上角「立即采集」。",
+        "timeSensitive",
+    )
+
+
+def build_scene_preview(db_path: Path, scene: str) -> dict[str, Any]:
+    """Return live preview content (title/subtitle/body) for any notification scene."""
+    if scene == "daily_summary":
+        title, subtitle, body, level = build_daily_summary_message(db_path)
+    elif scene == "hourly_alert":
+        title, subtitle, body, level = build_hourly_alert_message(db_path)
+    elif scene == "sync_failure":
+        title, subtitle, body, level = build_sync_failure_preview(db_path)
+    else:
+        scene = "hourly_report"
+        title, subtitle, body, level = build_hourly_report_message(db_path, sync_result=None, include_alerts=True)
+
+    meta = next((s for s in NOTIFY_SCENES if s["id"] == scene), NOTIFY_SCENES[0])
+    cfg = get_notify_config(db_path)
+    subscribers = [
+        {"id": x["id"], "name": x["name"], "type": x["type"]}
+        for x in (cfg.get("channel_instances") or [])
+        if x.get("enabled") and scene in (x.get("scenes") or [])
+    ]
+    return {
+        "scene": scene,
+        "meta": meta,
+        "title": title,
+        "subtitle": subtitle,
+        "body": body,
+        "level": level,
+        "subscribers": subscribers,
+    }
+
+
 def notify_hourly_sync_result(
     db_path: Path,
     sync_result: dict[str, Any],
@@ -778,59 +1240,107 @@ def notify_hourly_sync_result(
     trigger: str = "manual",
     is_hourly_job: bool = True,
 ) -> dict[str, Any] | None:
-    """Hook called after a sync job finishes to push hourly report notifications."""
+    """Hook called after a sync job finishes to push notifications by scene subscription."""
     if not is_hourly_job:
         return None
     cfg = get_notify_config(db_path)
     if not cfg.get("enabled"):
         return None
     hr_cfg = cfg.get("hourly_report") or {}
-    if not hr_cfg.get("enabled"):
-        return None
     if hr_cfg.get("only_scheduled") and trigger != "schedule":
         return None
 
     status = sync_result.get("status", "ok")
-    if status == "ok" and not hr_cfg.get("notify_on_success", True):
-        return None
-    if status in ("error", "partial") and not hr_cfg.get("notify_on_failure", True):
-        if status == "error" or not hr_cfg.get("notify_on_success", True):
-            return None
-
-    title, subtitle, body, level_override = build_hourly_report_message(
-        db_path,
-        sync_result,
-        include_alerts=bool(hr_cfg.get("include_alerts", True)),
-    )
-    return dispatch_notification(
-        db_path,
-        title,
-        body,
-        subtitle=subtitle,
-        level=level_override,
-        event=f"hourly_{status}",
-    )
-
-
-def send_test_notification(db_path: Path, mode: str = "ping") -> dict[str, Any]:
-    """Send either a ping test or a live hourly briefing preview to configured channels."""
-    now_str = datetime.now(CN).strftime("%Y-%m-%d %H:%M:%S")
-    if mode == "hourly_preview":
-        title, subtitle, body, level = build_hourly_report_message(db_path, sync_result=None, include_alerts=True)
+    if status in ("error", "partial"):
+        title, subtitle, body, level_override = build_hourly_report_message(
+            db_path,
+            sync_result,
+            include_alerts=True,
+        )
         return dispatch_notification(
             db_path,
             title,
             body,
             subtitle=subtitle,
-            level=level,
-            event="test_hourly_preview",
+            level=level_override or "timeSensitive",
+            event=f"hourly_{status}",
+            scene="sync_failure",
+        )
+
+    # status == "ok": send hourly_report to channels subscribed to hourly_report
+    title, subtitle, body, level_override = build_hourly_report_message(
+        db_path,
+        sync_result,
+        include_alerts=True,
+    )
+    res_main = dispatch_notification(
+        db_path,
+        title,
+        body,
+        subtitle=subtitle,
+        level=level_override,
+        event="hourly_ok",
+        scene="hourly_report",
+    )
+    # Also check if there are alerts for channels subscribed ONLY to hourly_alert (not hourly_report)
+    try:
+        with mq.connect_ro(db_path) as conn:
+            alerts = (mq.get_hourly_live(conn).get("alerts") or [])
+    except Exception:
+        alerts = []
+    if alerts:
+        alert_only_ids = [
+            x["id"]
+            for x in (cfg.get("channel_instances") or [])
+            if x.get("enabled")
+            and "hourly_alert" in (x.get("scenes") or [])
+            and "hourly_report" not in (x.get("scenes") or [])
+        ]
+        if alert_only_ids:
+            atitle, asub, abody, alevel = build_hourly_alert_message(db_path)
+            for cid in alert_only_ids:
+                dispatch_notification(
+                    db_path,
+                    atitle,
+                    abody,
+                    subtitle=asub,
+                    level=alevel,
+                    event="hourly_alert",
+                    scene="hourly_alert",
+                    channel_id=cid,
+                )
+    return res_main
+
+
+def send_test_notification(
+    db_path: Path,
+    mode: str = "ping",
+    *,
+    channel_id: str | None = None,
+    scene: str | None = None,
+) -> dict[str, Any]:
+    """Send either a ping test or a real scene preview to all matching channels or one channel."""
+    now_str = datetime.now(CN).strftime("%Y-%m-%d %H:%M:%S")
+    eff_scene = scene or ("hourly_report" if mode == "hourly_preview" else None)
+    if eff_scene and eff_scene in ALL_SCENE_IDS:
+        prev = build_scene_preview(db_path, eff_scene)
+        return dispatch_notification(
+            db_path,
+            prev["title"],
+            prev["body"],
+            subtitle=prev["subtitle"],
+            level=prev["level"],
+            event=f"test_{eff_scene}",
+            scene=None if channel_id else eff_scene,
+            channel_id=channel_id,
             force=True,
         )
     return dispatch_notification(
         db_path,
         "🐱 喵助理 · 通知连通成功",
-        f"发送时间：{now_str}\n后续小时报抓取成功将推送精简数据简报，失败将第一时间推送原因。",
+        f"发送时间：{now_str}\n后续将按你订阅的通知类型自动推送简报与异动告警。",
         subtitle="通知推送已就绪",
         event="test_ping",
+        channel_id=channel_id,
         force=True,
     )

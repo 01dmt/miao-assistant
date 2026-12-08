@@ -389,6 +389,50 @@ class MiaoAssistantTests(unittest.TestCase):
         self.assertIn("sign", captured["body"])
         self.assertIn("timestamp", captured["body"])
 
+    def test_dingtalk_notify_channel(self):
+        from unittest import mock
+        from miao import notify
+
+        saved = notify.save_notify_config(
+            self.db_path,
+            {
+                "enabled": True,
+                "channels": {
+                    "dingtalk": {
+                        "enabled": True,
+                        "webhook_url": "https://oapi.dingtalk.com/robot/send?access_token=tok123",
+                        "secret": "SECtestsecret",
+                        "keyword": "喵助理",
+                        "url": "http://10.10.10.3:4320/",
+                    }
+                },
+            },
+        )
+        self.assertTrue(saved["channels"]["dingtalk"]["enabled"])
+        self.assertTrue(len(notify._dingtalk_sign("1700000000000", "SECtestsecret")) >= 40)
+
+        captured = {}
+
+        class _FakeResp:
+            status = 200
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return b'{"errcode": 0, "errmsg": "ok"}'
+
+        def fake_urlopen(req, timeout=10):
+            captured["url"] = req.full_url
+            captured["body"] = json.loads(req.data.decode("utf-8"))
+            return _FakeResp()
+
+        with mock.patch.object(notify, "urlopen", side_effect=fake_urlopen):
+            res = notify.dispatch_notification(self.db_path, "17:00 小时报", "测试正文", subtitle="副标题")
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["results"][0]["channel"], "dingtalk")
+        self.assertIn("&timestamp=", captured["url"])
+        self.assertIn("&sign=", captured["url"])
+        self.assertEqual(captured["body"]["msgtype"], "actionCard")
+        self.assertIn("[喵助理]", captured["body"]["actionCard"]["title"])
+
 
 if __name__ == "__main__":
     unittest.main()

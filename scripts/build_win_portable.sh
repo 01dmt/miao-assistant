@@ -4,7 +4,12 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-PARENT="$(cd "$ROOT/.." && pwd)"
+PARENT="${MIAO_PARENT_DIR:-$(cd "$ROOT/.." && pwd)}"
+if [[ ! -d "$PARENT/alimama" || ! -d "$PARENT/sycm-cli" ]]; then
+  if [[ -d "/Users/liman/Developer/alimama" && -d "/Users/liman/Developer/sycm-cli" ]]; then
+    PARENT="/Users/liman/Developer"
+  fi
+fi
 OUT_DIR="${1:-$PARENT}"
 
 PY_VER="3.12.8"
@@ -56,7 +61,7 @@ if _pypath:
 EOF
 
 echo "2/5 下载 Windows (win_amd64 / cp312) 预编译依赖包..."
-WHEELS_DIR="$CACHE_DIR/win_wheels_cp312"
+WHEELS_DIR="$STAGE/win_wheels_cp312"
 mkdir -p "$WHEELS_DIR"
 python3 -m pip download \
   --only-binary=:all: \
@@ -138,7 +143,7 @@ readme = """🐱 喵助理（Windows 绿色免安装版）使用说明
 (pkg / "README.txt").write_text(readme, encoding="utf-8-sig")
 PY
 
-echo "5/5 打包 ZIP（使用 Python zipfile 写入标准 UTF-8 标志，兼容 Windows 资源管理器不乱码）..."
+echo "5/6 打包完整 Windows 绿色版 ZIP（使用 Python zipfile 写入标准 UTF-8 标志）..."
 OUT_ZIP="$OUT_DIR/${BUNDLE_NAME}.zip"
 rm -f "$OUT_ZIP"
 python3 - "$STAGE" "$BUNDLE_NAME" "$OUT_ZIP" <<'PY'
@@ -161,5 +166,37 @@ with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslev
             arcname = fpath.relative_to(stage).as_posix()
             zf.write(fpath, arcname)
 PY
-ls -lh "$OUT_ZIP"
+
+echo "6/6 生成轻量组件热更包（sycm-cli + alimama + 新增纯 Python 依赖，供 UI 一键热更同步）..."
+COMP_STAGE="$STAGE/components"
+mkdir -p "$COMP_STAGE/runtime-packages"
+rsync -a "$PKG/sycm-cli/" "$COMP_STAGE/sycm-cli/"
+rsync -a "$PKG/alimama/" "$COMP_STAGE/alimama/"
+for whl in "$WHEELS_DIR"/xlrd-*.whl "$WHEELS_DIR"/openpyxl-*.whl "$WHEELS_DIR"/et_xmlfile-*.whl "$WHEELS_DIR"/browser_cookie3-*.whl "$WHEELS_DIR"/websocket_client-*.whl; do
+  if [[ -f "$whl" ]]; then
+    unzip -qo "$whl" -d "$COMP_STAGE/runtime-packages"
+  fi
+done
+OUT_COMP_ZIP="$OUT_DIR/miao-components-v${VERSION}.zip"
+rm -f "$OUT_COMP_ZIP"
+python3 - "$COMP_STAGE" "$OUT_COMP_ZIP" <<'PY'
+import os
+import sys
+import zipfile
+from pathlib import Path
+
+comp_stage = Path(sys.argv[1])
+out_zip = Path(sys.argv[2])
+
+with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+    for root, dirs, files in os.walk(comp_stage):
+        dirs.sort()
+        files.sort()
+        for fname in files:
+            fpath = Path(root) / fname
+            arcname = fpath.relative_to(comp_stage).as_posix()
+            zf.write(fpath, arcname)
+PY
+ls -lh "$OUT_ZIP" "$OUT_COMP_ZIP"
 echo "✅ 打包完成：$OUT_ZIP"
+echo "✅ 热更组件包：$OUT_COMP_ZIP"
