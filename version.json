@@ -1,7 +1,7 @@
 {
-  "version": "1.0.33",
+  "version": "1.0.34",
   "released_at": "2026-12-08",
-  "notes": "修复全新空库（首次尚未采集过数据时）添加关注商品后列表不显示的 Bug：统一查询侧默认店铺回退逻辑（含 watched_items 与「默认店铺」），添加成功后立即可见",
+  "notes": "修复专用后台浏览器在采集/拉取数据时被 chrome.tabs.create 重新弹回屏幕的问题：Windows 隐藏升级为三重隐身（屏外坐标 -32000 + WS_EX_TOOLWINDOW 不进任务栏 + WS_EX_NOACTIVATE + alpha=0 透明），采集全程彻底零弹窗零闪烁",
   "repo": "01dmt/miao-assistant",
   "branch": "main",
   "mirrors": [

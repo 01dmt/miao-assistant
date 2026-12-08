@@ -131,8 +131,12 @@ class TestManagedBrowser(unittest.TestCase):
         self.assertIn("--restore-last-session", args)
         self.assertIn("--disable-background-timer-throttling", args)
         self.assertIn("--disable-features=CalculateNativeWinOcclusion", args)
+        self.assertIn(f"--window-position={browser.CLOAK_POS},{browser.CLOAK_POS}", args)
         self.assertNotIn("--load-extension", joined)
         self.assertNotIn("--headless", joined)
+
+        vis_args = browser.build_launch_args(r"C:\Edge\msedge.exe", profile_dir, browser_id="edge", visible=True)
+        self.assertFalse(any(a.startswith("--window-position=") for a in vis_args))
 
     def test_resolve_browser_binary(self) -> None:
         detected = [

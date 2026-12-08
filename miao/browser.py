@@ -54,7 +54,21 @@ SW_SHOW = 5
 SW_SHOWMINNOACTIVE = 7
 SW_RESTORE = 9
 GW_OWNER = 4
+GWL_EXSTYLE = -20
+WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_APPWINDOW = 0x00040000
+WS_EX_LAYERED = 0x00080000
+WS_EX_NOACTIVATE = 0x08000000
+LWA_ALPHA = 0x00000002
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+SWP_NOZORDER = 0x0004
+SWP_NOACTIVATE = 0x0010
+SWP_FRAMECHANGED = 0x0020
 WM_CLOSE = 0x0010
+CLOAK_POS = -32000
+
+_SAVED_WIN_RECTS: dict[int, tuple[int, int, int, int]] = {}
 
 _INSTANCE_ID_RE = re.compile(rb'instanceId.{0,48}?"([0-9a-f]{8})"', re.DOTALL)
 _KNOWN_EXT_IDS = (DEFAULT_EXTENSION_ID, "gifdenhgccikkfbodclkdbohicghfhco")
@@ -454,6 +468,8 @@ def build_launch_args(
         "--restore-last-session",
         "--window-size=1120,760",
     ]
+    if not visible:
+        args.append(f"--window-position={CLOAK_POS},{CLOAK_POS}")
     if browser_id == "edge":
         args.append("--no-service-autorun")
     if urls:
@@ -572,7 +588,49 @@ def _configure_user32():
     user32.IsWindowVisible.restype = wintypes.BOOL
     user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
     user32.PostMessageW.restype = wintypes.BOOL
+    user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    user32.GetWindowRect.restype = wintypes.BOOL
+    user32.SetWindowPos.argtypes = [
+        wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT
+    ]
+    user32.SetWindowPos.restype = wintypes.BOOL
+    user32.SetLayeredWindowAttributes.argtypes = [wintypes.HWND, wintypes.COLORREF, ctypes.c_ubyte, wintypes.DWORD]
+    user32.SetLayeredWindowAttributes.restype = wintypes.BOOL
+    if hasattr(user32, "GetWindowLongPtrW"):
+        user32.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+        user32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+        user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+    else:
+        user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.GetWindowLongW.restype = ctypes.c_long
+        user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
+        user32.SetWindowLongW.restype = ctypes.c_long
     return user32
+
+
+def _win_get_exstyle(user32: Any, hwnd: int) -> int:
+    fn = getattr(user32, "GetWindowLongPtrW", None) or user32.GetWindowLongW
+    return int(fn(hwnd, GWL_EXSTYLE))
+
+
+def _win_set_exstyle(user32: Any, hwnd: int, style: int) -> None:
+    fn = getattr(user32, "SetWindowLongPtrW", None) or user32.SetWindowLongW
+    fn(hwnd, GWL_EXSTYLE, style)
+
+
+def _win_is_hwnd_cloaked(user32: Any, hwnd: int) -> bool:
+    try:
+        ex = _win_get_exstyle(user32, hwnd)
+        if ex & WS_EX_TOOLWINDOW:
+            return True
+        rect = wintypes.RECT()
+        if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            if rect.left <= -10000 or rect.top <= -10000:
+                return True
+    except Exception:
+        pass
+    return False
 
 
 def _win_enum_browser_hwnds(pids: set[int]) -> list[int]:
@@ -607,7 +665,13 @@ def _win_enum_browser_hwnds(pids: set[int]) -> list[int]:
 
 
 def _win_set_windows_visible(pids: set[int], visible: bool) -> int:
-    """Show or hide all top-level browser windows for `pids` via Win32 ShowWindow. Returns affected count."""
+    """Show or stealth-hide all top-level browser windows for `pids` via Win32 APIs.
+
+    When hiding, we triple-cloak the window (WS_EX_TOOLWINDOW + WS_EX_NOACTIVATE + WS_EX_LAYERED
+    alpha=0 + off-screen position -32000,-32000 + SW_HIDE) so even if Chromium internally calls
+    ShowWindow(SW_SHOWNOACTIVATE) during `chrome.tabs.create()`, the window NEVER pops up on
+    screen, never enters the taskbar/Alt+Tab, and never steals focus.
+    """
     if os.name != "nt" or not pids:
         return 0
     hwnds = _win_enum_browser_hwnds(pids)
@@ -617,11 +681,31 @@ def _win_set_windows_visible(pids: set[int], visible: bool) -> int:
     count = 0
     for hwnd in hwnds:
         try:
+            ex = _win_get_exstyle(user32, hwnd)
             if visible:
+                new_ex = (ex & ~(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED)) | WS_EX_APPWINDOW
+                if ex & WS_EX_LAYERED:
+                    user32.SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA)
+                _win_set_exstyle(user32, hwnd, new_ex)
+                x, y, w, h = _SAVED_WIN_RECTS.pop(hwnd, (120, 80, 1120, 760))
+                user32.SetWindowPos(hwnd, 0, x, y, w, h, SWP_NOZORDER | SWP_FRAMECHANGED)
                 user32.ShowWindow(hwnd, SW_RESTORE)
                 user32.ShowWindow(hwnd, SW_SHOW)
                 user32.SetForegroundWindow(hwnd)
             else:
+                rect = wintypes.RECT()
+                if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                    w = rect.right - rect.left
+                    h = rect.bottom - rect.top
+                    if rect.left > -10000 and rect.top > -10000 and w >= 300 and h >= 200:
+                        _SAVED_WIN_RECTS[hwnd] = (rect.left, rect.top, w, h)
+                new_ex = (ex & ~WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED
+                _win_set_exstyle(user32, hwnd, new_ex)
+                user32.SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA)
+                user32.SetWindowPos(
+                    hwnd, 0, CLOAK_POS, CLOAK_POS, 1120, 760,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                )
                 user32.ShowWindow(hwnd, SW_HIDE)
             count += 1
         except Exception:
@@ -636,7 +720,7 @@ def _win_any_window_visible(pids: set[int]) -> bool:
     if not hwnds:
         return False
     user32 = _configure_user32()
-    return any(bool(user32.IsWindowVisible(h)) for h in hwnds)
+    return any(bool(user32.IsWindowVisible(h)) and not _win_is_hwnd_cloaked(user32, h) for h in hwnds)
 
 
 def _win_graceful_close(pids: set[int]) -> int:
@@ -986,6 +1070,8 @@ class ManagedBrowserManager:
             self._last_activity = time.monotonic()
             pids = self._active_pids(profile_dir)
             if pids:
+                if not self._visible and os.name == "nt":
+                    _win_set_windows_visible(set(pids), False)
                 self._maybe_persist_instance_binding(db_path, profile_dir)
                 return {"managed": True, "ready": True, "woke_up": False, "pid": pids[0]}
 
