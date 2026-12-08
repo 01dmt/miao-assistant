@@ -1,7 +1,7 @@
 {
-  "version": "1.0.26",
+  "version": "1.0.27",
   "released_at": "2026-12-08",
-  "notes": "修复添加关注商品现场校验接口在生意参谋返回嵌套对象或字符串 data 时报 'str' object has no attribute 'get' 的问题，并补齐 item_archives Referer 与平台错误透传",
+  "notes": "增强添加关注商品时的现场校验：递归解包生意参谋商品搜索的任意嵌套结构，非列表异常对象直接透出原始字段名与错误原因，并在搜索接口返回空时自动回退单品实时总览接口核验归属（兼容新品/仓库中商品）",
   "repo": "01dmt/miao-assistant",
   "branch": "main",
   "mirrors": [

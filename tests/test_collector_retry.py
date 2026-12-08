@@ -825,6 +825,40 @@ class TestCollectorRetry(unittest.TestCase):
             self.assertEqual(ctx.exception.category, "platform")
             self.assertIn("无权限访问该商品", str(ctx.exception))
 
+            # 4. Arbitrary nested key (e.g. data.recordList) still resolves the item
+            arb_nested = {"code": 0, "data": {"recordList": [{"itemId": "893508827681", "title": "任意键名商品"}]}}
+            with patch.object(collector, "_call_json_cli", return_value=arb_nested):
+                found2 = collector._verify_item_via_sycm(db, "893508827681")
+            self.assertIsNotNone(found2)
+            self.assertEqual(found2["title"], "任意键名商品")
+
+            # 5. Non-empty dict with no item objects surfaces keys instead of silently returning None
+            weird_dict = {"code": 0, "data": {"rgv587_flag": "sm", "url": "https://sycm.taobao.com/check"}}
+            with patch.object(collector, "_call_json_cli", return_value=weird_dict):
+                with self.assertRaises(collector.CollectionError) as ctx:
+                    collector._verify_item_via_sycm(db, "893508827681")
+            self.assertIn("rgv587_flag", str(ctx.exception))
+
+            # 6. Empty search list falls back to live overview check (succeeds if item belongs to current shop)
+            def fallback_ok(platform, argv, **kwargs):
+                if "/cc/common/item/search.json" in argv:
+                    return {"code": 0, "data": []}
+                return {"code": 0, "data": {"data": {}}}
+
+            with patch.object(collector, "_call_json_cli", side_effect=fallback_ok):
+                found3 = collector._verify_item_via_sycm(db, "893508827681")
+            self.assertIsNotNone(found3)
+            self.assertEqual(found3["item_id"], "893508827681")
+
+            # 7. Empty search list + overview 1100 (foreign shop item) returns None
+            def fallback_foreign(platform, argv, **kwargs):
+                if "/cc/common/item/search.json" in argv:
+                    return {"code": 0, "data": []}
+                raise collector.CollectionError("sycm", "platform", "/cc/live/item/sale/overview.json", "code=1100: 用户无权限")
+
+            with patch.object(collector, "_call_json_cli", side_effect=fallback_foreign):
+                self.assertIsNone(collector._verify_item_via_sycm(db, "893508827681"))
+
 
 if __name__ == "__main__":
     unittest.main()

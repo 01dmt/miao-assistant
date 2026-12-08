@@ -436,10 +436,32 @@ def _normalize_img_url(url: str | None) -> str:
     return u
 
 
+def _collect_item_dicts(obj: Any, depth: int = 0) -> list[dict[str, Any]]:
+    if depth > 4 or obj is None:
+        return []
+    if isinstance(obj, list):
+        found: list[dict[str, Any]] = []
+        for el in obj:
+            if isinstance(el, dict) and (el.get("itemId") is not None or el.get("id") is not None):
+                found.append(el)
+            elif isinstance(el, (dict, list)):
+                found.extend(_collect_item_dicts(el, depth + 1))
+        return found
+    if isinstance(obj, dict):
+        if obj.get("itemId") is not None or obj.get("id") is not None:
+            return [obj]
+        found = []
+        for v in obj.values():
+            if isinstance(v, (dict, list)):
+                found.extend(_collect_item_dicts(v, depth + 1))
+        return found
+    return []
+
+
 def _extract_sycm_search_rows(payload: Any) -> list[dict[str, Any]]:
     endpoint = "/cc/common/item/search.json"
     if isinstance(payload, list):
-        return [r for r in payload if isinstance(r, dict)]
+        return _collect_item_dicts(payload)
     if not isinstance(payload, dict):
         raise CollectionError("sycm", "response", endpoint, "接口返回格式异常（预期对象或列表）")
     code = payload.get("code")
@@ -465,20 +487,30 @@ def _extract_sycm_search_rows(payload: Any) -> list[dict[str, Any]]:
             raise CollectionError("sycm", category, endpoint, text or "返回数据为空")
 
     if isinstance(raw_data, list):
-        return [r for r in raw_data if isinstance(r, dict)]
+        return _collect_item_dicts(raw_data)
     if isinstance(raw_data, dict):
-        for key in ("data", "list", "items", "dataSource", "rows"):
-            nested = raw_data.get(key)
-            if isinstance(nested, list):
-                return [r for r in nested if isinstance(r, dict)]
-        if raw_data.get("itemId") is not None or raw_data.get("id") is not None:
-            return [raw_data]
-        return []
+        if not raw_data:
+            return []
+        found = _collect_item_dicts(raw_data)
+        if found:
+            return found
+        # Non-empty dict with no item objects: surface actual keys/message instead of silently returning []
+        keys = ",".join(str(k) for k in list(raw_data.keys())[:6])
+        hint_msg = _platform_message(raw_data) or str(raw_data.get("errorMsg") or raw_data.get("url") or "").strip()
+        detail = f"返回非列表对象（keys=[{keys}]）" + (f"：{hint_msg[:120]}" if hint_msg else "")
+        category = _failure_category("sycm", detail, 1)
+        if category == "unknown":
+            category = "response"
+        raise CollectionError("sycm", category, endpoint, detail)
     return []
 
 
 def _verify_item_via_sycm(db_path: Path, item_id: str) -> dict[str, Any] | None:
-    """Call /cc/common/item/search.json to verify item_id and fetch title + main image URL."""
+    """Call /cc/common/item/search.json to verify item_id and fetch title + main image URL.
+
+    Falls back to /cc/live/item/sale/overview.json if search.json returns empty (e.g. brand-new or
+    warehouse items not yet indexed in SYCM search).
+    """
     payload = _call_json_cli(
         "sycm",
         [
@@ -502,6 +534,41 @@ def _verify_item_via_sycm(db_path: Path, item_id: str) -> dict[str, Any] | None:
                 "price": r.get("price"),
                 "stock": r.get("stockCnt"),
             }
+
+    # Fallback: check whether SYCM recognizes this item under the current shop via live overview
+    day = datetime.now(CN).date().isoformat()
+    try:
+        ov = _call_json_cli(
+            "sycm",
+            [
+                "api",
+                "/cc/live/item/sale/overview.json",
+                "--param",
+                f"itemId={item_id}",
+                "--param",
+                "device=0",
+                "--param",
+                "dateType=today",
+                "--param",
+                f"dateRange={day}|{day}",
+            ],
+            db_path=db_path,
+            timeout=20,
+            max_retries=0,
+        )
+        if isinstance(ov, dict) and ov.get("code") == 0:
+            return {
+                "item_id": item_id,
+                "title": item_id,
+                "pict_url": "",
+                "price": None,
+                "stock": None,
+            }
+    except CollectionError as exc:
+        if exc.category in ("login", "bridge", "risk"):
+            raise
+    except Exception:
+        pass
     return None
 
 
@@ -545,7 +612,7 @@ def watch_add(
                 raise ValueError(f"本地主档未找到商品 {iid}，现场校验接口调用失败：{exc}") from None
             found = None
         if not title and not found:
-            raise ValueError(f"未在当前店铺找到商品 ID：{iid}，请核对商品 ID 是否正确。")
+            raise ValueError(f"未在当前生意参谋登录店铺找到商品 ID：{iid}（请核对商品 ID 是否正确，以及浏览器当前登录的是否为该商品所属店铺）。")
         if found:
             if found["title"]:
                 title = found["title"]
