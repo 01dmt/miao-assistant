@@ -1129,7 +1129,7 @@ def get_item_overview_curve(
     # Daily granularity (recent N settled days)
     span_days = max(3, min(int(days or 14), 60))
     daily_data = mq.get_watched_daily(conn, active_shop)
-    board = daily_data.get("board") or []
+    board = daily_data.get("link_daily_board") or daily_data.get("board") or []
     rec = next((b for b in board if str(b.get("item_id")) == iid), None)
     all_rows = (rec.get("rows") or []) if rec else []
 
