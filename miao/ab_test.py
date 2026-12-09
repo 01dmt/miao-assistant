@@ -400,7 +400,9 @@ def _extract_item_hourly_rows(
 ) -> dict[int, dict[str, Any]]:
     """Return {hour_int: row_dict} (non-missing rows only) for item_id on day_str."""
     if day_str not in hourly_cache:
-        hourly_cache[day_str] = _bq.get_hourly_live(conn, shop, day_str, all_snapshots=False)
+        hourly_cache[day_str] = _bq.get_hourly_live(
+            conn, shop, day_str, all_snapshots=False, max_delay_minutes=20
+        )
     data = hourly_cache[day_str]
     if data.get("report_date") != day_str:
         return {}
@@ -623,6 +625,11 @@ def _extract_slot_metrics(
     day_rows = _extract_item_hourly_rows(hourly_cache, conn, shop, day_str, item_id)
     row = day_rows.get(hr_int)
     if not row:
+        return {}
+    # Guard against multi-hour cumulative jumps being plotted as a single-hour delta
+    # (e.g. if the first snapshot of the day is at 17:00, its delta is 00:00->17:00 = 17h).
+    span = row.get("span_hours")
+    if hr_int > 1 and (span is None or float(span) > 1.6):
         return {}
     d = row.get("delta") or {}
     ad_spend = ad_imp = ad_clk = ad_gmv = ad_dir = None
@@ -1031,11 +1038,26 @@ def get_item_overview_curve(
 
     if gran == "live":
         hourly_cache: dict[str, dict[str, Any]] = {}
-        probe = _bq.get_hourly_live(conn, active_shop, report_date or None, all_snapshots=False)
+        probe = _bq.get_hourly_live(conn, active_shop, report_date or None, all_snapshots=False, max_delay_minutes=20)
         avail_dates = probe.get("available_dates") or []
         target_date = probe.get("report_date") or ""
         if target_date:
             hourly_cache[target_date] = probe
+
+        # When no explicit date is requested, prefer the latest date that has multi-hour snapshots
+        # AND yesterday comparison snapshots so both curves (today vs yesterday) render cleanly.
+        if not report_date and avail_dates:
+            avail_set = set(avail_dates)
+            for cand in avail_dates[:14]:
+                c_rows = _extract_item_hourly_rows(hourly_cache, conn, active_shop, cand, iid)
+                if len(c_rows) < 3:
+                    continue
+                y_cand = (datetime.strptime(cand, "%Y-%m-%d") - timedelta(days=1)).strftime("%Y-%m-%d")
+                if y_cand in avail_set:
+                    y_rows = _extract_item_hourly_rows(hourly_cache, conn, active_shop, y_cand, iid)
+                    if len(y_rows) >= 3:
+                        target_date = cand
+                        break
 
         if not target_date:
             return {

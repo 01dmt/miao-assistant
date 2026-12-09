@@ -5574,33 +5574,21 @@
   }
 
   function _abSmoothPath(pts) {
-    // Catmull-Rom to cubic Bezier spline over contiguous non-null segments
-    const segs = [];
-    let cur = [];
-    for (const pt of pts) {
-      if (pt) cur.push(pt);
-      else if (cur.length) { segs.push(cur); cur = []; }
-    }
-    if (cur.length) segs.push(cur);
-
-    const parts = [];
-    for (const seg of segs) {
-      if (seg.length === 1) {
-        parts.push(`M ${seg[0].x.toFixed(1)} ${seg[0].y.toFixed(1)}`);
-        continue;
-      }
-      parts.push(`M ${seg[0].x.toFixed(1)} ${seg[0].y.toFixed(1)}`);
-      for (let i = 0; i < seg.length - 1; i++) {
-        const p0 = seg[Math.max(0, i - 1)];
-        const p1 = seg[i];
-        const p2 = seg[i + 1];
-        const p3 = seg[Math.min(seg.length - 1, i + 2)];
-        const cp1x = p1.x + (p2.x - p0.x) / 6;
-        const cp1y = p1.y + (p2.y - p0.y) / 6;
-        const cp2x = p2.x - (p3.x - p1.x) / 6;
-        const cp2y = p2.y - (p3.y - p1.y) / 6;
-        parts.push(`C ${cp1x.toFixed(1)} ${cp1y.toFixed(1)}, ${cp2x.toFixed(1)} ${cp2y.toFixed(1)}, ${p2.x.toFixed(1)} ${p2.y.toFixed(1)}`);
-      }
+    // Smooth Catmull-Rom cubic Bezier spline across available non-null points (keeps curves continuous like Sycm)
+    const seg = pts.filter(Boolean);
+    if (!seg.length) return "";
+    if (seg.length === 1) return `M ${seg[0].x.toFixed(1)} ${seg[0].y.toFixed(1)}`;
+    const parts = [`M ${seg[0].x.toFixed(1)} ${seg[0].y.toFixed(1)}`];
+    for (let i = 0; i < seg.length - 1; i++) {
+      const p0 = seg[Math.max(0, i - 1)];
+      const p1 = seg[i];
+      const p2 = seg[i + 1];
+      const p3 = seg[Math.min(seg.length - 1, i + 2)];
+      const cp1x = p1.x + (p2.x - p0.x) / 6;
+      const cp1y = p1.y + (p2.y - p0.y) / 6;
+      const cp2x = p2.x - (p3.x - p1.x) / 6;
+      const cp2y = p2.y - (p3.y - p1.y) / 6;
+      parts.push(`C ${cp1x.toFixed(1)} ${cp1y.toFixed(1)}, ${cp2x.toFixed(1)} ${cp2y.toFixed(1)}, ${p2.x.toFixed(1)} ${p2.y.toFixed(1)}`);
     }
     return parts.join(" ");
   }
