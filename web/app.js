@@ -5574,20 +5574,46 @@
   }
 
   function _abSmoothPath(pts) {
-    // Smooth Catmull-Rom cubic Bezier spline across available non-null points (keeps curves continuous like Sycm)
+    // Monotone cubic Hermite spline (Fritsch-Carlson) so peaks/valleys sit exactly on data points and never dip below 0
     const seg = pts.filter(Boolean);
-    if (!seg.length) return "";
-    if (seg.length === 1) return `M ${seg[0].x.toFixed(1)} ${seg[0].y.toFixed(1)}`;
+    const m = seg.length;
+    if (!m) return "";
+    if (m === 1) return `M ${seg[0].x.toFixed(1)} ${seg[0].y.toFixed(1)}`;
+    if (m === 2) return `M ${seg[0].x.toFixed(1)} ${seg[0].y.toFixed(1)} L ${seg[1].x.toFixed(1)} ${seg[1].y.toFixed(1)}`;
+
+    const dx = [];
+    const dy = [];
+    const slopes = [];
+    for (let i = 0; i < m - 1; i++) {
+      const dxi = seg[i + 1].x - seg[i].x;
+      const dyi = seg[i + 1].y - seg[i].y;
+      dx.push(dxi);
+      dy.push(dyi);
+      slopes.push(dxi !== 0 ? dyi / dxi : 0);
+    }
+
+    const tangents = new Array(m);
+    tangents[0] = slopes[0];
+    tangents[m - 1] = slopes[m - 2];
+    for (let i = 1; i < m - 1; i++) {
+      if (slopes[i - 1] * slopes[i] <= 0) {
+        tangents[i] = 0;
+      } else {
+        const w1 = 2 * dx[i] + dx[i - 1];
+        const w2 = dx[i] + 2 * dx[i - 1];
+        tangents[i] = (w1 + w2) / (w1 / slopes[i - 1] + w2 / slopes[i]);
+      }
+    }
+
     const parts = [`M ${seg[0].x.toFixed(1)} ${seg[0].y.toFixed(1)}`];
-    for (let i = 0; i < seg.length - 1; i++) {
-      const p0 = seg[Math.max(0, i - 1)];
+    for (let i = 0; i < m - 1; i++) {
       const p1 = seg[i];
       const p2 = seg[i + 1];
-      const p3 = seg[Math.min(seg.length - 1, i + 2)];
-      const cp1x = p1.x + (p2.x - p0.x) / 6;
-      const cp1y = p1.y + (p2.y - p0.y) / 6;
-      const cp2x = p2.x - (p3.x - p1.x) / 6;
-      const cp2y = p2.y - (p3.y - p1.y) / 6;
+      const h = dx[i] / 3;
+      const cp1x = p1.x + h;
+      const cp1y = p1.y + tangents[i] * h;
+      const cp2x = p2.x - h;
+      const cp2y = p2.y - tangents[i + 1] * h;
       parts.push(`C ${cp1x.toFixed(1)} ${cp1y.toFixed(1)}, ${cp2x.toFixed(1)} ${cp2y.toFixed(1)}, ${p2.x.toFixed(1)} ${p2.y.toFixed(1)}`);
     }
     return parts.join(" ");
@@ -5607,7 +5633,7 @@
       ? Math.max(0.01, Math.ceil(rawMax * 100 / 2) * 2 / 100)
       : Math.max(4, Math.ceil(rawMax * 1.15));
 
-    const padL = 48, padR = 18, padT = 24, padB = 32;
+    const padL = 58, padR = 18, padT = 24, padB = 32;
     const plotW = W - padL - padR;
     const plotH = H - padT - padB;
     const n = series.length;
@@ -5761,7 +5787,7 @@
       ? Math.max(0.01, Math.ceil(rawMax * 100 / 2) * 2 / 100)
       : Math.max(4, Math.ceil(rawMax * 1.15));
 
-    const H = 260, padL = 48, padR = 18, padT = 24, padB = 32;
+    const H = 260, padL = 58, padR = 18, padT = 24, padB = 32;
     const plotH = H - padT - padB;
     const n = series.length;
     const yAt = (v) => padT + plotH - (Math.max(0, Number(v)) / maxV) * plotH;
@@ -5773,11 +5799,11 @@
       lastW = W;
       mount.innerHTML = _buildAbCurveSvgHtml(W, H, series, metricKey, metricLabel, fmt, opts);
 
-      const overlay = $("abHoverOverlay");
+      const svg = $("abCurveSvg");
       const crosshair = $("abCrosshair");
       const dotTest = $("abDotTest");
       const dotYest = $("abDotYest");
-      if (!overlay) return;
+      if (!svg) return;
 
       const plotW = W - padL - padR;
       const xAt = (i) => n === 1 ? (padL + plotW / 2) : (padL + (i / (n - 1)) * plotW);
@@ -5788,10 +5814,14 @@
         });
       }
 
-      overlay.addEventListener("mousemove", (ev) => {
-        const oRect = overlay.getBoundingClientRect();
-        if (!oRect.width) return;
-        const frac = Math.max(0, Math.min(1, (ev.clientX - oRect.left) / oRect.width));
+      svg.addEventListener("mousemove", (ev) => {
+        const ctm = svg.getScreenCTM();
+        if (!ctm) return;
+        const svgPt = svg.createSVGPoint();
+        svgPt.x = ev.clientX;
+        svgPt.y = ev.clientY;
+        const local = svgPt.matrixTransform(ctm.inverse());
+        const frac = Math.max(0, Math.min(1, (local.x - padL) / plotW));
         const idx = n === 1 ? 0 : Math.round(frac * (n - 1));
         const pt = series[idx];
         if (!pt) return;
@@ -5854,15 +5884,18 @@
         tip.classList.remove("hidden");
 
         const stageRect = stage.getBoundingClientRect();
-        const dotScreenX = oRect.left + (n === 1 ? oRect.width / 2 : (idx / (n - 1)) * oRect.width);
-        const pxX = dotScreenX - stageRect.left;
+        const dotSvgPt = svg.createSVGPoint();
+        dotSvgPt.x = cx;
+        dotSvgPt.y = padT;
+        const dotScreen = dotSvgPt.matrixTransform(ctm);
+        const pxX = dotScreen.x - stageRect.left;
         const tipW = tip.offsetWidth || 185;
         const left = pxX + 14 + tipW > stageRect.width ? Math.max(8, pxX - tipW - 14) : (pxX + 14);
         tip.style.left = `${left}px`;
         tip.style.top = `18px`;
       });
 
-      overlay.addEventListener("mouseleave", () => {
+      svg.addEventListener("mouseleave", () => {
         crosshair.style.display = "none";
         dotTest.style.display = "none";
         dotYest.style.display = "none";
@@ -6185,7 +6218,7 @@
 
           ${kpiStripHtml}
 
-          <div style="margin-top:16px;">
+          <div id="abCurveHost" style="margin-top:16px;">
             ${renderAbSmoothCurveChart(activeCurveSeries, activeKpiMeta.key, activeKpiMeta.label, activeKpiMeta.fmt, {
               granularity: gran,
               hasSelectedTest: hasRep,
@@ -6420,10 +6453,41 @@
         renderAbTest();
       });
     });
+    const mountCurveForMetric = (kpiKey) => {
+      const kMeta = AB_KPI_TABS.find((k) => k.key === kpiKey) || AB_KPI_TABS[0];
+      const host = $("abCurveHost");
+      if (host) {
+        const oldStage = $("abCurveStage");
+        if (oldStage?._abRo) oldStage._abRo.disconnect();
+        host.innerHTML = renderAbSmoothCurveChart(activeCurveSeries, kMeta.key, kMeta.label, kMeta.fmt, {
+          granularity: gran,
+          hasSelectedTest: Boolean(report && !report._error),
+          bandLabel: curveData?.highlight_test ? `${curveData.highlight_test.change_type} · ${curveData.highlight_test.name}` : "A/B 测试时段",
+        });
+        $("abCurveScopeToggle")?.querySelectorAll("[data-ab-curve-scope]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            state.abTestCurveScope = btn.dataset.abCurveScope;
+            renderAbTest();
+          });
+        });
+      }
+      bindAbCurveHover(activeCurveSeries, kMeta.key, kMeta.label, kMeta.fmt, {
+        granularity: gran,
+        bandLabel: curveData?.highlight_test ? `${curveData.highlight_test.change_type} · ${curveData.highlight_test.name}` : "A/B 测试时段",
+        onMarkerSelect: (tid) => {
+          state.abTestSelectedId = tid;
+          renderAbTest();
+        },
+      });
+    };
+
     $("abKpiStrip")?.querySelectorAll("[data-ab-kpi]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        state.abTestChartMetric = btn.dataset.abKpi;
-        renderAbTest();
+        const nextKey = btn.dataset.abKpi;
+        if (!nextKey || nextKey === state.abTestChartMetric) return;
+        state.abTestChartMetric = nextKey;
+        $("abKpiStrip").querySelectorAll("[data-ab-kpi]").forEach((b) => b.classList.toggle("active", b === btn));
+        mountCurveForMetric(nextKey);
       });
     });
     $("abCurveScopeToggle")?.querySelectorAll("[data-ab-curve-scope]").forEach((btn) => {
