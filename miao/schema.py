@@ -207,6 +207,22 @@ CREATE TABLE IF NOT EXISTS miao_settings (
     value_json TEXT NOT NULL CHECK(json_valid(value_json)),
     updated_at TEXT NOT NULL
 ) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS ab_tests (
+    test_id TEXT PRIMARY KEY,
+    shop TEXT NOT NULL,
+    item_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    change_type TEXT NOT NULL DEFAULT '主图',
+    start_at TEXT NOT NULL,
+    end_at TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'running' CHECK(status IN ('running', 'completed')),
+    verdict TEXT NOT NULL DEFAULT 'pending' CHECK(verdict IN ('pending', 'positive', 'neutral', 'negative')),
+    note TEXT NOT NULL DEFAULT '',
+    conclusion TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+) WITHOUT ROWID;
 """
 
 DEFAULT_JOBS = [

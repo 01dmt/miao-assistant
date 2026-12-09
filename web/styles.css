@@ -1343,3 +1343,152 @@ tbody tr.row-selected { background: var(--accent-soft) !important; }
   background: var(--bg); font-size: 12px;
 }
 .notify-scene-check:hover { border-color: var(--accent); }
+
+/* ==================== A/B 测试 ==================== */
+.ab-toolbar-card { padding: 12px 16px; }
+.ab-layout {
+  display: grid;
+  grid-template-columns: 300px minmax(0, 1fr);
+  gap: 14px;
+  align-items: start;
+}
+.ab-list-pane {
+  padding: 14px;
+  position: sticky;
+  top: 72px;
+  max-height: calc(100vh - 96px);
+  display: flex;
+  flex-direction: column;
+}
+.ab-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+.ab-list-item {
+  width: 100%;
+  text-align: left;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  border-radius: 10px;
+  padding: 10px 11px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  transition: border-color .15s, background .15s, box-shadow .15s;
+}
+.ab-list-item:hover {
+  border-color: var(--accent);
+  background: var(--surface);
+}
+.ab-list-item.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+.ab-list-top { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
+.ab-list-name { font-size: 13px; font-weight: 700; line-height: 1.35; }
+.ab-list-meta { display: flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--muted); }
+.ab-list-item-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ab-list-window {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.ab-thumb-xs { width: 18px; height: 18px; border-radius: 4px; object-fit: cover; flex-shrink: 0; border: 1px solid var(--border); }
+.ab-thumb-md { width: 48px; height: 48px; border-radius: 8px; object-fit: cover; flex-shrink: 0; border: 1px solid var(--border); }
+
+.ab-detail-pane { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.ab-detail-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.ab-detail-title-wrap { display: flex; gap: 12px; align-items: flex-start; min-width: 0; }
+.ab-detail-badges { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 11.5px; margin-bottom: 4px; }
+.ab-detail-title { margin: 0; font-size: 16px; font-weight: 800; line-height: 1.3; }
+.ab-note-box {
+  margin-top: 10px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  background: var(--surface-2);
+  font-size: 12px;
+  color: var(--text);
+}
+.ab-verdict-bar {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.ab-cov-note {
+  margin-bottom: 10px;
+  padding: 7px 11px;
+  border-radius: 8px;
+  background: var(--amber-soft);
+  color: var(--amber);
+  font-size: 11.5px;
+}
+.ab-group-row td {
+  background: var(--surface-2);
+  font-weight: 700;
+  font-size: 11.5px;
+  color: var(--muted);
+  padding-top: 7px;
+  padding-bottom: 7px;
+}
+.th-sub {
+  font-size: 10.5px;
+  font-weight: 400;
+  color: var(--muted);
+  margin-top: 2px;
+  white-space: nowrap;
+}
+.ab-chart-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  align-items: center;
+  font-size: 11.5px;
+  margin-bottom: 6px;
+}
+.ab-swatch {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+  margin-right: 5px;
+  vertical-align: -1px;
+}
+
+.ab-form-card { border-color: var(--accent); }
+.ab-form-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+  margin-top: 10px;
+}
+.ab-field { display: flex; flex-direction: column; gap: 5px; }
+.ab-field label { font-size: 12px; font-weight: 600; color: var(--muted); }
+.ab-field-full { grid-column: 1 / -1; }
+.ab-dt-row { display: grid; grid-template-columns: 1fr 110px; gap: 8px; }
+.ab-disabled-row { opacity: 0.45; }
+.ab-inline-chk { display: inline-flex; align-items: center; gap: 5px; font-weight: 500; cursor: pointer; color: var(--text); }
+
+@media (max-width: 980px) {
+  .ab-layout { grid-template-columns: 1fr; }
+  .ab-list-pane { position: static; max-height: 280px; }
+  .ab-form-grid { grid-template-columns: 1fr; }
+}

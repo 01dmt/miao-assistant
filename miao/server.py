@@ -25,7 +25,7 @@ from urllib.request import urlopen
 import uuid
 import webbrowser
 
-from . import ai, auth, browser, collector, notify, query as mq, sysops, tray, updater
+from . import ab_test, ai, auth, browser, collector, notify, query as mq, sysops, tray, updater
 from .config import ALIMAMA_ROOT, CN, DEFAULT_DB, ROOT
 from .schema import ensure_miao_schema
 
@@ -731,6 +731,21 @@ def make_handler(
                             scope=_first(qs, "scope"), search=_first(qs, "q"), limit=2000, offset=0,
                         )
                         self._send_csv(ds.replace("/", "_") + ".csv", data["columns"], data["rows"])
+                    elif path == "/api/ab_tests":
+                        self._send_json(
+                            ab_test.list_ab_tests(
+                                conn,
+                                shop=shop,
+                                item_id=_first(qs, "item_id"),
+                                status=_first(qs, "status"),
+                            )
+                        )
+                    elif path == "/api/ab_tests/report":
+                        tid = _first(qs, "test_id")
+                        if not tid:
+                            self._send_json({"error": "缺少 test_id"}, HTTPStatus.BAD_REQUEST)
+                            return
+                        self._send_json(ab_test.get_ab_test_report(conn, tid, shop=shop))
                     elif path == "/api/health":
                         self._send_json(mq.get_data_health(conn, shop))
                     else:
@@ -766,6 +781,30 @@ def make_handler(
                             self._send_json(mq.list_watched_items(conn, shop))
                     else:
                         self._send_json({"error": "action 仅支持 add / remove / update_alias"}, HTTPStatus.BAD_REQUEST)
+                elif path == "/api/ab_tests":
+                    action = str(body.get("action") or "save").strip()
+                    if action == "delete":
+                        ab_test.delete_ab_test(db_path, str(body.get("test_id") or ""))
+                        with sq_ro(db_path) as conn:
+                            self._send_json(ab_test.list_ab_tests(conn, shop=body.get("shop")))
+                    elif action == "verdict":
+                        updated = ab_test.update_ab_test_verdict(
+                            db_path,
+                            str(body.get("test_id") or ""),
+                            status=body.get("status"),
+                            verdict=body.get("verdict"),
+                            conclusion=body.get("conclusion"),
+                            end_at=body.get("end_at"),
+                        )
+                        with sq_ro(db_path) as conn:
+                            report = ab_test.get_ab_test_report(conn, updated["test_id"], shop=updated.get("shop"))
+                        self._send_json({"ok": True, "test": updated, "report": report})
+                    else:
+                        saved = ab_test.save_ab_test(db_path, body)
+                        with sq_ro(db_path) as conn:
+                            listing = ab_test.list_ab_tests(conn, shop=saved.get("shop"))
+                        listing["saved"] = saved
+                        self._send_json(listing)
                 elif path == "/api/jobs":
                     action = str(body.get("action") or "save").strip()
                     if action == "delete":
