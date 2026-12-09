@@ -5593,12 +5593,8 @@
     return parts.join(" ");
   }
 
-  function renderAbSmoothCurveChart(series, metricKey, metricLabel, fmt, opts = {}) {
+  function _buildAbCurveSvgHtml(W, H, series, metricKey, metricLabel, fmt, opts = {}) {
     const isDaily = opts.granularity === "daily";
-    const showScopeToggle = !isDaily && opts.hasSelectedTest;
-    if (!series || !series.length) {
-      return `<div class="empty-state" style="padding:36px 0;">${isDaily ? "暂无近期正式日结数据" : "暂无可展示的分小时实时快照数据"}</div>`;
-    }
     const vals = [];
     series.forEach((pt) => {
       const tv = pt.test?.[metricKey];
@@ -5606,32 +5602,23 @@
       if (isNum(tv)) vals.push(Number(tv));
       if (!isDaily && isNum(yv)) vals.push(Number(yv));
     });
-    if (!vals.length) {
-      return `<div class="empty-state" style="padding:36px 0;">当前范围暂无「${esc(metricLabel)}」数据</div>`;
-    }
-
     const rawMax = Math.max(...vals, 0.0001);
     const maxV = fmt === "pct"
       ? Math.max(0.01, Math.ceil(rawMax * 100 / 2) * 2 / 100)
       : Math.max(4, Math.ceil(rawMax * 1.15));
 
-    const W = 880;
-    const H = 265;
-    const padL = 52, padR = 22, padT = 26, padB = 34;
+    const padL = 48, padR = 18, padT = 24, padB = 32;
     const plotW = W - padL - padR;
     const plotH = H - padT - padB;
     const n = series.length;
     const xAt = (i) => n === 1 ? (padL + plotW / 2) : (padL + (i / (n - 1)) * plotW);
     const yAt = (v) => padT + plotH - (Math.max(0, Number(v)) / maxV) * plotH;
 
-    // Highlight band (live mode) OR vertical A/B test event markers (daily mode)
     let annotationHtml = "";
-    let hasHighlightBand = false;
     if (!isDaily) {
       const inIdx = [];
       series.forEach((pt, i) => { if (pt.in_test) inIdx.push(i); });
       if (inIdx.length && inIdx.length < n) {
-        hasHighlightBand = true;
         const firstI = inIdx[0];
         const lastI = inIdx[inIdx.length - 1];
         const stepHalf = n > 1 ? (plotW / (n - 1)) * 0.45 : 20;
@@ -5642,7 +5629,7 @@
                 fill="rgba(37, 99, 235, 0.08)" rx="4" />
           <line x1="${bx1.toFixed(1)}" y1="${padT}" x2="${bx1.toFixed(1)}" y2="${padT + plotH}" stroke="#2563eb" stroke-dasharray="4,3" stroke-opacity="0.55" />
           <line x1="${bx2.toFixed(1)}" y1="${padT}" x2="${bx2.toFixed(1)}" y2="${padT + plotH}" stroke="#2563eb" stroke-dasharray="4,3" stroke-opacity="0.55" />
-          <text x="${((bx1 + bx2) / 2).toFixed(1)}" y="${padT + 13}" text-anchor="middle" fill="#2563eb" font-size="10.5" font-weight="600">${esc(opts.bandLabel || "A/B 测试时段")}</text>
+          <text x="${((bx1 + bx2) / 2).toFixed(1)}" y="${padT + 13}" text-anchor="middle" fill="#2563eb" font-size="11" font-weight="600">${esc(opts.bandLabel || "A/B 测试时段")}</text>
         `;
       }
     } else {
@@ -5675,10 +5662,11 @@
       `;
     }).join("");
 
-    const xStep = n > 18 ? 2 : (n > 14 ? 2 : 1);
+    const minLabelGap = 46;
+    const xStep = Math.max(1, Math.ceil((n * minLabelGap) / Math.max(200, plotW)));
     const xTicks = series.map((pt, i) => {
       if (i % xStep !== 0 && i !== n - 1) return "";
-      return `<text x="${xAt(i).toFixed(1)}" y="${H - 10}" text-anchor="middle" fill="var(--muted)" font-size="11">${esc(pt.hour_label)}</text>`;
+      return `<text x="${xAt(i).toFixed(1)}" y="${H - 9}" text-anchor="middle" fill="var(--muted)" font-size="11">${esc(pt.hour_label)}</text>`;
     }).join("");
 
     const yPts = isDaily ? [] : series.map((pt, i) => isNum(pt.yesterday?.[metricKey]) ? { x: xAt(i), y: yAt(pt.yesterday[metricKey]), v: Number(pt.yesterday[metricKey]) } : null);
@@ -5699,6 +5687,39 @@
         ].join("");
 
     return `
+      <svg id="abCurveSvg" viewBox="0 0 ${W} ${H}" width="100%" height="${H}" style="display:block;">
+        ${yTicks}
+        ${annotationHtml}
+        ${yPath ? `<path d="${yPath}" fill="none" stroke="#eab308" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />` : ""}
+        ${tPath ? `<path d="${tPath}" fill="none" stroke="#2563eb" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />` : ""}
+        ${dotsHtml}
+        <line id="abCrosshair" x1="0" y1="${padT}" x2="0" y2="${padT + plotH}" stroke="var(--muted)" stroke-width="1" stroke-opacity="0.45" style="display:none;" />
+        <circle id="abDotYest" cx="0" cy="0" r="4.5" fill="#eab308" stroke="#fff" stroke-width="1.5" style="display:none;" />
+        <circle id="abDotTest" cx="0" cy="0" r="5" fill="#2563eb" stroke="#fff" stroke-width="1.5" style="display:none;" />
+        ${xTicks}
+        <rect id="abHoverOverlay" x="${padL}" y="${padT}" width="${plotW}" height="${plotH}" fill="transparent" style="cursor:crosshair;" />
+      </svg>
+    `;
+  }
+
+  function renderAbSmoothCurveChart(series, metricKey, metricLabel, fmt, opts = {}) {
+    const isDaily = opts.granularity === "daily";
+    const showScopeToggle = !isDaily && opts.hasSelectedTest;
+    if (!series || !series.length) {
+      return `<div class="empty-state" style="padding:36px 0;">${isDaily ? "暂无近期正式日结数据" : "暂无可展示的分小时实时快照数据"}</div>`;
+    }
+    const vals = [];
+    series.forEach((pt) => {
+      const tv = pt.test?.[metricKey];
+      const yv = pt.yesterday?.[metricKey];
+      if (isNum(tv)) vals.push(Number(tv));
+      if (!isDaily && isNum(yv)) vals.push(Number(yv));
+    });
+    if (!vals.length) {
+      return `<div class="empty-state" style="padding:36px 0;">当前范围暂无「${esc(metricLabel)}」数据</div>`;
+    }
+    const hasHighlightBand = !isDaily && series.some((pt) => pt.in_test) && !series.every((pt) => pt.in_test);
+    return `
       <div class="ab-curve-wrap" id="abCurveWrap">
         <div class="ab-curve-legend-row">
           <div class="ab-chart-legend" style="margin:0;">
@@ -5715,18 +5736,7 @@
           ` : ""}
         </div>
         <div class="ab-curve-stage" id="abCurveStage">
-          <svg id="abCurveSvg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet" style="width:100%;height:auto;max-height:285px;display:block;">
-            ${yTicks}
-            ${annotationHtml}
-            ${yPath ? `<path d="${yPath}" fill="none" stroke="#eab308" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />` : ""}
-            ${tPath ? `<path d="${tPath}" fill="none" stroke="#2563eb" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />` : ""}
-            ${dotsHtml}
-            <line id="abCrosshair" x1="0" y1="${padT}" x2="0" y2="${padT + plotH}" stroke="var(--muted)" stroke-width="1" stroke-opacity="0.45" style="display:none;" />
-            <circle id="abDotYest" cx="0" cy="0" r="4.5" fill="#eab308" stroke="#fff" stroke-width="1.5" style="display:none;" />
-            <circle id="abDotTest" cx="0" cy="0" r="5" fill="#2563eb" stroke="#fff" stroke-width="1.5" style="display:none;" />
-            ${xTicks}
-            <rect id="abHoverOverlay" x="${padL}" y="${padT}" width="${plotW}" height="${plotH}" fill="transparent" style="cursor:crosshair;" />
-          </svg>
+          <div id="abCurveSvgMount" style="width:100%;min-height:260px;"></div>
           <div class="ab-curve-tooltip hidden" id="abCurveTooltip"></div>
         </div>
       </div>
@@ -5735,14 +5745,10 @@
 
   function bindAbCurveHover(series, metricKey, metricLabel, fmt, opts = {}) {
     const isDaily = opts.granularity === "daily";
-    const svg = $("abCurveSvg");
-    const overlay = $("abHoverOverlay");
-    const crosshair = $("abCrosshair");
-    const dotTest = $("abDotTest");
-    const dotYest = $("abDotYest");
-    const tip = $("abCurveTooltip");
     const stage = $("abCurveStage");
-    if (!svg || !overlay || !tip || !stage || !series || !series.length) return;
+    const mount = $("abCurveSvgMount");
+    const tip = $("abCurveTooltip");
+    if (!stage || !mount || !tip || !series || !series.length) return;
 
     const vals = [];
     series.forEach((pt) => {
@@ -5755,93 +5761,122 @@
       ? Math.max(0.01, Math.ceil(rawMax * 100 / 2) * 2 / 100)
       : Math.max(4, Math.ceil(rawMax * 1.15));
 
-    const W = 880, H = 265, padL = 52, padR = 22, padT = 26, padB = 34;
-    const plotW = W - padL - padR;
+    const H = 260, padL = 48, padR = 18, padT = 24, padB = 32;
     const plotH = H - padT - padB;
     const n = series.length;
-    const xAt = (i) => n === 1 ? (padL + plotW / 2) : (padL + (i / (n - 1)) * plotW);
     const yAt = (v) => padT + plotH - (Math.max(0, Number(v)) / maxV) * plotH;
 
-    overlay.addEventListener("mousemove", (ev) => {
-      const oRect = overlay.getBoundingClientRect();
-      if (!oRect.width) return;
-      const frac = Math.max(0, Math.min(1, (ev.clientX - oRect.left) / oRect.width));
-      const idx = n === 1 ? 0 : Math.round(frac * (n - 1));
-      const pt = series[idx];
-      if (!pt) return;
-      const cx = xAt(idx);
-      crosshair.setAttribute("x1", cx.toFixed(1));
-      crosshair.setAttribute("x2", cx.toFixed(1));
-      crosshair.style.display = "";
+    let lastW = 0;
+    const draw = () => {
+      const W = Math.max(520, Math.round(stage.clientWidth || 960));
+      if (Math.abs(W - lastW) < 4) return;
+      lastW = W;
+      mount.innerHTML = _buildAbCurveSvgHtml(W, H, series, metricKey, metricLabel, fmt, opts);
 
-      const tv = pt.test?.[metricKey];
-      const yv = isDaily ? null : pt.yesterday?.[metricKey];
-      if (isNum(tv)) {
-        dotTest.setAttribute("cx", cx.toFixed(1));
-        dotTest.setAttribute("cy", yAt(tv).toFixed(1));
-        dotTest.style.display = "";
-      } else {
-        dotTest.style.display = "none";
-      }
-      if (!isDaily && isNum(yv)) {
-        dotYest.setAttribute("cx", cx.toFixed(1));
-        dotYest.setAttribute("cy", yAt(yv).toFixed(1));
-        dotYest.style.display = "";
-      } else {
-        dotYest.style.display = "none";
+      const overlay = $("abHoverOverlay");
+      const crosshair = $("abCrosshair");
+      const dotTest = $("abDotTest");
+      const dotYest = $("abDotYest");
+      if (!overlay) return;
+
+      const plotW = W - padL - padR;
+      const xAt = (i) => n === 1 ? (padL + plotW / 2) : (padL + (i / (n - 1)) * plotW);
+
+      if (opts.onMarkerSelect) {
+        mount.querySelectorAll("[data-ab-select]").forEach((el) => {
+          el.addEventListener("click", () => opts.onMarkerSelect(el.dataset.abSelect));
+        });
       }
 
-      let bodyHtml = "";
-      if (isDaily) {
-        const dTests = pt.tests || [];
-        bodyHtml = `
-          <div class="ab-tip-head">
-            <strong>${esc(pt.date || pt.hour_label)}</strong>
-            ${dTests.length ? `<span class="badge amber" style="font-size:10px;padding:1px 6px;">${dTests.length} 项测试</span>` : `<span class="muted" style="font-size:10.5px;">正式日结</span>`}
-          </div>
-          <div class="ab-tip-row"><span><i class="ab-swatch" style="background:#2563eb;"></i>${esc(metricLabel)}</span><strong>${esc(fmtAbVal(tv, fmt))}</strong></div>
-          ${dTests.map((dt) => `<div class="ab-tip-diff" style="color:var(--accent);">★ ${esc(dt.change_type)} · ${esc(dt.name)}</div>`).join("")}
-        `;
-      } else {
-        let diffLine = "";
-        if (isNum(tv) && isNum(yv)) {
-          const d = Number(tv) - Number(yv);
-          const cls = d > 0 ? "ab-kpi-up" : (d < 0 ? "ab-kpi-down" : "muted");
-          if (fmt === "pct") {
-            diffLine = `<div class="ab-tip-diff ${cls}">较昨日 ${d > 0 ? "+" : ""}${(d * 100).toFixed(2)}pp</div>`;
-          } else if (Number(yv) > 0) {
-            diffLine = `<div class="ab-tip-diff ${cls}">较昨日 ${d > 0 ? "+" : ""}${((d / Number(yv)) * 100).toFixed(1)}%</div>`;
-          }
+      overlay.addEventListener("mousemove", (ev) => {
+        const oRect = overlay.getBoundingClientRect();
+        if (!oRect.width) return;
+        const frac = Math.max(0, Math.min(1, (ev.clientX - oRect.left) / oRect.width));
+        const idx = n === 1 ? 0 : Math.round(frac * (n - 1));
+        const pt = series[idx];
+        if (!pt) return;
+        const cx = xAt(idx);
+        crosshair.setAttribute("x1", cx.toFixed(1));
+        crosshair.setAttribute("x2", cx.toFixed(1));
+        crosshair.style.display = "";
+
+        const tv = pt.test?.[metricKey];
+        const yv = isDaily ? null : pt.yesterday?.[metricKey];
+        if (isNum(tv)) {
+          dotTest.setAttribute("cx", cx.toFixed(1));
+          dotTest.setAttribute("cy", yAt(tv).toFixed(1));
+          dotTest.style.display = "";
+        } else {
+          dotTest.style.display = "none";
         }
-        bodyHtml = `
-          <div class="ab-tip-head">
-            <strong>${esc(pt.hour_label)}</strong>
-            ${pt.in_test ? `<span class="badge blue" style="font-size:10px;padding:1px 6px;">测试时段</span>` : `<span class="muted" style="font-size:10.5px;">${esc(pt.window)}</span>`}
-          </div>
-          <div class="ab-tip-row"><span><i class="ab-swatch" style="background:#2563eb;"></i>${esc(metricLabel)}</span><strong>${esc(fmtAbVal(tv, fmt))}</strong></div>
-          <div class="ab-tip-row"><span><i class="ab-swatch" style="background:#eab308;"></i>昨日${esc(metricLabel)}</span><strong>${esc(fmtAbVal(yv, fmt))}</strong></div>
-          ${diffLine}
-        `;
-      }
+        if (!isDaily && isNum(yv)) {
+          dotYest.setAttribute("cx", cx.toFixed(1));
+          dotYest.setAttribute("cy", yAt(yv).toFixed(1));
+          dotYest.style.display = "";
+        } else {
+          dotYest.style.display = "none";
+        }
 
-      tip.innerHTML = bodyHtml;
-      tip.classList.remove("hidden");
+        let bodyHtml = "";
+        if (isDaily) {
+          const dTests = pt.tests || [];
+          bodyHtml = `
+            <div class="ab-tip-head">
+              <strong>${esc(pt.date || pt.hour_label)}</strong>
+              ${dTests.length ? `<span class="badge amber" style="font-size:10px;padding:1px 6px;">${dTests.length} 项测试</span>` : `<span class="muted" style="font-size:10.5px;">正式日结</span>`}
+            </div>
+            <div class="ab-tip-row"><span><i class="ab-swatch" style="background:#2563eb;"></i>${esc(metricLabel)}</span><strong>${esc(fmtAbVal(tv, fmt))}</strong></div>
+            ${dTests.map((dt) => `<div class="ab-tip-diff" style="color:var(--accent);">★ ${esc(dt.change_type)} · ${esc(dt.name)}</div>`).join("")}
+          `;
+        } else {
+          let diffLine = "";
+          if (isNum(tv) && isNum(yv)) {
+            const d = Number(tv) - Number(yv);
+            const cls = d > 0 ? "ab-kpi-up" : (d < 0 ? "ab-kpi-down" : "muted");
+            if (fmt === "pct") {
+              diffLine = `<div class="ab-tip-diff ${cls}">较昨日 ${d > 0 ? "+" : ""}${(d * 100).toFixed(2)}pp</div>`;
+            } else if (Number(yv) > 0) {
+              diffLine = `<div class="ab-tip-diff ${cls}">较昨日 ${d > 0 ? "+" : ""}${((d / Number(yv)) * 100).toFixed(1)}%</div>`;
+            }
+          }
+          bodyHtml = `
+            <div class="ab-tip-head">
+              <strong>${esc(pt.hour_label)}</strong>
+              ${pt.in_test ? `<span class="badge blue" style="font-size:10px;padding:1px 6px;">测试时段</span>` : `<span class="muted" style="font-size:10.5px;">${esc(pt.window)}</span>`}
+            </div>
+            <div class="ab-tip-row"><span><i class="ab-swatch" style="background:#2563eb;"></i>${esc(metricLabel)}</span><strong>${esc(fmtAbVal(tv, fmt))}</strong></div>
+            <div class="ab-tip-row"><span><i class="ab-swatch" style="background:#eab308;"></i>昨日${esc(metricLabel)}</span><strong>${esc(fmtAbVal(yv, fmt))}</strong></div>
+            ${diffLine}
+          `;
+        }
 
-      const stageRect = stage.getBoundingClientRect();
-      const dotScreenX = oRect.left + (n === 1 ? oRect.width / 2 : (idx / (n - 1)) * oRect.width);
-      const pxX = dotScreenX - stageRect.left;
-      const tipW = tip.offsetWidth || 185;
-      const left = pxX + 14 + tipW > stageRect.width ? Math.max(8, pxX - tipW - 14) : (pxX + 14);
-      tip.style.left = `${left}px`;
-      tip.style.top = `18px`;
-    });
+        tip.innerHTML = bodyHtml;
+        tip.classList.remove("hidden");
 
-    overlay.addEventListener("mouseleave", () => {
-      crosshair.style.display = "none";
-      dotTest.style.display = "none";
-      dotYest.style.display = "none";
-      tip.classList.add("hidden");
-    });
+        const stageRect = stage.getBoundingClientRect();
+        const dotScreenX = oRect.left + (n === 1 ? oRect.width / 2 : (idx / (n - 1)) * oRect.width);
+        const pxX = dotScreenX - stageRect.left;
+        const tipW = tip.offsetWidth || 185;
+        const left = pxX + 14 + tipW > stageRect.width ? Math.max(8, pxX - tipW - 14) : (pxX + 14);
+        tip.style.left = `${left}px`;
+        tip.style.top = `18px`;
+      });
+
+      overlay.addEventListener("mouseleave", () => {
+        crosshair.style.display = "none";
+        dotTest.style.display = "none";
+        dotYest.style.display = "none";
+        tip.classList.add("hidden");
+      });
+    };
+
+    draw();
+    if (stage._abRo) stage._abRo.disconnect();
+    if (typeof ResizeObserver !== "undefined") {
+      const ro = new ResizeObserver(() => draw());
+      ro.observe(stage);
+      stage._abRo = ro;
+    }
   }
 
   function renderAbCalendar(itemTests, activeTestId, monthStr) {
@@ -6397,7 +6432,14 @@
         renderAbTest();
       });
     });
-    bindAbCurveHover(activeCurveSeries, activeKpiMeta.key, activeKpiMeta.label, activeKpiMeta.fmt, { granularity: gran });
+    bindAbCurveHover(activeCurveSeries, activeKpiMeta.key, activeKpiMeta.label, activeKpiMeta.fmt, {
+      granularity: gran,
+      bandLabel: curveData?.highlight_test ? `${curveData.highlight_test.change_type} · ${curveData.highlight_test.name}` : "A/B 测试时段",
+      onMarkerSelect: (tid) => {
+        state.abTestSelectedId = tid;
+        renderAbTest();
+      },
+    });
 
     // Bind calendar / list / daily-marker selection
     $("abViewModeToggle")?.querySelectorAll("[data-ab-view]").forEach((btn) => {
