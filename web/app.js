@@ -5763,9 +5763,9 @@
     const yAt = (v) => padT + plotH - (Math.max(0, Number(v)) / maxV) * plotH;
 
     overlay.addEventListener("mousemove", (ev) => {
-      const rect = svg.getBoundingClientRect();
-      const relX = ((ev.clientX - rect.left) / rect.width) * W;
-      const frac = Math.max(0, Math.min(1, (relX - padL) / plotW));
+      const oRect = overlay.getBoundingClientRect();
+      if (!oRect.width) return;
+      const frac = Math.max(0, Math.min(1, (ev.clientX - oRect.left) / oRect.width));
       const idx = n === 1 ? 0 : Math.round(frac * (n - 1));
       const pt = series[idx];
       if (!pt) return;
@@ -5828,7 +5828,8 @@
       tip.classList.remove("hidden");
 
       const stageRect = stage.getBoundingClientRect();
-      const pxX = (cx / W) * rect.width;
+      const dotScreenX = oRect.left + (n === 1 ? oRect.width / 2 : (idx / (n - 1)) * oRect.width);
+      const pxX = dotScreenX - stageRect.left;
       const tipW = tip.offsetWidth || 185;
       const left = pxX + 14 + tipW > stageRect.width ? Math.max(8, pxX - tipW - 14) : (pxX + 14);
       tip.style.left = `${left}px`;
