@@ -610,6 +610,60 @@ def _compute_comparison_map(
     return out
 
 
+def _extract_slot_metrics(
+    hourly_cache: dict[str, dict[str, Any]],
+    conn: sqlite3.Connection,
+    shop: str,
+    day_str: str,
+    item_id: str,
+    hr_int: int,
+) -> dict[str, float | None]:
+    if hr_int < 1 or hr_int > 23:
+        return {}
+    day_rows = _extract_item_hourly_rows(hourly_cache, conn, shop, day_str, item_id)
+    row = day_rows.get(hr_int)
+    if not row:
+        return {}
+    d = row.get("delta") or {}
+    ad_spend = ad_imp = ad_clk = ad_gmv = ad_dir = None
+    for ch in _AD_CHANNELS:
+        sp = d.get(f"{ch}_spend")
+        im = d.get(f"{ch}_impressions")
+        cl = d.get(f"{ch}_clicks")
+        gm = d.get(f"{ch}_gmv")
+        dr = d.get(f"{ch}_dir_orders")
+        if sp is not None:
+            ad_spend = (ad_spend or 0.0) + float(sp)
+        if im is not None:
+            ad_imp = (ad_imp or 0.0) + float(im)
+        if cl is not None:
+            ad_clk = (ad_clk or 0.0) + float(cl)
+        if gm is not None:
+            ad_gmv = (ad_gmv or 0.0) + float(gm)
+        if dr is not None:
+            ad_dir = (ad_dir or 0.0) + float(dr)
+    uv = d.get("uv")
+    pay_byr = d.get("pay_buyers")
+    cart_cnt = d.get("cart_cnt")
+    return {
+        "uv": uv,
+        "pay_amt": d.get("pay_amt"),
+        "pay_buyers": pay_byr,
+        "pay_units": d.get("pay_units"),
+        "pay_rate": _round(_safe_div(pay_byr, uv), 4),
+        "cart_cnt": cart_cnt,
+        "cart_rate": _round(_safe_div(cart_cnt, uv), 4),
+        "search_item_uv": d.get("search_item_uv"),
+        "search_item_pay_buyers": d.get("search_item_pay_buyers"),
+        "ad_spend": _round(ad_spend, 2) if ad_spend is not None else None,
+        "ad_clicks": int(round(ad_clk)) if ad_clk is not None else None,
+        "ad_impressions": int(round(ad_imp)) if ad_imp is not None else None,
+        "ad_ctr": _round(_safe_div(ad_clk, ad_imp), 4),
+        "ad_dir_orders": int(round(ad_dir)) if ad_dir is not None else None,
+        "ad_roi": _round(_safe_div(ad_gmv, ad_spend), 2),
+    }
+
+
 def _build_hourly_series(
     hourly_cache: dict[str, dict[str, Any]],
     conn: sqlite3.Connection,
@@ -623,70 +677,61 @@ def _build_hourly_series(
     cur = start_dt
     while cur < end_dt:
         nxt = cur + timedelta(hours=1)
-        # Slot hour is nxt.hour if same day, or 24 (no 24:00 slot in hourly_live)
         slot_day = cur.strftime("%Y-%m-%d")
         slot_hour = cur.hour + 1  # e.g., 00:00->01:00 is stored under hour 01:00
         yest_day = (cur - timedelta(days=1)).strftime("%Y-%m-%d")
 
-        def _extract_slot(day_str: str, hr_int: int) -> dict[str, float | None]:
-            if hr_int > 23:
-                return {}
-            day_rows = _extract_item_hourly_rows(hourly_cache, conn, shop, day_str, item_id)
-            row = day_rows.get(hr_int)
-            if not row:
-                return {}
-            d = row.get("delta") or {}
-            # Aggregate ad spend/clicks/impressions/gmv/dir_orders for this hour
-            ad_spend = ad_imp = ad_clk = ad_gmv = ad_dir = None
-            for ch in _AD_CHANNELS:
-                sp = d.get(f"{ch}_spend")
-                im = d.get(f"{ch}_impressions")
-                cl = d.get(f"{ch}_clicks")
-                gm = d.get(f"{ch}_gmv")
-                dr = d.get(f"{ch}_dir_orders")
-                if sp is not None:
-                    ad_spend = (ad_spend or 0.0) + float(sp)
-                if im is not None:
-                    ad_imp = (ad_imp or 0.0) + float(im)
-                if cl is not None:
-                    ad_clk = (ad_clk or 0.0) + float(cl)
-                if gm is not None:
-                    ad_gmv = (ad_gmv or 0.0) + float(gm)
-                if dr is not None:
-                    ad_dir = (ad_dir or 0.0) + float(dr)
-            uv = d.get("uv")
-            pay_byr = d.get("pay_buyers")
-            cart_cnt = d.get("cart_cnt")
-            return {
-                "uv": uv,
-                "pay_amt": d.get("pay_amt"),
-                "pay_buyers": pay_byr,
-                "pay_rate": _round(_safe_div(pay_byr, uv), 4),
-                "cart_cnt": cart_cnt,
-                "cart_rate": _round(_safe_div(cart_cnt, uv), 4),
-                "search_item_uv": d.get("search_item_uv"),
-                "search_item_pay_buyers": d.get("search_item_pay_buyers"),
-                "ad_spend": _round(ad_spend, 2) if ad_spend is not None else None,
-                "ad_clicks": int(round(ad_clk)) if ad_clk is not None else None,
-                "ad_impressions": int(round(ad_imp)) if ad_imp is not None else None,
-                "ad_ctr": _round(_safe_div(ad_clk, ad_imp), 4),
-                "ad_dir_orders": int(round(ad_dir)) if ad_dir is not None else None,
-                "ad_roi": _round(_safe_div(ad_gmv, ad_spend), 2),
-            }
-
-        test_slot = _extract_slot(slot_day, slot_hour)
-        yest_slot = _extract_slot(yest_day, slot_hour)
+        test_slot = _extract_slot_metrics(hourly_cache, conn, shop, slot_day, item_id, slot_hour)
+        yest_slot = _extract_slot_metrics(hourly_cache, conn, shop, yest_day, item_id, slot_hour)
         label = f"{slot_day[5:]} {slot_hour:02d}:00" if (end_dt - start_dt).total_seconds() > 24 * 3600 else f"{slot_hour:02d}:00"
         series.append({
             "hour_label": label,
             "window": f"{cur.strftime('%H:00')}~{nxt.strftime('%H:00')}",
             "date": slot_day,
             "hour": slot_hour,
+            "in_test": True,
             "test": test_slot,
             "yesterday": yest_slot,
         })
         cur = nxt
     return series
+
+
+def _build_day_curve_series(
+    hourly_cache: dict[str, dict[str, Any]],
+    conn: sqlite3.Connection,
+    shop: str,
+    item_id: str,
+    start_dt: datetime,
+    end_dt: datetime,
+    fallback_series: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """For single-day tests, return full 01:00..23:00 day curve vs yesterday with in_test flags."""
+    same_day = (
+        start_dt.strftime("%Y-%m-%d") == end_dt.strftime("%Y-%m-%d")
+        or (end_dt.hour == 0 and end_dt.minute == 0 and (end_dt - timedelta(days=1)).strftime("%Y-%m-%d") == start_dt.strftime("%Y-%m-%d"))
+    )
+    if not same_day:
+        return fallback_series
+
+    day_str = start_dt.strftime("%Y-%m-%d")
+    yest_str = (start_dt - timedelta(days=1)).strftime("%Y-%m-%d")
+    start_h = start_dt.hour
+    end_h = 24 if (end_dt.hour == 0 and end_dt > start_dt) else end_dt.hour
+
+    out: list[dict[str, Any]] = []
+    for hr in range(1, 24):
+        in_test = (start_h < hr <= end_h)
+        out.append({
+            "hour_label": f"{hr:02d}:00",
+            "window": f"{hr - 1:02d}:00~{hr:02d}:00",
+            "date": day_str,
+            "hour": hr,
+            "in_test": in_test,
+            "test": _extract_slot_metrics(hourly_cache, conn, shop, day_str, item_id, hr),
+            "yesterday": _extract_slot_metrics(hourly_cache, conn, shop, yest_str, item_id, hr),
+        })
+    return out
 
 
 def _build_insights(
@@ -843,6 +888,7 @@ def get_ab_test_report(
     insights = _build_insights(test_win, adj_win, yest_win, adj_cmp_for_insight, yest_cmp_for_insight)
 
     hourly_series = _build_hourly_series(hourly_cache, conn, active_shop, item_id, start_dt, end_dt)
+    day_curve = _build_day_curve_series(hourly_cache, conn, active_shop, item_id, start_dt, end_dt, hourly_series)
 
     return {
         "shop": active_shop,
@@ -885,4 +931,5 @@ def get_ab_test_report(
         },
         "insights": insights,
         "hourly_series": hourly_series,
+        "day_curve": day_curve,
     }

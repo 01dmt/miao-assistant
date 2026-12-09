@@ -85,13 +85,16 @@
     syncPollTimer: null,
     sort: {},
     abTestSelectedId: "",
-    abTestFilterItem: "all",
     abTestFilterStatus: "all",
+    abTestViewMode: "calendar", // "calendar" | "list"
+    abTestCalMonth: "", // "YYYY-MM"
+    abTestCurveScope: "day", // "day" | "window"
     abTestMode: "totals",
     abTestChartMetric: "uv",
     abTestShowChannels: false,
     abTestShowForm: false,
     abTestEditingId: "",
+    abTestPresetDate: "",
   };
 
   const TAB_TITLES = {
@@ -5437,6 +5440,17 @@
     negative: { label: "负向 · 回滚", cls: "red" },
   };
 
+  const AB_KPI_TABS = [
+    { key: "uv", label: "商品访客数", fmt: "int", goodDir: 1 },
+    { key: "pay_amt", label: "支付金额", fmt: "amt", goodDir: 1 },
+    { key: "pay_buyers", label: "支付买家数", fmt: "int", goodDir: 1 },
+    { key: "pay_units", label: "支付件数", fmt: "int", goodDir: 1 },
+    { key: "pay_rate", label: "支付转化率", fmt: "pct", goodDir: 1 },
+    { key: "cart_cnt", label: "加购件数", fmt: "int", goodDir: 1 },
+    { key: "search_item_uv", label: "手淘搜索访客", fmt: "int", goodDir: 1 },
+    { key: "ad_ctr", label: "推广点击率", fmt: "pct", goodDir: 1 },
+  ];
+
   const AB_METRIC_GROUPS = [
     {
       title: "单品核心表现（生意参谋实时总览）",
@@ -5484,16 +5498,6 @@
     { prefix: "site", name: "全站推广" },
   ];
 
-  const AB_CHART_METRICS = [
-    { key: "uv", label: "访客数", fmt: "int" },
-    { key: "pay_amt", label: "支付金额", fmt: "amt" },
-    { key: "pay_buyers", label: "支付人数", fmt: "int" },
-    { key: "cart_cnt", label: "加购件数", fmt: "int" },
-    { key: "search_item_uv", label: "搜索访客", fmt: "int" },
-    { key: "ad_spend", label: "推广花费", fmt: "amt" },
-    { key: "ad_ctr", label: "点击率 CTR", fmt: "pct" },
-  ];
-
   function fmtAbVal(v, fmt, isPerHour = false) {
     if (!isNum(v)) return "—";
     if (fmt === "amt") return fmtCny(v, 2);
@@ -5501,6 +5505,27 @@
     if (fmt === "num2") return fmtNum(v, 2);
     if (fmt === "int") return isPerHour ? fmtNum(v, 1) : fmtInt(v);
     return String(v);
+  }
+
+  function fmtAbKpiDiff(cmp, fmt, goodDir = 1) {
+    if (!cmp || cmp.diff === null || cmp.diff === undefined) return `<span class="muted">—</span>`;
+    const diff = Number(cmp.diff);
+    let cls = "muted";
+    let arrow = "—";
+    if (diff > 0) {
+      cls = goodDir >= 0 ? "ab-kpi-up" : "ab-kpi-down";
+      arrow = "▲";
+    } else if (diff < 0) {
+      cls = goodDir >= 0 ? "ab-kpi-down" : "ab-kpi-up";
+      arrow = "▼";
+    }
+    if (fmt === "pct" && cmp.pp !== null && cmp.pp !== undefined) {
+      return `<span class="${cls}">${Math.abs(Number(cmp.pp)).toFixed(2)}pp ${arrow}</span>`;
+    }
+    if (cmp.pct !== null && cmp.pct !== undefined) {
+      return `<span class="${cls}">${(Math.abs(Number(cmp.pct)) * 100).toFixed(2)}% ${arrow}</span>`;
+    }
+    return `<span class="${cls}">${diff > 0 ? "+" : ""}${fmt === "amt" ? fmtCny(diff, 2) : Math.round(diff)}</span>`;
   }
 
   function fmtAbDeltaCell(cmp, fmt, goodDir = 1, isPerHour = false) {
@@ -5545,9 +5570,41 @@
     return { date: datePart, hour: hrPart };
   }
 
-  function renderAbHourlyDualChart(series, metricKey, metricLabel, fmt) {
+  function _abSmoothPath(pts) {
+    // Catmull-Rom to cubic Bezier spline over contiguous non-null segments
+    const segs = [];
+    let cur = [];
+    for (const pt of pts) {
+      if (pt) cur.push(pt);
+      else if (cur.length) { segs.push(cur); cur = []; }
+    }
+    if (cur.length) segs.push(cur);
+
+    const parts = [];
+    for (const seg of segs) {
+      if (seg.length === 1) {
+        parts.push(`M ${seg[0].x.toFixed(1)} ${seg[0].y.toFixed(1)}`);
+        continue;
+      }
+      parts.push(`M ${seg[0].x.toFixed(1)} ${seg[0].y.toFixed(1)}`);
+      for (let i = 0; i < seg.length - 1; i++) {
+        const p0 = seg[Math.max(0, i - 1)];
+        const p1 = seg[i];
+        const p2 = seg[i + 1];
+        const p3 = seg[Math.min(seg.length - 1, i + 2)];
+        const cp1x = p1.x + (p2.x - p0.x) / 6;
+        const cp1y = p1.y + (p2.y - p0.y) / 6;
+        const cp2x = p2.x - (p3.x - p1.x) / 6;
+        const cp2y = p2.y - (p3.y - p1.y) / 6;
+        parts.push(`C ${cp1x.toFixed(1)} ${cp1y.toFixed(1)}, ${cp2x.toFixed(1)} ${cp2y.toFixed(1)}, ${p2.x.toFixed(1)} ${p2.y.toFixed(1)}`);
+      }
+    }
+    return parts.join(" ");
+  }
+
+  function renderAbSmoothCurveChart(series, metricKey, metricLabel, fmt) {
     if (!series || !series.length) {
-      return `<div class="empty-state">暂无可展示的分小时趋势数据</div>`;
+      return `<div class="empty-state" style="padding:36px 0;">暂无可展示的分小时曲线数据</div>`;
     }
     const vals = [];
     series.forEach((pt) => {
@@ -5557,60 +5614,252 @@
       if (isNum(yv)) vals.push(Number(yv));
     });
     if (!vals.length) {
-      return `<div class="empty-state">当前时段及昨日同时段均无「${esc(metricLabel)}」整点数据</div>`;
+      return `<div class="empty-state" style="padding:36px 0;">当前时段及昨日同时段均无「${esc(metricLabel)}」整点数据</div>`;
     }
-    const maxV = Math.max(...vals, 0.0001);
-    const W = Math.max(560, series.length * 46 + 70);
-    const H = 190;
-    const padL = 48, padR = 16, padT = 18, padB = 34;
+
+    const rawMax = Math.max(...vals, 0.0001);
+    // Nice ceiling
+    const maxV = fmt === "pct"
+      ? Math.max(0.01, Math.ceil(rawMax * 100 / 2) * 2 / 100)
+      : Math.max(4, Math.ceil(rawMax * 1.15));
+
+    const W = 880;
+    const H = 260;
+    const padL = 52, padR = 22, padT = 22, padB = 34;
     const plotW = W - padL - padR;
     const plotH = H - padT - padB;
-    const step = plotW / series.length;
-    const barW = Math.max(6, Math.min(16, step * 0.34));
+    const n = series.length;
+    const xAt = (i) => n === 1 ? (padL + plotW / 2) : (padL + (i / (n - 1)) * plotW);
+    const yAt = (v) => padT + plotH - (Math.max(0, Number(v)) / maxV) * plotH;
 
-    const yTicks = [0, 0.5, 1].map((frac) => {
+    // Test window highlight band
+    let bandHtml = "";
+    const inIdx = [];
+    series.forEach((pt, i) => { if (pt.in_test) inIdx.push(i); });
+    if (inIdx.length && inIdx.length < n) {
+      const firstI = inIdx[0];
+      const lastI = inIdx[inIdx.length - 1];
+      const stepHalf = n > 1 ? (plotW / (n - 1)) * 0.45 : 20;
+      const bx1 = Math.max(padL, xAt(firstI) - stepHalf);
+      const bx2 = Math.min(W - padR, xAt(lastI) + stepHalf);
+      bandHtml = `
+        <rect x="${bx1.toFixed(1)}" y="${padT}" width="${Math.max(6, bx2 - bx1).toFixed(1)}" height="${plotH}"
+              fill="rgba(37, 99, 235, 0.08)" rx="4" />
+        <line x1="${bx1.toFixed(1)}" y1="${padT}" x2="${bx1.toFixed(1)}" y2="${padT + plotH}" stroke="#2563eb" stroke-dasharray="4,3" stroke-opacity="0.55" />
+        <line x1="${bx2.toFixed(1)}" y1="${padT}" x2="${bx2.toFixed(1)}" y2="${padT + plotH}" stroke="#2563eb" stroke-dasharray="4,3" stroke-opacity="0.55" />
+        <text x="${((bx1 + bx2) / 2).toFixed(1)}" y="${padT + 13}" text-anchor="middle" fill="#2563eb" font-size="10.5" font-weight="600">本次 A/B 测试时段</text>
+      `;
+    }
+
+    // Horizontal grid lines (4 intervals like Sycm)
+    const yTicks = [0, 0.25, 0.5, 0.75, 1].map((frac) => {
       const y = padT + plotH * (1 - frac);
       const v = maxV * frac;
       const lbl = fmt === "pct" ? `${(v * 100).toFixed(1)}%` : (fmt === "amt" ? `¥${Math.round(v)}` : Math.round(v));
-      return `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="var(--border)" stroke-dasharray="3,3" />
-              <text x="${padL - 6}" y="${y + 4}" text-anchor="end" fill="var(--muted)" font-size="10">${esc(lbl)}</text>`;
+      return `
+        <line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="var(--border)" stroke-width="1" />
+        <text x="${padL - 8}" y="${(y + 4).toFixed(1)}" text-anchor="end" fill="var(--muted)" font-size="11">${esc(lbl)}</text>
+      `;
     }).join("");
 
-    const bars = series.map((pt, i) => {
-      const cx = padL + i * step + step / 2;
-      const tv = pt.test?.[metricKey];
-      const yv = pt.yesterday?.[metricKey];
-      const yH = isNum(yv) ? Math.max(2, (Math.max(0, Number(yv)) / maxV) * plotH) : 0;
-      const tH = isNum(tv) ? Math.max(2, (Math.max(0, Number(tv)) / maxV) * plotH) : 0;
-      const yRect = isNum(yv)
-        ? `<rect x="${cx - barW - 1}" y="${padT + plotH - yH}" width="${barW}" height="${yH}" rx="2" fill="var(--chart-1)" opacity="0.55">
-             <title>昨日 ${esc(pt.window)}：${esc(fmtAbVal(yv, fmt))}</title>
-           </rect>`
-        : "";
-      const tRect = isNum(tv)
-        ? `<rect x="${cx + 1}" y="${padT + plotH - tH}" width="${barW}" height="${tH}" rx="2" fill="var(--chart-2)">
-             <title>本次 ${esc(pt.window)}：${esc(fmtAbVal(tv, fmt))}</title>
-           </rect>`
-        : "";
-      const showLbl = series.length <= 16 || i % 2 === 0;
-      const xLbl = showLbl
-        ? `<text x="${cx}" y="${H - 12}" text-anchor="middle" fill="var(--muted)" font-size="10">${esc(pt.hour_label)}</text>`
-        : "";
-      return `${yRect}${tRect}${xLbl}`;
+    // X-axis labels
+    const xStep = n > 18 ? 2 : (n > 12 ? 2 : 1);
+    const xTicks = series.map((pt, i) => {
+      if (i % xStep !== 0 && i !== n - 1) return "";
+      return `<text x="${xAt(i).toFixed(1)}" y="${H - 10}" text-anchor="middle" fill="var(--muted)" font-size="11">${esc(pt.hour_label)}</text>`;
     }).join("");
+
+    const yPts = series.map((pt, i) => isNum(pt.yesterday?.[metricKey]) ? { x: xAt(i), y: yAt(pt.yesterday[metricKey]), v: Number(pt.yesterday[metricKey]) } : null);
+    const tPts = series.map((pt, i) => isNum(pt.test?.[metricKey]) ? { x: xAt(i), y: yAt(pt.test[metricKey]), v: Number(pt.test[metricKey]) } : null);
+
+    const yPath = _abSmoothPath(yPts);
+    const tPath = _abSmoothPath(tPts);
+
+    // Single isolated points rendered as subtle dots so 1-point data is still visible
+    const isolatedDots = [
+      ...yPts.map((pt, i) => (pt && !yPts[i - 1] && !yPts[i + 1]) ? `<circle cx="${pt.x.toFixed(1)}" cy="${pt.y.toFixed(1)}" r="3.5" fill="#eab308" />` : ""),
+      ...tPts.map((pt, i) => (pt && !tPts[i - 1] && !tPts[i + 1]) ? `<circle cx="${pt.x.toFixed(1)}" cy="${pt.y.toFixed(1)}" r="3.5" fill="#2563eb" />` : ""),
+    ].join("");
 
     return `
-      <div class="ab-chart-legend">
-        <span><i class="ab-swatch" style="background:var(--chart-2)"></i>本次测试时段</span>
-        <span><i class="ab-swatch" style="background:var(--chart-1);opacity:0.6"></i>昨日同小时</span>
-        <span class="muted">指标：${esc(metricLabel)}（悬停柱条查看精确值）</span>
+      <div class="ab-curve-wrap" id="abCurveWrap">
+        <div class="ab-curve-legend-row">
+          <div class="ab-chart-legend" style="margin:0;">
+            <span><i class="ab-swatch" style="background:#2563eb;"></i>${esc(metricLabel)}</span>
+            <span><i class="ab-swatch" style="background:#eab308;"></i>昨日${esc(metricLabel)}</span>
+            ${inIdx.length && inIdx.length < n ? `<span><i class="ab-swatch" style="background:rgba(37,99,235,0.2);border:1px dashed #2563eb;"></i>测试时段高亮</span>` : ""}
+          </div>
+          <div class="preset-group" id="abCurveScopeToggle">
+            <button type="button" class="pill ${state.abTestCurveScope === "day" ? "active" : ""}" data-ab-curve-scope="day">全天曲线</button>
+            <button type="button" class="pill ${state.abTestCurveScope === "window" ? "active" : ""}" data-ab-curve-scope="window">仅测试时段</button>
+          </div>
+        </div>
+        <div class="ab-curve-stage" id="abCurveStage">
+          <svg id="abCurveSvg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet" style="width:100%;height:auto;max-height:280px;display:block;">
+            ${yTicks}
+            ${bandHtml}
+            ${yPath ? `<path d="${yPath}" fill="none" stroke="#eab308" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />` : ""}
+            ${tPath ? `<path d="${tPath}" fill="none" stroke="#2563eb" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />` : ""}
+            ${isolatedDots}
+            <line id="abCrosshair" x1="0" y1="${padT}" x2="0" y2="${padT + plotH}" stroke="var(--muted)" stroke-width="1" stroke-opacity="0.45" style="display:none;" />
+            <circle id="abDotYest" cx="0" cy="0" r="4.5" fill="#eab308" stroke="#fff" stroke-width="1.5" style="display:none;" />
+            <circle id="abDotTest" cx="0" cy="0" r="5" fill="#2563eb" stroke="#fff" stroke-width="1.5" style="display:none;" />
+            ${xTicks}
+            <rect id="abHoverOverlay" x="${padL}" y="${padT}" width="${plotW}" height="${plotH}" fill="transparent" style="cursor:crosshair;" />
+          </svg>
+          <div class="ab-curve-tooltip hidden" id="abCurveTooltip"></div>
+        </div>
       </div>
-      <div style="overflow-x:auto;">
-        <svg viewBox="0 0 ${W} ${H}" style="width:100%;min-width:${Math.min(W, 680)}px;height:${H}px;display:block;">
-          ${yTicks}
-          ${bars}
-        </svg>
+    `;
+  }
+
+  function bindAbCurveHover(series, metricKey, metricLabel, fmt) {
+    const svg = $("abCurveSvg");
+    const overlay = $("abHoverOverlay");
+    const crosshair = $("abCrosshair");
+    const dotTest = $("abDotTest");
+    const dotYest = $("abDotYest");
+    const tip = $("abCurveTooltip");
+    const stage = $("abCurveStage");
+    if (!svg || !overlay || !tip || !stage || !series || !series.length) return;
+
+    const vals = [];
+    series.forEach((pt) => {
+      if (isNum(pt.test?.[metricKey])) vals.push(Number(pt.test[metricKey]));
+      if (isNum(pt.yesterday?.[metricKey])) vals.push(Number(pt.yesterday[metricKey]));
+    });
+    if (!vals.length) return;
+    const rawMax = Math.max(...vals, 0.0001);
+    const maxV = fmt === "pct"
+      ? Math.max(0.01, Math.ceil(rawMax * 100 / 2) * 2 / 100)
+      : Math.max(4, Math.ceil(rawMax * 1.15));
+
+    const W = 880, H = 260, padL = 52, padR = 22, padT = 22, padB = 34;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+    const n = series.length;
+    const xAt = (i) => n === 1 ? (padL + plotW / 2) : (padL + (i / (n - 1)) * plotW);
+    const yAt = (v) => padT + plotH - (Math.max(0, Number(v)) / maxV) * plotH;
+
+    overlay.addEventListener("mousemove", (ev) => {
+      const rect = svg.getBoundingClientRect();
+      const relX = ((ev.clientX - rect.left) / rect.width) * W;
+      const frac = Math.max(0, Math.min(1, (relX - padL) / plotW));
+      const idx = n === 1 ? 0 : Math.round(frac * (n - 1));
+      const pt = series[idx];
+      if (!pt) return;
+      const cx = xAt(idx);
+      crosshair.setAttribute("x1", cx.toFixed(1));
+      crosshair.setAttribute("x2", cx.toFixed(1));
+      crosshair.style.display = "";
+
+      const tv = pt.test?.[metricKey];
+      const yv = pt.yesterday?.[metricKey];
+      if (isNum(tv)) {
+        dotTest.setAttribute("cx", cx.toFixed(1));
+        dotTest.setAttribute("cy", yAt(tv).toFixed(1));
+        dotTest.style.display = "";
+      } else {
+        dotTest.style.display = "none";
+      }
+      if (isNum(yv)) {
+        dotYest.setAttribute("cx", cx.toFixed(1));
+        dotYest.setAttribute("cy", yAt(yv).toFixed(1));
+        dotYest.style.display = "";
+      } else {
+        dotYest.style.display = "none";
+      }
+
+      let diffLine = "";
+      if (isNum(tv) && isNum(yv)) {
+        const d = Number(tv) - Number(yv);
+        const cls = d > 0 ? "ab-kpi-up" : (d < 0 ? "ab-kpi-down" : "muted");
+        if (fmt === "pct") {
+          diffLine = `<div class="ab-tip-diff ${cls}">较昨日 ${d > 0 ? "+" : ""}${(d * 100).toFixed(2)}pp</div>`;
+        } else if (Number(yv) > 0) {
+          diffLine = `<div class="ab-tip-diff ${cls}">较昨日 ${d > 0 ? "+" : ""}${((d / Number(yv)) * 100).toFixed(1)}%</div>`;
+        }
+      }
+
+      tip.innerHTML = `
+        <div class="ab-tip-head">
+          <strong>${esc(pt.hour_label)}</strong>
+          ${pt.in_test ? `<span class="badge blue" style="font-size:10px;padding:1px 6px;">测试时段</span>` : `<span class="muted" style="font-size:10.5px;">非测试时段</span>`}
+        </div>
+        <div class="ab-tip-row"><span><i class="ab-swatch" style="background:#2563eb;"></i>${esc(metricLabel)}</span><strong>${esc(fmtAbVal(tv, fmt))}</strong></div>
+        <div class="ab-tip-row"><span><i class="ab-swatch" style="background:#eab308;"></i>昨日${esc(metricLabel)}</span><strong>${esc(fmtAbVal(yv, fmt))}</strong></div>
+        ${diffLine}
+      `;
+      tip.classList.remove("hidden");
+
+      const stageRect = stage.getBoundingClientRect();
+      const pxX = (cx / W) * rect.width;
+      const tipW = tip.offsetWidth || 180;
+      const left = pxX + 14 + tipW > stageRect.width ? Math.max(8, pxX - tipW - 14) : (pxX + 14);
+      tip.style.left = `${left}px`;
+      tip.style.top = `18px`;
+    });
+
+    overlay.addEventListener("mouseleave", () => {
+      crosshair.style.display = "none";
+      dotTest.style.display = "none";
+      dotYest.style.display = "none";
+      tip.classList.add("hidden");
+    });
+  }
+
+  function renderAbCalendar(itemTests, activeTestId, monthStr) {
+    const [yy, mm] = monthStr.split("-").map(Number);
+    const firstDay = new Date(yy, mm - 1, 1);
+    const daysInMonth = new Date(yy, mm, 0).getDate();
+    // Monday = 0 .. Sunday = 6
+    const startOffset = (firstDay.getDay() + 6) % 7;
+    const todayIso = _localTodayIso();
+
+    const testsByDate = {};
+    (itemTests || []).forEach((t) => {
+      const dStr = String(t.start_at || "").slice(0, 10);
+      if (dStr) (testsByDate[dStr] ||= []).push(t);
+    });
+
+    const cells = [];
+    for (let i = 0; i < startOffset; i++) {
+      cells.push(`<div class="ab-cal-cell ab-cal-empty"></div>`);
+    }
+    for (let d = 1; d <= daysInMonth; d++) {
+      const iso = `${yy}-${String(mm).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+      const dayTests = testsByDate[iso] || [];
+      const isToday = iso === todayIso;
+      const hasSelected = dayTests.some((t) => t.test_id === activeTestId);
+      const chips = dayTests.map((t) => {
+        const isSel = t.test_id === activeTestId;
+        const vCls = t.verdict === "positive" ? "pos" : (t.verdict === "negative" ? "neg" : (t.status === "running" ? "run" : "neu"));
+        const hrSpan = t.start_at ? t.start_at.slice(11, 13) + "h" : "";
+        return `
+          <button type="button" class="ab-cal-chip ${vCls} ${isSel ? "active" : ""}" data-ab-select="${esc(t.test_id)}" title="${esc(`${t.change_type} · ${t.name} (${t.window_label})`)}">
+            <span class="ab-cal-dot"></span>
+            <span class="ab-cal-chip-txt">${esc(t.change_type)} ${esc(t.name)}</span>
+            ${hrSpan ? `<span class="ab-cal-chip-hr">${esc(hrSpan)}</span>` : ""}
+          </button>
+        `;
+      }).join("");
+
+      cells.push(`
+        <div class="ab-cal-cell ${isToday ? "is-today" : ""} ${hasSelected ? "has-active" : ""}">
+          <div class="ab-cal-day-head">
+            <span class="ab-cal-day-num">${d}${isToday ? `<span class="ab-cal-today-tag">今</span>` : ""}</span>
+            <button type="button" class="ab-cal-add-btn" data-ab-add-date="${iso}" title="在 ${iso} 新建 A/B 测试">＋</button>
+          </div>
+          <div class="ab-cal-chips">${chips}</div>
+        </div>
+      `);
+    }
+
+    return `
+      <div class="ab-cal-weekdays">
+        <span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span><span>日</span>
       </div>
+      <div class="ab-cal-grid">${cells.join("")}</div>
     `;
   }
 
@@ -5620,22 +5869,32 @@
     const watched = listData.watched_items || [];
     const changeTypes = listData.change_types || ["主图", "标题", "详情页", "价格/促销", "投流策略", "SKU/活动", "其他"];
 
+    // Single-link focus: sync with global hourlyFocusItemId
+    if (!state.hourlyFocusItemId || !watched.some((w) => w.item_id === state.hourlyFocusItemId)) {
+      if (watched.length) state.hourlyFocusItemId = watched[0].item_id;
+    }
+    const focusItemId = state.hourlyFocusItemId || "";
+    const activeItem = watched.find((w) => w.item_id === focusItemId) || null;
+
     const testCountByItem = {};
     const runningCountByItem = {};
     allTests.forEach((t) => {
       testCountByItem[t.item_id] = (testCountByItem[t.item_id] || 0) + 1;
       if (t.status === "running") runningCountByItem[t.item_id] = (runningCountByItem[t.item_id] || 0) + 1;
     });
-    const tests = allTests.filter((t) => {
-      if (state.abTestFilterItem !== "all" && t.item_id !== state.abTestFilterItem) return false;
-      if (state.abTestFilterStatus !== "all" && t.status !== state.abTestFilterStatus) return false;
-      return true;
-    });
 
-    if (tests.length && !tests.some((t) => t.test_id === state.abTestSelectedId)) {
-      state.abTestSelectedId = tests[0].test_id;
-    } else if (!tests.length) {
+    const itemTests = allTests.filter((t) => (!focusItemId || t.item_id === focusItemId));
+    const filteredTests = itemTests.filter((t) => state.abTestFilterStatus === "all" || t.status === state.abTestFilterStatus);
+
+    if (filteredTests.length && !filteredTests.some((t) => t.test_id === state.abTestSelectedId)) {
+      state.abTestSelectedId = filteredTests[0].test_id;
+    } else if (!filteredTests.length) {
       state.abTestSelectedId = "";
+    }
+
+    if (!state.abTestCalMonth) {
+      const refDate = filteredTests[0]?.start_at?.slice(0, 7) || _localTodayIso().slice(0, 7);
+      state.abTestCalMonth = refDate;
     }
 
     let report = null;
@@ -5648,7 +5907,7 @@
     }
 
     const editingTest = state.abTestEditingId
-      ? tests.find((t) => t.test_id === state.abTestEditingId) || null
+      ? itemTests.find((t) => t.test_id === state.abTestEditingId) || null
       : null;
 
     const hourOptsStart = Array.from({ length: 24 }, (_, h) => {
@@ -5661,38 +5920,49 @@
       return `<option value="${s}">${s}:00</option>`;
     }).join("");
 
-    const defaultStart = editingTest ? _splitIsoToDateHour(editingTest.start_at, false) : { date: _localTodayIso(), hour: "00" };
+    const presetDay = state.abTestPresetDate || _localTodayIso();
+    const defaultStart = editingTest ? _splitIsoToDateHour(editingTest.start_at, false) : { date: presetDay, hour: "00" };
     const defaultOngoing = editingTest ? !editingTest.end_at : false;
     const defaultEnd = editingTest && editingTest.end_at
       ? _splitIsoToDateHour(editingTest.end_at, true)
-      : { date: _localTodayIso(), hour: "12" };
-    const defaultItemId = editingTest
-      ? editingTest.item_id
-      : (state.abTestFilterItem !== "all" ? state.abTestFilterItem : (state.hourlyFocusItemId || watched[0]?.item_id || ""));
+      : { date: presetDay, hour: "12" };
     const defaultType = editingTest ? editingTest.change_type : "主图";
 
+    // 1. Single-link product switcher cards (identical style to 投流)
+    const abSwitcherHtml = renderProductSwitcherCard({
+      title: `选择关注商品（共 ${watched.length} 款）`,
+      subtitle: "单链接聚焦：点击商品卡片切换该链接的测试日历与曲线复盘",
+      items: watched,
+      activeId: focusItemId,
+      dataAttr: "data-ab-pick-item",
+      actionsHtml: `
+        <button class="btn" id="abGotoWatchBtn">配置关注商品 (${watched.length})</button>
+        <button class="btn btn-primary" id="abNewBtn">＋ 新建测试记录</button>
+      `,
+      renderSub: (w) => {
+        const cnt = testCountByItem[w.item_id] || 0;
+        const runCnt = runningCountByItem[w.item_id] || 0;
+        return {
+          left: `${cnt} 条测试`,
+          right: runCnt ? `<strong style="color:var(--amber);">${runCnt} 进行中</strong>` : `ID ${esc(w.item_id)}`,
+        };
+      },
+    });
+
+    // 2. Create / Edit Form (focused on current active link)
     const formHtml = state.abTestShowForm ? `
       <div class="card ab-form-card">
         <div class="card-head">
           <div>
-            <div class="card-title">${editingTest ? "编辑 A/B 测试记录" : "新建 A/B 测试记录"}</div>
-            <div class="card-sub">记录改动时间点后，系统自动拉取该时段整点快照，并与相邻前时段、昨日同时段做全维度对比</div>
+            <div class="card-title">${editingTest ? "编辑 A/B 测试记录" : "新建 A/B 测试记录"}${activeItem ? ` · ${esc(activeItem.alias || activeItem.title)}` : ""}</div>
+            <div class="card-sub">记录本次改动起止时段后，自动生成曲线对比（今日 vs 昨日）及相邻前时段数据复盘</div>
           </div>
           <button class="btn btn-ghost" id="abFormCancelTopBtn">收起</button>
         </div>
         <div class="ab-form-grid">
-          <div class="ab-field">
-            <label>测试商品</label>
-            <select id="abFormItemSelect" class="input">
-              ${watched.map((w) => `<option value="${esc(w.item_id)}" ${w.item_id === defaultItemId ? "selected" : ""}>${esc(w.alias || w.title || w.item_id)} (${esc(w.item_id)})</option>`).join("")}
-              <option value="__custom__" ${defaultItemId && !watched.some((w) => w.item_id === defaultItemId) ? "selected" : ""}>手动输入商品 ID...</option>
-            </select>
-            <input type="text" id="abFormItemCustom" class="input ${defaultItemId && !watched.some((w) => w.item_id === defaultItemId) ? "" : "hidden"}"
-                   placeholder="输入商品 ID" value="${esc(defaultItemId && !watched.some((w) => w.item_id === defaultItemId) ? defaultItemId : "")}" style="margin-top:6px;" />
-          </div>
-          <div class="ab-field">
+          <div class="ab-field ab-field-full">
             <label>测试名称</label>
-            <input type="text" id="abFormName" class="input" placeholder="如：0点更换夏季场景主图 v2" value="${esc(editingTest?.name || "")}" />
+            <input type="text" id="abFormName" class="input" placeholder="如：0点更换场景主图 v2" value="${esc(editingTest?.name || "")}" />
           </div>
           <div class="ab-field ab-field-full">
             <label>改动类型</label>
@@ -5703,9 +5973,9 @@
           <div class="ab-field ab-field-full">
             <label>快捷时间预设</label>
             <div class="toolbar">
-              <button type="button" class="btn btn-ghost" data-ab-preset="today_0_12">今日 00:00 → 12:00</button>
-              <button type="button" class="btn btn-ghost" data-ab-preset="today_0_now">今日 00:00 起（进行中）</button>
-              <button type="button" class="btn btn-ghost" data-ab-preset="today_12_23">今日 12:00 → 23:00</button>
+              <button type="button" class="btn btn-ghost" data-ab-preset="day_0_12">00:00 → 12:00</button>
+              <button type="button" class="btn btn-ghost" data-ab-preset="day_0_now">00:00 起（进行中）</button>
+              <button type="button" class="btn btn-ghost" data-ab-preset="day_12_23">12:00 → 23:00</button>
               <button type="button" class="btn btn-ghost" data-ab-preset="now_ongoing">当前整点起（进行中）</button>
             </div>
           </div>
@@ -5728,7 +5998,7 @@
           </div>
           <div class="ab-field ab-field-full">
             <label>改动说明 / 预期假设（可选）</label>
-            <textarea id="abFormNote" class="input" rows="2" placeholder="例如：原主图为白底图，改为使用场景+核心卖点文案，预期提升直通车点击率和手淘搜索访客">${esc(editingTest?.note || "")}</textarea>
+            <textarea id="abFormNote" class="input" rows="2" placeholder="例如：原主图为白底图，改为使用场景+核心卖点文案，预期提升点击率和手淘搜索访客">${esc(editingTest?.note || "")}</textarea>
           </div>
         </div>
         <div class="toolbar" style="justify-content:flex-end;margin-top:12px;">
@@ -5739,43 +6009,75 @@
       </div>
     ` : "";
 
-    const listHtml = tests.length ? tests.map((t) => {
-      const active = t.test_id === state.abTestSelectedId;
-      const vm = AB_VERDICT_META[t.verdict] || AB_VERDICT_META.pending;
-      const itemLabel = t.item_alias || t.item_title || t.item_id;
-      return `
-        <button type="button" class="ab-list-item ${active ? "active" : ""}" data-ab-select="${esc(t.test_id)}">
-          <div class="ab-list-top">
-            <span class="badge blue">${esc(t.change_type)}</span>
-            <span class="badge ${t.status === "running" ? "amber" : ""}">${t.status === "running" ? "进行中" : "已结束"}</span>
-            ${t.verdict !== "pending" ? `<span class="badge ${vm.cls}">${esc(vm.label)}</span>` : ""}
+    // 3. Past Tests Calendar / List Card for this link
+    const isCal = state.abTestViewMode !== "list";
+    const [calY, calM] = state.abTestCalMonth.split("-");
+    const listViewHtml = filteredTests.length ? `
+      <div class="ab-horiz-list">
+        ${filteredTests.map((t) => {
+          const active = t.test_id === state.abTestSelectedId;
+          const vm = AB_VERDICT_META[t.verdict] || AB_VERDICT_META.pending;
+          return `
+            <button type="button" class="ab-list-item ${active ? "active" : ""}" data-ab-select="${esc(t.test_id)}">
+              <div class="ab-list-top">
+                <span class="badge blue">${esc(t.change_type)}</span>
+                <span class="badge ${t.status === "running" ? "amber" : ""}">${t.status === "running" ? "进行中" : "已结束"}</span>
+                ${t.verdict !== "pending" ? `<span class="badge ${vm.cls}">${esc(vm.label)}</span>` : ""}
+              </div>
+              <div class="ab-list-name">${esc(t.name)}</div>
+              <div class="ab-list-window">
+                <span>${esc(t.window_label)}</span>
+                ${t.duration_hours ? `<span class="muted">${t.duration_hours}h</span>` : ""}
+              </div>
+            </button>
+          `;
+        }).join("")}
+      </div>
+    ` : `<div class="empty-state" style="padding:22px 0;">当前商品暂无 A/B 测试记录，点击右上角「＋ 新建测试记录」或日历上的「＋」即可开始记录。</div>`;
+
+    const historyCardHtml = `
+      <div class="card">
+        <div class="card-header" style="margin-bottom:10px;">
+          <div>
+            <div class="card-title">历史测试记录 · ${esc(activeItem ? (activeItem.alias || activeItem.title) : "未选择商品")} <span class="badge">${filteredTests.length} 条</span></div>
+            <div class="card-sub">${isCal ? "点击日历上的测试标签查看下方曲线与对比，点击日期右上角「＋」快速新建当日测试" : "点击测试卡片查看下方曲线与多时段对比"}</div>
           </div>
-          <div class="ab-list-name">${esc(t.name)}</div>
-          <div class="ab-list-meta">
-            ${t.item_pict_url ? `<img class="ab-thumb-xs" src="${esc(t.item_pict_url)}" alt="" />` : ""}
-            <span class="ab-list-item-title">${esc(itemLabel)}</span>
+          <div class="toolbar">
+            ${isCal ? `
+              <div class="toolbar" style="gap:4px;">
+                <button type="button" class="btn btn-ghost" id="abCalPrevBtn">◀</button>
+                <strong style="min-width:86px;text-align:center;font-variant-numeric:tabular-nums;">${esc(calY)}年${esc(calM)}月</strong>
+                <button type="button" class="btn btn-ghost" id="abCalNextBtn">▶</button>
+                <button type="button" class="btn btn-ghost" id="abCalTodayBtn">本月</button>
+              </div>
+            ` : ""}
+            <div class="preset-group" id="abViewModeToggle">
+              <button type="button" class="pill ${isCal ? "active" : ""}" data-ab-view="calendar">日历</button>
+              <button type="button" class="pill ${!isCal ? "active" : ""}" data-ab-view="list">列表</button>
+            </div>
+            <div class="preset-group" id="abFilterStatus">
+              <button type="button" class="pill ${state.abTestFilterStatus === "all" ? "active" : ""}" data-ab-status="all">全部</button>
+              <button type="button" class="pill ${state.abTestFilterStatus === "running" ? "active" : ""}" data-ab-status="running">进行中</button>
+              <button type="button" class="pill ${state.abTestFilterStatus === "completed" ? "active" : ""}" data-ab-status="completed">已结束</button>
+            </div>
           </div>
-          <div class="ab-list-window">
-            <span>${esc(t.window_label)}</span>
-            ${t.duration_hours ? `<span class="muted">${t.duration_hours}h</span>` : ""}
-          </div>
-        </button>
-      `;
-    }).join("") : `
-      <div class="empty-state" style="padding:28px 14px;">
-        <div style="margin-bottom:10px;">暂无 A/B 测试记录</div>
-        <button class="btn btn-primary" id="abEmptyNewBtn">＋ 新建第一条测试记录</button>
+        </div>
+        ${isCal ? renderAbCalendar(filteredTests, state.abTestSelectedId, state.abTestCalMonth) : listViewHtml}
       </div>
     `;
 
+    // 4. Detail Section: Sycm-style Core Overview (KPI Tabs + Smooth Dual Curve) + Comparison Table
     let detailHtml = "";
+    let activeCurveSeries = [];
+    let activeKpiMeta = AB_KPI_TABS[0];
+
     if (!state.abTestSelectedId) {
       detailHtml = `
         <div class="card">
-          <div class="empty-state" style="padding:48px 20px;">
-            <div style="font-size:15px;font-weight:700;margin-bottom:8px;">记录每一次主图、标题、价格或投流改动</div>
-            <div class="muted" style="max-width:460px;margin:0 auto 16px;">
-              比如 0 点更换了主图跑到 12 点，在这里建一条测试记录，系统会自动汇总该时段核心经营数据，并同步对比<strong>相邻前时段</strong>与<strong>昨日同时段</strong>，帮你判断改动是否有效。
+          <div class="empty-state" style="padding:40px 20px;">
+            <div style="font-size:15px;font-weight:700;margin-bottom:8px;">为当前链接创建一条 A/B 测试记录</div>
+            <div class="muted" style="max-width:480px;margin:0 auto 14px;">
+              例如 0 点更换主图跑到 12 点，创建记录后这里会展示类似生意参谋「核心概况」的可点击指标卡 + 今日/昨日平滑对比曲线，以及相邻前时段数据对比。
             </div>
             <button class="btn btn-primary" id="abDetailNewBtn">＋ 新建测试记录</button>
           </div>
@@ -5797,6 +6099,38 @@
       const vm = AB_VERDICT_META[t.verdict] || AB_VERDICT_META.pending;
       const covDiffWarning = (!wTest.missing && !wAdj.missing && wTest.covered_hours !== wAdj.covered_hours)
         || (!wTest.missing && !wYest.missing && wTest.covered_hours !== wYest.covered_hours);
+
+      activeKpiMeta = AB_KPI_TABS.find((k) => k.key === state.abTestChartMetric) || AB_KPI_TABS[0];
+      activeCurveSeries = state.abTestCurveScope === "window"
+        ? (report.hourly_series || [])
+        : (report.day_curve || report.hourly_series || []);
+
+      const kpiStripHtml = `
+        <div class="ab-kpi-strip" id="abKpiStrip">
+          ${AB_KPI_TABS.map((k) => {
+            const isAct = k.key === activeKpiMeta.key;
+            const val = wTest.totals[k.key];
+            const yCmp = report.comparisons.vs_yesterday_same.totals[k.key];
+            const aCmp = (wAdj.covered_hours !== wTest.covered_hours
+              ? report.comparisons.vs_adjacent_prev.per_hour[k.key]
+              : report.comparisons.vs_adjacent_prev.totals[k.key]);
+            return `
+              <button type="button" class="ab-kpi-tab ${isAct ? "active" : ""}" data-ab-kpi="${k.key}">
+                <div class="ab-kpi-label">${esc(k.label)}</div>
+                <div class="ab-kpi-val">${esc(fmtAbVal(val, k.fmt))}</div>
+                <div class="ab-kpi-cmp">
+                  <span>较昨日同时段</span>
+                  ${fmtAbKpiDiff(yCmp, k.fmt, k.goodDir)}
+                </div>
+                <div class="ab-kpi-cmp">
+                  <span>较相邻前时段</span>
+                  ${fmtAbKpiDiff(aCmp, k.fmt, k.goodDir)}
+                </div>
+              </button>
+            `;
+          }).join("")}
+        </div>
+      `;
 
       const renderMetricRow = (r) => `
         <tr>
@@ -5823,20 +6157,6 @@
         return `<tr class="ab-group-row"><td colspan="6">${esc(cg.name)}</td></tr>${subRows.map(renderMetricRow).join("")}`;
       }).join("") : "";
 
-      const activeChartMeta = AB_CHART_METRICS.find((m) => m.key === state.abTestChartMetric) || AB_CHART_METRICS[0];
-      const series = report.hourly_series || [];
-
-      const insightsHtml = (report.insights || []).length ? `
-        <div class="alerts-strip">
-          ${report.insights.map((ins) => `
-            <div class="alert-card ${esc(ins.level)}">
-              <div class="alert-title">${esc(ins.title)}</div>
-              <div class="alert-detail">${esc(ins.detail)}</div>
-            </div>
-          `).join("")}
-        </div>
-      ` : "";
-
       const covNotes = [
         ...(wTest.notes || []).map((n) => `测试时段：${n}`),
         ...(wAdj.notes || []).map((n) => `相邻前时段：${n}`),
@@ -5844,19 +6164,17 @@
       ];
 
       detailHtml = `
-        <div class="card">
-          <div class="ab-detail-head">
+        <div class="card ab-overview-card">
+          <div class="ab-detail-head" style="margin-bottom:12px;">
             <div class="ab-detail-title-wrap">
-              ${t.item_pict_url ? `<img class="ab-thumb-md" src="${esc(t.item_pict_url)}" alt="" />` : ""}
               <div>
                 <div class="ab-detail-badges">
                   <span class="badge blue">${esc(t.change_type)}</span>
                   <span class="badge ${t.status === "running" ? "amber" : ""}">${t.status === "running" ? "进行中" : "已结束"}</span>
                   <span class="badge ${vm.cls}">${esc(vm.label)}</span>
-                  <span class="muted">${esc(t.window_label)}（${t.duration_hours}h${t.auto_resolved_end ? " · 自动取至最新整点" : ""}）</span>
+                  <span class="muted">测试时段：${esc(t.window_label)}（${t.duration_hours}h${t.auto_resolved_end ? " · 自动取至最新整点" : ""}）</span>
                 </div>
-                <h2 class="ab-detail-title">${esc(t.name)}</h2>
-                <div class="card-sub">${esc(t.item_alias || t.item_title)} · ID: ${esc(t.item_id)}</div>
+                <h2 class="ab-detail-title">核心概况 · ${esc(t.name)}</h2>
               </div>
             </div>
             <div class="toolbar">
@@ -5865,7 +6183,15 @@
               <button class="btn btn-ghost" id="abDeleteBtn" style="color:var(--red);">删除</button>
             </div>
           </div>
-          ${t.note ? `<div class="ab-note-box"><strong>改动说明：</strong>${esc(t.note)}</div>` : ""}
+
+          ${t.note ? `<div class="ab-note-box" style="margin-top:0;margin-bottom:12px;"><strong>改动说明：</strong>${esc(t.note)}</div>` : ""}
+
+          ${kpiStripHtml}
+
+          <div style="margin-top:16px;">
+            ${renderAbSmoothCurveChart(activeCurveSeries, activeKpiMeta.key, activeKpiMeta.label, activeKpiMeta.fmt)}
+          </div>
+
           <div class="ab-verdict-bar">
             <span class="muted" style="font-weight:600;">复盘结论：</span>
             <div class="preset-group" id="abVerdictPills">
@@ -5878,16 +6204,14 @@
           </div>
         </div>
 
-        ${insightsHtml}
-
         <div class="card">
           <div class="card-head">
             <div>
-              <div class="card-title">时段数据对比（测试时段 vs 相邻前时段 vs 昨日同时段）</div>
+              <div class="card-title">多时段数据明细对比（本次测试 vs 相邻前时段 vs 昨日同时段）</div>
               <div class="card-sub">
                 ${covDiffWarning && !isPerHour
-                  ? `提示：各窗口实际覆盖小时数不同（${wTest.covered_hours}h / ${wAdj.covered_hours}h / ${wYest.covered_hours}h），建议切换为「小时均值」以消除时长差异。`
-                  : "所有转化率、点击率、ROI 均按时段汇总分子分母严格重算；缺失整点显示 —，不填 0。"}
+                  ? `提示：各窗口覆盖小时数不同（${wTest.covered_hours}h / ${wAdj.covered_hours}h / ${wYest.covered_hours}h），建议切换为「小时均值」以消除时长差异。`
+                  : "所有转化率、点击率、ROI 均按时段汇总分子分母重算；缺失整点显示 —，不填 0。"}
               </div>
             </div>
             <div class="toolbar">
@@ -5930,113 +6254,42 @@
             </table>
           </div>
         </div>
-
-        <div class="card">
-          <div class="card-head">
-            <div>
-              <div class="card-title">分小时走势对照（本次测试 vs 昨日同小时）</div>
-              <div class="card-sub">逐小时查看每小时增量变化，排除日内高峰低谷干扰</div>
-            </div>
-            <div class="preset-group" id="abChartMetricPills">
-              ${AB_CHART_METRICS.map((m) => `
-                <button type="button" class="pill ${state.abTestChartMetric === m.key ? "active" : ""}" data-ab-chart-metric="${m.key}">${esc(m.label)}</button>
-              `).join("")}
-            </div>
-          </div>
-          ${renderAbHourlyDualChart(series, activeChartMeta.key, activeChartMeta.label, activeChartMeta.fmt)}
-          ${series.length ? `
-            <div class="table-wrap" style="margin-top:12px;max-height:320px;">
-              <table>
-                <thead>
-                  <tr>
-                    <th>小时段</th>
-                    <th class="num">访客 (今/昨)</th>
-                    <th class="num">支付金额 (今/昨)</th>
-                    <th class="num">转化率 (今/昨)</th>
-                    <th class="num">加购 (今/昨)</th>
-                    <th class="num">搜索访客 (今/昨)</th>
-                    <th class="num">投流花费 (今/昨)</th>
-                    <th class="num">点击率 CTR (今/昨)</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  ${series.map((pt) => {
-                    const pair = (k, f) => `<strong>${fmtAbVal(pt.test?.[k], f)}</strong> <span class="muted">/ ${fmtAbVal(pt.yesterday?.[k], f)}</span>`;
-                    return `
-                      <tr>
-                        <td><strong>${esc(pt.hour_label)}</strong> <span class="muted">${esc(pt.window)}</span></td>
-                        <td class="num">${pair("uv", "int")}</td>
-                        <td class="num">${pair("pay_amt", "amt")}</td>
-                        <td class="num">${pair("pay_rate", "pct")}</td>
-                        <td class="num">${pair("cart_cnt", "int")}</td>
-                        <td class="num">${pair("search_item_uv", "int")}</td>
-                        <td class="num">${pair("ad_spend", "amt")}</td>
-                        <td class="num">${pair("ad_ctr", "pct")}</td>
-                      </tr>
-                    `;
-                  }).join("")}
-                </tbody>
-              </table>
-            </div>
-          ` : ""}
-        </div>
       `;
     }
-
-    const abSwitcherHtml = renderProductSwitcherCard({
-      title: `选择关注商品（共 ${watched.length} 款）`,
-      subtitle: "点击商品卡片筛选对应的 A/B 测试记录，或点击「全部商品」查看全店测试",
-      items: watched,
-      activeId: state.abTestFilterItem,
-      dataAttr: "data-ab-pick-item",
-      actionsHtml: `
-        <div class="preset-group" id="abFilterStatus">
-          <button type="button" class="pill ${state.abTestFilterStatus === "all" ? "active" : ""}" data-ab-status="all">全部 (${tests.length})</button>
-          <button type="button" class="pill ${state.abTestFilterStatus === "running" ? "active" : ""}" data-ab-status="running">进行中</button>
-          <button type="button" class="pill ${state.abTestFilterStatus === "completed" ? "active" : ""}" data-ab-status="completed">已结束</button>
-        </div>
-        <button class="btn btn-primary" id="abNewBtn">＋ 新建测试记录</button>
-      `,
-      allCard: {
-        title: "全部商品",
-        leftHtml: `共 ${watched.length} 款关注商品`,
-        rightHtml: `<strong>${allTests.length} 条测试</strong>`,
-      },
-      renderSub: (w) => {
-        const cnt = testCountByItem[w.item_id] || 0;
-        const runCnt = runningCountByItem[w.item_id] || 0;
-        return {
-          left: `${cnt} 条测试`,
-          right: runCnt ? `<strong style="color:var(--amber);">${runCnt} 进行中</strong>` : `ID ${esc(w.item_id)}`,
-        };
-      },
-    });
 
     $("viewRoot").innerHTML = `
       ${abSwitcherHtml}
       ${formHtml}
-      <div class="ab-layout">
-        <aside class="card ab-list-pane">
-          <div class="card-head" style="margin-bottom:8px;">
-            <div class="card-title">测试记录</div>
-            <span class="badge">${tests.length} 条</span>
-          </div>
-          <div class="ab-list">${listHtml}</div>
-        </aside>
-        <section class="ab-detail-pane">${detailHtml}</section>
-      </div>
+      ${detailHtml}
+      ${historyCardHtml}
     `;
 
-    // Bind card switcher & status filter
+    // Bind product card switcher (single-link focus)
     $("viewRoot").querySelectorAll("[data-ab-pick-item]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const iid = btn.dataset.abPickItem;
-        if (!iid || iid === state.abTestFilterItem) return;
-        state.abTestFilterItem = iid;
-        if (iid !== "all") {
-          state.hourlyFocusItemId = iid;
-          state.watchedAdsItemId = iid;
-        }
+        if (!iid || iid === state.hourlyFocusItemId) return;
+        state.hourlyFocusItemId = iid;
+        state.watchedAdsItemId = iid;
+        state.abTestSelectedId = "";
+        renderAbTest();
+      });
+    });
+    $("abGotoWatchBtn")?.addEventListener("click", () => switchToTab("sync"));
+
+    const openNewForm = (presetDate = "") => {
+      state.abTestEditingId = "";
+      state.abTestPresetDate = presetDate || _localTodayIso();
+      state.abTestShowForm = true;
+      renderAbTest();
+    };
+    $("abNewBtn")?.addEventListener("click", () => openNewForm(""));
+    $("abDetailNewBtn")?.addEventListener("click", () => openNewForm(""));
+
+    // Bind calendar / list controls
+    $("abViewModeToggle")?.querySelectorAll("[data-ab-view]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.abTestViewMode = btn.dataset.abView;
         renderAbTest();
       });
     });
@@ -6046,17 +6299,32 @@
         renderAbTest();
       });
     });
-
-    const openNewForm = () => {
-      state.abTestEditingId = "";
-      state.abTestShowForm = true;
+    const shiftCalMonth = (delta) => {
+      const [y, m] = state.abTestCalMonth.split("-").map(Number);
+      const d = new Date(y, m - 1 + delta, 1);
+      state.abTestCalMonth = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
       renderAbTest();
     };
-    $("abNewBtn")?.addEventListener("click", openNewForm);
-    $("abEmptyNewBtn")?.addEventListener("click", openNewForm);
-    $("abDetailNewBtn")?.addEventListener("click", openNewForm);
+    $("abCalPrevBtn")?.addEventListener("click", () => shiftCalMonth(-1));
+    $("abCalNextBtn")?.addEventListener("click", () => shiftCalMonth(1));
+    $("abCalTodayBtn")?.addEventListener("click", () => {
+      state.abTestCalMonth = _localTodayIso().slice(0, 7);
+      renderAbTest();
+    });
+    $("viewRoot").querySelectorAll("[data-ab-add-date]").forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        openNewForm(btn.dataset.abAddDate);
+      });
+    });
+    $("viewRoot").querySelectorAll("[data-ab-select]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.abTestSelectedId = btn.dataset.abSelect;
+        renderAbTest();
+      });
+    });
 
-    // Bind form controls
+    // Bind form
     if (state.abTestShowForm) {
       if ($("abFormStartHour")) $("abFormStartHour").value = defaultStart.hour;
       if ($("abFormEndHour")) $("abFormEndHour").value = defaultEnd.hour;
@@ -6069,10 +6337,6 @@
         });
       });
 
-      $("abFormItemSelect")?.addEventListener("change", (e) => {
-        $("abFormItemCustom")?.classList.toggle("hidden", e.target.value !== "__custom__");
-      });
-
       const syncOngoingUi = () => {
         const ongoing = $("abFormOngoing")?.checked;
         $("abFormEndRow")?.classList.toggle("ab-disabled-row", !!ongoing);
@@ -6083,27 +6347,27 @@
 
       $("viewRoot").querySelectorAll("[data-ab-preset]").forEach((btn) => {
         btn.addEventListener("click", () => {
-          const today = _localTodayIso();
+          const day = $("abFormStartDate")?.value || _localTodayIso();
           const nowHr = String(new Date().getHours()).padStart(2, "0");
           const p = btn.dataset.abPreset;
-          if (p === "today_0_12") {
-            $("abFormStartDate").value = today;
+          if (p === "day_0_12") {
+            $("abFormStartDate").value = day;
             $("abFormStartHour").value = "00";
             $("abFormOngoing").checked = false;
-            $("abFormEndDate").value = today;
+            $("abFormEndDate").value = day;
             $("abFormEndHour").value = "12";
-          } else if (p === "today_0_now") {
-            $("abFormStartDate").value = today;
+          } else if (p === "day_0_now") {
+            $("abFormStartDate").value = day;
             $("abFormStartHour").value = "00";
             $("abFormOngoing").checked = true;
-          } else if (p === "today_12_23") {
-            $("abFormStartDate").value = today;
+          } else if (p === "day_12_23") {
+            $("abFormStartDate").value = day;
             $("abFormStartHour").value = "12";
             $("abFormOngoing").checked = false;
-            $("abFormEndDate").value = today;
+            $("abFormEndDate").value = day;
             $("abFormEndHour").value = "23";
           } else if (p === "now_ongoing") {
-            $("abFormStartDate").value = today;
+            $("abFormStartDate").value = _localTodayIso();
             $("abFormStartHour").value = nowHr;
             $("abFormOngoing").checked = true;
           }
@@ -6122,8 +6386,6 @@
       $("abFormSaveBtn")?.addEventListener("click", async () => {
         const errEl = $("abFormError");
         if (errEl) errEl.textContent = "";
-        const selVal = $("abFormItemSelect")?.value || "";
-        const itemId = selVal === "__custom__" ? ($("abFormItemCustom")?.value || "").trim() : selVal;
         const name = ($("abFormName")?.value || "").trim();
         const sDate = $("abFormStartDate")?.value || "";
         const sHour = $("abFormStartHour")?.value || "00";
@@ -6136,7 +6398,7 @@
           action: "save",
           test_id: state.abTestEditingId || undefined,
           shop: state.shop || undefined,
-          item_id: itemId,
+          item_id: editingTest?.item_id || focusItemId,
           name,
           change_type: chosenType,
           start_at: sDate ? `${sDate}T${sHour}:00` : "",
@@ -6150,7 +6412,10 @@
           const res = await postJson("/api/ab_tests", payload);
           state.abTestShowForm = false;
           state.abTestEditingId = "";
-          if (res.saved?.test_id) state.abTestSelectedId = res.saved.test_id;
+          if (res.saved?.test_id) {
+            state.abTestSelectedId = res.saved.test_id;
+            state.abTestCalMonth = String(res.saved.start_at || "").slice(0, 7) || state.abTestCalMonth;
+          }
           await renderAbTest();
         } catch (err) {
           if (errEl) errEl.textContent = err.message || "保存失败";
@@ -6158,17 +6423,23 @@
       });
     }
 
-    // Bind list selection
-    $("viewRoot").querySelectorAll("[data-ab-select]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        state.abTestSelectedId = btn.dataset.abSelect;
-        renderAbTest();
-      });
-    });
-
-    // Bind detail actions
+    // Bind KPI tabs, smooth curve hover, and detail controls
     if (report && !report._error) {
       const t = report.test;
+      $("abKpiStrip")?.querySelectorAll("[data-ab-kpi]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.abTestChartMetric = btn.dataset.abKpi;
+          renderAbTest();
+        });
+      });
+      $("abCurveScopeToggle")?.querySelectorAll("[data-ab-curve-scope]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.abTestCurveScope = btn.dataset.abCurveScope;
+          renderAbTest();
+        });
+      });
+      bindAbCurveHover(activeCurveSeries, activeKpiMeta.key, activeKpiMeta.label, activeKpiMeta.fmt);
+
       $("abEditBtn")?.addEventListener("click", () => {
         state.abTestEditingId = t.test_id;
         state.abTestShowForm = true;
@@ -6232,15 +6503,8 @@
         state.abTestShowChannels = !state.abTestShowChannels;
         renderAbTest();
       });
-      $("abChartMetricPills")?.querySelectorAll("[data-ab-chart-metric]").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          state.abTestChartMetric = btn.dataset.abChartMetric;
-          renderAbTest();
-        });
-      });
     }
   }
-
   async function renderActiveTab() {
     $("pageTitle").textContent = TAB_TITLES[state.tab] || "喵助理";
     $("historyDateControls").classList.toggle("hidden", !["overview", "analysis", "explorer"].includes(state.tab));
