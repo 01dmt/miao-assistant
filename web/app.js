@@ -88,6 +88,9 @@
     abTestFilterStatus: "all",
     abTestViewMode: "calendar", // "calendar" | "list"
     abTestCalMonth: "", // "YYYY-MM"
+    abTestGranularity: "live", // "live" | "daily"
+    abTestLiveDate: "", // "" = latest available live date
+    abTestDailyDays: 14, // 7 | 14 | 30
     abTestCurveScope: "day", // "day" | "window"
     abTestMode: "totals",
     abTestChartMetric: "uv",
@@ -5602,56 +5605,78 @@
     return parts.join(" ");
   }
 
-  function renderAbSmoothCurveChart(series, metricKey, metricLabel, fmt) {
+  function renderAbSmoothCurveChart(series, metricKey, metricLabel, fmt, opts = {}) {
+    const isDaily = opts.granularity === "daily";
+    const showScopeToggle = !isDaily && opts.hasSelectedTest;
     if (!series || !series.length) {
-      return `<div class="empty-state" style="padding:36px 0;">暂无可展示的分小时曲线数据</div>`;
+      return `<div class="empty-state" style="padding:36px 0;">${isDaily ? "暂无近期正式日结数据" : "暂无可展示的分小时实时快照数据"}</div>`;
     }
     const vals = [];
     series.forEach((pt) => {
       const tv = pt.test?.[metricKey];
       const yv = pt.yesterday?.[metricKey];
       if (isNum(tv)) vals.push(Number(tv));
-      if (isNum(yv)) vals.push(Number(yv));
+      if (!isDaily && isNum(yv)) vals.push(Number(yv));
     });
     if (!vals.length) {
-      return `<div class="empty-state" style="padding:36px 0;">当前时段及昨日同时段均无「${esc(metricLabel)}」整点数据</div>`;
+      return `<div class="empty-state" style="padding:36px 0;">当前范围暂无「${esc(metricLabel)}」数据</div>`;
     }
 
     const rawMax = Math.max(...vals, 0.0001);
-    // Nice ceiling
     const maxV = fmt === "pct"
       ? Math.max(0.01, Math.ceil(rawMax * 100 / 2) * 2 / 100)
       : Math.max(4, Math.ceil(rawMax * 1.15));
 
     const W = 880;
-    const H = 260;
-    const padL = 52, padR = 22, padT = 22, padB = 34;
+    const H = 265;
+    const padL = 52, padR = 22, padT = 26, padB = 34;
     const plotW = W - padL - padR;
     const plotH = H - padT - padB;
     const n = series.length;
     const xAt = (i) => n === 1 ? (padL + plotW / 2) : (padL + (i / (n - 1)) * plotW);
     const yAt = (v) => padT + plotH - (Math.max(0, Number(v)) / maxV) * plotH;
 
-    // Test window highlight band
-    let bandHtml = "";
-    const inIdx = [];
-    series.forEach((pt, i) => { if (pt.in_test) inIdx.push(i); });
-    if (inIdx.length && inIdx.length < n) {
-      const firstI = inIdx[0];
-      const lastI = inIdx[inIdx.length - 1];
-      const stepHalf = n > 1 ? (plotW / (n - 1)) * 0.45 : 20;
-      const bx1 = Math.max(padL, xAt(firstI) - stepHalf);
-      const bx2 = Math.min(W - padR, xAt(lastI) + stepHalf);
-      bandHtml = `
-        <rect x="${bx1.toFixed(1)}" y="${padT}" width="${Math.max(6, bx2 - bx1).toFixed(1)}" height="${plotH}"
-              fill="rgba(37, 99, 235, 0.08)" rx="4" />
-        <line x1="${bx1.toFixed(1)}" y1="${padT}" x2="${bx1.toFixed(1)}" y2="${padT + plotH}" stroke="#2563eb" stroke-dasharray="4,3" stroke-opacity="0.55" />
-        <line x1="${bx2.toFixed(1)}" y1="${padT}" x2="${bx2.toFixed(1)}" y2="${padT + plotH}" stroke="#2563eb" stroke-dasharray="4,3" stroke-opacity="0.55" />
-        <text x="${((bx1 + bx2) / 2).toFixed(1)}" y="${padT + 13}" text-anchor="middle" fill="#2563eb" font-size="10.5" font-weight="600">本次 A/B 测试时段</text>
-      `;
+    // Highlight band (live mode) OR vertical A/B test event markers (daily mode)
+    let annotationHtml = "";
+    let hasHighlightBand = false;
+    if (!isDaily) {
+      const inIdx = [];
+      series.forEach((pt, i) => { if (pt.in_test) inIdx.push(i); });
+      if (inIdx.length && inIdx.length < n) {
+        hasHighlightBand = true;
+        const firstI = inIdx[0];
+        const lastI = inIdx[inIdx.length - 1];
+        const stepHalf = n > 1 ? (plotW / (n - 1)) * 0.45 : 20;
+        const bx1 = Math.max(padL, xAt(firstI) - stepHalf);
+        const bx2 = Math.min(W - padR, xAt(lastI) + stepHalf);
+        annotationHtml = `
+          <rect x="${bx1.toFixed(1)}" y="${padT}" width="${Math.max(6, bx2 - bx1).toFixed(1)}" height="${plotH}"
+                fill="rgba(37, 99, 235, 0.08)" rx="4" />
+          <line x1="${bx1.toFixed(1)}" y1="${padT}" x2="${bx1.toFixed(1)}" y2="${padT + plotH}" stroke="#2563eb" stroke-dasharray="4,3" stroke-opacity="0.55" />
+          <line x1="${bx2.toFixed(1)}" y1="${padT}" x2="${bx2.toFixed(1)}" y2="${padT + plotH}" stroke="#2563eb" stroke-dasharray="4,3" stroke-opacity="0.55" />
+          <text x="${((bx1 + bx2) / 2).toFixed(1)}" y="${padT + 13}" text-anchor="middle" fill="#2563eb" font-size="10.5" font-weight="600">${esc(opts.bandLabel || "A/B 测试时段")}</text>
+        `;
+      }
+    } else {
+      const markerParts = [];
+      series.forEach((pt, i) => {
+        const dTests = pt.tests || [];
+        if (!dTests.length) return;
+        const cx = xAt(i);
+        const firstT = dTests[0];
+        const col = firstT.verdict === "positive" ? "#059669" : (firstT.verdict === "negative" ? "#dc2626" : "#f97316");
+        const tag = dTests.length > 1 ? `${firstT.change_type}+${dTests.length - 1}` : firstT.change_type;
+        markerParts.push(`
+          <line x1="${cx.toFixed(1)}" y1="${padT}" x2="${cx.toFixed(1)}" y2="${padT + plotH}" stroke="${col}" stroke-width="1.5" stroke-dasharray="4,3" stroke-opacity="0.7" />
+          <g class="ab-daily-marker" data-ab-select="${esc(firstT.test_id)}" style="cursor:pointer;">
+            <rect x="${(cx - 22).toFixed(1)}" y="${(padT - 18).toFixed(1)}" width="44" height="16" rx="8" fill="${col}" />
+            <text x="${cx.toFixed(1)}" y="${(padT - 7).toFixed(1)}" text-anchor="middle" fill="#fff" font-size="9.5" font-weight="700">${esc(tag.slice(0, 4))}</text>
+          </g>
+        `);
+      });
+      annotationHtml = markerParts.join("");
     }
 
-    // Horizontal grid lines (4 intervals like Sycm)
     const yTicks = [0, 0.25, 0.5, 0.75, 1].map((frac) => {
       const y = padT + plotH * (1 - frac);
       const v = maxV * frac;
@@ -5662,45 +5687,52 @@
       `;
     }).join("");
 
-    // X-axis labels
-    const xStep = n > 18 ? 2 : (n > 12 ? 2 : 1);
+    const xStep = n > 18 ? 2 : (n > 14 ? 2 : 1);
     const xTicks = series.map((pt, i) => {
       if (i % xStep !== 0 && i !== n - 1) return "";
       return `<text x="${xAt(i).toFixed(1)}" y="${H - 10}" text-anchor="middle" fill="var(--muted)" font-size="11">${esc(pt.hour_label)}</text>`;
     }).join("");
 
-    const yPts = series.map((pt, i) => isNum(pt.yesterday?.[metricKey]) ? { x: xAt(i), y: yAt(pt.yesterday[metricKey]), v: Number(pt.yesterday[metricKey]) } : null);
+    const yPts = isDaily ? [] : series.map((pt, i) => isNum(pt.yesterday?.[metricKey]) ? { x: xAt(i), y: yAt(pt.yesterday[metricKey]), v: Number(pt.yesterday[metricKey]) } : null);
     const tPts = series.map((pt, i) => isNum(pt.test?.[metricKey]) ? { x: xAt(i), y: yAt(pt.test[metricKey]), v: Number(pt.test[metricKey]) } : null);
 
-    const yPath = _abSmoothPath(yPts);
+    const yPath = isDaily ? "" : _abSmoothPath(yPts);
     const tPath = _abSmoothPath(tPts);
 
-    // Single isolated points rendered as subtle dots so 1-point data is still visible
-    const isolatedDots = [
-      ...yPts.map((pt, i) => (pt && !yPts[i - 1] && !yPts[i + 1]) ? `<circle cx="${pt.x.toFixed(1)}" cy="${pt.y.toFixed(1)}" r="3.5" fill="#eab308" />` : ""),
-      ...tPts.map((pt, i) => (pt && !tPts[i - 1] && !tPts[i + 1]) ? `<circle cx="${pt.x.toFixed(1)}" cy="${pt.y.toFixed(1)}" r="3.5" fill="#2563eb" />` : ""),
-    ].join("");
+    const dotsHtml = isDaily
+      ? tPts.map((pt, i) => {
+          if (!pt) return "";
+          const hasTest = (series[i].tests || []).length > 0;
+          return `<circle cx="${pt.x.toFixed(1)}" cy="${pt.y.toFixed(1)}" r="${hasTest ? "4.5" : "2.8"}" fill="${hasTest ? "#f97316" : "#2563eb"}" stroke="#fff" stroke-width="1.2" />`;
+        }).join("")
+      : [
+          ...yPts.map((pt, i) => (pt && !yPts[i - 1] && !yPts[i + 1]) ? `<circle cx="${pt.x.toFixed(1)}" cy="${pt.y.toFixed(1)}" r="3.5" fill="#eab308" />` : ""),
+          ...tPts.map((pt, i) => (pt && !tPts[i - 1] && !tPts[i + 1]) ? `<circle cx="${pt.x.toFixed(1)}" cy="${pt.y.toFixed(1)}" r="3.5" fill="#2563eb" />` : ""),
+        ].join("");
 
     return `
       <div class="ab-curve-wrap" id="abCurveWrap">
         <div class="ab-curve-legend-row">
           <div class="ab-chart-legend" style="margin:0;">
-            <span><i class="ab-swatch" style="background:#2563eb;"></i>${esc(metricLabel)}</span>
-            <span><i class="ab-swatch" style="background:#eab308;"></i>昨日${esc(metricLabel)}</span>
-            ${inIdx.length && inIdx.length < n ? `<span><i class="ab-swatch" style="background:rgba(37,99,235,0.2);border:1px dashed #2563eb;"></i>测试时段高亮</span>` : ""}
+            <span><i class="ab-swatch" style="background:#2563eb;"></i>${isDaily ? `每日${esc(metricLabel)}` : esc(metricLabel)}</span>
+            ${!isDaily ? `<span><i class="ab-swatch" style="background:#eab308;"></i>昨日${esc(metricLabel)}</span>` : ""}
+            ${hasHighlightBand ? `<span><i class="ab-swatch" style="background:rgba(37,99,235,0.2);border:1px dashed #2563eb;"></i>测试时段高亮</span>` : ""}
+            ${isDaily ? `<span><i class="ab-swatch" style="background:#f97316;"></i>A/B 测试改动日（点击顶部徽章查看复盘）</span>` : ""}
           </div>
-          <div class="preset-group" id="abCurveScopeToggle">
-            <button type="button" class="pill ${state.abTestCurveScope === "day" ? "active" : ""}" data-ab-curve-scope="day">全天曲线</button>
-            <button type="button" class="pill ${state.abTestCurveScope === "window" ? "active" : ""}" data-ab-curve-scope="window">仅测试时段</button>
-          </div>
+          ${showScopeToggle ? `
+            <div class="preset-group" id="abCurveScopeToggle">
+              <button type="button" class="pill ${state.abTestCurveScope === "day" ? "active" : ""}" data-ab-curve-scope="day">全天曲线</button>
+              <button type="button" class="pill ${state.abTestCurveScope === "window" ? "active" : ""}" data-ab-curve-scope="window">仅测试时段</button>
+            </div>
+          ` : ""}
         </div>
         <div class="ab-curve-stage" id="abCurveStage">
-          <svg id="abCurveSvg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet" style="width:100%;height:auto;max-height:280px;display:block;">
+          <svg id="abCurveSvg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet" style="width:100%;height:auto;max-height:285px;display:block;">
             ${yTicks}
-            ${bandHtml}
+            ${annotationHtml}
             ${yPath ? `<path d="${yPath}" fill="none" stroke="#eab308" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />` : ""}
             ${tPath ? `<path d="${tPath}" fill="none" stroke="#2563eb" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />` : ""}
-            ${isolatedDots}
+            ${dotsHtml}
             <line id="abCrosshair" x1="0" y1="${padT}" x2="0" y2="${padT + plotH}" stroke="var(--muted)" stroke-width="1" stroke-opacity="0.45" style="display:none;" />
             <circle id="abDotYest" cx="0" cy="0" r="4.5" fill="#eab308" stroke="#fff" stroke-width="1.5" style="display:none;" />
             <circle id="abDotTest" cx="0" cy="0" r="5" fill="#2563eb" stroke="#fff" stroke-width="1.5" style="display:none;" />
@@ -5713,7 +5745,8 @@
     `;
   }
 
-  function bindAbCurveHover(series, metricKey, metricLabel, fmt) {
+  function bindAbCurveHover(series, metricKey, metricLabel, fmt, opts = {}) {
+    const isDaily = opts.granularity === "daily";
     const svg = $("abCurveSvg");
     const overlay = $("abHoverOverlay");
     const crosshair = $("abCrosshair");
@@ -5726,7 +5759,7 @@
     const vals = [];
     series.forEach((pt) => {
       if (isNum(pt.test?.[metricKey])) vals.push(Number(pt.test[metricKey]));
-      if (isNum(pt.yesterday?.[metricKey])) vals.push(Number(pt.yesterday[metricKey]));
+      if (!isDaily && isNum(pt.yesterday?.[metricKey])) vals.push(Number(pt.yesterday[metricKey]));
     });
     if (!vals.length) return;
     const rawMax = Math.max(...vals, 0.0001);
@@ -5734,7 +5767,7 @@
       ? Math.max(0.01, Math.ceil(rawMax * 100 / 2) * 2 / 100)
       : Math.max(4, Math.ceil(rawMax * 1.15));
 
-    const W = 880, H = 260, padL = 52, padR = 22, padT = 22, padB = 34;
+    const W = 880, H = 265, padL = 52, padR = 22, padT = 26, padB = 34;
     const plotW = W - padL - padR;
     const plotH = H - padT - padB;
     const n = series.length;
@@ -5754,7 +5787,7 @@
       crosshair.style.display = "";
 
       const tv = pt.test?.[metricKey];
-      const yv = pt.yesterday?.[metricKey];
+      const yv = isDaily ? null : pt.yesterday?.[metricKey];
       if (isNum(tv)) {
         dotTest.setAttribute("cx", cx.toFixed(1));
         dotTest.setAttribute("cy", yAt(tv).toFixed(1));
@@ -5762,7 +5795,7 @@
       } else {
         dotTest.style.display = "none";
       }
-      if (isNum(yv)) {
+      if (!isDaily && isNum(yv)) {
         dotYest.setAttribute("cx", cx.toFixed(1));
         dotYest.setAttribute("cy", yAt(yv).toFixed(1));
         dotYest.style.display = "";
@@ -5770,31 +5803,45 @@
         dotYest.style.display = "none";
       }
 
-      let diffLine = "";
-      if (isNum(tv) && isNum(yv)) {
-        const d = Number(tv) - Number(yv);
-        const cls = d > 0 ? "ab-kpi-up" : (d < 0 ? "ab-kpi-down" : "muted");
-        if (fmt === "pct") {
-          diffLine = `<div class="ab-tip-diff ${cls}">较昨日 ${d > 0 ? "+" : ""}${(d * 100).toFixed(2)}pp</div>`;
-        } else if (Number(yv) > 0) {
-          diffLine = `<div class="ab-tip-diff ${cls}">较昨日 ${d > 0 ? "+" : ""}${((d / Number(yv)) * 100).toFixed(1)}%</div>`;
+      let bodyHtml = "";
+      if (isDaily) {
+        const dTests = pt.tests || [];
+        bodyHtml = `
+          <div class="ab-tip-head">
+            <strong>${esc(pt.date || pt.hour_label)}</strong>
+            ${dTests.length ? `<span class="badge amber" style="font-size:10px;padding:1px 6px;">${dTests.length} 项测试</span>` : `<span class="muted" style="font-size:10.5px;">正式日结</span>`}
+          </div>
+          <div class="ab-tip-row"><span><i class="ab-swatch" style="background:#2563eb;"></i>${esc(metricLabel)}</span><strong>${esc(fmtAbVal(tv, fmt))}</strong></div>
+          ${dTests.map((dt) => `<div class="ab-tip-diff" style="color:var(--accent);">★ ${esc(dt.change_type)} · ${esc(dt.name)}</div>`).join("")}
+        `;
+      } else {
+        let diffLine = "";
+        if (isNum(tv) && isNum(yv)) {
+          const d = Number(tv) - Number(yv);
+          const cls = d > 0 ? "ab-kpi-up" : (d < 0 ? "ab-kpi-down" : "muted");
+          if (fmt === "pct") {
+            diffLine = `<div class="ab-tip-diff ${cls}">较昨日 ${d > 0 ? "+" : ""}${(d * 100).toFixed(2)}pp</div>`;
+          } else if (Number(yv) > 0) {
+            diffLine = `<div class="ab-tip-diff ${cls}">较昨日 ${d > 0 ? "+" : ""}${((d / Number(yv)) * 100).toFixed(1)}%</div>`;
+          }
         }
+        bodyHtml = `
+          <div class="ab-tip-head">
+            <strong>${esc(pt.hour_label)}</strong>
+            ${pt.in_test ? `<span class="badge blue" style="font-size:10px;padding:1px 6px;">测试时段</span>` : `<span class="muted" style="font-size:10.5px;">${esc(pt.window)}</span>`}
+          </div>
+          <div class="ab-tip-row"><span><i class="ab-swatch" style="background:#2563eb;"></i>${esc(metricLabel)}</span><strong>${esc(fmtAbVal(tv, fmt))}</strong></div>
+          <div class="ab-tip-row"><span><i class="ab-swatch" style="background:#eab308;"></i>昨日${esc(metricLabel)}</span><strong>${esc(fmtAbVal(yv, fmt))}</strong></div>
+          ${diffLine}
+        `;
       }
 
-      tip.innerHTML = `
-        <div class="ab-tip-head">
-          <strong>${esc(pt.hour_label)}</strong>
-          ${pt.in_test ? `<span class="badge blue" style="font-size:10px;padding:1px 6px;">测试时段</span>` : `<span class="muted" style="font-size:10.5px;">非测试时段</span>`}
-        </div>
-        <div class="ab-tip-row"><span><i class="ab-swatch" style="background:#2563eb;"></i>${esc(metricLabel)}</span><strong>${esc(fmtAbVal(tv, fmt))}</strong></div>
-        <div class="ab-tip-row"><span><i class="ab-swatch" style="background:#eab308;"></i>昨日${esc(metricLabel)}</span><strong>${esc(fmtAbVal(yv, fmt))}</strong></div>
-        ${diffLine}
-      `;
+      tip.innerHTML = bodyHtml;
       tip.classList.remove("hidden");
 
       const stageRect = stage.getBoundingClientRect();
       const pxX = (cx / W) * rect.width;
-      const tipW = tip.offsetWidth || 180;
+      const tipW = tip.offsetWidth || 185;
       const left = pxX + 14 + tipW > stageRect.width ? Math.max(8, pxX - tipW - 14) : (pxX + 14);
       tip.style.left = `${left}px`;
       tip.style.top = `18px`;
@@ -5812,7 +5859,6 @@
     const [yy, mm] = monthStr.split("-").map(Number);
     const firstDay = new Date(yy, mm - 1, 1);
     const daysInMonth = new Date(yy, mm, 0).getDate();
-    // Monday = 0 .. Sunday = 6
     const startOffset = (firstDay.getDay() + 6) % 7;
     const todayIso = _localTodayIso();
 
@@ -5897,6 +5943,25 @@
       state.abTestCalMonth = refDate;
     }
 
+    const gran = state.abTestGranularity === "daily" ? "daily" : "live";
+
+    // Always load recent overview curve (live or daily) for the focused link!
+    let curveData = null;
+    if (focusItemId) {
+      try {
+        curveData = await api("/api/ab_tests/curve", {
+          item_id: focusItemId,
+          shop: state.shop,
+          granularity: gran,
+          date: gran === "live" ? state.abTestLiveDate : "",
+          days: gran === "daily" ? state.abTestDailyDays : "",
+          test_id: state.abTestSelectedId || "",
+        });
+      } catch (err) {
+        curveData = { _error: err.message };
+      }
+    }
+
     let report = null;
     if (state.abTestSelectedId) {
       try {
@@ -5920,7 +5985,7 @@
       return `<option value="${s}">${s}:00</option>`;
     }).join("");
 
-    const presetDay = state.abTestPresetDate || _localTodayIso();
+    const presetDay = state.abTestPresetDate || (curveData?.target_date || _localTodayIso());
     const defaultStart = editingTest ? _splitIsoToDateHour(editingTest.start_at, false) : { date: presetDay, hour: "00" };
     const defaultOngoing = editingTest ? !editingTest.end_at : false;
     const defaultEnd = editingTest && editingTest.end_at
@@ -5928,10 +5993,10 @@
       : { date: presetDay, hour: "12" };
     const defaultType = editingTest ? editingTest.change_type : "主图";
 
-    // 1. Single-link product switcher cards (identical style to 投流)
+    // 1. Single-link product switcher cards
     const abSwitcherHtml = renderProductSwitcherCard({
       title: `选择关注商品（共 ${watched.length} 款）`,
-      subtitle: "单链接聚焦：点击商品卡片切换该链接的测试日历与曲线复盘",
+      subtitle: "单链接聚焦：默认展示当前商品的实时曲线，可切换「实时 / 日」粒度，并结合下方测试日历复盘改动效果",
       items: watched,
       activeId: focusItemId,
       dataAttr: "data-ab-pick-item",
@@ -5949,13 +6014,13 @@
       },
     });
 
-    // 2. Create / Edit Form (focused on current active link)
+    // 2. Create / Edit Form
     const formHtml = state.abTestShowForm ? `
       <div class="card ab-form-card">
         <div class="card-head">
           <div>
             <div class="card-title">${editingTest ? "编辑 A/B 测试记录" : "新建 A/B 测试记录"}${activeItem ? ` · ${esc(activeItem.alias || activeItem.title)}` : ""}</div>
-            <div class="card-sub">记录本次改动起止时段后，自动生成曲线对比（今日 vs 昨日）及相邻前时段数据复盘</div>
+            <div class="card-sub">记录本次改动起止时段后，自动在曲线上高亮标出并生成相邻前时段 / 昨日同时段对比</div>
           </div>
           <button class="btn btn-ghost" id="abFormCancelTopBtn">收起</button>
         </div>
@@ -6009,83 +6074,107 @@
       </div>
     ` : "";
 
-    // 3. Past Tests Calendar / List Card for this link
-    const isCal = state.abTestViewMode !== "list";
-    const [calY, calM] = state.abTestCalMonth.split("-");
-    const listViewHtml = filteredTests.length ? `
-      <div class="ab-horiz-list">
-        ${filteredTests.map((t) => {
-          const active = t.test_id === state.abTestSelectedId;
-          const vm = AB_VERDICT_META[t.verdict] || AB_VERDICT_META.pending;
-          return `
-            <button type="button" class="ab-list-item ${active ? "active" : ""}" data-ab-select="${esc(t.test_id)}">
-              <div class="ab-list-top">
-                <span class="badge blue">${esc(t.change_type)}</span>
-                <span class="badge ${t.status === "running" ? "amber" : ""}">${t.status === "running" ? "进行中" : "已结束"}</span>
-                ${t.verdict !== "pending" ? `<span class="badge ${vm.cls}">${esc(vm.label)}</span>` : ""}
-              </div>
-              <div class="ab-list-name">${esc(t.name)}</div>
-              <div class="ab-list-window">
-                <span>${esc(t.window_label)}</span>
-                ${t.duration_hours ? `<span class="muted">${t.duration_hours}h</span>` : ""}
-              </div>
-            </button>
-          `;
-        }).join("")}
-      </div>
-    ` : `<div class="empty-state" style="padding:22px 0;">当前商品暂无 A/B 测试记录，点击右上角「＋ 新建测试记录」或日历上的「＋」即可开始记录。</div>`;
-
-    const historyCardHtml = `
-      <div class="card">
-        <div class="card-header" style="margin-bottom:10px;">
-          <div>
-            <div class="card-title">历史测试记录 · ${esc(activeItem ? (activeItem.alias || activeItem.title) : "未选择商品")} <span class="badge">${filteredTests.length} 条</span></div>
-            <div class="card-sub">${isCal ? "点击日历上的测试标签查看下方曲线与对比，点击日期右上角「＋」快速新建当日测试" : "点击测试卡片查看下方曲线与多时段对比"}</div>
-          </div>
-          <div class="toolbar">
-            ${isCal ? `
-              <div class="toolbar" style="gap:4px;">
-                <button type="button" class="btn btn-ghost" id="abCalPrevBtn">◀</button>
-                <strong style="min-width:86px;text-align:center;font-variant-numeric:tabular-nums;">${esc(calY)}年${esc(calM)}月</strong>
-                <button type="button" class="btn btn-ghost" id="abCalNextBtn">▶</button>
-                <button type="button" class="btn btn-ghost" id="abCalTodayBtn">本月</button>
-              </div>
-            ` : ""}
-            <div class="preset-group" id="abViewModeToggle">
-              <button type="button" class="pill ${isCal ? "active" : ""}" data-ab-view="calendar">日历</button>
-              <button type="button" class="pill ${!isCal ? "active" : ""}" data-ab-view="list">列表</button>
-            </div>
-            <div class="preset-group" id="abFilterStatus">
-              <button type="button" class="pill ${state.abTestFilterStatus === "all" ? "active" : ""}" data-ab-status="all">全部</button>
-              <button type="button" class="pill ${state.abTestFilterStatus === "running" ? "active" : ""}" data-ab-status="running">进行中</button>
-              <button type="button" class="pill ${state.abTestFilterStatus === "completed" ? "active" : ""}" data-ab-status="completed">已结束</button>
-            </div>
-          </div>
-        </div>
-        ${isCal ? renderAbCalendar(filteredTests, state.abTestSelectedId, state.abTestCalMonth) : listViewHtml}
-      </div>
-    `;
-
-    // 4. Detail Section: Sycm-style Core Overview (KPI Tabs + Smooth Dual Curve) + Comparison Table
-    let detailHtml = "";
+    // 3. Always-visible Core Overview + Smooth Curve Card (Live / Daily toggle)
+    const activeKpiMeta = AB_KPI_TABS.find((k) => k.key === state.abTestChartMetric) || AB_KPI_TABS[0];
     let activeCurveSeries = [];
-    let activeKpiMeta = AB_KPI_TABS[0];
+    let overviewCardHtml = "";
 
-    if (!state.abTestSelectedId) {
-      detailHtml = `
-        <div class="card">
-          <div class="empty-state" style="padding:40px 20px;">
-            <div style="font-size:15px;font-weight:700;margin-bottom:8px;">为当前链接创建一条 A/B 测试记录</div>
-            <div class="muted" style="max-width:480px;margin:0 auto 14px;">
-              例如 0 点更换主图跑到 12 点，创建记录后这里会展示类似生意参谋「核心概况」的可点击指标卡 + 今日/昨日平滑对比曲线，以及相邻前时段数据对比。
+    if (!focusItemId) {
+      overviewCardHtml = `<div class="card"><div class="empty-state">请先配置关注商品后查看单链接实时/日粒度曲线。</div></div>`;
+    } else if (curveData && curveData._error) {
+      overviewCardHtml = `<div class="card"><div class="empty-state">加载曲线数据失败：${esc(curveData._error)}</div></div>`;
+    } else if (curveData) {
+      const hasRep = Boolean(report && !report._error);
+      const useTestWindowKpis = (gran === "live" && hasRep && state.abTestCurveScope === "window");
+      const kpiTotals = useTestWindowKpis ? report.windows.test.totals : (curveData.kpis?.totals || {});
+      const kpiVsBase = useTestWindowKpis ? report.comparisons.vs_yesterday_same.totals : (curveData.kpis?.vs_baseline || {});
+      const kpiBaseLabel = useTestWindowKpis ? "较昨日同时段" : (curveData.kpis?.baseline_label || "较前日同时段");
+
+      if (gran === "live") {
+        if (hasRep && state.abTestCurveScope === "window") {
+          activeCurveSeries = report.hourly_series || [];
+        } else {
+          activeCurveSeries = curveData.series || [];
+        }
+      } else {
+        activeCurveSeries = curveData.series || [];
+      }
+
+      const availDates = curveData.available_dates || [];
+      const curLiveDate = curveData.target_date || "";
+      const granControlsHtml = gran === "live"
+        ? (availDates.length ? `
+            <select class="select" id="abLiveDateSelect" style="max-width:140px;">
+              ${availDates.slice(0, 14).map((d) => `<option value="${esc(d)}" ${d === curLiveDate ? "selected" : ""}>${esc(d)}${d === _localTodayIso() ? " (今)" : ""}</option>`).join("")}
+            </select>
+          ` : "")
+        : `
+            <div class="preset-group" id="abDailyDaysToggle">
+              <button type="button" class="pill ${state.abTestDailyDays === 7 ? "active" : ""}" data-ab-days="7">近 7 天</button>
+              <button type="button" class="pill ${state.abTestDailyDays === 14 ? "active" : ""}" data-ab-days="14">近 14 天</button>
+              <button type="button" class="pill ${state.abTestDailyDays === 30 ? "active" : ""}" data-ab-days="30">近 30 天</button>
             </div>
-            <button class="btn btn-primary" id="abDetailNewBtn">＋ 新建测试记录</button>
+          `;
+
+      const kpiStripHtml = `
+        <div class="ab-kpi-strip" id="abKpiStrip">
+          ${AB_KPI_TABS.map((k) => {
+            const isAct = k.key === activeKpiMeta.key;
+            const val = kpiTotals[k.key];
+            const cmp = kpiVsBase[k.key];
+            return `
+              <button type="button" class="ab-kpi-tab ${isAct ? "active" : ""}" data-ab-kpi="${k.key}">
+                <div class="ab-kpi-label">${esc(k.label)}</div>
+                <div class="ab-kpi-val">${esc(fmtAbVal(val, k.fmt))}</div>
+                <div class="ab-kpi-cmp">
+                  <span>${esc(kpiBaseLabel.split(" ")[0])}</span>
+                  ${fmtAbKpiDiff(cmp, k.fmt, k.goodDir)}
+                </div>
+              </button>
+            `;
+          }).join("")}
+        </div>
+      `;
+
+      const subInfo = gran === "live"
+        ? (curLiveDate ? `${curLiveDate} 实时累计（截至 ${curveData.latest_hour || "暂无整点"}）· 蓝线当日 vs 黄线昨日${curveData.highlight_test ? ` · 高亮测试：${curveData.highlight_test.name}` : ""}` : "暂无盘中实时快照")
+        : (curveData.start_date ? `正式日结 ${curveData.start_date} ~ ${curveData.end_date}（近 ${curveData.days} 天）· 橙色竖线为历史 A/B 测试改动日` : "暂无正式日结数据");
+
+      overviewCardHtml = `
+        <div class="card ab-overview-card">
+          <div class="card-header" style="margin-bottom:12px;">
+            <div>
+              <div class="card-title">
+                核心概况 · ${esc(activeItem ? (activeItem.alias || activeItem.title) : focusItemId)}
+                <span class="badge blue">${gran === "live" ? "实时粒度" : "日粒度"}</span>
+              </div>
+              <div class="card-sub">${esc(subInfo)}</div>
+            </div>
+            <div class="toolbar">
+              <div class="preset-group" id="abGranularityToggle">
+                <button type="button" class="pill ${gran === "live" ? "active" : ""}" data-ab-gran="live">实时</button>
+                <button type="button" class="pill ${gran === "daily" ? "active" : ""}" data-ab-gran="daily">日</button>
+              </div>
+              ${granControlsHtml}
+            </div>
+          </div>
+
+          ${kpiStripHtml}
+
+          <div style="margin-top:16px;">
+            ${renderAbSmoothCurveChart(activeCurveSeries, activeKpiMeta.key, activeKpiMeta.label, activeKpiMeta.fmt, {
+              granularity: gran,
+              hasSelectedTest: hasRep,
+              bandLabel: curveData.highlight_test ? `${curveData.highlight_test.change_type} · ${curveData.highlight_test.name}` : "A/B 测试时段",
+            })}
           </div>
         </div>
       `;
-    } else if (report && report._error) {
-      detailHtml = `<div class="card"><div class="empty-state">加载对比报告失败：${esc(report._error)}</div></div>`;
-    } else if (report) {
+    }
+
+    // 4. Selected Test Detail Comparison & Verdict Card (shown when a test record is selected)
+    let testDetailHtml = "";
+    if (report && !report._error) {
       const t = report.test;
       const wTest = report.windows.test;
       const wAdj = report.windows.adjacent_prev;
@@ -6099,38 +6188,6 @@
       const vm = AB_VERDICT_META[t.verdict] || AB_VERDICT_META.pending;
       const covDiffWarning = (!wTest.missing && !wAdj.missing && wTest.covered_hours !== wAdj.covered_hours)
         || (!wTest.missing && !wYest.missing && wTest.covered_hours !== wYest.covered_hours);
-
-      activeKpiMeta = AB_KPI_TABS.find((k) => k.key === state.abTestChartMetric) || AB_KPI_TABS[0];
-      activeCurveSeries = state.abTestCurveScope === "window"
-        ? (report.hourly_series || [])
-        : (report.day_curve || report.hourly_series || []);
-
-      const kpiStripHtml = `
-        <div class="ab-kpi-strip" id="abKpiStrip">
-          ${AB_KPI_TABS.map((k) => {
-            const isAct = k.key === activeKpiMeta.key;
-            const val = wTest.totals[k.key];
-            const yCmp = report.comparisons.vs_yesterday_same.totals[k.key];
-            const aCmp = (wAdj.covered_hours !== wTest.covered_hours
-              ? report.comparisons.vs_adjacent_prev.per_hour[k.key]
-              : report.comparisons.vs_adjacent_prev.totals[k.key]);
-            return `
-              <button type="button" class="ab-kpi-tab ${isAct ? "active" : ""}" data-ab-kpi="${k.key}">
-                <div class="ab-kpi-label">${esc(k.label)}</div>
-                <div class="ab-kpi-val">${esc(fmtAbVal(val, k.fmt))}</div>
-                <div class="ab-kpi-cmp">
-                  <span>较昨日同时段</span>
-                  ${fmtAbKpiDiff(yCmp, k.fmt, k.goodDir)}
-                </div>
-                <div class="ab-kpi-cmp">
-                  <span>较相邻前时段</span>
-                  ${fmtAbKpiDiff(aCmp, k.fmt, k.goodDir)}
-                </div>
-              </button>
-            `;
-          }).join("")}
-        </div>
-      `;
 
       const renderMetricRow = (r) => `
         <tr>
@@ -6163,56 +6220,17 @@
         ...(wYest.notes || []).map((n) => `昨日同时段：${n}`),
       ];
 
-      detailHtml = `
-        <div class="card ab-overview-card">
-          <div class="ab-detail-head" style="margin-bottom:12px;">
-            <div class="ab-detail-title-wrap">
-              <div>
-                <div class="ab-detail-badges">
-                  <span class="badge blue">${esc(t.change_type)}</span>
-                  <span class="badge ${t.status === "running" ? "amber" : ""}">${t.status === "running" ? "进行中" : "已结束"}</span>
-                  <span class="badge ${vm.cls}">${esc(vm.label)}</span>
-                  <span class="muted">测试时段：${esc(t.window_label)}（${t.duration_hours}h${t.auto_resolved_end ? " · 自动取至最新整点" : ""}）</span>
-                </div>
-                <h2 class="ab-detail-title">核心概况 · ${esc(t.name)}</h2>
-              </div>
-            </div>
-            <div class="toolbar">
-              <button class="btn" id="abEditBtn">编辑</button>
-              ${t.status === "running" ? `<button class="btn" id="abCompleteBtn">标记结束</button>` : `<button class="btn" id="abReopenBtn">重新开启</button>`}
-              <button class="btn btn-ghost" id="abDeleteBtn" style="color:var(--red);">删除</button>
-            </div>
-          </div>
-
-          ${t.note ? `<div class="ab-note-box" style="margin-top:0;margin-bottom:12px;"><strong>改动说明：</strong>${esc(t.note)}</div>` : ""}
-
-          ${kpiStripHtml}
-
-          <div style="margin-top:16px;">
-            ${renderAbSmoothCurveChart(activeCurveSeries, activeKpiMeta.key, activeKpiMeta.label, activeKpiMeta.fmt)}
-          </div>
-
-          <div class="ab-verdict-bar">
-            <span class="muted" style="font-weight:600;">复盘结论：</span>
-            <div class="preset-group" id="abVerdictPills">
-              ${Object.entries(AB_VERDICT_META).map(([k, meta]) => `
-                <button type="button" class="pill ${t.verdict === k ? "active" : ""}" data-ab-verdict="${k}">${esc(meta.label)}</button>
-              `).join("")}
-            </div>
-            <input type="text" id="abConclusionInput" class="input" style="flex:1;min-width:180px;" placeholder="填写复盘结论（如：点击率提升明显，保留新主图）" value="${esc(t.conclusion || "")}" />
-            <button class="btn btn-primary" id="abSaveVerdictBtn">保存结论</button>
-          </div>
-        </div>
-
+      testDetailHtml = `
         <div class="card">
-          <div class="card-head">
+          <div class="ab-detail-head" style="margin-bottom:10px;">
             <div>
-              <div class="card-title">多时段数据明细对比（本次测试 vs 相邻前时段 vs 昨日同时段）</div>
-              <div class="card-sub">
-                ${covDiffWarning && !isPerHour
-                  ? `提示：各窗口覆盖小时数不同（${wTest.covered_hours}h / ${wAdj.covered_hours}h / ${wYest.covered_hours}h），建议切换为「小时均值」以消除时长差异。`
-                  : "所有转化率、点击率、ROI 均按时段汇总分子分母重算；缺失整点显示 —，不填 0。"}
+              <div class="ab-detail-badges">
+                <span class="badge blue">${esc(t.change_type)}</span>
+                <span class="badge ${t.status === "running" ? "amber" : ""}">${t.status === "running" ? "进行中" : "已结束"}</span>
+                <span class="badge ${vm.cls}">${esc(vm.label)}</span>
+                <span class="muted">测试时段：${esc(t.window_label)}（${t.duration_hours}h${t.auto_resolved_end ? " · 自动取至最新整点" : ""}）</span>
               </div>
+              <div class="card-title">测试复盘 · ${esc(t.name)}</div>
             </div>
             <div class="toolbar">
               <div class="preset-group" id="abModeToggle">
@@ -6220,8 +6238,13 @@
                 <button type="button" class="pill ${isPerHour ? "active" : ""}" data-ab-mode="per_hour">小时均值</button>
               </div>
               <button type="button" class="btn" id="abToggleChannelsBtn">${state.abTestShowChannels ? "收起分渠道投流" : "展开分渠道投流"}</button>
+              <button class="btn" id="abEditBtn">编辑</button>
+              ${t.status === "running" ? `<button class="btn" id="abCompleteBtn">标记结束</button>` : `<button class="btn" id="abReopenBtn">重新开启</button>`}
+              <button class="btn btn-ghost" id="abDeleteBtn" style="color:var(--red);">删除</button>
             </div>
           </div>
+          ${t.note ? `<div class="ab-note-box" style="margin-top:0;margin-bottom:10px;"><strong>改动说明：</strong>${esc(t.note)}</div>` : ""}
+          ${covDiffWarning && !isPerHour ? `<div class="ab-cov-note">提示：各窗口覆盖小时数不同（${wTest.covered_hours}h / ${wAdj.covered_hours}h / ${wYest.covered_hours}h），建议切换为「小时均值」消除时长差异。</div>` : ""}
           ${covNotes.length ? `<div class="ab-cov-note">覆盖说明：${esc(covNotes.join(" ｜ "))}</div>` : ""}
           <div class="table-wrap">
             <table>
@@ -6253,18 +6276,86 @@
               </tbody>
             </table>
           </div>
+          <div class="ab-verdict-bar">
+            <span class="muted" style="font-weight:600;">复盘结论：</span>
+            <div class="preset-group" id="abVerdictPills">
+              ${Object.entries(AB_VERDICT_META).map(([k, meta]) => `
+                <button type="button" class="pill ${t.verdict === k ? "active" : ""}" data-ab-verdict="${k}">${esc(meta.label)}</button>
+              `).join("")}
+            </div>
+            <input type="text" id="abConclusionInput" class="input" style="flex:1;min-width:180px;" placeholder="填写复盘结论（如：点击率提升明显，保留新主图）" value="${esc(t.conclusion || "")}" />
+            <button class="btn btn-primary" id="abSaveVerdictBtn">保存结论</button>
+          </div>
         </div>
       `;
     }
 
+    // 5. Past Tests Calendar / List Card
+    const isCal = state.abTestViewMode !== "list";
+    const [calY, calM] = state.abTestCalMonth.split("-");
+    const listViewHtml = filteredTests.length ? `
+      <div class="ab-horiz-list">
+        ${filteredTests.map((t) => {
+          const active = t.test_id === state.abTestSelectedId;
+          const vm = AB_VERDICT_META[t.verdict] || AB_VERDICT_META.pending;
+          return `
+            <button type="button" class="ab-list-item ${active ? "active" : ""}" data-ab-select="${esc(t.test_id)}">
+              <div class="ab-list-top">
+                <span class="badge blue">${esc(t.change_type)}</span>
+                <span class="badge ${t.status === "running" ? "amber" : ""}">${t.status === "running" ? "进行中" : "已结束"}</span>
+                ${t.verdict !== "pending" ? `<span class="badge ${vm.cls}">${esc(vm.label)}</span>` : ""}
+              </div>
+              <div class="ab-list-name">${esc(t.name)}</div>
+              <div class="ab-list-window">
+                <span>${esc(t.window_label)}</span>
+                ${t.duration_hours ? `<span class="muted">${t.duration_hours}h</span>` : ""}
+              </div>
+            </button>
+          `;
+        }).join("")}
+      </div>
+    ` : `<div class="empty-state" style="padding:22px 0;">当前商品暂无 A/B 测试记录，点击右上角「＋ 新建测试记录」或日历上的「＋」即可开始记录。</div>`;
+
+    const historyCardHtml = `
+      <div class="card">
+        <div class="card-header" style="margin-bottom:10px;">
+          <div>
+            <div class="card-title">历史测试日历 · ${esc(activeItem ? (activeItem.alias || activeItem.title) : "未选择商品")} <span class="badge">${filteredTests.length} 条</span></div>
+            <div class="card-sub">${isCal ? "点击日历上的测试标签定位曲线并查看多时段对比，点击日期右上角「＋」新建当日测试" : "点击测试卡片查看多时段对比与曲线"}</div>
+          </div>
+          <div class="toolbar">
+            ${isCal ? `
+              <div class="toolbar" style="gap:4px;">
+                <button type="button" class="btn btn-ghost" id="abCalPrevBtn">◀</button>
+                <strong style="min-width:86px;text-align:center;font-variant-numeric:tabular-nums;">${esc(calY)}年${esc(calM)}月</strong>
+                <button type="button" class="btn btn-ghost" id="abCalNextBtn">▶</button>
+                <button type="button" class="btn btn-ghost" id="abCalTodayBtn">本月</button>
+              </div>
+            ` : ""}
+            <div class="preset-group" id="abViewModeToggle">
+              <button type="button" class="pill ${isCal ? "active" : ""}" data-ab-view="calendar">日历</button>
+              <button type="button" class="pill ${!isCal ? "active" : ""}" data-ab-view="list">列表</button>
+            </div>
+            <div class="preset-group" id="abFilterStatus">
+              <button type="button" class="pill ${state.abTestFilterStatus === "all" ? "active" : ""}" data-ab-status="all">全部</button>
+              <button type="button" class="pill ${state.abTestFilterStatus === "running" ? "active" : ""}" data-ab-status="running">进行中</button>
+              <button type="button" class="pill ${state.abTestFilterStatus === "completed" ? "active" : ""}" data-ab-status="completed">已结束</button>
+            </div>
+          </div>
+        </div>
+        ${isCal ? renderAbCalendar(filteredTests, state.abTestSelectedId, state.abTestCalMonth) : listViewHtml}
+      </div>
+    `;
+
     $("viewRoot").innerHTML = `
       ${abSwitcherHtml}
       ${formHtml}
-      ${detailHtml}
+      ${overviewCardHtml}
+      ${testDetailHtml}
       ${historyCardHtml}
     `;
 
-    // Bind product card switcher (single-link focus)
+    // Bind product card switcher
     $("viewRoot").querySelectorAll("[data-ab-pick-item]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const iid = btn.dataset.abPickItem;
@@ -6272,6 +6363,7 @@
         state.hourlyFocusItemId = iid;
         state.watchedAdsItemId = iid;
         state.abTestSelectedId = "";
+        state.abTestLiveDate = "";
         renderAbTest();
       });
     });
@@ -6279,14 +6371,46 @@
 
     const openNewForm = (presetDate = "") => {
       state.abTestEditingId = "";
-      state.abTestPresetDate = presetDate || _localTodayIso();
+      state.abTestPresetDate = presetDate || (curveData?.target_date || _localTodayIso());
       state.abTestShowForm = true;
       renderAbTest();
     };
     $("abNewBtn")?.addEventListener("click", () => openNewForm(""));
-    $("abDetailNewBtn")?.addEventListener("click", () => openNewForm(""));
 
-    // Bind calendar / list controls
+    // Bind granularity & curve controls
+    $("abGranularityToggle")?.querySelectorAll("[data-ab-gran]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const next = btn.dataset.abGran;
+        if (next === state.abTestGranularity) return;
+        state.abTestGranularity = next;
+        renderAbTest();
+      });
+    });
+    $("abLiveDateSelect")?.addEventListener("change", (e) => {
+      state.abTestLiveDate = e.target.value;
+      renderAbTest();
+    });
+    $("abDailyDaysToggle")?.querySelectorAll("[data-ab-days]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.abTestDailyDays = Number(btn.dataset.abDays) || 14;
+        renderAbTest();
+      });
+    });
+    $("abKpiStrip")?.querySelectorAll("[data-ab-kpi]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.abTestChartMetric = btn.dataset.abKpi;
+        renderAbTest();
+      });
+    });
+    $("abCurveScopeToggle")?.querySelectorAll("[data-ab-curve-scope]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.abTestCurveScope = btn.dataset.abCurveScope;
+        renderAbTest();
+      });
+    });
+    bindAbCurveHover(activeCurveSeries, activeKpiMeta.key, activeKpiMeta.label, activeKpiMeta.fmt, { granularity: gran });
+
+    // Bind calendar / list / daily-marker selection
     $("abViewModeToggle")?.querySelectorAll("[data-ab-view]").forEach((btn) => {
       btn.addEventListener("click", () => {
         state.abTestViewMode = btn.dataset.abView;
@@ -6317,9 +6441,14 @@
         openNewForm(btn.dataset.abAddDate);
       });
     });
-    $("viewRoot").querySelectorAll("[data-ab-select]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        state.abTestSelectedId = btn.dataset.abSelect;
+    $("viewRoot").querySelectorAll("[data-ab-select]").forEach((el) => {
+      el.addEventListener("click", () => {
+        const tid = el.dataset.abSelect;
+        state.abTestSelectedId = tid;
+        const picked = itemTests.find((x) => x.test_id === tid);
+        if (picked && picked.start_at && gran === "live") {
+          state.abTestLiveDate = String(picked.start_at).slice(0, 10);
+        }
         renderAbTest();
       });
     });
@@ -6415,6 +6544,7 @@
           if (res.saved?.test_id) {
             state.abTestSelectedId = res.saved.test_id;
             state.abTestCalMonth = String(res.saved.start_at || "").slice(0, 7) || state.abTestCalMonth;
+            if (gran === "live") state.abTestLiveDate = String(res.saved.start_at || "").slice(0, 10);
           }
           await renderAbTest();
         } catch (err) {
@@ -6423,23 +6553,9 @@
       });
     }
 
-    // Bind KPI tabs, smooth curve hover, and detail controls
+    // Bind selected test detail actions
     if (report && !report._error) {
       const t = report.test;
-      $("abKpiStrip")?.querySelectorAll("[data-ab-kpi]").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          state.abTestChartMetric = btn.dataset.abKpi;
-          renderAbTest();
-        });
-      });
-      $("abCurveScopeToggle")?.querySelectorAll("[data-ab-curve-scope]").forEach((btn) => {
-        btn.addEventListener("click", () => {
-          state.abTestCurveScope = btn.dataset.abCurveScope;
-          renderAbTest();
-        });
-      });
-      bindAbCurveHover(activeCurveSeries, activeKpiMeta.key, activeKpiMeta.label, activeKpiMeta.fmt);
-
       $("abEditBtn")?.addEventListener("click", () => {
         state.abTestEditingId = t.test_id;
         state.abTestShowForm = true;

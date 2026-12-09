@@ -360,6 +360,19 @@ class TestAbTestModule(unittest.TestCase):
             # Delete
             d_res = _req("POST", "/api/ab_tests", {"action": "delete", "test_id": tid, "shop": self.shop})
             self.assertEqual(len(d_res["tests"]), 0)
+
+            # Live overview curve works even with zero test records
+            live_curve = _req("GET", f"/api/ab_tests/curve?item_id={self.item_id}&granularity=live")
+            self.assertEqual(live_curve["granularity"], "live")
+            self.assertEqual(live_curve["target_date"], "2026-12-09")
+            self.assertEqual(live_curve["kpis"]["totals"]["uv"], 500)
+            self.assertEqual(live_curve["kpis"]["baseline"]["uv"], 350)
+            self.assertEqual(len(live_curve["series"]), 23)
+
+            # Daily overview curve endpoint returns cleanly
+            daily_curve = _req("GET", f"/api/ab_tests/curve?item_id={self.item_id}&granularity=daily&days=14")
+            self.assertEqual(daily_curve["granularity"], "daily")
+            self.assertEqual(daily_curve["days"], 14)
         finally:
             httpd.shutdown()
             httpd.server_close()

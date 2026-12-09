@@ -933,3 +933,252 @@ def get_ab_test_report(
         "hourly_series": hourly_series,
         "day_curve": day_curve,
     }
+
+
+def _aggregate_daily_rows(rows: list[dict[str, Any]]) -> dict[str, float | None]:
+    """Aggregate a list of get_watched_daily rows into unified A/B KPI metrics."""
+    m = _empty_metrics_dict()
+    if not rows:
+        return m
+    sums: dict[str, float] = {}
+    has_k: set[str] = set()
+    for r in rows:
+        rm = r.get("metrics") or {}
+        for k in (
+            "uv", "pay_amt", "pay_buyers", "pay_units", "cart_cnt", "collect_cnt",
+            "search_item_uv", "search_item_pay_buyers",
+        ):
+            v = rm.get(k)
+            if v is not None:
+                sums[k] = sums.get(k, 0.0) + float(v)
+                has_k.add(k)
+        for ch in _AD_CHANNELS:
+            for suf in ("spend", "impressions", "clicks", "gmv", "dir_orders", "carts", "collects"):
+                k = f"{ch}_{suf}"
+                v = rm.get(k)
+                if v is not None:
+                    sums[k] = sums.get(k, 0.0) + float(v)
+                    has_k.add(k)
+    for k in has_k:
+        m[k] = sums[k]
+    return _finalize_derived_metrics(m)
+
+
+def _daily_row_to_point(r: dict[str, Any]) -> dict[str, float | None]:
+    rm = r.get("metrics") or {}
+    uv = rm.get("uv")
+    pay_byr = rm.get("pay_buyers")
+    cart_cnt = rm.get("cart_cnt")
+    ad_spend = ad_imp = ad_clk = ad_gmv = ad_dir = None
+    for ch in _AD_CHANNELS:
+        sp = rm.get(f"{ch}_spend")
+        im = rm.get(f"{ch}_impressions")
+        cl = rm.get(f"{ch}_clicks")
+        gm = rm.get(f"{ch}_gmv")
+        dr = rm.get(f"{ch}_dir_orders")
+        if sp is not None:
+            ad_spend = (ad_spend or 0.0) + float(sp)
+        if im is not None:
+            ad_imp = (ad_imp or 0.0) + float(im)
+        if cl is not None:
+            ad_clk = (ad_clk or 0.0) + float(cl)
+        if gm is not None:
+            ad_gmv = (ad_gmv or 0.0) + float(gm)
+        if dr is not None:
+            ad_dir = (ad_dir or 0.0) + float(dr)
+    return {
+        "uv": int(round(uv)) if uv is not None else None,
+        "pay_amt": _round(rm.get("pay_amt"), 2),
+        "pay_buyers": int(round(pay_byr)) if pay_byr is not None else None,
+        "pay_units": int(round(rm["pay_units"])) if rm.get("pay_units") is not None else None,
+        "pay_rate": _round(_safe_div(pay_byr, uv), 4),
+        "cart_cnt": int(round(cart_cnt)) if cart_cnt is not None else None,
+        "cart_rate": _round(_safe_div(cart_cnt, uv), 4),
+        "search_item_uv": int(round(rm["search_item_uv"])) if rm.get("search_item_uv") is not None else None,
+        "search_item_pay_buyers": int(round(rm["search_item_pay_buyers"])) if rm.get("search_item_pay_buyers") is not None else None,
+        "ad_spend": _round(ad_spend, 2) if ad_spend is not None else None,
+        "ad_impressions": int(round(ad_imp)) if ad_imp is not None else None,
+        "ad_clicks": int(round(ad_clk)) if ad_clk is not None else None,
+        "ad_ctr": _round(_safe_div(ad_clk, ad_imp), 4),
+        "ad_dir_orders": int(round(ad_dir)) if ad_dir is not None else None,
+        "ad_roi": _round(_safe_div(ad_gmv, ad_spend), 2),
+    }
+
+
+def get_item_overview_curve(
+    conn: sqlite3.Connection,
+    item_id: str,
+    shop: str | None = None,
+    *,
+    granularity: str = "live",
+    report_date: str | None = None,
+    days: int = 14,
+    test_id: str | None = None,
+) -> dict[str, Any]:
+    """Return single-link overview KPIs + recent curve in either 'live' (hourly) or 'daily' granularity."""
+    from . import query as mq
+
+    active_shop = _resolve_shop(conn, shop)
+    iid = str(item_id or "").strip()
+    if not iid:
+        raise ValueError("缺少 item_id")
+
+    gran = "daily" if str(granularity or "").strip().lower() == "daily" else "live"
+
+    # Load all tests for this item so we can annotate the curve with test windows/markers
+    item_tests = list_ab_tests(conn, shop=active_shop, item_id=iid).get("tests") or []
+    selected_test = next((t for t in item_tests if t["test_id"] == test_id), None) if test_id else None
+
+    if gran == "live":
+        hourly_cache: dict[str, dict[str, Any]] = {}
+        probe = _bq.get_hourly_live(conn, active_shop, report_date or None, all_snapshots=False)
+        avail_dates = probe.get("available_dates") or []
+        target_date = probe.get("report_date") or ""
+        if target_date:
+            hourly_cache[target_date] = probe
+
+        if not target_date:
+            return {
+                "shop": active_shop,
+                "item_id": iid,
+                "granularity": "live",
+                "target_date": "",
+                "available_dates": [],
+                "latest_hour": None,
+                "kpis": {
+                    "totals": _empty_metrics_dict(),
+                    "baseline": _empty_metrics_dict(),
+                    "vs_baseline": {},
+                    "baseline_label": "较前日同时段",
+                },
+                "series": [],
+                "markers": [],
+            }
+
+        day_rows = _extract_item_hourly_rows(hourly_cache, conn, active_shop, target_date, iid)
+        avail_hours = sorted(day_rows.keys())
+        latest_h = avail_hours[-1] if avail_hours else 0
+
+        # Determine highlight test window on target_date (prefer selected_test if on target_date, else first test on target_date)
+        hl_test = None
+        if selected_test and str(selected_test.get("start_at") or "").startswith(target_date):
+            hl_test = selected_test
+        else:
+            hl_test = next((t for t in item_tests if str(t.get("start_at") or "").startswith(target_date)), None)
+
+        hl_start_h = hl_end_h = None
+        if hl_test:
+            try:
+                sdt = _parse_hour_dt(hl_test["start_at"])
+                hl_start_h = sdt.hour
+                if hl_test.get("end_at"):
+                    edt = _parse_hour_dt(hl_test["end_at"])
+                    hl_end_h = 24 if (edt.hour == 0 and edt > sdt) else edt.hour
+                else:
+                    hl_end_h = latest_h or 23
+            except ValueError:
+                pass
+
+        # Compute today [00:00, latest_h] vs yesterday [00:00, latest_h]
+        day_dt = datetime.strptime(target_date, "%Y-%m-%d")
+        if latest_h > 0:
+            end_dt = day_dt + timedelta(hours=latest_h)
+            today_win = _compute_window_stats(hourly_cache, conn, active_shop, iid, day_dt, end_dt)
+            yest_win = _compute_window_stats(hourly_cache, conn, active_shop, iid, day_dt - timedelta(days=1), end_dt - timedelta(days=1))
+            totals = today_win["totals"]
+            baseline = yest_win["totals"]
+            vs_base = _compute_comparison_map(totals, baseline)
+        else:
+            totals = _empty_metrics_dict()
+            baseline = _empty_metrics_dict()
+            vs_base = {}
+
+        yest_date = (day_dt - timedelta(days=1)).strftime("%Y-%m-%d")
+        series: list[dict[str, Any]] = []
+        for hr in range(1, 24):
+            in_test = bool(hl_start_h is not None and hl_end_h is not None and (hl_start_h < hr <= hl_end_h))
+            series.append({
+                "hour_label": f"{hr:02d}:00",
+                "window": f"{hr - 1:02d}:00~{hr:02d}:00",
+                "date": target_date,
+                "hour": hr,
+                "in_test": in_test,
+                "test": _extract_slot_metrics(hourly_cache, conn, active_shop, target_date, iid, hr),
+                "yesterday": _extract_slot_metrics(hourly_cache, conn, active_shop, yest_date, iid, hr),
+            })
+
+        return {
+            "shop": active_shop,
+            "item_id": iid,
+            "granularity": "live",
+            "target_date": target_date,
+            "yesterday_date": yest_date,
+            "available_dates": avail_dates,
+            "latest_hour": f"{latest_h:02d}:00" if latest_h > 0 else None,
+            "highlight_test": hl_test,
+            "kpis": {
+                "totals": totals,
+                "baseline": baseline,
+                "vs_baseline": vs_base,
+                "baseline_label": f"较前日同时段 (00:00~{latest_h:02d}:00)" if latest_h > 0 else "较前日同时段",
+            },
+            "series": series,
+            "markers": [],
+        }
+
+    # Daily granularity (recent N settled days)
+    span_days = max(3, min(int(days or 14), 60))
+    daily_data = mq.get_watched_daily(conn, active_shop)
+    board = daily_data.get("board") or []
+    rec = next((b for b in board if str(b.get("item_id")) == iid), None)
+    all_rows = (rec.get("rows") or []) if rec else []
+
+    cur_rows = all_rows[-span_days:] if all_rows else []
+    prev_rows = all_rows[-(span_days * 2):-span_days] if len(all_rows) > span_days else []
+
+    totals = _aggregate_daily_rows(cur_rows)
+    baseline = _aggregate_daily_rows(prev_rows)
+    vs_base = _compute_comparison_map(totals, baseline)
+
+    tests_by_day: dict[str, list[dict[str, Any]]] = {}
+    for t in item_tests:
+        d_str = str(t.get("start_at") or "")[:10]
+        if d_str:
+            tests_by_day.setdefault(d_str, []).append({
+                "test_id": t["test_id"],
+                "name": t["name"],
+                "change_type": t["change_type"],
+                "verdict": t["verdict"],
+                "status": t["status"],
+                "window_label": t["window_label"],
+            })
+
+    series = []
+    for r in cur_rows:
+        dt = str(r["date"])
+        d_tests = tests_by_day.get(dt) or []
+        series.append({
+            "hour_label": dt[5:],
+            "window": dt,
+            "date": dt,
+            "in_test": bool(d_tests),
+            "test": _daily_row_to_point(r),
+            "yesterday": {},
+            "tests": d_tests,
+        })
+
+    return {
+        "shop": active_shop,
+        "item_id": iid,
+        "granularity": "daily",
+        "days": span_days,
+        "start_date": cur_rows[0]["date"] if cur_rows else "",
+        "end_date": cur_rows[-1]["date"] if cur_rows else "",
+        "kpis": {
+            "totals": totals,
+            "baseline": baseline,
+            "vs_baseline": vs_base,
+            "baseline_label": f"较前 {len(prev_rows)} 天" if prev_rows else "较上一周期",
+        },
+        "series": series,
+    }

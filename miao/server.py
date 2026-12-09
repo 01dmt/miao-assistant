@@ -746,6 +746,22 @@ def make_handler(
                             self._send_json({"error": "缺少 test_id"}, HTTPStatus.BAD_REQUEST)
                             return
                         self._send_json(ab_test.get_ab_test_report(conn, tid, shop=shop))
+                    elif path == "/api/ab_tests/curve":
+                        iid = _first(qs, "item_id")
+                        if not iid:
+                            self._send_json({"error": "缺少 item_id"}, HTTPStatus.BAD_REQUEST)
+                            return
+                        self._send_json(
+                            ab_test.get_item_overview_curve(
+                                conn,
+                                iid,
+                                shop=shop,
+                                granularity=_first(qs, "granularity", "live") or "live",
+                                report_date=_first(qs, "date"),
+                                days=_int_param(qs, "days", 14),
+                                test_id=_first(qs, "test_id"),
+                            )
+                        )
                     elif path == "/api/health":
                         self._send_json(mq.get_data_health(conn, shop))
                     else:
