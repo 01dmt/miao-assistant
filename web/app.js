@@ -731,6 +731,58 @@
     downloadCsvRecords(records, filename);
   }
 
+  function renderProductSwitcherCard({
+    title,
+    subtitle,
+    items,
+    activeId,
+    dataAttr = "data-pick-item",
+    actionsHtml = "",
+    emptyText = "尚未配置关注商品，请点击「配置关注商品」添加。",
+    renderSub,
+    allCard = null,
+  }) {
+    const list = items || [];
+    const cardsHtml = [
+      allCard ? `<button type="button" class="watched-switch-card ${activeId === "all" ? "active" : ""}" ${dataAttr}="all">
+        <div class="watched-switch-meta">
+          <div class="watched-switch-title">${esc(allCard.title || "全部商品")}</div>
+          <div class="watched-switch-sub">
+            <span>${allCard.leftHtml || ""}</span>
+            <span>${allCard.rightHtml || ""}</span>
+          </div>
+        </div>
+      </button>` : "",
+      ...list.map((it) => {
+        const active = it.item_id === activeId;
+        const sub = renderSub ? renderSub(it) : { left: `ID ${esc(it.item_id)}`, right: "" };
+        const star = it.watched === false ? "" : "★ ";
+        return `<button type="button" class="watched-switch-card ${active ? "active" : ""}" ${dataAttr}="${esc(it.item_id)}">
+          ${it.pict_url ? `<img class="item-thumb" src="${esc(it.pict_url)}" referrerpolicy="no-referrer" alt="" />` : ""}
+          <div class="watched-switch-meta">
+            <div class="watched-switch-title" title="${esc(it.title || it.item_id)}">${star}${it.alias ? `[${esc(it.alias)}] ` : ""}${esc(it.title || it.item_id)}</div>
+            <div class="watched-switch-sub">
+              <span>${sub.left || ""}</span>
+              <span>${sub.right || ""}</span>
+            </div>
+          </div>
+        </button>`;
+      }),
+    ].filter(Boolean).join("");
+
+    return `
+      <div class="card" style="padding:12px 14px;">
+        <div class="card-header" style="margin-bottom:10px;">
+          <div>
+            <div class="card-title">${esc(title || `选择关注商品（共 ${list.length} 款）`)}</div>
+            ${subtitle ? `<div class="card-sub">${esc(subtitle)}</div>` : ""}
+          </div>
+          ${actionsHtml ? `<div class="toolbar">${actionsHtml}</div>` : ""}
+        </div>
+        ${(list.length || allCard) ? `<div class="watched-switcher-grid">${cardsHtml}</div>` : `<div class="empty-state" style="padding:18px 0;">${esc(emptyText)}</div>`}
+      </div>`;
+  }
+
   async function renderWatchedTitle() {
     const watchData = await api("/api/watched", { shop: state.shop });
     const watchedList = watchData.items || [];
@@ -1036,7 +1088,18 @@
         </div>`;
     }
 
+    const titleSwitcherHtml = renderProductSwitcherCard({
+      title: `选择关注商品（共 ${watchedList.length} 款）`,
+      subtitle: "点击商品卡片切换下方「标题与选词优化」数据",
+      items: watchedList,
+      activeId: state.hourlyFocusItemId,
+      dataAttr: "data-title-pick-item",
+      actionsHtml: `<button class="btn" id="titleGotoWatchBtn">配置关注商品 (${watchedList.length})</button>`,
+      renderSub: (w) => ({ left: `ID ${esc(w.item_id)}`, right: w.item_id === state.hourlyFocusItemId ? "<strong>当前查看</strong>" : "" }),
+    });
+
     $("viewRoot").innerHTML = `
+      ${titleSwitcherHtml}
       <div class="card">
         <div class="card-header">
           <div class="item-head">
@@ -1047,9 +1110,6 @@
             </div>
           </div>
           <div class="toolbar">
-            ${watchedList.length ? `<select class="select" id="titleItemSelect" style="max-width:240px;">
-              ${watchedList.map((w) => `<option value="${esc(w.item_id)}" ${w.item_id === state.hourlyFocusItemId ? "selected" : ""}>★ ${esc((w.alias || w.title).slice(0, 20))} (${esc(w.item_id)})</option>`).join("")}
-            </select>` : ""}
             <div class="preset-group" id="titlePresetToggle">
               <button class="pill ${state.titlePreset === "1" ? "active" : ""}" data-preset="1">昨日</button>
               <button class="pill ${state.titlePreset === "7" ? "active" : ""}" data-preset="7">近 7 天</button>
@@ -1314,12 +1374,16 @@
         `}
       </div>`;
 
-    $("titleItemSelect")?.addEventListener("change", (e) => {
-      state.hourlyFocusItemId = e.target.value;
+    document.querySelectorAll("[data-title-pick-item]").forEach((btn) => btn.addEventListener("click", () => {
+      const iid = btn.dataset.titlePickItem;
+      if (!iid || iid === state.hourlyFocusItemId) return;
+      state.hourlyFocusItemId = iid;
+      state.watchedAdsItemId = iid;
       state.titleExpandedRoot = "";
       if (state.titlePreset === "history") state.titlePreset = "7";
       renderWatchedTitle();
-    });
+    }));
+    $("titleGotoWatchBtn")?.addEventListener("click", () => switchToTab("sync"));
     $("titlePresetToggle")?.querySelectorAll(".pill").forEach((btn) => btn.addEventListener("click", () => {
       state.titlePreset = btn.dataset.preset;
       renderWatchedTitle();
@@ -1688,7 +1752,18 @@
     const topBars = rows.slice(0, 10);
     const maxAmt = Math.max(...topBars.map((r) => Number(r.pay_amt) || 0), 1);
 
+    const skuSwitcherHtml = renderProductSwitcherCard({
+      title: `选择关注商品（共 ${watchedList.length} 款）`,
+      subtitle: "点击商品卡片切换下方「SKU 销量与库存」分析",
+      items: watchedList,
+      activeId: state.hourlyFocusItemId,
+      dataAttr: "data-sku-pick-item",
+      actionsHtml: `<button class="btn" id="skuGotoWatchBtn">配置关注商品 (${watchedList.length})</button>`,
+      renderSub: (w) => ({ left: `ID ${esc(w.item_id)}`, right: w.item_id === state.hourlyFocusItemId ? "<strong>当前查看</strong>" : "" }),
+    });
+
     $("viewRoot").innerHTML = `
+      ${skuSwitcherHtml}
       <div class="card">
         <div class="card-header">
           <div class="item-head">
@@ -1699,9 +1774,6 @@
             </div>
           </div>
           <div class="toolbar">
-            ${watchedList.length ? `<select class="select" id="skuItemSelect" style="max-width:250px;">
-              ${watchedList.map((w) => `<option value="${esc(w.item_id)}" ${w.item_id === state.hourlyFocusItemId ? "selected" : ""}>★ ${esc((w.alias || w.title).slice(0, 20))} (${esc(w.item_id)})</option>`).join("")}
-            </select>` : ""}
             <div class="preset-group" id="skuPresetToggle">
               <button class="pill ${state.skuPreset === "live" ? "active" : ""}" data-preset="live">今日实时</button>
               <button class="pill ${state.skuPreset === "1" ? "active" : ""}" data-preset="1">昨日</button>
@@ -1818,10 +1890,14 @@
         </div>
       ` : ""}`;
 
-    $("skuItemSelect")?.addEventListener("change", (e) => {
-      state.hourlyFocusItemId = e.target.value;
+    document.querySelectorAll("[data-sku-pick-item]").forEach((btn) => btn.addEventListener("click", () => {
+      const iid = btn.dataset.skuPickItem;
+      if (!iid || iid === state.hourlyFocusItemId) return;
+      state.hourlyFocusItemId = iid;
+      state.watchedAdsItemId = iid;
       renderWatchedSku();
-    });
+    }));
+    $("skuGotoWatchBtn")?.addEventListener("click", () => switchToTab("sync"));
     $("skuPresetToggle")?.querySelectorAll(".pill").forEach((btn) => btn.addEventListener("click", () => {
       state.skuPreset = btn.dataset.preset;
       renderWatchedSku();
@@ -1905,7 +1981,25 @@
       day: r.date.slice(5), title: r.date, val: Math.max(0, Number(r.metrics.ztc_spend) || 0),
     }));
 
+    const dailySwitcherHtml = renderProductSwitcherCard({
+      title: `选择关注商品（共 ${board.length} 款）`,
+      subtitle: "点击商品卡片切换下方「日报经营表」与趋势图",
+      items: board,
+      activeId: state.hourlyFocusItemId,
+      dataAttr: "data-daily-pick-item",
+      actionsHtml: `<button class="btn" id="dailyGotoWatchBtn">配置关注商品 (${watchedList.length})</button>`,
+      renderSub: (b) => {
+        const bRows = b.rows || [];
+        const latest = bRows.length ? bRows[bRows.length - 1] : null;
+        return {
+          left: `${bRows.length} 天日结`,
+          right: latest ? `${esc(latest.date.slice(5))} <strong>${fmtCny(latest.metrics?.pay_amt, 0)}</strong> · UV ${fmtInt(latest.metrics?.uv)}` : `ID ${esc(b.item_id)}`,
+        };
+      },
+    });
+
     $("viewRoot").innerHTML = `
+      ${dailySwitcherHtml}
       <div class="card">
         <div class="card-header">
           <div class="item-head">
@@ -1916,14 +2010,10 @@
             </div>
           </div>
           <div class="toolbar">
-            ${board.length ? `<select class="select" id="dailyFocusLinkSelect" style="max-width:260px;">
-              ${board.map((b) => `<option value="${esc(b.item_id)}" ${b.item_id === state.hourlyFocusItemId ? "selected" : ""}>${b.watched ? "★ " : ""}${esc((b.alias || b.title).slice(0, 20))} (${esc(b.item_id)})</option>`).join("")}
-            </select>` : ""}
             ${activeLink?.watched ? `<button class="btn" id="dailyEditAliasBtn">改备注</button>` : ""}
             <button class="btn ${missingDates.length ? "btn-primary" : ""}" id="backfillDailyBtn" title="${missingDates.length ? `待补日结：${missingDates.join(", ")}` : "近 30 天截至昨日日结均已完整"}">
               ${missingDates.length ? `补全往日日结 (缺 ${missingDates.length} 天)` : "检查/补全往日日结"}
             </button>
-            <button class="btn" id="dailyGotoWatchBtn">配置关注商品 (${watchedList.length})</button>
             <div class="preset-group" id="dailyRangeToggle">
               <button class="pill ${daysOpt === "7" ? "active" : ""}" data-days="7">近 7 天</button>
               <button class="pill ${daysOpt === "14" ? "active" : ""}" data-days="14">近 14 天</button>
@@ -2068,11 +2158,14 @@
         </div>
       </div>`;
 
-    $("dailyFocusLinkSelect")?.addEventListener("change", (e) => {
-      state.hourlyFocusItemId = e.target.value;
+    document.querySelectorAll("[data-daily-pick-item]").forEach((btn) => btn.addEventListener("click", () => {
+      const iid = btn.dataset.dailyPickItem;
+      if (!iid || iid === state.hourlyFocusItemId) return;
+      state.hourlyFocusItemId = iid;
+      state.watchedAdsItemId = iid;
       state.dailyPaidDate = "";
       renderWatchedDaily();
-    });
+    }));
     $("dailyRangeToggle")?.querySelectorAll(".pill").forEach((btn) => btn.addEventListener("click", () => {
       state.dailyRangeDays = btn.dataset.days;
       state.dailyPaidDate = "";
@@ -2216,6 +2309,24 @@
       ${watchManagerHtml}
       ${thresholdHtml}
 
+      ${renderProductSwitcherCard({
+        title: `选择关注商品（共 ${board.length} 款）`,
+        subtitle: "点击商品卡片切换下方「小时经营表」与流量来源详情",
+        items: board,
+        activeId: state.hourlyFocusItemId,
+        dataAttr: "data-hourly-pick-item",
+        actionsHtml: `<button class="btn" id="gotoSyncWatchBtn">配置关注商品 (${watchedList.length})</button>`,
+        renderSub: (b) => {
+          const validRows = (b.rows || []).filter((r) => !r.missing);
+          const latest = validRows.length ? validRows[validRows.length - 1] : null;
+          const c = latest?.cumulative || {};
+          return {
+            left: latest ? `${esc(latest.hour)} 累计` : "暂无整点",
+            right: latest ? `<strong>${fmtCny(c.pay_amt, 0)}</strong> · UV ${fmtInt(c.uv)}` : `ID ${esc(b.item_id)}`,
+          };
+        },
+      })}
+
       <div class="card">
         <div class="card-header">
           <div class="item-head">
@@ -2226,11 +2337,7 @@
             </div>
           </div>
           <div class="toolbar">
-            ${board.length ? `<select class="select" id="focusLinkSelect" style="max-width:260px;">
-              ${board.map((b) => `<option value="${esc(b.item_id)}" ${b.item_id === state.hourlyFocusItemId ? "selected" : ""}>${b.watched ? "★ " : ""}${esc((b.alias || b.title).slice(0, 20))} (${esc(b.item_id)})</option>`).join("")}
-            </select>` : ""}
             ${activeLink?.watched ? `<button class="btn" id="editFocusAliasBtn">改备注</button>` : ""}
-            <button class="btn" id="gotoSyncWatchBtn">配置关注商品 (${watchedList.length})</button>
             <button class="btn" id="toggleThBtn">预警阈值</button>
             <label class="toggle-chip ${state.hourlyAllSnapshots ? "active" : ""}" title="关闭时仅显示整点后 5 分钟内（:00~:05）采集的严格整点快照；开启后显示全部时间粒度的采集快照">
               <input type="checkbox" id="hourlyAllSnapToggle" ${state.hourlyAllSnapshots ? "checked" : ""} />
@@ -2421,7 +2528,14 @@
         }
       },
     });
-    $("focusLinkSelect")?.addEventListener("change", (e) => { state.hourlyFocusItemId = e.target.value; state.hourlyPaidHour = ""; renderWatched(); });
+    document.querySelectorAll("[data-hourly-pick-item]").forEach((btn) => btn.addEventListener("click", () => {
+      const iid = btn.dataset.hourlyPickItem;
+      if (!iid || iid === state.hourlyFocusItemId) return;
+      state.hourlyFocusItemId = iid;
+      state.watchedAdsItemId = iid;
+      state.hourlyPaidHour = "";
+      renderWatched();
+    }));
     document.querySelectorAll("tr[data-paid-hour]").forEach((tr) => tr.addEventListener("click", () => { state.hourlyPaidHour = tr.dataset.paidHour; renderWatched(); }));
     $("focusLinkDrawerBtn")?.addEventListener("click", () => activeLink && openProductDrawer(activeLink.item_id, activeLink.title));
     $("editFocusAliasBtn")?.addEventListener("click", async () => {
@@ -5501,14 +5615,22 @@
   }
 
   async function renderAbTest() {
-    const listData = await api("/api/ab_tests", {
-      shop: state.shop,
-      item_id: state.abTestFilterItem !== "all" ? state.abTestFilterItem : "",
-      status: state.abTestFilterStatus !== "all" ? state.abTestFilterStatus : "",
-    });
-    const tests = listData.tests || [];
+    const listData = await api("/api/ab_tests", { shop: state.shop });
+    const allTests = listData.tests || [];
     const watched = listData.watched_items || [];
     const changeTypes = listData.change_types || ["主图", "标题", "详情页", "价格/促销", "投流策略", "SKU/活动", "其他"];
+
+    const testCountByItem = {};
+    const runningCountByItem = {};
+    allTests.forEach((t) => {
+      testCountByItem[t.item_id] = (testCountByItem[t.item_id] || 0) + 1;
+      if (t.status === "running") runningCountByItem[t.item_id] = (runningCountByItem[t.item_id] || 0) + 1;
+    });
+    const tests = allTests.filter((t) => {
+      if (state.abTestFilterItem !== "all" && t.item_id !== state.abTestFilterItem) return false;
+      if (state.abTestFilterStatus !== "all" && t.status !== state.abTestFilterStatus) return false;
+      return true;
+    });
 
     if (tests.length && !tests.some((t) => t.test_id === state.abTestSelectedId)) {
       state.abTestSelectedId = tests[0].test_id;
@@ -5544,7 +5666,9 @@
     const defaultEnd = editingTest && editingTest.end_at
       ? _splitIsoToDateHour(editingTest.end_at, true)
       : { date: _localTodayIso(), hour: "12" };
-    const defaultItemId = editingTest ? editingTest.item_id : (watched[0]?.item_id || "");
+    const defaultItemId = editingTest
+      ? editingTest.item_id
+      : (state.abTestFilterItem !== "all" ? state.abTestFilterItem : (state.hourlyFocusItemId || watched[0]?.item_id || ""));
     const defaultType = editingTest ? editingTest.change_type : "主图";
 
     const formHtml = state.abTestShowForm ? `
@@ -5859,23 +5983,37 @@
       `;
     }
 
-    $("viewRoot").innerHTML = `
-      <div class="card ab-toolbar-card">
-        <div class="toolbar" style="justify-content:space-between;flex-wrap:wrap;gap:10px;">
-          <div class="toolbar" style="flex-wrap:wrap;">
-            <select id="abFilterItem" class="input" style="min-width:180px;">
-              <option value="all" ${state.abTestFilterItem === "all" ? "selected" : ""}>全部商品</option>
-              ${watched.map((w) => `<option value="${esc(w.item_id)}" ${state.abTestFilterItem === w.item_id ? "selected" : ""}>${esc(w.alias || w.title || w.item_id)}</option>`).join("")}
-            </select>
-            <div class="preset-group" id="abFilterStatus">
-              <button type="button" class="pill ${state.abTestFilterStatus === "all" ? "active" : ""}" data-ab-status="all">全部 (${tests.length})</button>
-              <button type="button" class="pill ${state.abTestFilterStatus === "running" ? "active" : ""}" data-ab-status="running">进行中</button>
-              <button type="button" class="pill ${state.abTestFilterStatus === "completed" ? "active" : ""}" data-ab-status="completed">已结束</button>
-            </div>
-          </div>
-          <button class="btn btn-primary" id="abNewBtn">＋ 新建测试记录</button>
+    const abSwitcherHtml = renderProductSwitcherCard({
+      title: `选择关注商品（共 ${watched.length} 款）`,
+      subtitle: "点击商品卡片筛选对应的 A/B 测试记录，或点击「全部商品」查看全店测试",
+      items: watched,
+      activeId: state.abTestFilterItem,
+      dataAttr: "data-ab-pick-item",
+      actionsHtml: `
+        <div class="preset-group" id="abFilterStatus">
+          <button type="button" class="pill ${state.abTestFilterStatus === "all" ? "active" : ""}" data-ab-status="all">全部 (${tests.length})</button>
+          <button type="button" class="pill ${state.abTestFilterStatus === "running" ? "active" : ""}" data-ab-status="running">进行中</button>
+          <button type="button" class="pill ${state.abTestFilterStatus === "completed" ? "active" : ""}" data-ab-status="completed">已结束</button>
         </div>
-      </div>
+        <button class="btn btn-primary" id="abNewBtn">＋ 新建测试记录</button>
+      `,
+      allCard: {
+        title: "全部商品",
+        leftHtml: `共 ${watched.length} 款关注商品`,
+        rightHtml: `<strong>${allTests.length} 条测试</strong>`,
+      },
+      renderSub: (w) => {
+        const cnt = testCountByItem[w.item_id] || 0;
+        const runCnt = runningCountByItem[w.item_id] || 0;
+        return {
+          left: `${cnt} 条测试`,
+          right: runCnt ? `<strong style="color:var(--amber);">${runCnt} 进行中</strong>` : `ID ${esc(w.item_id)}`,
+        };
+      },
+    });
+
+    $("viewRoot").innerHTML = `
+      ${abSwitcherHtml}
       ${formHtml}
       <div class="ab-layout">
         <aside class="card ab-list-pane">
@@ -5889,10 +6027,18 @@
       </div>
     `;
 
-    // Bind toolbar filters
-    $("abFilterItem")?.addEventListener("change", (e) => {
-      state.abTestFilterItem = e.target.value;
-      renderAbTest();
+    // Bind card switcher & status filter
+    $("viewRoot").querySelectorAll("[data-ab-pick-item]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const iid = btn.dataset.abPickItem;
+        if (!iid || iid === state.abTestFilterItem) return;
+        state.abTestFilterItem = iid;
+        if (iid !== "all") {
+          state.hourlyFocusItemId = iid;
+          state.watchedAdsItemId = iid;
+        }
+        renderAbTest();
+      });
     });
     $("abFilterStatus")?.querySelectorAll("[data-ab-status]").forEach((btn) => {
       btn.addEventListener("click", () => {
