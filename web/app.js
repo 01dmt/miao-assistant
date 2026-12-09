@@ -58,8 +58,6 @@
     titleAiCollapsed: false,
     titleAiPayloadPreview: null,
     titleAiShowPayload: false,
-    aiDsModels: [],
-    aiOcModels: [],
     watchedAdsMode: "live", // "live" | "day" | "history"
     watchedAdsDay: "",
     watchedAdsRangePreset: "7", // "7" | "14" | "30" | "all" | "custom"
@@ -84,6 +82,20 @@
     explorerLimit: 200,
     syncPollTimer: null,
     sort: {},
+    abTestSelectedId: "",
+    abTestFilterStatus: "all",
+    abTestViewMode: "calendar", // "calendar" | "list"
+    abTestCalMonth: "", // "YYYY-MM"
+    abTestGranularity: "live", // "live" | "daily"
+    abTestLiveDate: "", // "" = latest available live date
+    abTestDailyDays: 14, // 7 | 14 | 30
+    abTestCurveScope: "day", // "day" | "window"
+    abTestMode: "totals",
+    abTestChartMetric: "uv",
+    abTestShowChannels: false,
+    abTestShowForm: false,
+    abTestEditingId: "",
+    abTestPresetDate: "",
   };
 
   const TAB_TITLES = {
@@ -92,14 +104,15 @@
     watched_sku: "关注商品 · SKU 销量",
     watched_title: "关注商品 · 标题与选词",
     watched_ads: "关注商品 · 投流",
+    ab_test: "A/B测试 · 改动效果对比与复盘",
     sync: "采集中心 · 自定义任务与能力边界",
-    auth: "账号与 Cookies 连接检测",
+    auth: "账号与连接",
     notify: "通知渠道 · Bark 与小时报推送",
-    ai: "AI 配置 · DeepSeek 官方与自定义 OpenAI 兼容",
+    ai: "AI 配置",
     overview: "经营总览",
     analysis: "商品与广告复盘",
     explorer: "全量数据浏览器",
-    settings: "系统设置 · 自启、保活与控制",
+    settings: "系统设置 · 自启、更新与控制",
   };
 
   const $ = (id) => document.getElementById(id);
@@ -722,6 +735,58 @@
     downloadCsvRecords(records, filename);
   }
 
+  function renderProductSwitcherCard({
+    title,
+    subtitle,
+    items,
+    activeId,
+    dataAttr = "data-pick-item",
+    actionsHtml = "",
+    emptyText = "尚未配置关注商品，请点击「配置关注商品」添加。",
+    renderSub,
+    allCard = null,
+  }) {
+    const list = items || [];
+    const cardsHtml = [
+      allCard ? `<button type="button" class="watched-switch-card ${activeId === "all" ? "active" : ""}" ${dataAttr}="all">
+        <div class="watched-switch-meta">
+          <div class="watched-switch-title">${esc(allCard.title || "全部商品")}</div>
+          <div class="watched-switch-sub">
+            <span>${allCard.leftHtml || ""}</span>
+            <span>${allCard.rightHtml || ""}</span>
+          </div>
+        </div>
+      </button>` : "",
+      ...list.map((it) => {
+        const active = it.item_id === activeId;
+        const sub = renderSub ? renderSub(it) : { left: `ID ${esc(it.item_id)}`, right: "" };
+        const star = it.watched === false ? "" : "★ ";
+        return `<button type="button" class="watched-switch-card ${active ? "active" : ""}" ${dataAttr}="${esc(it.item_id)}">
+          ${it.pict_url ? `<img class="item-thumb" src="${esc(it.pict_url)}" referrerpolicy="no-referrer" alt="" />` : ""}
+          <div class="watched-switch-meta">
+            <div class="watched-switch-title" title="${esc(it.title || it.item_id)}">${star}${it.alias ? `[${esc(it.alias)}] ` : ""}${esc(it.title || it.item_id)}</div>
+            <div class="watched-switch-sub">
+              <span>${sub.left || ""}</span>
+              <span>${sub.right || ""}</span>
+            </div>
+          </div>
+        </button>`;
+      }),
+    ].filter(Boolean).join("");
+
+    return `
+      <div class="card" style="padding:12px 14px;">
+        <div class="card-header" style="margin-bottom:10px;">
+          <div>
+            <div class="card-title">${esc(title || `选择关注商品（共 ${list.length} 款）`)}</div>
+            ${subtitle ? `<div class="card-sub">${esc(subtitle)}</div>` : ""}
+          </div>
+          ${actionsHtml ? `<div class="toolbar">${actionsHtml}</div>` : ""}
+        </div>
+        ${(list.length || allCard) ? `<div class="watched-switcher-grid">${cardsHtml}</div>` : `<div class="empty-state" style="padding:18px 0;">${esc(emptyText)}</div>`}
+      </div>`;
+  }
+
   async function renderWatchedTitle() {
     const watchData = await api("/api/watched", { shop: state.shop });
     const watchedList = watchData.items || [];
@@ -1027,7 +1092,18 @@
         </div>`;
     }
 
+    const titleSwitcherHtml = renderProductSwitcherCard({
+      title: `选择关注商品（共 ${watchedList.length} 款）`,
+      subtitle: "点击商品卡片切换下方「标题与选词优化」数据",
+      items: watchedList,
+      activeId: state.hourlyFocusItemId,
+      dataAttr: "data-title-pick-item",
+      actionsHtml: `<button class="btn" id="titleGotoWatchBtn">配置关注商品 (${watchedList.length})</button>`,
+      renderSub: (w) => ({ left: `ID ${esc(w.item_id)}`, right: w.item_id === state.hourlyFocusItemId ? "<strong>当前查看</strong>" : "" }),
+    });
+
     $("viewRoot").innerHTML = `
+      ${titleSwitcherHtml}
       <div class="card">
         <div class="card-header">
           <div class="item-head">
@@ -1038,9 +1114,6 @@
             </div>
           </div>
           <div class="toolbar">
-            ${watchedList.length ? `<select class="select" id="titleItemSelect" style="max-width:240px;">
-              ${watchedList.map((w) => `<option value="${esc(w.item_id)}" ${w.item_id === state.hourlyFocusItemId ? "selected" : ""}>★ ${esc((w.alias || w.title).slice(0, 20))} (${esc(w.item_id)})</option>`).join("")}
-            </select>` : ""}
             <div class="preset-group" id="titlePresetToggle">
               <button class="pill ${state.titlePreset === "1" ? "active" : ""}" data-preset="1">昨日</button>
               <button class="pill ${state.titlePreset === "7" ? "active" : ""}" data-preset="7">近 7 天</button>
@@ -1305,12 +1378,16 @@
         `}
       </div>`;
 
-    $("titleItemSelect")?.addEventListener("change", (e) => {
-      state.hourlyFocusItemId = e.target.value;
+    document.querySelectorAll("[data-title-pick-item]").forEach((btn) => btn.addEventListener("click", () => {
+      const iid = btn.dataset.titlePickItem;
+      if (!iid || iid === state.hourlyFocusItemId) return;
+      state.hourlyFocusItemId = iid;
+      state.watchedAdsItemId = iid;
       state.titleExpandedRoot = "";
       if (state.titlePreset === "history") state.titlePreset = "7";
       renderWatchedTitle();
-    });
+    }));
+    $("titleGotoWatchBtn")?.addEventListener("click", () => switchToTab("sync"));
     $("titlePresetToggle")?.querySelectorAll(".pill").forEach((btn) => btn.addEventListener("click", () => {
       state.titlePreset = btn.dataset.preset;
       renderWatchedTitle();
@@ -1679,7 +1756,18 @@
     const topBars = rows.slice(0, 10);
     const maxAmt = Math.max(...topBars.map((r) => Number(r.pay_amt) || 0), 1);
 
+    const skuSwitcherHtml = renderProductSwitcherCard({
+      title: `选择关注商品（共 ${watchedList.length} 款）`,
+      subtitle: "点击商品卡片切换下方「SKU 销量与库存」分析",
+      items: watchedList,
+      activeId: state.hourlyFocusItemId,
+      dataAttr: "data-sku-pick-item",
+      actionsHtml: `<button class="btn" id="skuGotoWatchBtn">配置关注商品 (${watchedList.length})</button>`,
+      renderSub: (w) => ({ left: `ID ${esc(w.item_id)}`, right: w.item_id === state.hourlyFocusItemId ? "<strong>当前查看</strong>" : "" }),
+    });
+
     $("viewRoot").innerHTML = `
+      ${skuSwitcherHtml}
       <div class="card">
         <div class="card-header">
           <div class="item-head">
@@ -1690,9 +1778,6 @@
             </div>
           </div>
           <div class="toolbar">
-            ${watchedList.length ? `<select class="select" id="skuItemSelect" style="max-width:250px;">
-              ${watchedList.map((w) => `<option value="${esc(w.item_id)}" ${w.item_id === state.hourlyFocusItemId ? "selected" : ""}>★ ${esc((w.alias || w.title).slice(0, 20))} (${esc(w.item_id)})</option>`).join("")}
-            </select>` : ""}
             <div class="preset-group" id="skuPresetToggle">
               <button class="pill ${state.skuPreset === "live" ? "active" : ""}" data-preset="live">今日实时</button>
               <button class="pill ${state.skuPreset === "1" ? "active" : ""}" data-preset="1">昨日</button>
@@ -1809,10 +1894,14 @@
         </div>
       ` : ""}`;
 
-    $("skuItemSelect")?.addEventListener("change", (e) => {
-      state.hourlyFocusItemId = e.target.value;
+    document.querySelectorAll("[data-sku-pick-item]").forEach((btn) => btn.addEventListener("click", () => {
+      const iid = btn.dataset.skuPickItem;
+      if (!iid || iid === state.hourlyFocusItemId) return;
+      state.hourlyFocusItemId = iid;
+      state.watchedAdsItemId = iid;
       renderWatchedSku();
-    });
+    }));
+    $("skuGotoWatchBtn")?.addEventListener("click", () => switchToTab("sync"));
     $("skuPresetToggle")?.querySelectorAll(".pill").forEach((btn) => btn.addEventListener("click", () => {
       state.skuPreset = btn.dataset.preset;
       renderWatchedSku();
@@ -1896,7 +1985,25 @@
       day: r.date.slice(5), title: r.date, val: Math.max(0, Number(r.metrics.ztc_spend) || 0),
     }));
 
+    const dailySwitcherHtml = renderProductSwitcherCard({
+      title: `选择关注商品（共 ${board.length} 款）`,
+      subtitle: "点击商品卡片切换下方「日报经营表」与趋势图",
+      items: board,
+      activeId: state.hourlyFocusItemId,
+      dataAttr: "data-daily-pick-item",
+      actionsHtml: `<button class="btn" id="dailyGotoWatchBtn">配置关注商品 (${watchedList.length})</button>`,
+      renderSub: (b) => {
+        const bRows = b.rows || [];
+        const latest = bRows.length ? bRows[bRows.length - 1] : null;
+        return {
+          left: `${bRows.length} 天日结`,
+          right: latest ? `${esc(latest.date.slice(5))} <strong>${fmtCny(latest.metrics?.pay_amt, 0)}</strong> · UV ${fmtInt(latest.metrics?.uv)}` : `ID ${esc(b.item_id)}`,
+        };
+      },
+    });
+
     $("viewRoot").innerHTML = `
+      ${dailySwitcherHtml}
       <div class="card">
         <div class="card-header">
           <div class="item-head">
@@ -1907,14 +2014,10 @@
             </div>
           </div>
           <div class="toolbar">
-            ${board.length ? `<select class="select" id="dailyFocusLinkSelect" style="max-width:260px;">
-              ${board.map((b) => `<option value="${esc(b.item_id)}" ${b.item_id === state.hourlyFocusItemId ? "selected" : ""}>${b.watched ? "★ " : ""}${esc((b.alias || b.title).slice(0, 20))} (${esc(b.item_id)})</option>`).join("")}
-            </select>` : ""}
             ${activeLink?.watched ? `<button class="btn" id="dailyEditAliasBtn">改备注</button>` : ""}
             <button class="btn ${missingDates.length ? "btn-primary" : ""}" id="backfillDailyBtn" title="${missingDates.length ? `待补日结：${missingDates.join(", ")}` : "近 30 天截至昨日日结均已完整"}">
               ${missingDates.length ? `补全往日日结 (缺 ${missingDates.length} 天)` : "检查/补全往日日结"}
             </button>
-            <button class="btn" id="dailyGotoWatchBtn">配置关注商品 (${watchedList.length})</button>
             <div class="preset-group" id="dailyRangeToggle">
               <button class="pill ${daysOpt === "7" ? "active" : ""}" data-days="7">近 7 天</button>
               <button class="pill ${daysOpt === "14" ? "active" : ""}" data-days="14">近 14 天</button>
@@ -2059,11 +2162,14 @@
         </div>
       </div>`;
 
-    $("dailyFocusLinkSelect")?.addEventListener("change", (e) => {
-      state.hourlyFocusItemId = e.target.value;
+    document.querySelectorAll("[data-daily-pick-item]").forEach((btn) => btn.addEventListener("click", () => {
+      const iid = btn.dataset.dailyPickItem;
+      if (!iid || iid === state.hourlyFocusItemId) return;
+      state.hourlyFocusItemId = iid;
+      state.watchedAdsItemId = iid;
       state.dailyPaidDate = "";
       renderWatchedDaily();
-    });
+    }));
     $("dailyRangeToggle")?.querySelectorAll(".pill").forEach((btn) => btn.addEventListener("click", () => {
       state.dailyRangeDays = btn.dataset.days;
       state.dailyPaidDate = "";
@@ -2207,6 +2313,24 @@
       ${watchManagerHtml}
       ${thresholdHtml}
 
+      ${renderProductSwitcherCard({
+        title: `选择关注商品（共 ${board.length} 款）`,
+        subtitle: "点击商品卡片切换下方「小时经营表」与流量来源详情",
+        items: board,
+        activeId: state.hourlyFocusItemId,
+        dataAttr: "data-hourly-pick-item",
+        actionsHtml: `<button class="btn" id="gotoSyncWatchBtn">配置关注商品 (${watchedList.length})</button>`,
+        renderSub: (b) => {
+          const validRows = (b.rows || []).filter((r) => !r.missing);
+          const latest = validRows.length ? validRows[validRows.length - 1] : null;
+          const c = latest?.cumulative || {};
+          return {
+            left: latest ? `${esc(latest.hour)} 累计` : "暂无整点",
+            right: latest ? `<strong>${fmtCny(c.pay_amt, 0)}</strong> · UV ${fmtInt(c.uv)}` : `ID ${esc(b.item_id)}`,
+          };
+        },
+      })}
+
       <div class="card">
         <div class="card-header">
           <div class="item-head">
@@ -2217,11 +2341,7 @@
             </div>
           </div>
           <div class="toolbar">
-            ${board.length ? `<select class="select" id="focusLinkSelect" style="max-width:260px;">
-              ${board.map((b) => `<option value="${esc(b.item_id)}" ${b.item_id === state.hourlyFocusItemId ? "selected" : ""}>${b.watched ? "★ " : ""}${esc((b.alias || b.title).slice(0, 20))} (${esc(b.item_id)})</option>`).join("")}
-            </select>` : ""}
             ${activeLink?.watched ? `<button class="btn" id="editFocusAliasBtn">改备注</button>` : ""}
-            <button class="btn" id="gotoSyncWatchBtn">配置关注商品 (${watchedList.length})</button>
             <button class="btn" id="toggleThBtn">预警阈值</button>
             <label class="toggle-chip ${state.hourlyAllSnapshots ? "active" : ""}" title="关闭时仅显示整点后 5 分钟内（:00~:05）采集的严格整点快照；开启后显示全部时间粒度的采集快照">
               <input type="checkbox" id="hourlyAllSnapToggle" ${state.hourlyAllSnapshots ? "checked" : ""} />
@@ -2412,7 +2532,14 @@
         }
       },
     });
-    $("focusLinkSelect")?.addEventListener("change", (e) => { state.hourlyFocusItemId = e.target.value; state.hourlyPaidHour = ""; renderWatched(); });
+    document.querySelectorAll("[data-hourly-pick-item]").forEach((btn) => btn.addEventListener("click", () => {
+      const iid = btn.dataset.hourlyPickItem;
+      if (!iid || iid === state.hourlyFocusItemId) return;
+      state.hourlyFocusItemId = iid;
+      state.watchedAdsItemId = iid;
+      state.hourlyPaidHour = "";
+      renderWatched();
+    }));
     document.querySelectorAll("tr[data-paid-hour]").forEach((tr) => tr.addEventListener("click", () => { state.hourlyPaidHour = tr.dataset.paidHour; renderWatched(); }));
     $("focusLinkDrawerBtn")?.addEventListener("click", () => activeLink && openProductDrawer(activeLink.item_id, activeLink.title));
     $("editFocusAliasBtn")?.addEventListener("click", async () => {
@@ -3037,29 +3164,43 @@
     return `${scheme}://${host}:${port}/`;
   }
 
+  const authLabels = { alimama: "万相台", sycm: "生意参谋" };
+  let authPlatform = null;
+
+  function authTime(value) {
+    const match = shortTs(value).match(/^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2})/);
+    if (!match) return "";
+    const today = new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" });
+    return match[1] === today ? match[2] : match[1].slice(5) + " " + match[2];
+  }
+
+  function authLink(value, fallback = "") {
+    try {
+      const parsed = new URL(value);
+      return ["https:", "http:"].includes(parsed.protocol) && !parsed.username && !parsed.password
+        ? parsed.href : fallback;
+    } catch {
+      return fallback;
+    }
+  }
+
+  function authStatusText(key, connection) {
+    return authLabels[key] + " · " + (connection?.ok === true ? "正常" : connection?.ok === false ? "失效" : "待检");
+  }
+
   function updateAuthConnections(connections) {
     const warning = $("authNavWarning");
-    const failures = Object.values(connections).filter((connection) => !connection.ok);
-    warning.classList.toggle("hidden", !failures.length);
-    warning.title = failures.map((connection) => connection.summary).join("；");
-
-    for (const platform of ["alimama", "sycm"]) {
-      const connection = connections[platform];
-      const card = $(`authConnection-${platform}`);
-      if (!card) continue;
-      const badge = card.querySelector(".badge");
-      const badgeText = connection ? (connection.ok ? "已连通" : "异常") : "未检测";
-      if (badge.textContent !== badgeText) badge.textContent = badgeText;
-      badge.classList.toggle("green", connection?.ok === true);
-      badge.classList.toggle("red", connection?.ok === false);
-      const summary = card.querySelector(".kpi-value");
-      const summaryText = connection?.summary || "尚未检测";
-      if (summary.textContent !== summaryText) summary.textContent = summaryText;
-      const detail = card.querySelector(".kpi-sub");
-      const source = connection?.source === "collection" ? "采集结果" : "手动检测";
-      const detailText = connection ? `${source} · ${shortTs(connection.checked_at)}` : "";
-      if (detail.textContent !== detailText) detail.textContent = detailText;
-    }
+    const failures = Object.values(connections).filter((connection) => connection.ok === false);
+    warning?.classList.toggle("hidden", !failures.length);
+    if (warning) warning.title = failures.map((connection) => connection.summary).join("；");
+    $("viewRoot")?.querySelectorAll("[data-auth-connection]").forEach((pill) => {
+      const key = pill.dataset.authConnection;
+      const connection = connections[key];
+      pill.textContent = authStatusText(key, connection);
+      pill.title = connection?.summary || "";
+      pill.classList.toggle("green", connection?.ok === true);
+      pill.classList.toggle("red", connection?.ok === false);
+    });
   }
 
   async function refreshAuthConnections() {
@@ -3067,352 +3208,646 @@
       const info = await api("/api/auth/status");
       updateAuthConnections(info.connections || {});
     } catch {
-      // Keep the last known account state when the dashboard server is unreachable.
+      // Retain the last known connection state until the next refresh.
     }
   }
 
-  async function renderAuth(managedBrowserOverride = null) {
-    const info = await api("/api/auth/config");
-    const cfg = info.config || {};
-    const last = info.last_check || null;
-    const builtinBrowser = info.builtin_browser || {};
-    const mb = managedBrowserOverride || info.managed_browser || {};
+  function openAuthModal(title) {
+    const dialog = document.createElement("dialog");
+    dialog.className = "notify-modal auth-modal";
+    dialog.setAttribute("aria-labelledby", "authModalTitle");
+    dialog.innerHTML = `
+      <div class="notify-modal-head">
+        <div class="card-title" id="authModalTitle">${esc(title)}</div>
+        <button type="button" class="btn btn-ghost" data-auth-close>关闭</button>
+      </div>
+      <div class="notify-modal-body"></div>`;
+    const content = dialog.querySelector(".notify-modal-body");
+    const close = dialog.querySelector("[data-auth-close]");
+    close.onclick = () => dialog.close();
+    dialog.addEventListener("click", (event) => {
+      if (event.target === dialog) dialog.close();
+    });
+    dialog.addEventListener("close", () => dialog.remove(), { once: true });
+    $("viewRoot").append(dialog);
+    dialog.showModal();
+    return { dialog, content, close: () => dialog.close() };
+  }
+
+  async function authCopy(value, button) {
+    try {
+      await navigator.clipboard.writeText(value);
+      button.textContent = "已复制 ✓";
+    } catch {
+      prompt("复制以下地址或目录", value);
+    }
+  }
+
+  function authModalTask(content, work) {
+    const buttons = [...content.querySelectorAll("button:not(:disabled)")];
+    buttons.forEach((button) => { button.disabled = true; });
+    const feedback = content.querySelector("[data-auth-feedback]");
+    if (feedback) feedback.textContent = "正在处理…";
+    return work().catch((error) => {
+      if (feedback) feedback.textContent = error.message;
+    }).finally(() => buttons.forEach((button) => { button.disabled = false; }));
+  }
+
+  async function renderAuth() {
+    const [info, sys] = await Promise.all([
+      api("/api/auth/config"),
+      api("/api/system/status").catch(() => null),
+    ]);
+    if (state.tab !== "auth") return;
+    const local = info.current_platform;
+    const profiles = info.profiles;
+    const meta = info.platforms_meta;
+    authPlatform ||= local;
+    const platform = authPlatform;
+    const isLocal = local === platform;
+    const cfg = profiles[platform];
+    const chromeOnly = cfg.mode === "cookies";
+    const last = isLocal ? info.last_check : null;
+    const mb = isLocal && platform === "windows" ? info.managed_browser : {};
     const mbCfg = mb.config || {};
-    const builtinBrowserUrl = resolveBuiltinBrowserUrl(builtinBrowser);
-    const autoBuiltinBrowserUrl = resolveBuiltinBrowserUrl(builtinBrowser, true);
-    const alimamaLoginHref = builtinBrowserUrl || "https://one.alimama.com";
-    const sycmLoginHref = builtinBrowserUrl || "https://sycm.taobao.com";
+    const extensionPath = info.extension_path;
+    const binLabel = { edge: "Microsoft Edge", chrome: "Google Chrome", custom: "自定义浏览器" };
+    const defaultNasUrl = resolveBuiltinBrowserUrl({ ...info.builtin_browser, enabled: true }, true);
+    const nasUrl = authLink(cfg.browser_url || (local === "linux" ? info.builtin_browser.url : ""), defaultNasUrl);
+    const links = platform === "linux" ? { alimama: nasUrl, sycm: nasUrl }
+      : { alimama: "https://one.alimama.com/", sycm: "https://sycm.taobao.com/" };
+    const loginUrl = "https://login.taobao.com/";
+    const disabled = isLocal ? "" : ' disabled title="仅在本机运行系统生效"';
+    const modeNames = { auto: "自动（推荐）", cookies: "仅读 Chrome", extension: "浏览器插件" };
 
-    const mbBadge = mb.running
-      ? (mb.visible
-        ? `<span class="badge amber">登录窗口已显示${mb.pid ? ` · PID ${esc(mb.pid)}` : ""}</span>`
-        : `<span class="badge green">后台隐身运行中${mb.pid ? ` · PID ${esc(mb.pid)}` : ""}</span>`)
-      : (mbCfg.enabled
-        ? (mbCfg.idle_release
-          ? `<span class="badge">省内存待命 · 采集自动唤醒</span>`
-          : `<span class="badge amber">已启用 · 未启动</span>`)
-        : `<span class="badge">未启用</span>`);
-    const mbExtBadge = mb.extension_installed
-      ? (mb.extension_enabled
-        ? `<span class="badge green">已安装${mb.extension_version ? ` v${esc(mb.extension_version)}` : ""}</span>`
-        : `<span class="badge amber">已安装但被停用</span>`)
-      : `<span class="badge amber">未安装（首次需加载一次）</span>`;
-    const mbBrowserLabel = mb.resolved_browser === "edge"
-      ? "Microsoft Edge"
-      : (mb.resolved_browser === "chrome" ? "Google Chrome" : (mb.resolved_binary || "未检测到浏览器"));
+    const link = (url, label) => `<a class="btn" href="${esc(url)}" target="_blank" rel="noreferrer">${esc(label)} ↗</a>`;
+    const button = (action, label, style = "", live = false) => `<button type="button"
+      class="btn ${style}" data-auth-action="${action}"${live ? disabled : ""}>${label}</button>`;
+    const settingsButton = (label, live = false) => button("settings", label, "", live);
+    const options = (values, selected) => Object.entries(values).map(([key, label]) =>
+      `<option value="${esc(key)}"${key === selected ? " selected" : ""}>${esc(label)}</option>`).join("");
+    const rows = (last?.saved_accounts || []).filter((row) => !chromeOnly || (row.active && row.saved === false));
+    if (last?.current_account && !rows.some((row) => row.active) && last.current_logged_in !== false) {
+      rows.unshift({ name: last.current_account, nick: last.current_nick, active: true, saved: false });
+    }
 
-    $("viewRoot").innerHTML = `
-      <div class="card">
-        <div class="card-header">
-          <div>
-            <div class="card-title">一键账号 &amp; Cookies 连接检测</div>
-            <div class="card-sub">账号状态随采集结果自动更新${builtinBrowserUrl ? ` · NAS 内置浏览器：${esc(builtinBrowserUrl)}` : ""}</div>
-          </div>
-          <div class="toolbar">
-            <a class="btn" href="${esc(alimamaLoginHref)}" target="_blank" rel="noreferrer"${builtinBrowserUrl ? ` title="在 NAS 内置浏览器中登录万相台 (${esc(builtinBrowserUrl)})"` : ""}>打开万相台登录</a>
-            <a class="btn" href="${esc(sycmLoginHref)}" target="_blank" rel="noreferrer"${builtinBrowserUrl ? ` title="在 NAS 内置浏览器中登录生意参谋 (${esc(builtinBrowserUrl)})"` : ""}>打开生意参谋登录</a>
-            <button class="btn btn-primary" id="runAuthCheckBtn">一键检测登录态 / Cookies</button>
-          </div>
-        </div>
-
-        <div class="kpi-grid">
-          <div class="kpi-card">
-            <div class="kpi-label"><span>最近检测到的浏览器账号</span>${last?.current_account ? `<span class="badge green">已识别</span>` : `<span class="badge">待检测</span>`}</div>
-            <div class="kpi-value" style="font-size:17px;">${esc(last?.current_account || "点击右上角一键检测")}</div>
-            <div class="kpi-sub">取数模式：${esc(cfg.mode || "extension")}</div>
-          </div>
-          ${[["alimama", "万相台"], ["sycm", "生意参谋"]].map(([platform, label]) => `
-            <div class="kpi-card" id="authConnection-${platform}" aria-live="polite">
-              <div class="kpi-label"><span>${label}</span><span class="badge"></span></div>
-              <div class="kpi-value" style="font-size:16px;"></div>
-              <div class="kpi-sub"></div>
-            </div>`).join("")}
-        </div>
-      </div>
-
-      <div class="card" id="managedBrowserCard">
-        <div class="card-header">
-          <div>
-            <div class="card-title" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-              <span>免开日常浏览器 · 专用后台浏览器</span>
-              ${mbBadge}
+    const cardHtml = rows.map((account, index) => {
+      const autoTitle = account.shop_title && (!account.name || account.name === account.nick)
+        ? account.shop_title
+        : (account.name || account.shop_title || account.nick || "店铺账号");
+      const title = (account.active && cfg.shop) || autoTitle;
+      const nickname = account.nick && account.nick !== title ? account.nick : "";
+      const statuses = Object.fromEntries(Object.keys(authLabels).map((key) =>
+        [key, account[key] || (account.active ? info.connections?.[key] : null)]));
+      const failed = Object.keys(authLabels).filter((key) => statuses[key]?.ok === false);
+      const offline = account.expired || failed.length === 2 || (account.alive === false && !failed.length);
+      const unhealthy = offline || failed.length > 0 || account.alive === false;
+      const updated = [account.checked_at, ...Object.values(statuses).map((entry) => entry?.checked_at)]
+        .filter(Boolean).sort().at(-1);
+      const time = authTime(updated);
+      const subtitle = [nickname, unhealthy
+        ? (failed.length === 1 ? authLabels[failed[0]] + "已失效" : "登录状态异常")
+        : (time ? time + (Object.values(statuses).some((entry) => entry?.ok) ? " 有效" : " 已检测")
+          : (chromeOnly ? "Chrome 实时登录" : authTime(account.saved_at) && authTime(account.saved_at) + " 已缓存"))]
+        .filter(Boolean).join(" · ");
+      const status = unhealthy ? (offline ? "需重登" : "部分失效")
+        : (account.active ? (chromeOnly ? "Chrome 实时登录" : account.saved === false ? "使用中 · 未缓存" : "使用中") : "已缓存");
+      const badgeTone = unhealthy ? "red" : account.active ? "on" : "blue";
+      const avatarUrl = typeof account.avatar_url === "string" && account.avatar_url.startsWith("/api/auth/avatar?") ? account.avatar_url : "";
+      return `
+        <article class="notify-ch-card auth-account${account.active ? " is-current" : ""}${account.active && account.saved === false ? " is-live" : ""}">
+          <div class="notify-ch-top">
+            <div class="notify-ch-icon auth-avatar ${unhealthy ? "red" : account.active ? "amber" : "blue"}${avatarUrl ? " has-img" : ""}" aria-hidden="true">
+              ${avatarUrl ? `<img src="${esc(avatarUrl)}" alt="${esc(title)}" class="auth-avatar-img" loading="lazy" />` : ""}
+              <span class="auth-avatar-fallback">${esc(Array.from(title)[0])}</span>
             </div>
-            <div class="card-sub">
-              使用独立 Edge/Chrome 目录后台隐身运行，与日常浏览器彻底隔离（不占任务栏，随便关自己浏览器也不断采；热更新自动保留登录态）
+            <div class="notify-ch-meta">
+              <div class="notify-ch-name" title="${esc(title)}">${esc(title)}</div>
+              ${subtitle ? `<div class="notify-ch-type" title="${esc(subtitle)}">${esc(subtitle)}</div>` : ""}
             </div>
           </div>
-          <div class="toolbar">
-            <button class="btn ${!mb.extension_installed || !mb.running ? "btn-primary" : ""}" id="mbShowBtn">${mb.extension_installed ? "弹出登录窗口" : "打开首次配置窗口"}</button>
-            ${mb.running ? `<button class="btn btn-primary" id="mbHideBtn">隐藏到后台${mbCfg.enabled ? "" : "并启用"}</button>` : ""}
-            ${!mb.running && mb.extension_installed ? `<button class="btn" id="mbStartHiddenBtn">后台隐身启动</button>` : ""}
-            ${mb.running ? `<button class="btn" id="mbStopBtn">优雅关闭</button>` : ""}
-            <button class="btn" id="mbRefreshBtn">刷新状态</button>
+          <div class="auth-account-platforms">${Object.keys(authLabels).map((key) => {
+            const connection = statuses[key];
+            return `<span class="badge auth-status ${connection?.ok === true ? "green" : connection?.ok === false ? "red" : ""}"
+              ${account.active && !account[key] ? `data-auth-connection="${key}"` : ""}
+              title="${esc(connection?.summary || "")}">${authStatusText(key, connection)}</span>`;
+          }).join("")}</div>
+          <div class="notify-ch-foot" data-auth-index="${index}">
+            <span class="notify-status-dot ${badgeTone}"><i></i>${status}</span>
+            <div class="auth-account-controls">
+              ${account.active ? button("check", "检测", "btn-ghost", true) : button("probe", "查活", "btn-ghost", true)}
+              ${unhealthy ? button("relogin", "重登 ›", "btn-ghost", true) : account.active
+                ? (account.saved === false && !chromeOnly ? button("add", "缓存", "btn-ghost", true)
+                  : '<span class="badge amber">当前</span>')
+                : button("use", "切换 ›", "btn-ghost", true)}
+            </div>
           </div>
-        </div>
+        </article>`;
+    }).join("");
 
-        <div class="kpi-grid" style="margin-bottom:12px;">
-          <div class="kpi-card">
-            <div class="kpi-label"><span>专用浏览器内核</span><span class="badge">${mb.supported ? "Windows 隐身支持" : esc(mb.platform || "桌面端")}</span></div>
-            <div class="kpi-value" style="font-size:15px;">${esc(mbBrowserLabel)}</div>
-            <div class="kpi-sub" title="${esc(mb.profile_dir || "")}">独立目录：data/browser-profile${mb.memory_mb != null ? ` · 约 ${esc(mb.memory_mb)} MB` : ""}</div>
+    let connectionCard;
+    if (platform === "macos") {
+      const descriptions = { auto: "直读 Chrome，装插件可切多号", cookies: "免装插件，适合单店日常使用",
+        extension: "多账号热切换与独立浏览器" };
+      connectionCard = `
+        <section class="card auth-section">
+          <header class="card-header"><div><div class="card-title">连接方式</div>
+            <div class="card-sub">点击卡片即可切换并自动保存，日常无需额外配置</div></div>
+            ${settingsButton("⚙ 高级设置")}
+          </header>
+          <div class="auth-choice-grid">
+            ${Object.entries(modeNames).map(([key, name]) => `
+              <button class="notify-scene-card auth-mode${cfg.mode === key ? " is-selected" : ""}"
+                type="button" data-auth-action="mode" data-mode="${key}" aria-pressed="${cfg.mode === key}">
+                <span class="auth-mode-check" aria-hidden="true">${cfg.mode === key ? "✓" : ""}</span>
+                <span class="notify-scene-info"><span class="notify-scene-title">${name}</span>
+                  <span class="notify-scene-sub">${descriptions[key]}</span></span>
+              </button>`).join("")}
           </div>
-          <div class="kpi-card">
-            <div class="kpi-label"><span>专用目录取数桥插件</span>${mbExtBadge}</div>
-            <div class="kpi-value" style="font-size:15px;">${mb.extension_installed ? (mb.extension_enabled ? "已就绪" : "请启用扩展") : "待首次加载"}</div>
-            <div class="kpi-sub">
-              <button type="button" class="btn" id="mbCopyExtPathBtn" style="padding:2px 8px;font-size:12px;">复制插件目录路径</button>
-            </div>
-          </div>
-          <div class="kpi-card">
-            <div class="kpi-label"><span>专属实例绑定（防多浏览器冲突）</span>${mb.effective_binding ? `<span class="badge green">已绑定</span>` : `<span class="badge">自动匹配</span>`}</div>
-            <div class="kpi-value" style="font-size:15px;">${esc(mb.effective_binding || "尚未识别")}</div>
-            <div class="kpi-sub">
-              <button type="button" class="btn" id="mbBindBtn" style="padding:2px 8px;font-size:12px;">重新识别绑定</button>
-            </div>
-          </div>
-        </div>
-
-        <div class="grid-2" style="gap:12px;">
-          <div style="display:flex;flex-direction:column;gap:8px;">
-            <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
-              <input type="checkbox" id="mbEnabledChk" ${mbCfg.enabled ? "checked" : ""} />
-              <span><strong>启用专用后台浏览器接管采集</strong>（采集/检测前自动唤醒并绑定专用实例）</span>
-            </label>
-            <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
-              <input type="checkbox" id="mbAutoStartChk" ${mbCfg.auto_start !== false ? "checked" : ""} />
-              <span>随喵助理启动自动隐身运行（仅后台常驻模式生效）</span>
-            </label>
-            <label class="card-sub">运行策略
-              <select class="select" id="mbIdleModeSel" style="width:100%;margin-top:4px;">
-                <option value="resident" ${!mbCfg.idle_release ? "selected" : ""}>后台常驻（默认推荐 · 约 100~200MB，秒连采集，登录态最稳）</option>
-                <option value="ondemand" ${mbCfg.idle_release ? "selected" : ""}>省内存按需模式（闲置自动优雅关闭，下次采集前自动隐身唤醒）</option>
-              </select>
-            </label>
-            <div id="mbIdleMinWrap" style="display:${mbCfg.idle_release ? "flex" : "none"};align-items:center;gap:8px;font-size:13px;">
-              <span>闲置释放阈值（分钟）：</span>
-              <input class="input" id="mbIdleMinInput" type="number" min="3" max="120" value="${esc(mbCfg.idle_minutes || 10)}" style="width:90px;" />
-              <span class="card-sub">整点计划任务前 3 分钟内不会关闭</span>
-            </div>
-          </div>
-          <div style="display:flex;flex-direction:column;gap:8px;">
-            <label class="card-sub">浏览器选择
-              <select class="select" id="mbBrowserSel" style="width:100%;margin-top:4px;">
-                <option value="auto" ${(mbCfg.browser || "auto") === "auto" ? "selected" : ""}>自动（Windows 优先系统自带 Edge，其次 Chrome）</option>
-                <option value="edge" ${mbCfg.browser === "edge" ? "selected" : ""}>Microsoft Edge</option>
-                <option value="chrome" ${mbCfg.browser === "chrome" ? "selected" : ""}>Google Chrome</option>
-                <option value="custom" ${mbCfg.browser === "custom" ? "selected" : ""}>自定义浏览器路径</option>
-              </select>
-            </label>
-            <div id="mbCustomPathWrap" style="display:${mbCfg.browser === "custom" || mbCfg.binary_path ? "block" : "none"};">
-              <label class="card-sub">浏览器可执行文件路径
-                <input class="input" id="mbBinaryInput" style="width:100%;margin-top:4px;" value="${esc(mbCfg.binary_path || "")}" placeholder="如 C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe" />
-              </label>
-            </div>
-            <div class="toolbar" style="margin-top:4px;">
-              <button class="btn btn-primary" id="mbSaveBtn">保存后台浏览器设置</button>
-              <span class="card-sub" id="mbStatusHint">${mb.last_error ? esc(mb.last_error) : ""}</span>
-            </div>
-          </div>
-        </div>
-
-        <details style="margin-top:10px;" ${!mb.extension_installed ? "open" : ""}>
-          <summary style="cursor:pointer;font-size:13px;font-weight:600;">首次配置只需 1 分钟（之后即可彻底关掉日常浏览器）</summary>
-          <div class="code-block" style="margin-top:8px;">1. 点击上方「打开首次配置窗口」，会弹出独立的专用 Edge/Chrome 窗口（已自动开启开发人员模式）。
-2. 在扩展页点击「加载解压缩的扩展」，选择目录：
-   ${esc(mb.extension_path || info.extension_path || "")}
-   然后在旁边已自动打开的标签页登录「万相台」与「生意参谋」。
-3. 登录完成后，不要点浏览器右上角 × 关闭，回到这里点「隐藏到后台并启用」——窗口会立刻从桌面和任务栏隐藏，定时采集照常全自动运行！
-   （以后若收到登录过期提示，点「弹出登录窗口」扫一次码再点「隐藏到后台」即可，全程不重启进程、不掉登录。）</div>
-        </details>
-      </div>
-
-      <div class="grid-2">
-        <div class="card">
-          <div class="card-header">
-            <div>
-              <div class="card-title">快捷读取 / 配置取数通道</div>
-              <div class="card-sub">保存后立即作用于「立即采集」和整点自动调度</div>
-            </div>
-          </div>
-          <div style="display:flex;flex-direction:column;gap:10px;">
-            <label class="card-sub">取数方式
-              <select class="select" id="authModeSel" style="width:100%;margin-top:4px;">
-                <option value="extension" ${cfg.mode === "extension" ? "selected" : ""}>取数桥插件（推荐 · 最稳，支持 Ego Lite / Chrome / Windows）</option>
-                <option value="cookies" ${cfg.mode === "cookies" ? "selected" : ""}>Mac 直读系统 Chrome Cookies（无需插件，需在 Chrome 登录）</option>
-                <option value="auto" ${cfg.mode === "auto" ? "selected" : ""}>自动模式（优先插件，未连接时回退 Chrome Cookies）</option>
-              </select>
-            </label>
-            <label class="card-sub">取数桥扩展 ID（留空则自动连当前活跃插件）
-              <input class="input" id="authExtInput" style="width:100%;margin-top:4px;" value="${esc(cfg.extension_id || "")}" placeholder="32位小写扩展 ID，留空则自动匹配" />
-            </label>
-            <label class="card-sub">默认账号名（多账号切换时填写，单账号可留空）
-              <input class="input" id="authAccInput" style="width:100%;margin-top:4px;" value="${esc(cfg.account || "")}" placeholder="可选，如 店铺主号" />
-            </label>
-            ${(builtinBrowser.enabled || cfg.browser_url) ? `
-            <label class="card-sub">NAS 内置浏览器地址（留空则自动使用 ${esc(autoBuiltinBrowserUrl || "https://<当前主机>:4321/")}）
-              <input class="input" id="authBrowserUrlInput" style="width:100%;margin-top:4px;" value="${esc(cfg.browser_url || "")}" placeholder="${esc(autoBuiltinBrowserUrl || "https://<NAS_IP>:4321/")}" />
-            </label>` : ""}
+        </section>`;
+    } else if (platform === "windows") {
+      const installed = mb.extension_installed && mb.extension_enabled;
+      const windowsBadge = mb.running ? "运行中" + (mb.memory_mb != null ? " · " + mb.memory_mb + " MB" : "")
+        : mbCfg.enabled ? (mbCfg.idle_release ? "省内存待命" : "已启用 · 未启动") : isLocal ? "未启用" : "仅本机可检测状态";
+      connectionCard = `
+        <section class="card auth-section">
+          <header class="card-header">
+            <div class="auth-heading"><div class="card-title">后台专用浏览器</div>
+              <span class="badge ${mb.running ? "green" : ""}">${esc(windowsBadge)}</span></div>
             <div class="toolbar">
-              <button class="btn btn-primary" id="saveAuthCfgBtn">保存配置</button>
-              <button class="btn" id="saveAndCheckBtn">保存并立即检测</button>
+              ${button("show", "打开登录窗口", "btn-primary", true)}
+              ${mb.running ? button("hide", "隐藏后台", "", true) : ""}
+              ${settingsButton("⚙ 设置", true)}
+              ${isLocal ? "" : button("profile", "取数桥设置")}
+            </div>
+          </header>
+          <div class="auth-preset-grid">
+            <div class="auth-preset">
+              <div class="auth-panel-title">接管采集与运行策略</div>
+              <label class="auth-toggle"><input type="checkbox" data-auth-browser="enabled"
+                ${mbCfg.enabled ? "checked" : ""}${disabled}>启用专用后台浏览器</label>
+              <label class="auth-field">运行策略<select data-auth-browser="idle_release"${disabled}>
+                ${options({ resident: "常驻后台（推荐）", idle: "省内存按需关闭" }, mbCfg.idle_release ? "idle" : "resident")}
+              </select></label>
+              <div class="card-sub">与日常浏览器使用独立资料目录，关闭日常浏览器后仍可采集。</div>
+            </div>
+            <div class="auth-preset">
+              <div class="auth-panel-title">浏览器内核与取数桥</div>
+              <div class="auth-heading">${esc(binLabel[mb.resolved_browser] || (isLocal ? "未检测到浏览器" : "Microsoft Edge / Google Chrome"))} · 独立目录</div>
+              <div class="auth-heading"><span class="badge ${installed ? "green" : ""}">${installed ? "取数桥就绪" : isLocal ? "取数桥待配置" : "状态待检测"}</span></div>
+              <div class="toolbar">
+                ${button("wizard", "首次配置向导 ›", "", true)}
+                ${mb.running ? button("stop", "优雅关闭", "", true) : installed ? button("start_hidden", "后台启动", "", true) : ""}
+              </div>
             </div>
           </div>
-        </div>
+        </section>`;
+    } else {
+      connectionCard = `
+        <section class="card auth-section">
+          <header class="card-header">
+            <div class="auth-heading"><div class="card-title">NAS 内置网页浏览器</div>
+              ${!isLocal || info.in_docker ? '<span class="badge">Docker 容器</span>' : ""}</div>
+            <div class="toolbar">${link(nasUrl, "打开网页浏览器扫码")}${settingsButton("⚙ 设置")}</div>
+          </header>
+          <div class="auth-address"><span>${esc(nasUrl)}</span>${button("copy-nas", "复制")}</div>
+          <ol class="auth-choice-grid auth-steps">
+            <li>打开内置网页浏览器</li><li>扫码登录万相台与生意参谋</li><li>回来点「一键检测」</li>
+          </ol>
+        </section>`;
+    }
 
-        <div class="card">
-          <div class="card-header">
-            <div>
-              <div class="card-title">快捷账号保存 / 切换（取数桥插件）</div>
-              <div class="card-sub">首次使用可把当前浏览器已登录账号存一个名字，方便后续多店切换</div>
+    let keepAwakeCard = "";
+    if (platform === "macos" || platform === "windows") {
+      const ka = isLocal ? (sys?.keep_awake || {}) : {};
+      const isWinPlat = platform === "windows";
+      const fmtMin = (v) => (v === null || v === undefined ? "未知" : Number(v) === 0 ? "从不休眠" : `${v} 分钟`);
+      if (isLocal && (ka.modes || []).length) {
+        const activeMode = ka.mode || "off";
+        const riskBadge = ka.risk_level === "safe"
+          ? `<span class="badge green">已保活</span>`
+          : ka.risk_level === "warning"
+            ? `<span class="badge amber">存在休眠断采风险</span>`
+            : `<span class="badge">状态未知</span>`;
+        const modeCards = (ka.modes || []).map((m) => {
+          const isActive = activeMode === m.id;
+          const statusBadge = isActive
+            ? `<span class="badge green">已启用</span>`
+            : `<span class="badge blue">${esc(m.badge)}</span>`;
+          const btnText = isActive ? "当前已启用" : (isWinPlat ? `一键启用方案 ${esc(m.code)}` : "一键开启保活");
+          return `<div class="mode-card ${isActive ? "active" : ""}">
+            <div class="mode-card-head">
+              <div class="mode-card-title">${esc(m.name)}</div>
+              ${statusBadge}
             </div>
-          </div>
-          <div class="toolbar" style="margin-bottom:10px;">
-            <input class="input" id="saveAccNameInput" placeholder="给当前登录账号起个名字" style="flex:1;" />
-            <button class="btn btn-primary" id="saveCurrentAccBtn">保存当前登录账号</button>
-          </div>
-          ${(last?.saved_accounts || []).length ? `
-            <div class="table-wrap" style="max-height:150px;">
-              <table>
-                <thead><tr><th>已存账号名</th><th class="num">操作</th></tr></thead>
-                <tbody>${last.saved_accounts.map((a) => `<tr><td><strong>${esc(a.name)}</strong><span class="sub-code">${esc(a.raw)}</span></td><td class="num"><button class="btn" data-use-acc="${esc(a.name)}">切换使用</button></td></tr>`).join("")}</tbody>
-              </table>
-            </div>` : `<div class="card-sub" style="margin-bottom:10px;">插件中暂未保存命名账号（单店使用直接保持当前登录即可）。</div>`}
-          <div class="code-block" style="margin-top:10px;">首次使用 3 步引导：
-1. 在 Chrome / Ego Lite 打开扩展页加载取数桥目录：
-   ${esc(info.extension_path || "")}
-2. ${builtinBrowserUrl ? `在 NAS 内置浏览器 (${esc(builtinBrowserUrl)}) 登录万相台 (one.alimama.com) 和生意参谋 (sycm.taobao.com)` : "在同一浏览器登录万相台 (one.alimama.com) 和生意参谋 (sycm.taobao.com)"}
-3. 点击上方「一键检测登录态 / Cookies」，两项变绿即可开始整点采集！</div>
-        </div>
-      </div>
+            <div class="mode-card-desc">${esc(m.summary)}</div>
+            <div class="mode-card-meta"><strong>特点：</strong>${esc(m.pros)}</div>
+            <div class="mode-card-warn"><strong>提示：</strong>${esc(m.warning)}</div>
+            <div class="mode-card-footer">
+              <span class="card-sub">${isActive ? "当前正在生效" : "点击立即生效"}</span>
+              <button type="button" class="btn ${isActive ? "" : "btn-primary"} keep-awake-mode-btn" data-mode="${esc(m.id)}" ${isActive ? "disabled" : ""}>
+                ${btnText}
+              </button>
+            </div>
+          </div>`;
+        }).join("");
+        keepAwakeCard = `
+          <section class="card auth-section" id="authKeepAwakeCard">
+            <header class="card-header">
+              <div>
+                <div class="auth-heading">
+                  <div class="card-title">系统保活 · 防自动休眠</div>
+                  ${riskBadge}
+                </div>
+                <div class="card-sub">防止电脑长时间无人操作后自动休眠导致定时采集与小时监控中断</div>
+              </div>
+              <div class="toolbar">
+                <button type="button" class="btn" id="recheckSleepBtn">检测休眠状态</button>
+                ${activeMode !== "off" ? `<button type="button" class="btn" id="disableKeepAwakeBtn">${isWinPlat ? "关闭保活并恢复原设置" : "关闭保活"}</button>` : ""}
+              </div>
+            </header>
+            <div class="status-strip ${ka.risk_level === "safe" ? "safe" : (ka.risk_level === "warning" ? "warning" : "")}">
+              <span>${esc(ka.summary || "")}</span>
+            </div>
+            <div class="settings-kv">
+              ${isWinPlat
+                ? `<span>插电自动睡眠：<strong>${esc(fmtMin(ka.standby_ac_minutes))}</strong></span>
+                   <span>插电自动休眠：<strong>${esc(fmtMin(ka.hibernate_ac_minutes))}</strong></span>`
+                : `${ka.display_sleep_minutes != null ? `<span>显示器熄屏：<strong>${ka.display_sleep_minutes === 0 ? "从不熄屏" : `${esc(ka.display_sleep_minutes)} 分钟`}</strong></span>` : ""}
+                   <span>系统睡眠：<strong>${ka.standby_ac_minutes === 0 ? "从不休眠" : (ka.display_sleep_minutes > 0 && ka.standby_ac_minutes != null ? `熄屏后 ${esc(ka.standby_ac_minutes)} 分钟` : esc(fmtMin(ka.standby_ac_minutes)))}</strong></span>`}
+              <span>进程级保活：<strong>${ka.process_active ? "运行中" : "未运行"}</strong></span>
+              ${isWinPlat ? `<span>当前方案：<strong>${activeMode === "off" ? "未开启" : activeMode === "process" ? "方案 A（进程级）" : activeMode === "power_plan" ? "方案 B（系统电源）" : "方案 C（双保险）"}</strong></span>` : ""}
+            </div>
+            <div class="mode-grid">${modeCards}</div>
+          </section>`;
+      } else if (!isLocal) {
+        const previewHint = isWinPlat
+          ? "Windows 支持进程级、系统电源与双保险三种防休眠方案，请在 Windows 实机打开此页面开启。"
+          : "macOS 支持进程级防休眠（caffeinate），主机不休眠且屏幕可正常熄屏省电，请在 macOS 实机打开此页面开启。";
+        keepAwakeCard = `
+          <section class="card auth-section" id="authKeepAwakeCard">
+            <header class="card-header">
+              <div class="auth-heading">
+                <div class="card-title">系统保活 · 防自动休眠</div>
+                <span class="badge">仅在 ${esc(meta[platform].name)} 本机生效</span>
+              </div>
+            </header>
+            <div class="card-sub">${previewHint}</div>
+          </section>`;
+      }
+    }
 
-      ${last ? `<details class="card">
-        <summary style="cursor:pointer;font-weight:600;font-size:13px;">查看最近一次检测详情（已脱敏）</summary>
-        <div class="grid-2" style="margin-top:10px;">
-          <div><div class="card-sub" style="margin-bottom:4px;">万相台检测日志</div><div class="code-block">${esc(last.alimama?.detail || "—")}</div></div>
-          <div><div class="card-sub" style="margin-bottom:4px;">生意参谋检测日志</div><div class="code-block">${esc(last.sycm?.detail || "—")}</div></div>
+    const checkTime = authTime(last?.checked_at);
+    $("viewRoot").innerHTML = `
+      <section class="card auth-section" id="authView">
+        <header class="card-header">
+          <div class="auth-heading"><div class="card-title">店铺账号</div><span class="badge">${esc(meta[platform].name)}</span></div>
+          <div class="auth-tabs" role="group" aria-label="查看系统配置">
+            ${Object.entries(meta).map(([key, data]) => `<button type="button" aria-pressed="${key === platform}"
+              data-auth-action="platform" data-platform="${key}">${esc(data.name)}${key === local ? '<small>本机</small>' : ""}</button>`).join("")}
+          </div>
+        </header>
+        ${isLocal ? "" : `<div class="auth-note">预览「${esc(meta[platform].name)}」配置（本机为 ${esc(meta[local].name)}，保存配置互不覆盖；实时检测、切号与进程控制仅在目标系统生效）</div>`}
+        ${rows.length ? `<div class="auth-account-grid">${cardHtml}</div>`
+          : `<div class="auth-empty"><strong>${isLocal ? "还没有检测到店铺账号" : "账号状态在目标系统上检测"}</strong>
+             ${isLocal ? "<span>点击「一键检测」读取当前登录，或点「+」添加账号。</span>" : ""}
+             ${button("guide", "查看首次使用指南", "btn-ghost")}</div>`}
+        <div class="toolbar auth-card-actions">
+          <div class="toolbar">${button("check", "一键检测", "btn-primary", true)}
+            <button data-auth-action="add" class="btn notify-add-btn" type="button" aria-label="添加店铺账号"${disabled}>+</button>
+            ${!chromeOnly && rows.some((row) => row.saved !== false) ? button("probe", "批量查活", "", true) : ""}</div>
+          <div class="toolbar">${link(links.alimama, "万相台")}${link(links.sycm, "生意参谋")}</div>
         </div>
-      </details>` : ""}`;
-
+        <div class="auth-feedback" id="authFeedback" role="status"></div>
+      </section>
+      ${connectionCard}
+      ${keepAwakeCard}
+      <section class="card auth-section auth-check-record">
+        <details><summary class="ai-details-summary auth-record-summary">
+          <strong>最近一次检测记录</strong>
+          ${checkTime ? `<span class="card-sub">${esc(checkTime)}</span>` : ""}
+          <span class="badge ${checkTime ? last.ready ? "green" : "amber" : ""}">
+            ${checkTime ? last.ready ? "已连通" : "部分异常" : "待检测"}</span>
+        </summary>
+        <div class="auth-preset-grid">
+          ${Object.entries(authLabels).map(([key, label]) => `<div class="auth-preset">
+            <strong>${label}</strong><div class="card-sub">${esc(last?.[key]?.summary || "尚未检测")}</div>
+            ${last?.[key]?.detail ? `<pre>${esc(last[key].detail)}</pre>` : ""}</div>`).join("")}
+        </div></details>
+      </section>`;
     updateAuthConnections(info.connections || {});
 
-    const doCheck = async () => {
-      const btn = $("runAuthCheckBtn");
-      if (btn) { btn.disabled = true; btn.textContent = "检测中（约5~15秒）..."; }
-      try {
-        await postJson("/api/auth/check", {});
-        await renderAuth();
-      } catch (err) {
-        alert("检测失败：" + err.message);
-        if (btn) { btn.disabled = false; btn.textContent = "一键检测登录态 / Cookies"; }
-      }
-    };
-    const doSave = async () => {
-      const browserUrlEl = $("authBrowserUrlInput");
-      await postJson("/api/auth/config", {
-        mode: $("authModeSel").value,
-        extension_id: $("authExtInput").value.trim(),
-        account: $("authAccInput").value.trim(),
-        ...(browserUrlEl ? { browser_url: browserUrlEl.value.trim() } : {}),
-      });
-    };
-    $("runAuthCheckBtn").addEventListener("click", doCheck);
-    $("saveAuthCfgBtn").addEventListener("click", async () => { await doSave(); alert("取数通道配置已保存"); renderAuth(); });
-    $("saveAndCheckBtn").addEventListener("click", async () => { await doSave(); await doCheck(); });
-    $("saveCurrentAccBtn").addEventListener("click", async () => {
-      const name = $("saveAccNameInput").value.trim();
-      if (!name) return alert("请先输入账号名称");
-      const r = await postJson("/api/auth/account", { action: "save", name });
-      alert(r.ok ? `已保存账号：${name}` : `保存失败：${r.output}`);
-      await doCheck();
+    const view = $("viewRoot");
+    view.querySelectorAll(".auth-avatar-img").forEach((img) => {
+      img.addEventListener("error", () => {
+        img.closest(".auth-avatar")?.classList.remove("has-img");
+        img.remove();
+      }, { once: true });
     });
-    document.querySelectorAll("button[data-use-acc]").forEach((btn) => btn.addEventListener("click", async () => {
-      const name = btn.dataset.useAcc;
-      const r = await postJson("/api/auth/account", { action: "use", name });
-      alert(r.ok ? `已切换到账号：${name}` : `切换失败：${r.output}`);
-      await doCheck();
-    }));
+    const renderFeedback = async (message) => {
+      await renderAuth();
+      if ($("authFeedback")) $("authFeedback").textContent = message || "";
+    };
+    const accountOp = async (action, name = "") => {
+      const result = await postJson("/api/auth/account", { action, name });
+      if (!result.ok) throw new Error(result.output || "账号操作失败，请重试。");
+      return result;
+    };
+    const saveConfig = (values) => postJson("/api/auth/config", { platform, ...values });
+    const browserAction = (action) => postJson("/api/browser/action", { action });
+    const modalFeedback = '<div class="auth-feedback" data-auth-feedback role="status"></div>';
+    const copyPlugin = '<button class="btn" type="button" data-copy-plugin>复制插件目录</button>';
+    const bindCopyPlugin = (content) => {
+      const copy = content.querySelector("[data-copy-plugin]");
+      if (copy) copy.onclick = () => authCopy(extensionPath, copy);
+    };
+    const field = (label, name, value, placeholder = "", type = "text") => `<label class="auth-field">${label}
+      <input name="${name}" type="${type}" value="${esc(value)}" placeholder="${esc(placeholder)}"></label>`;
 
-    // Dedicated managed background browser controls
-    $("mbIdleModeSel")?.addEventListener("change", (e) => {
-      const wrap = $("mbIdleMinWrap");
-      if (wrap) wrap.style.display = e.target.value === "ondemand" ? "flex" : "none";
-    });
-    $("mbBrowserSel")?.addEventListener("change", (e) => {
-      const wrap = $("mbCustomPathWrap");
-      if (wrap) wrap.style.display = e.target.value === "custom" ? "block" : "none";
-    });
-    $("mbCopyExtPathBtn")?.addEventListener("click", async (e) => {
-      const p = mb.extension_path || info.extension_path || "";
-      if (!p) return;
-      try {
-        await navigator.clipboard.writeText(p);
-        const btn = e.currentTarget;
-        const old = btn.textContent;
-        btn.textContent = "已复制路径 ✓";
-        setTimeout(() => { btn.textContent = old; }, 1600);
-      } catch {
-        prompt("请手动复制插件目录路径：", p);
-      }
-    });
-    const runMbAction = async (payload, btnEl, busyLabel) => {
-      const old = btnEl?.textContent;
-      if (btnEl) { btnEl.disabled = true; btnEl.textContent = busyLabel; }
-      try {
-        const res = await postJson("/api/browser/action", payload);
-        if (res.message) {
-          const hint = $("mbStatusHint");
-          if (hint) hint.textContent = res.message;
-        }
-        await renderAuth();
-      } catch (err) {
-        alert("操作失败：" + err.message);
-        if (btnEl) { btnEl.disabled = false; btnEl.textContent = old; }
-      }
-    };
-    $("mbShowBtn")?.addEventListener("click", (e) => runMbAction({ action: mb.extension_installed ? "show" : "setup" }, e.currentTarget, "正在打开窗口..."));
-    $("mbHideBtn")?.addEventListener("click", (e) => runMbAction({ action: "hide", enable: !mbCfg.enabled }, e.currentTarget, "正在隐藏..."));
-    $("mbStartHiddenBtn")?.addEventListener("click", (e) => runMbAction({ action: "start_hidden" }, e.currentTarget, "正在隐身启动..."));
-    $("mbStopBtn")?.addEventListener("click", (e) => runMbAction({ action: "stop" }, e.currentTarget, "正在优雅关闭..."));
-    $("mbBindBtn")?.addEventListener("click", (e) => runMbAction({ action: "refresh_binding" }, e.currentTarget, "识别中..."));
-    $("mbRefreshBtn")?.addEventListener("click", async (e) => {
-      const btn = e.currentTarget;
-      btn.disabled = true;
-      btn.textContent = "刷新中...";
-      try {
-        const st = await api("/api/browser/status?memory=1");
-        await renderAuth(st);
-      } catch (err) {
-        alert("刷新失败：" + err.message);
-        btn.disabled = false;
-        btn.textContent = "刷新状态";
-      }
-    });
-    $("mbSaveBtn")?.addEventListener("click", async (e) => {
-      const btn = e.currentTarget;
-      btn.disabled = true;
-      btn.textContent = "保存中...";
-      try {
-        const enabled = Boolean($("mbEnabledChk")?.checked);
-        const auto_start = Boolean($("mbAutoStartChk")?.checked);
-        const idle_release = ($("mbIdleModeSel")?.value === "ondemand");
-        const idle_minutes = Number($("mbIdleMinInput")?.value || 10);
-        const browserSel = $("mbBrowserSel")?.value || "auto";
-        const binary_path = ($("mbBinaryInput")?.value || "").trim();
-        await postJson("/api/browser/config", {
-          enabled,
-          auto_start,
-          idle_release,
-          idle_minutes,
-          browser: browserSel,
-          binary_path: browserSel === "custom" ? binary_path : "",
-          start_now: enabled && !idle_release,
+    function showSettings(profileOnly = false) {
+      const managed = platform === "windows" && isLocal && !profileOnly;
+      const { content, close } = openAuthModal(platform === "macos" ? "高级设置" : meta[platform].name + " 设置");
+      content.innerHTML = `
+        <form class="auth-form">
+          ${platform === "macos" ? field("Chrome 资料目录", "chrome_profile", cfg.chrome_profile, "留空读取 Default") : ""}
+          ${platform === "linux" ? `
+            ${field("自定义内置浏览器地址", "browser_url", cfg.browser_url, defaultNasUrl, "url")}
+            <label class="auth-field">取数方式<select name="mode">${options(modeNames, cfg.mode)}</select></label>` : ""}
+          ${managed ? `
+            <label class="auth-field">浏览器选择<select name="browser">${options({ auto: "自动", ...binLabel }, mbCfg.browser)}</select></label>
+            <div data-custom-path${mbCfg.browser !== "custom" ? " hidden" : ""}>${field("浏览器路径", "binary_path", mbCfg.binary_path)}</div>
+            <label class="auth-toggle"><input name="auto_start" type="checkbox"${mbCfg.auto_start ? " checked" : ""}>随软件自启</label>
+            ${field("闲置释放分钟", "idle_minutes", mbCfg.idle_minutes || 10, "", "number")}
+            <div class="auth-setting-row">${field("专属实例绑定", "bind_instance", mb.effective_binding, "自动识别")}
+              <button class="btn" type="button" data-auth-rebind>重新识别绑定</button></div>` : ""}
+          ${field("取数桥扩展 ID", "extension_id", cfg.extension_id)}
+          ${field("固定采集账号", "account", cfg.account, "留空跟随当前")}
+          ${modalFeedback}
+          <div class="auth-dialog-actions">${copyPlugin}<button type="submit" class="btn btn-primary">保存设置</button></div>
+        </form>`;
+      bindCopyPlugin(content);
+      const form = content.querySelector("form");
+      if (managed) {
+        form.elements.browser.onchange = () => {
+          content.querySelector("[data-custom-path]").hidden = form.elements.browser.value !== "custom";
+        };
+        content.querySelector("[data-auth-rebind]").onclick = () => authModalTask(content, async () => {
+          const res = await browserAction("refresh_binding");
+          if (res.instance_id) form.elements.bind_instance.value = res.instance_id;
+          content.querySelector("[data-auth-feedback]").textContent = res.message || "已刷新绑定";
         });
-        alert("专用后台浏览器设置已保存");
+      }
+      form.onsubmit = (event) => {
+        event.preventDefault();
+        const values = Object.fromEntries(new FormData(form));
+        authModalTask(content, async () => {
+          if (managed) {
+            const { browser, binary_path, idle_minutes, bind_instance } = values;
+            await postJson("/api/browser/config", { browser, binary_path: browser === "custom" ? binary_path : "",
+              idle_minutes: Number(idle_minutes), bind_instance, auto_start: form.elements.auto_start.checked });
+          }
+          await saveConfig(values);
+          close();
+          await renderFeedback("配置已保存");
+        });
+      };
+      form.querySelector("input, select")?.focus();
+    }
+
+    function showWizard() {
+      const { content } = openAuthModal("首次配置向导");
+      content.innerHTML = `<p class="auth-note">后台专用浏览器使用独立的浏览器资料目录，取数桥借它的登录态只读采集，关闭日常浏览器也能继续取数。</p>
+        <ol class="auth-wizard">
+        <li>打开专用浏览器的配置窗口。</li>
+        <li>在扩展管理页开启「开发人员模式」，选择「加载解压缩的扩展」，粘贴取数桥目录。</li>
+        <li>扫码登录后返回喵助理，点击「隐藏后台」并执行一键检测。</li>
+        </ol><p class="auth-note">配置完成后请点喵助理的「隐藏后台」，避免点击浏览器右上角 × 关闭进程。以后登录过期时，点「打开登录窗口」补扫即可。</p>
+        ${modalFeedback}<div class="auth-dialog-actions">${copyPlugin}
+        <button type="button" class="btn btn-primary" data-open-setup>打开配置窗口</button></div>`;
+      bindCopyPlugin(content);
+      content.querySelector("[data-open-setup]").onclick = () => authModalTask(content, async () => {
+        const res = await browserAction("setup");
+        content.querySelector("[data-auth-feedback]").textContent = res.message || "配置窗口已打开";
+      });
+    }
+
+    function showAdd(relogin = null) {
+      const { dialog, content, close } = openAuthModal(relogin ? "扫码重登店铺账号" : "添加店铺账号");
+      let saved = false;
+      if (chromeOnly) {
+        content.innerHTML = `<div class="auth-note">仅读 Chrome 模式直接读取 Chrome 当前单个登录态，不支持多账号缓存切换。如需管理多个店铺账号，请先切到「自动（推荐）」或「浏览器插件」模式。</div>
+          ${modalFeedback}<div class="auth-dialog-actions">
+          <button type="button" class="btn btn-primary" data-auto>切换到自动模式</button></div>`;
+        content.querySelector("[data-auto]").onclick = () => authModalTask(content, async () => {
+          await saveConfig({ mode: "auto" });
+          close();
+          await renderFeedback("已切换到自动模式");
+        });
+        return;
+      }
+
+      const useManagedLogin = platform === "windows" && mbCfg.enabled;
+      const managedLogin = useManagedLogin ? '<button type="button" class="btn" data-managed-login>打开专用浏览器登录窗口</button>' : "";
+      const alias = field("给这个账号起个名字（选填）", "name", relogin?.name || "", "留空自动使用淘宝昵称");
+      const busy = (message) => { content.innerHTML = `<div class="auth-note" role="status">${message}</div>`; };
+      const error = (reason, retry) => {
+        if (!dialog.open) return;
+        content.innerHTML = `<div class="auth-note is-error">${esc(reason.message)}</div>
+          <p class="card-sub">请在取数用的浏览器开启取数桥。首次配置时，在扩展管理页开启开发人员模式并加载插件目录。</p>
+          <div class="auth-dialog-actions">${copyPlugin}<button type="button" data-retry class="btn btn-primary">重试</button></div>`;
+        bindCopyPlugin(content);
+        content.querySelector("[data-retry]").onclick = retry;
+      };
+      const form = (message, scanning = false, url = loginUrl) => {
+        const scanLink = platform === "linux" ? nasUrl : authLink(url, loginUrl);
+        content.innerHTML = `<div class="auth-note ${scanning && !message.startsWith("已自动") ? "" : "is-success"}">${esc(message)}</div>
+          ${scanning ? `<div class="toolbar">${link(scanLink, "打开淘宝扫码登录页")}${managedLogin}</div>` : ""}
+          <form class="auth-form">${alias}${modalFeedback}<div class="auth-dialog-actions">
+            <button class="btn btn-primary" type="submit">${scanning ? "已完成登录，保存账号" : "直接读取并保存为账号"}</button>
+          </div></form>`
+          + (scanning ? "" : '<button class="btn btn-ghost auth-other-account" type="button" data-fresh>不是这个号？收起当前号并扫码登录新账号 ›</button>');
+        const save = content.querySelector("form");
+        save.onsubmit = (event) => {
+          event.preventDefault();
+          authModalTask(content, async () => {
+            const result = await accountOp("save", save.elements.name.value.trim());
+            saved = true;
+            close();
+            await renderFeedback(scanning ? "账号已保存，正在检测…" : result.output);
+            if (scanning) {
+              try {
+                await postJson("/api/auth/check", {});
+                await renderFeedback("账号已保存，检测已完成");
+              } catch {
+                await renderFeedback("账号已保存，当前无法完成检测，请重试一键检测。");
+              }
+            }
+          });
+        };
+        save.elements.name.focus();
+        return content;
+      };
+
+      const prepare = async (current) => {
+        busy("正在准备扫码环境…");
+        try {
+          const result = await accountOp("fresh");
+          if (!dialog.open) {
+            await renderFeedback(result.output);
+            return;
+          }
+          dialog.addEventListener("close", () => {
+            if (!saved && state.tab === "auth" && authPlatform === platform) {
+              renderFeedback(result.output).catch(() => {});
+            }
+          }, { once: true });
+          const name = current?.nick || current?.name || current?.uid || "";
+          form(current?.loggedIn ? `已自动保留当前账号「${name}」，扫码新号不会顶掉原号`
+            : "请直接扫码登录店铺账号", true, result.login_url);
+          const login = content.querySelector("[data-managed-login]");
+          if (login) login.onclick = () => authModalTask(content, async () => {
+            await browserAction("show");
+            content.querySelector("[data-auth-feedback]").textContent = "专用浏览器登录窗口已打开";
+          });
+        } catch (reason) {
+          error(reason, () => prepare(current));
+        }
+      };
+      const detect = async () => {
+        busy("正在检测浏览器当前登录态…");
+        try {
+          const result = await accountOp("list");
+          if (!dialog.open) return;
+          const current = result.current;
+          if (!relogin && current?.loggedIn && !result.current_is_saved) {
+            form(`已检测到浏览器当前登录：${current.nick || current.uid}`);
+            content.querySelector("[data-fresh]").onclick = () => prepare(current);
+          } else {
+            await prepare(current);
+          }
+        } catch (reason) {
+          error(reason, detect);
+        }
+      };
+      detect();
+    }
+
+    function showRelogin(account) {
+      const { content, close } = openAuthModal("重新登录店铺账号");
+      const knownFailed = Object.keys(authLabels).filter((key) => (account[key] || (account.active && info.connections[key]))?.ok === false);
+      content.innerHTML = `
+        <div class="auth-note">${esc(account.name)} · ${account.active ? "请在取数用的浏览器打开相应平台并完成登录。" : "请先切换到这个账号，再在取数用的浏览器扫码重登。"}</div>
+        <div class="toolbar">${(knownFailed.length ? knownFailed : Object.keys(authLabels)).map((key) => link(links[key], authLabels[key])).join("")}
+        ${platform === "windows" && mbCfg.enabled ? '<button class="btn" type="button" data-relogin-window>打开专用浏览器</button>' : ""}</div>
+        ${modalFeedback}<div class="auth-dialog-actions">
+        ${account.active ? "" : '<button class="btn" type="button" data-relogin-scan>扫码重登</button>'}
+        <button class="btn btn-primary" type="button" data-relogin-next>
+        ${account.active ? "已完成登录，重新检测" : "先切换到此账号"}</button></div>`;
+      const scan = content.querySelector("[data-relogin-scan]");
+      if (scan) scan.onclick = () => { close(); showAdd(account); };
+      const open = content.querySelector("[data-relogin-window]");
+      if (open) open.onclick = () => authModalTask(content, async () => {
+        await browserAction("show");
+        content.querySelector("[data-auth-feedback]").textContent = "专用浏览器已打开";
+      });
+      content.querySelector("[data-relogin-next]").onclick = () => authModalTask(content, async () => {
+        if (!account.active) {
+          await accountOp("use", account.name);
+          close();
+          showRelogin({ ...account, active: true });
+          return;
+        }
+        await postJson("/api/auth/check", {});
+        close();
+        await renderFeedback("检测已完成");
+      });
+    }
+
+    const handlers = {
+      platform: (btn) => { authPlatform = btn.dataset.platform; return renderAuth(); },
+      mode: async (btn) => { await saveConfig({ mode: btn.dataset.mode }); await renderFeedback("取数方式已保存"); },
+      settings: () => showSettings(),
+      profile: () => showSettings(true),
+      wizard: showWizard,
+      guide: () => openGuideModal(0),
+      "copy-nas": (btn) => authCopy(nasUrl, btn),
+      check: async () => { await postJson("/api/auth/check", {}); await renderFeedback("检测已完成"); },
+      add: () => showAdd(),
+      probe: async (_, account) => { const res = await accountOp("check", account?.name); await renderFeedback(res.output); },
+      use: async (_, account) => { const res = await accountOp("use", account.name); await renderFeedback(res.output); },
+      relogin: (_, account) => showRelogin(account),
+    };
+    for (const action of ["show", "hide", "start_hidden", "stop"]) {
+      handlers[action] = async () => {
+        const res = await browserAction(action);
+        await renderFeedback(res.message);
+      };
+    }
+    view.querySelectorAll("[data-auth-action]").forEach((btn) => {
+      btn.onclick = async () => {
+        const index = btn.closest("[data-auth-index]")?.dataset.authIndex;
+        const feedback = $("authFeedback");
+        const action = btn.dataset.authAction;
+        const pending = ["mode", "check", "probe", "use", "show", "hide", "start_hidden", "stop"].includes(action);
+        if (pending) {
+          if (feedback) feedback.textContent = "正在处理…";
+          view.querySelectorAll("[data-auth-action]:not(:disabled)").forEach((item) => { item.dataset.authBusy = ""; item.disabled = true; });
+        }
+        try {
+          await handlers[action](btn, rows[index]);
+        } catch (error) {
+          if (feedback) feedback.textContent = error.message;
+        } finally {
+          if (pending) view.querySelectorAll("[data-auth-busy]").forEach((item) => {
+            item.disabled = false;
+            delete item.dataset.authBusy;
+          });
+        }
+      };
+    });
+    view.querySelectorAll("[data-auth-browser]").forEach((input) => {
+      input.onchange = async () => {
+        const key = input.dataset.authBrowser;
+        const value = key === "enabled" ? input.checked : input.value === "idle";
+        input.disabled = true;
+        try {
+          await postJson("/api/browser/config", { [key]: value,
+            start_now: key === "enabled" ? value && !mbCfg.idle_release : mbCfg.enabled && !value });
+          await renderFeedback("运行策略已保存");
+        } catch (error) {
+          if (key === "enabled") input.checked = Boolean(mbCfg.enabled);
+          else input.value = mbCfg.idle_release ? "idle" : "resident";
+          $("authFeedback").textContent = error.message;
+        } finally {
+          input.disabled = false;
+        }
+      };
+    });
+    $("recheckSleepBtn")?.addEventListener("click", () => renderAuth());
+    view.querySelectorAll(".keep-awake-mode-btn").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const mode = btn.dataset.mode;
+        btn.disabled = true;
+        btn.textContent = "正在启用...";
+        try {
+          const res = await postJson("/api/system/keep_awake", { mode });
+          showUpdateBanner({ variant: "success", badge: "系统保活", badgeClass: "green", message: res.message || "已启用保活", showApply: false, dismissText: "知道了" });
+          await renderAuth();
+        } catch (err) {
+          alert("启用保活失败：" + err.message);
+          await renderAuth();
+        }
+      });
+    });
+    $("disableKeepAwakeBtn")?.addEventListener("click", async (e) => {
+      e.target.disabled = true;
+      try {
+        const res = await postJson("/api/system/keep_awake", { mode: "off" });
+        showUpdateBanner({ variant: "info", badge: "系统保活", badgeClass: "blue", message: res.message || "已关闭保活", showApply: false, dismissText: "知道了" });
         await renderAuth();
       } catch (err) {
-        alert("保存失败：" + err.message);
-        btn.disabled = false;
-        btn.textContent = "保存后台浏览器设置";
+        alert("关闭保活失败：" + err.message);
+        await renderAuth();
       }
     });
   }
@@ -3425,7 +3860,11 @@
     const scenesMeta = info.scenes_meta || [];
     const last = info.last_result;
 
-    const CHANNEL_ICONS = { bark: "🔔", feishu: "✈️", dingtalk: "⚡" };
+    const CHANNEL_ICONS = {
+      bark: `<img src="/icons/bark.png" alt="Bark" />`,
+      feishu: `<img src="/icons/feishu.png" alt="飞书" />`,
+      dingtalk: `<img src="/icons/dingtalk.png" alt="钉钉" />`,
+    };
     const SCENE_ICONS = {
       hourly_report: "📊",
       daily_summary: "📅",
@@ -3480,7 +3919,7 @@
             </div>
             <div class="notify-modal-body">
               <button type="button" class="notify-scene-card" data-add-type="bark">
-                <span class="notify-ch-icon bark">🔔</span>
+                <span class="notify-ch-icon bark">${CHANNEL_ICONS.bark}</span>
                 <div class="notify-scene-info">
                   <div class="notify-scene-title">Bark</div>
                   <div class="notify-scene-sub">iPhone / Mac 秒级弹窗，支持官方与自建服务端</div>
@@ -3488,7 +3927,7 @@
                 <span class="notify-scene-arrow">›</span>
               </button>
               <button type="button" class="notify-scene-card" data-add-type="feishu">
-                <span class="notify-ch-icon feishu">✈️</span>
+                <span class="notify-ch-icon feishu">${CHANNEL_ICONS.feishu}</span>
                 <div class="notify-scene-info">
                   <div class="notify-scene-title">飞书</div>
                   <div class="notify-scene-sub">自建应用私聊直推 / 群机器人 Webhook（安卓必达）</div>
@@ -3496,7 +3935,7 @@
                 <span class="notify-scene-arrow">›</span>
               </button>
               <button type="button" class="notify-scene-card" data-add-type="dingtalk">
-                <span class="notify-ch-icon dingtalk">⚡</span>
+                <span class="notify-ch-icon dingtalk">${CHANNEL_ICONS.dingtalk}</span>
                 <div class="notify-scene-info">
                   <div class="notify-scene-title">钉钉机器人</div>
                   <div class="notify-scene-sub">群自定义 Webhook，支持加签与关键词，免企业认证</div>
@@ -3949,442 +4388,649 @@
     });
   }
 
+  let dismissAiModal = null;
+
   async function renderAiConfig() {
+    dismissAiModal?.();
     const info = await api("/api/ai/config");
+    if (state.tab !== "ai") return;
     const cfg = info.config || {};
-    const promptsCfg = cfg.prompts || {};
-    const defaultPrompts = info.default_prompts || {};
-    const provs = cfg.providers || {};
-    const ds = provs.deepseek || {};
-    const oc = provs.openai_compat || {};
-    const activeProv = cfg.active_provider === "openai_compat" ? "openai_compat" : "deepseek";
-    const lastTest = info.last_test || null;
-    const dsModels = info.deepseek_models || [
-      { id: "deepseek-flash", label: "deepseek-flash（DeepSeek-V4.1-Flash · 官方主力）" },
-      { id: "deepseek-v4-pro", label: "deepseek-v4-pro（DeepSeek-V4-Pro · 旗舰推理）" },
-    ];
-    const dsMergedModels = [...dsModels];
-    const dsPresetIds = new Set(dsModels.map((m) => m.id));
-    for (const liveId of state.aiDsModels || []) {
-      if (!dsPresetIds.has(liveId)) {
-        dsPresetIds.add(liveId);
-        dsMergedModels.push({ id: liveId, label: `${liveId}（官方实时拉取）` });
-      }
+    if (!Array.isArray(cfg.provider_instances) || !info.scenes_meta?.title_search || !info.providers_meta) {
+      $("viewRoot").innerHTML = `
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <div class="card-title">AI 配置接口版本需要刷新 <span class="badge amber">待重启后端</span></div>
+              <div class="card-sub">当前前端已升级至 AI 配置 V3，但本地后端进程尚未重启，暂未返回多实例配置字段。</div>
+            </div>
+          </div>
+          <div class="card-sub" style="line-height:1.7;">
+            请重启喵助理本地服务后刷新页面即可正常使用（Mac 可执行 <code>launchctl kickstart -k gui/$(id -u)/com.miao.assistant.server</code>）。
+          </div>
+        </div>`;
+      return;
     }
-    const dsCurModel = ds.model || "deepseek-flash";
-    const dsModelCustom = dsCurModel && !dsPresetIds.has(dsCurModel) ? dsCurModel : "";
-    const dsThinkingMode = ds.thinking_mode === "disabled" ? "disabled" : "enabled";
-    const dsEffort = ["low", "high", "max"].includes(ds.reasoning_effort) ? ds.reasoning_effort : "high";
-    const dsReady = Boolean(ds.enabled && ds.has_api_key && dsCurModel);
-    const ocReady = Boolean(oc.enabled && oc.has_api_key && oc.base_url && oc.model);
-    const activeReady = activeProv === "deepseek" ? dsReady : ocReady;
+    const instances = cfg.provider_instances;
+    const providers = info.providers_meta;
+    const scene = info.scenes_meta.title_search;
+    const prompt = cfg.prompts || {};
+    const sources = scene.data_sources || [];
+    let systemPromptCustomized = info.system_prompt_customized ?? cfg.system_prompt_customized;
+    const defaultRuntime = info.default_runtime || { ai_ready: false, effective_instance_id: "", effective_instance_name: "", effective_model: "" };
+    const selectedDefault = instances.find((inst) => inst.id === (defaultRuntime.effective_instance_id || cfg.default_instance_id));
+    const defaultActive = Boolean(selectedDefault?.enabled && defaultRuntime.ai_ready);
+    const sceneRuntime = info.title_search_runtime || defaultRuntime;
+    const defaultName = defaultRuntime.ai_ready ? defaultRuntime.effective_instance_name : "未配置";
+    const sceneBinding = instances.find((inst) => inst.id === (cfg.scene_bindings || {}).title_search);
+    const isConfigured = ({ config }) => Boolean(config.has_api_key && config.base_url && config.model);
+    const check = (value) => value ? "checked" : "";
 
-    const lastTestBadge = !lastTest
-      ? `<span class="badge">尚未测试</span>`
-      : lastTest.ok
-        ? `<span class="badge green">连通正常</span>`
-        : `<span class="badge red">测试失败</span>`;
+    const icons = {
+      deepseek: '<img src="/icons/deepseek.png" alt="DeepSeek" draggable="false" />',
+      openai_compat: '<img src="/icons/openai.png" alt="OpenAI 兼容" draggable="false" />',
+      title_search: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="10.5" cy="10.5" r="5.5"/><path d="m15 15 4 4"/></svg>',
+    };
+    const providerIcon = (type) => '<span class="notify-ch-icon ' + esc(type) + '">' + icons[type] + '</span>';
+    const field = (label, input, note = "") => '<label class="ai-modal-field"><span>' + label + '</span>' + input
+      + (note ? '<span class="card-sub">' + note + '</span>' : '') + '</label>';
 
-    $("viewRoot").innerHTML = `
-      <div class="card">
+    const root = $("viewRoot");
+    const lastLabel = (result) => result.instance_name || providers[result.provider]?.name || result.provider || "—";
+    const renderLastTest = (last) => {
+      const details = $("aiLastTest");
+      if (!details) return;
+      const badge = last
+        ? (last.ok ? '<span class="badge green">连通正常</span>' : '<span class="badge red">测试失败</span>')
+        : '<span class="badge">尚未测试</span>';
+      const summary = last ? [shortTs(last.tested_at), lastLabel(last), last.model, last.latency_ms + " ms"].filter(Boolean).join(" · ") : "";
+      details.innerHTML = `
+        <summary class="ai-details-summary">
+          <span class="ai-details-arrow" aria-hidden="true">›</span>
+          <span class="ai-details-label">
+            <strong>最近一次连通性测试</strong>
+            <span class="card-sub">${summary ? esc(summary) : "尚无连通性测试记录"}</span>
+          </span>
+          ${badge}
+        </summary>
+        <div class="ai-details-body card-sub">
+          ${last ? `
+            <div>实例／接入商：${esc(lastLabel(last))} · 模型：${esc(last.model || "—")}</div>
+            <div>测试时间：${esc(shortTs(last.tested_at))} · 耗时：${esc(last.latency_ms)} ms</div>
+            <div>${last.ok ? "回复预览" : "错误"}：${esc(last.reply_preview || last.error || "—")}</div>
+          ` : "暂无记录"}
+        </div>`;
+    };
+
+    const card = (inst, index) => {
+      const c = inst.config;
+      const isDefault = inst === selectedDefault;
+      let host = "";
+      if (c.base_url) {
+        try { host = new URL(c.base_url).host; } catch { host = "地址待检查"; }
+      }
+      const detail = inst.type === "deepseek"
+        ? (c.thinking_mode === "disabled" ? "非思考" : "思考(" + c.reasoning_effort + ")")
+        : host;
+      const ready = isConfigured(inst);
+      const active = isDefault && inst.enabled && ready;
+      const fallback = isDefault && !inst.enabled && ready;
+      return `
+        <div class="notify-ch-card ai-ch-card${active ? " ai-ch-card-default" : ""}" data-ai-edit="${esc(inst.id)}" draggable="true">
+          <div class="notify-ch-top">
+            ${providerIcon(inst.type)}
+            <div class="notify-ch-meta">
+              <button type="button" class="ai-ch-edit notify-ch-name" title="${esc(inst.name)}">${esc(inst.name)}</button>
+              <div class="notify-ch-type">${esc([c.model || "未填模型", detail].filter(Boolean).join(" · "))}</div>
+            </div>
+            <div class="ai-ch-actions">
+              ${index > 0 ? `<button type="button" class="ai-ch-pin" aria-label="置顶 ${esc(inst.name)}">置顶</button>` : ""}
+              <button type="button" class="notify-ch-del" aria-label="删除 ${esc(inst.name)}">×</button>
+            </div>
+          </div>
+          <div class="ai-ch-tags">
+            <span class="badge${active ? " ai-default-pill" : ""}">第 ${index + 1} 顺位</span>
+            ${c.has_api_key
+              ? `<span class="badge ai-key-mask">${esc(c.api_key_masked)}</span>`
+              : '<span class="badge amber">未填密钥</span>'}
+          </div>
+          <div class="notify-ch-foot">
+            <span class="notify-status-dot ${inst.enabled ? (ready ? "on" : "pending") : ""}">
+              <i></i>${inst.enabled ? (ready ? "已启用" : "待完善") : "已停用"}
+            </span>
+            <span class="ai-ch-controls">
+              ${active ? '<span class="badge ai-default-pill">默认优先</span>' : `
+                ${fallback ? '<span class="badge amber">兜底</span>' : ""}
+                <button type="button" class="ai-ch-config" aria-label="配置 ${esc(inst.name)}">配置 <span aria-hidden="true">›</span></button>`}
+            </span>
+          </div>
+        </div>`;
+    };
+    const sceneRoute = sceneBinding ? "指定：" + sceneBinding.name : "跟随默认：" + defaultName;
+    const sceneIcon = '<span class="notify-scene-icon ' + esc(scene.tone) + '">' + icons.title_search + '</span>';
+    const sceneTags = () => {
+      const count = prompt.title_search_data_sources?.length || 0;
+      return `
+        <span class="badge ai-scene-route">${esc(sceneRoute)}</span>
+        ${count ? `<span class="badge green">已选 ${count} 项数据</span>` : '<span class="badge">仅基础商品信息</span>'}
+        <span class="badge">${systemPromptCustomized ? "已自定义提示词" : "默认提示词"}</span>
+        ${prompt.title_search_brand_excludes ? '<span class="badge">已设品牌过滤</span>' : ""}`;
+    };
+    root.innerHTML = `
+      <div class="card ai-section" id="aiConfigView">
+        <div class="card-header">
+          <div class="card-title">AI 模型接入 <span class="badge green">本地加密存储</span></div>
+          <span class="badge ai-engine-status ${defaultActive ? "green" : "amber"}">
+            ${defaultActive
+              ? "当前优先：" + esc(defaultName + " · " + defaultRuntime.effective_model)
+              : selectedDefault && defaultRuntime.ai_ready
+                ? "已停用（兜底：" + esc(selectedDefault.name) + "）"
+                : "未配置可用模型"}
+          </span>
+        </div>
+        <div class="ai-instance-grid">
+          ${instances.map(card).join("")}
+          <button type="button" class="ai-add-card" data-ai-add><span aria-hidden="true">+</span> 添加模型接入</button>
+        </div>
+        <div class="toolbar ai-card-actions">
+          <div class="toolbar">
+            <button type="button" class="btn btn-primary" id="aiDefaultTest" ${defaultRuntime.ai_ready ? "" : "disabled"}>测试默认连通</button>
+            <button type="button" class="btn notify-add-btn" data-ai-add aria-label="添加 AI 模型接入">+</button>
+          </div>
+          <span class="card-sub">拖拽卡片可调顺位，默认自动按顺序回退可用模型</span>
+        </div>
+        <div id="aiDefaultTestResult" class="ai-test-result hidden" role="status"></div>
+      </div>
+      <div class="card ai-section" id="aiPromptConfigCard">
         <div class="card-header">
           <div>
-            <div class="card-title">AI 模型接入配置 <span class="badge green">本地加密存储 · 永不回显明文</span></div>
-            <div class="card-sub">支持 DeepSeek 官方 API 与自定义 OpenAI 兼容接口（如 OpenRouter / OneAPI / NewAPI / 局域网自建网关）</div>
-          </div>
-          <div class="toolbar">
-            <div class="preset-group" id="aiActiveProvToggle">
-              <button type="button" class="pill ${activeProv === "deepseek" ? "active" : ""}" data-ai-prov="deepseek">默认：DeepSeek 官方</button>
-              <button type="button" class="pill ${activeProv === "openai_compat" ? "active" : ""}" data-ai-prov="openai_compat">默认：${esc(oc.provider_name || "自定义 OpenAI 兼容")}</button>
-            </div>
-            <button type="button" class="btn btn-primary" id="saveAllAiCfgBtn">保存全部配置</button>
+            <div class="card-title">AI 分析场景与提示词</div>
+            <div class="card-sub">按业务场景指定模型、投喂数据维度与分析规则（生成参数由系统自动匹配）</div>
           </div>
         </div>
-        <div class="kpi-grid">
-          <div class="kpi-card">
-            <div class="kpi-label"><span>当前默认 AI 引擎</span>${activeReady ? `<span class="badge green">已就绪</span>` : `<span class="badge amber">待完善</span>`}</div>
-            <div class="kpi-value" style="font-size:16px;">${activeProv === "deepseek" ? "DeepSeek 官方" : esc(oc.provider_name || "自定义 OpenAI 兼容")}</div>
-            <div class="kpi-sub">模型：${esc((activeProv === "deepseek" ? ds.model : oc.model) || "未填写")}</div>
-          </div>
-          <div class="kpi-card">
-            <div class="kpi-label"><span>DeepSeek 官方接入</span>${dsReady ? `<span class="badge green">已启用</span>` : (ds.has_api_key ? `<span class="badge blue">密钥已存</span>` : `<span class="badge">未配置</span>`)}</div>
-            <div class="kpi-value" style="font-size:15px;">${esc(ds.has_api_key ? ds.api_key_masked : "未填写 API Key")}</div>
-            <div class="kpi-sub">api.deepseek.com · ${esc(dsCurModel)} · ${dsThinkingMode === "enabled" ? `思考(${dsEffort})` : "非思考"}</div>
-          </div>
-          <div class="kpi-card">
-            <div class="kpi-label"><span>自定义 OpenAI 兼容</span>${ocReady ? `<span class="badge green">已启用</span>` : (oc.has_api_key ? `<span class="badge blue">密钥已存</span>` : `<span class="badge">未配置</span>`)}</div>
-            <div class="kpi-value" style="font-size:15px;">${esc(oc.base_url || "未填写 Base URL")}</div>
-            <div class="kpi-sub">${esc(oc.has_api_key ? `密钥 ${oc.api_key_masked}` : "未填写密钥")} · 模型：${esc(oc.model || "未填")}</div>
-          </div>
-          <div class="kpi-card">
-            <div class="kpi-label"><span>最近一次连通性测试</span>${lastTestBadge}</div>
-            <div class="kpi-value" style="font-size:15px;">${lastTest ? `${esc(lastTest.provider === "deepseek" ? "DeepSeek" : "自定义")} · ${fmtInt(lastTest.latency_ms)}ms` : "暂无记录"}</div>
-            <div class="kpi-sub">${esc(lastTest ? (lastTest.ok ? `${shortTs(lastTest.tested_at)} · 回复：${lastTest.reply_preview || "OK"}` : `${shortTs(lastTest.tested_at)} · ${lastTest.error || "连接失败"}`) : "填写配置后可点击卡片右下角测试连通")}</div>
-          </div>
+        <div class="ai-instance-grid">
+          <button type="button" class="notify-ch-card ai-ch-card ai-scene-card" id="aiEditScene">
+            <span class="notify-ch-top">
+              ${sceneIcon}
+              <span class="notify-ch-meta">
+                <span class="notify-ch-name">${esc(scene.name)}</span>
+                <span class="notify-ch-type">${esc(scene.short)}</span>
+              </span>
+            </span>
+            <span class="ai-ch-tags">${sceneTags()}</span>
+            <span class="notify-ch-foot">
+              <span class="notify-status-dot ${sceneRuntime.ai_ready ? "on" : "pending"}">
+                <i></i>${sceneRuntime.ai_ready ? "已就绪" : "待配置模型"}
+              </span>
+              <span class="ai-ch-config">配置场景 <span aria-hidden="true">›</span></span>
+            </span>
+          </button>
         </div>
       </div>
-
-      <div class="grid-2">
-        <div class="card">
-          <div class="card-header">
-            <div>
-              <div class="card-title">DeepSeek 官方接入</div>
-              <div class="card-sub">直连官方 <code>https://api.deepseek.com</code>（固定 HTTPS，不支持重定向劫持）</div>
-            </div>
-            <label style="display:flex;align-items:center;gap:6px;font-size:13px;font-weight:600;cursor:pointer;">
-              <input type="checkbox" id="aiDsEnabledChk" ${ds.enabled ? "checked" : ""} /> 启用
-            </label>
-          </div>
-          <div style="display:flex;flex-direction:column;gap:12px;">
-            <label class="card-sub">官方 API 地址（已锁定）
-              <input class="input" value="https://api.deepseek.com" disabled style="width:100%;margin-top:4px;opacity:0.75;" />
-            </label>
-            <label class="card-sub">
-              <div style="display:flex;justify-content:space-between;align-items:center;">
-                <span>DeepSeek API Key</span>
-                ${ds.has_api_key ? `<span class="badge green">已加密保存：${esc(ds.api_key_masked)}</span>` : `<span class="badge">未设置</span>`}
-              </div>
-              <div style="display:flex;gap:8px;margin-top:4px;">
-                <input class="input" type="password" autocomplete="new-password" spellcheck="false" id="aiDsKeyInput" style="flex:1;" placeholder="${ds.has_api_key ? "留空保持现有密钥不变，输入新密钥将覆盖" : "粘贴 DeepSeek 官方 API Key（sk-...）"}" />
-                ${ds.has_api_key ? `<button type="button" class="btn btn-ghost" id="aiDsClearKeyBtn">清除密钥</button>` : ""}
-              </div>
-            </label>
-            <label class="card-sub">官方模型（DeepSeek V4 系列；也可点击拉取最新官方列表）
-              <div style="display:flex;gap:8px;margin-top:4px;">
-                <select class="select" id="aiDsModelSel" style="flex:1;">
-                  ${dsMergedModels.map((m) => `<option value="${esc(m.id)}" ${dsCurModel === m.id ? "selected" : ""}>${esc(m.label)}</option>`).join("")}
-                  <option value="__custom__" ${dsModelCustom ? "selected" : ""}>自定义模型 ID</option>
-                </select>
-                <button type="button" class="btn" id="aiDsFetchModelsBtn">拉取模型列表</button>
-              </div>
-            </label>
-            <label class="card-sub ${dsModelCustom ? "" : "hidden"}" id="aiDsCustomModelWrap">自定义 DeepSeek 模型 ID
-              <input class="input" id="aiDsCustomModelInput" style="width:100%;margin-top:4px;" value="${esc(dsModelCustom)}" placeholder="例如 deepseek-flash / deepseek-v4-pro" />
-            </label>
-            <div class="grid-3" style="gap:10px;">
-              <label class="card-sub">思考模式（Thinking）
-                <select class="select" id="aiDsThinkingSel" style="width:100%;margin-top:4px;">
-                  <option value="enabled" ${dsThinkingMode === "enabled" ? "selected" : ""}>开启（官方默认）</option>
-                  <option value="disabled" ${dsThinkingMode === "disabled" ? "selected" : ""}>关闭（快速直出）</option>
-                </select>
-              </label>
-              <label class="card-sub">思考强度（Effort）
-                <select class="select" id="aiDsEffortSel" style="width:100%;margin-top:4px;" ${dsThinkingMode === "disabled" ? "disabled" : ""}>
-                  <option value="low" ${dsEffort === "low" ? "selected" : ""}>low（快速省Token）</option>
-                  <option value="high" ${dsEffort === "high" ? "selected" : ""}>high（官方默认）</option>
-                  <option value="max" ${dsEffort === "max" ? "selected" : ""}>max（极限深度）</option>
-                </select>
-              </label>
-              <label class="card-sub">超时时间（秒，5~120）
-                <input class="input" type="number" min="5" max="120" id="aiDsTimeoutInput" style="width:100%;margin-top:4px;" value="${esc(ds.timeout_sec || 60)}" />
-              </label>
-            </div>
-            <div class="toolbar" style="justify-content:flex-end;margin-top:4px;">
-              <button type="button" class="btn" id="aiDsTestBtn">测试 DeepSeek 连通</button>
-              <button type="button" class="btn btn-primary" id="aiDsSaveBtn">保存 DeepSeek 配置</button>
-            </div>
-          </div>
-        </div>
-
-        <div class="card">
-          <div class="card-header">
-            <div>
-              <div class="card-title">自定义 OpenAI 兼容接入</div>
-              <div class="card-sub">兼容所有 <code>/v1/chat/completions</code> 协议接入商、中转站与局域网自建网关</div>
-            </div>
-            <label style="display:flex;align-items:center;gap:6px;font-size:13px;font-weight:600;cursor:pointer;">
-              <input type="checkbox" id="aiOcEnabledChk" ${oc.enabled ? "checked" : ""} /> 启用
-            </label>
-          </div>
-          <div style="display:flex;flex-direction:column;gap:12px;">
-            <div class="grid-2" style="gap:10px;">
-              <label class="card-sub">接入商名称（备注）
-                <input class="input" id="aiOcNameInput" style="width:100%;margin-top:4px;" value="${esc(oc.provider_name || "自定义 OpenAI 兼容")}" placeholder="例如 OpenRouter / OneAPI / 局域网网关" />
-              </label>
-              <label class="card-sub">超时时间（秒，5~120）
-                <input class="input" type="number" min="5" max="120" id="aiOcTimeoutInput" style="width:100%;margin-top:4px;" value="${esc(oc.timeout_sec || 30)}" />
-              </label>
-            </div>
-            <label class="card-sub">API Base URL（公网强制 HTTPS；本机或局域网私有 IP 允许 HTTP）
-              <input class="input" id="aiOcUrlInput" spellcheck="false" style="width:100%;margin-top:4px;" value="${esc(oc.base_url || "")}" placeholder="例如 https://api.openai.com/v1 或 http://10.10.10.3:8317/v1" />
-            </label>
-            <label class="card-sub">
-              <div style="display:flex;justify-content:space-between;align-items:center;">
-                <span>API Key</span>
-                ${oc.has_api_key ? `<span class="badge green">已加密保存：${esc(oc.api_key_masked)}</span>` : `<span class="badge">未设置</span>`}
-              </div>
-              <div style="display:flex;gap:8px;margin-top:4px;">
-                <input class="input" type="password" autocomplete="new-password" spellcheck="false" id="aiOcKeyInput" style="flex:1;" placeholder="${oc.has_api_key ? "留空保持现有密钥不变，输入新密钥将覆盖" : "粘贴接入商提供的 API Key"}" />
-                ${oc.has_api_key ? `<button type="button" class="btn btn-ghost" id="aiOcClearKeyBtn">清除密钥</button>` : ""}
-              </div>
-            </label>
-            <label class="card-sub">模型名称（Model ID）
-              <div style="display:flex;gap:8px;margin-top:4px;">
-                <input class="input" id="aiOcModelInput" spellcheck="false" style="flex:1;" value="${esc(oc.model || "")}" placeholder="例如 gpt-4o-mini / claude-sonnet-4-5 / qwen-plus" />
-                <button type="button" class="btn" id="aiOcFetchModelsBtn">拉取模型列表</button>
-              </div>
-              <div id="aiOcModelSelectWrap" class="${state.aiOcModels.length ? "" : "hidden"}" style="margin-top:6px;">
-                <select class="select" id="aiOcModelSelect" style="width:100%;">
-                  <option value="">-- 从已拉取的 ${state.aiOcModels.length} 个模型中选择 --</option>
-                  ${state.aiOcModels.map((id) => `<option value="${esc(id)}" ${oc.model === id ? "selected" : ""}>${esc(id)}</option>`).join("")}
-                </select>
-              </div>
-            </label>
-            <div class="toolbar" style="justify-content:flex-end;margin-top:4px;">
-              <button type="button" class="btn" id="aiOcTestBtn">测试自定义连通</button>
-              <button type="button" class="btn btn-primary" id="aiOcSaveBtn">保存自定义配置</button>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <div class="card" id="aiPromptConfigCard">
-        <div class="card-header">
-          <div>
-            <div class="card-title">AI 分析提示词配置 <span class="badge blue">标题与搜索词优化</span></div>
-            <div class="card-sub">自定义「标题与选词 → AI 优化诊断」使用的系统提示词、用户模板、生成参数与额外竞品品牌过滤词（自动持久化保存）</div>
-          </div>
-          <div class="toolbar">
-            <button type="button" class="btn btn-ghost" id="aiPromptResetBtn">恢复默认提示词</button>
-            <button type="button" class="btn btn-primary" id="aiPromptSaveBtn">保存提示词配置</button>
-          </div>
-        </div>
-        <div style="display:flex;flex-direction:column;gap:12px;">
-          <div class="grid-3" style="gap:10px;">
-            <label class="card-sub">Temperature（创造性，0.0~1.0，建议 0.2）
-              <input class="input" type="number" step="0.05" min="0" max="1" id="aiPromptTempInput" style="width:100%;margin-top:4px;" value="${esc(promptsCfg.title_search_temperature ?? 0.2)}" />
-            </label>
-            <label class="card-sub">最大输出 Token（512~32768，思考模型建议 ≥16384）
-              <input class="input" type="number" step="512" min="512" max="32768" id="aiPromptMaxTokInput" style="width:100%;margin-top:4px;" value="${esc(promptsCfg.title_search_max_tokens ?? 8192)}" />
-            </label>
-            <label class="card-sub">额外竞品品牌过滤词（可选，逗号分隔）
-              <input class="input" id="aiPromptBrandExclInput" style="width:100%;margin-top:4px;" value="${esc(promptsCfg.title_search_brand_excludes || "")}" placeholder="如：某小众品牌,型号前缀（自动补充到品牌剥离规则）" />
-            </label>
-          </div>
-          <label class="card-sub">
-            <div style="display:flex;justify-content:space-between;align-items:center;">
-              <span><strong>系统提示词（System Prompt）</strong> — 定义运营专家角色、60 字节合规规则与输出结构</span>
-              <span class="badge" id="aiSysPromptLenBadge">${fmtInt((promptsCfg.title_search_system_prompt || defaultPrompts.title_search_system_prompt || "").length)} 字</span>
-            </div>
-            <textarea class="input ai-prompt-textarea" id="aiSysPromptInput" rows="12" spellcheck="false">${esc(promptsCfg.title_search_system_prompt || defaultPrompts.title_search_system_prompt || "")}</textarea>
-          </label>
-          <label class="card-sub">
-            <div style="display:flex;justify-content:space-between;align-items:center;">
-              <span><strong>用户提示词模板（User Prompt）</strong> — 使用 <code>{{DATA_JSON}}</code> 占位符插入精简后的结构化数据（不写也会自动附在末尾）</span>
-              <span class="badge" id="aiUserPromptLenBadge">${fmtInt((promptsCfg.title_search_user_prompt || defaultPrompts.title_search_user_prompt || "").length)} 字</span>
-            </div>
-            <textarea class="input ai-prompt-textarea" id="aiUserPromptInput" rows="5" spellcheck="false">${esc(promptsCfg.title_search_user_prompt || defaultPrompts.title_search_user_prompt || "")}</textarea>
-          </label>
-          <div class="card-sub" style="line-height:1.6;">
-            提示：保持方案标题格式为 <code>- **候选标题**：&#96;完整标题&#96;</code> 时，系统会自动触发 Python 校验（淘宝 60 字节上限、极限违禁词、竞品词与市场覆盖人气增减）并在报告上方展示快捷复制卡片。
-          </div>
-        </div>
-      </div>
-
-      <div class="card">
-        <div class="card-header" style="margin-bottom:6px;">
-          <div class="card-title">安全保护说明</div>
+      <details class="card ai-details-card" id="aiLastTest"></details>
+      <details class="card ai-details-card">
+        <summary class="ai-details-summary">
+          <span class="ai-details-arrow" aria-hidden="true">›</span>
+          <span class="ai-details-label">
+            <strong>安全保护说明</strong>
+            <span class="card-sub">本地加密存储 · 永不回显明文 · 防 SSRF</span>
+          </span>
           ${info.password_protected
-            ? `<span class="badge green">看板已开启访问密码保护</span>`
-            : `<span class="badge amber">局域网/公网部署建议设置 MIAO_PASSWORD</span>`}
-        </div>
-        <div class="card-sub" style="line-height:1.7;">
-          1. <strong>本地加密落库</strong>：API Key 使用本机独立密钥文件（<code>data/.ai_secret.key</code>，仅当前用户可读 <code>0600</code>）经 Encrypt-then-MAC 加密后存入数据库，不在 Git 仓库中留存。<br />
-          2. <strong>永不回显明文</strong>：查询接口与前端页面绝不返回明文 API Key，异常日志自动脱敏；修改配置时输入框留空会自动沿用已有加密密钥。<br />
-          3. <strong>防 SSRF 与令牌防泄漏</strong>：公网自定义地址强制 <code>https://</code>，禁止云元数据及保留链路地址，请求禁用 301/302 重定向以防 <code>Authorization</code> 令牌被劫持；切换自定义域名时必须重新确认 API Key。
-        </div>
-      </div>`;
+            ? '<span class="badge green">已开启访问密码保护</span>'
+            : '<span class="badge amber">未开启访问密码保护</span>'}
+        </summary>
+        <ol class="ai-details-body card-sub">
+          <li><strong>本地加密落库。</strong> API Key 使用本机独立密钥文件 <code>data/.ai_secret.key</code>（权限 <code>0600</code>）经 Encrypt-then-MAC 加密后写入 SQLite。</li>
+          <li><strong>永不回显明文。</strong> 接口仅显示密钥掩码，异常信息自动脱敏。修改配置时输入框留空会沿用已有密钥。</li>
+          <li><strong>防 SSRF 与令牌防泄漏。</strong> 公网自定义地址强制 HTTPS，禁止访问云元数据与保留链路地址，请求禁用重定向。切换自定义域名时须重填或清除密钥。</li>
+        </ol>
+      </details>
+      <div id="aiModalRoot"></div>`;
+    renderLastTest(info.last_test);
 
-    let selectedActiveProv = activeProv;
-    $("aiActiveProvToggle")?.querySelectorAll(".pill").forEach((btn) => btn.addEventListener("click", () => {
-      selectedActiveProv = btn.dataset.aiProv;
-      $("aiActiveProvToggle").querySelectorAll(".pill").forEach((p) => p.classList.toggle("active", p === btn));
-    }));
-    $("aiDsModelSel")?.addEventListener("change", (e) => {
-      $("aiDsCustomModelWrap")?.classList.toggle("hidden", e.target.value !== "__custom__");
-    });
-    $("aiDsThinkingSel")?.addEventListener("change", (e) => {
-      if ($("aiDsEffortSel")) $("aiDsEffortSel").disabled = e.target.value === "disabled";
-    });
-
-    const readDsForm = () => {
-      const sel = $("aiDsModelSel")?.value || "deepseek-flash";
-      const model = sel === "__custom__" ? ($("aiDsCustomModelInput")?.value || "").trim() : sel;
-      const out = {
-        enabled: Boolean($("aiDsEnabledChk")?.checked),
-        model: model || "deepseek-flash",
-        thinking_mode: $("aiDsThinkingSel")?.value || "enabled",
-        reasoning_effort: $("aiDsEffortSel")?.value || "high",
-        timeout_sec: Number($("aiDsTimeoutInput")?.value || 60),
+    const modalRoot = $("aiModalRoot");
+    const openModal = ({ title, icon = "", note = "", body, foot = "", size = "", trigger = document.activeElement }) => {
+      dismissAiModal?.();
+      modalRoot.innerHTML = `
+        <div class="notify-modal-backdrop ai-modal-backdrop">
+          <div class="notify-modal ai-modal ${size}" role="dialog" aria-modal="true" aria-labelledby="aiModalTitle">
+            <div class="notify-modal-head">
+              <div class="ai-modal-heading">${icon}<div>
+                <div class="card-title" id="aiModalTitle">${esc(title)}</div>
+                ${note ? '<div class="card-sub">' + esc(note) + '</div>' : ""}
+              </div></div>
+              <button type="button" class="btn btn-ghost" data-ai-close>关闭</button>
+            </div>
+            <div class="notify-modal-body">${body}</div>
+            ${foot ? '<div class="notify-modal-foot">' + foot + '</div>' : ""}
+          </div>
+        </div>`;
+      const modal = modalRoot.firstElementChild;
+      const dismiss = () => {
+        document.removeEventListener("keydown", onKey);
+        modal.remove();
+        if (dismissAiModal === dismiss) dismissAiModal = null;
+        if (trigger?.isConnected) trigger.focus();
       };
-      const k = ($("aiDsKeyInput")?.value || "").trim();
-      if (k) out.api_key = k;
-      return out;
-    };
-
-    const readOcForm = () => {
-      const out = {
-        enabled: Boolean($("aiOcEnabledChk")?.checked),
-        provider_name: ($("aiOcNameInput")?.value || "").trim() || "自定义 OpenAI 兼容",
-        base_url: ($("aiOcUrlInput")?.value || "").trim(),
-        model: ($("aiOcModelInput")?.value || "").trim(),
-        timeout_sec: Number($("aiOcTimeoutInput")?.value || 30),
-      };
-      const k = ($("aiOcKeyInput")?.value || "").trim();
-      if (k) out.api_key = k;
-      return out;
-    };
-
-    const readPromptsForm = () => ({
-      title_search_system_prompt: ($("aiSysPromptInput")?.value || "").trim(),
-      title_search_user_prompt: ($("aiUserPromptInput")?.value || "").trim(),
-      title_search_temperature: Number($("aiPromptTempInput")?.value ?? 0.2),
-      title_search_max_tokens: Number($("aiPromptMaxTokInput")?.value ?? 8192),
-      title_search_brand_excludes: ($("aiPromptBrandExclInput")?.value || "").trim(),
-    });
-
-    $("aiSysPromptInput")?.addEventListener("input", (e) => {
-      if ($("aiSysPromptLenBadge")) $("aiSysPromptLenBadge").textContent = `${fmtInt(e.target.value.length)} 字`;
-    });
-    $("aiUserPromptInput")?.addEventListener("input", (e) => {
-      if ($("aiUserPromptLenBadge")) $("aiUserPromptLenBadge").textContent = `${fmtInt(e.target.value.length)} 字`;
-    });
-
-    const saveAiConfig = async (payload, okMsg) => {
-      try {
-        await postJson("/api/ai/config", payload);
-        if (okMsg) alert(okMsg);
-        await renderAiConfig();
-      } catch (err) {
-        alert("保存 AI 配置失败：" + err.message);
-      }
-    };
-
-    $("saveAllAiCfgBtn")?.addEventListener("click", () => saveAiConfig({
-      active_provider: selectedActiveProv,
-      providers: { deepseek: readDsForm(), openai_compat: readOcForm() },
-      prompts: readPromptsForm(),
-    }, "AI 模型与提示词配置已保存"));
-
-    $("aiPromptSaveBtn")?.addEventListener("click", () => saveAiConfig({
-      prompts: readPromptsForm(),
-    }, "AI 分析提示词配置已保存"));
-
-    $("aiPromptResetBtn")?.addEventListener("click", () => {
-      if (!confirm("确定要恢复为系统默认的标题与搜索词分析提示词吗？")) return;
-      saveAiConfig({ reset_prompts: true }, "已恢复默认提示词配置");
-    });
-
-    $("aiDsSaveBtn")?.addEventListener("click", () => saveAiConfig({
-      active_provider: selectedActiveProv,
-      providers: { deepseek: readDsForm() },
-    }, "DeepSeek 官方配置已加密保存"));
-
-    $("aiOcSaveBtn")?.addEventListener("click", () => saveAiConfig({
-      active_provider: selectedActiveProv,
-      providers: { openai_compat: readOcForm() },
-    }, "自定义 OpenAI 兼容配置已加密保存"));
-
-    $("aiDsClearKeyBtn")?.addEventListener("click", () => {
-      if (!confirm("确定要清除已保存的 DeepSeek API Key 吗？")) return;
-      saveAiConfig({ providers: { deepseek: { clear_api_key: true } } }, "已清除 DeepSeek API Key");
-    });
-
-    $("aiOcClearKeyBtn")?.addEventListener("click", () => {
-      if (!confirm("确定要清除已保存的自定义 API Key 吗？")) return;
-      saveAiConfig({ providers: { openai_compat: { clear_api_key: true } } }, "已清除自定义 API Key");
-    });
-
-    const runAiTest = async (provKey, btnId) => {
-      const btn = $(btnId);
-      const oldText = btn ? btn.textContent : "";
-      if (btn) { btn.disabled = true; btn.textContent = "测试中..."; }
-      try {
-        const overrides = provKey === "deepseek" ? readDsForm() : readOcForm();
-        const res = await postJson("/api/ai/test", { provider: provKey, overrides });
-        alert(`连通成功！\n模型：${res.model}\n耗时：${res.latency_ms}ms\n回复：${res.reply_preview || "OK"}`);
-        await renderAiConfig();
-      } catch (err) {
-        alert("连通测试失败：" + err.message);
-        await renderAiConfig();
-      } finally {
-        if (btn) { btn.disabled = false; btn.textContent = oldText; }
-      }
-    };
-
-    $("aiDsTestBtn")?.addEventListener("click", () => runAiTest("deepseek", "aiDsTestBtn"));
-    $("aiOcTestBtn")?.addEventListener("click", () => runAiTest("openai_compat", "aiOcTestBtn"));
-
-    $("aiDsFetchModelsBtn")?.addEventListener("click", async () => {
-      const btn = $("aiDsFetchModelsBtn");
-      const oldText = btn.textContent;
-      btn.disabled = true;
-      btn.textContent = "拉取中...";
-      try {
-        const res = await postJson("/api/ai/models", { provider: "deepseek", overrides: readDsForm() });
-        const list = res.models || [];
-        state.aiDsModels = list;
-        if (list.length) {
-          alert(`已拉取 DeepSeek 官方模型（${list.length} 个）：\n${list.join("\n")}`);
-          await renderAiConfig();
-        } else {
-          alert("未获取到模型列表，请检查 DeepSeek API Key 是否有效。");
-        }
-      } catch (err) {
-        alert("拉取 DeepSeek 官方模型失败：" + err.message);
-      } finally {
-        btn.disabled = false;
-        btn.textContent = oldText;
-      }
-    });
-
-    $("aiOcModelSelect")?.addEventListener("change", (e) => {
-      if (e.target.value && $("aiOcModelInput")) {
-        $("aiOcModelInput").value = e.target.value;
-      }
-    });
-    $("aiOcModelInput")?.addEventListener("input", (e) => {
-      const sel = $("aiOcModelSelect");
-      if (!sel) return;
-      const v = e.target.value.trim();
-      sel.value = state.aiOcModels.includes(v) ? v : "";
-    });
-
-    $("aiOcFetchModelsBtn")?.addEventListener("click", async () => {
-      const btn = $("aiOcFetchModelsBtn");
-      const oldText = btn.textContent;
-      btn.disabled = true;
-      btn.textContent = "拉取中...";
-      try {
-        const res = await postJson("/api/ai/models", { provider: "openai_compat", overrides: readOcForm() });
-        const list = res.models || [];
-        state.aiOcModels = list;
-        const wrap = $("aiOcModelSelectWrap");
-        const sel = $("aiOcModelSelect");
-        const curVal = ($("aiOcModelInput")?.value || "").trim();
-        if (sel && wrap) {
-          if (list.length) {
-            sel.innerHTML = `<option value="">-- 从已拉取的 ${list.length} 个模型中选择 --</option>`
-              + list.map((id) => `<option value="${esc(id)}" ${curVal === id ? "selected" : ""}>${esc(id)}</option>`).join("");
-            wrap.classList.remove("hidden");
-            if (!curVal && $("aiOcModelInput")) {
-              $("aiOcModelInput").value = list[0];
-              sel.value = list[0];
-            }
-            sel.focus();
-          } else {
-            wrap.classList.add("hidden");
+      const onKey = (event) => {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          dismiss();
+        } else if (event.key === "Tab") {
+          const focusable = Array.from(modal.querySelectorAll("button, input, select, textarea"))
+            .filter((element) => !element.disabled && element.getClientRects().length);
+          const first = focusable[0];
+          const last = focusable[focusable.length - 1];
+          if (event.shiftKey && document.activeElement === first) {
+            event.preventDefault();
+            last?.focus();
+          } else if (!event.shiftKey && document.activeElement === last) {
+            event.preventDefault();
+            first?.focus();
           }
         }
-        if (!list.length) {
-          alert("接口连通成功，但未返回模型列表，请手动填写模型 ID。");
-        }
+      };
+      dismissAiModal = dismiss;
+      document.addEventListener("keydown", onKey);
+      modal.addEventListener("click", (event) => {
+        if (event.target === modal || event.target.closest("[data-ai-close]")) dismiss();
+      });
+      (modal.querySelector(".notify-modal-body input, .notify-modal-body select, .notify-modal-body button")
+        || modal.querySelector("[data-ai-close]"))?.focus();
+      return modal;
+    };
+
+    const showResult = (element, ok, message) => {
+      element.textContent = message;
+      element.className = "ai-test-result " + (ok ? "ok" : "error");
+    };
+    const checkConnection = async (payload, result) => {
+      try {
+        const res = await postJson("/api/ai/test", payload);
+        showResult(result, true, "连通正常 · " + res.model + " · " + res.latency_ms + " ms · " + (res.reply_preview || "OK"));
+        if (modalRoot.isConnected) renderLastTest(res);
       } catch (err) {
-        alert("拉取模型列表失败：" + err.message);
-      } finally {
-        btn.disabled = false;
-        btn.textContent = oldText;
+        showResult(result, false, "测试失败 · " + err.message);
+        try {
+          const current = await api("/api/ai/config");
+          if (modalRoot.isConnected) renderLastTest(current.last_test);
+        } catch { /* Keep the displayed test error if the status refresh fails. */ }
       }
+    };
+    const runButton = async (button, operation) => {
+      button.disabled = true;
+      try { await operation(); }
+      finally { button.disabled = false; }
+    };
+    let savingInstances = false;
+    const saveConfig = async (payload, modal = null) => {
+      const updatesInstances = Boolean(payload.provider_instances);
+      if (updatesInstances && savingInstances) throw new Error("正在保存模型接入实例，请稍候");
+      if (updatesInstances) savingInstances = true;
+      try {
+        await postJson("/api/ai/config", payload);
+        state.titleAiReportKey = null;
+        if (modal?.isConnected) dismissAiModal?.();
+        if (modalRoot.isConnected) await renderAiConfig();
+      } finally {
+        if (updatesInstances) savingInstances = false;
+      }
+    };
+
+    function openInstanceEditor(inst, trigger, isNew = false) {
+      const c = inst.config;
+      const kind = inst.type;
+      const deepseek = kind === "deepseek";
+      const presets = deepseek ? (info.deepseek_models || []) : [];
+      const modal = openModal({
+        title: (isNew ? "新建" : "配置") + " " + providers[kind].name,
+        icon: providerIcon(kind),
+        trigger,
+        body: `
+          <div class="ai-instance-basics">
+            ${field("实例显示名称", '<input class="input" id="mAiName" maxlength="60" value="' + esc(inst.name) + '" />')}
+            <div class="toolbar">
+              <label class="toggle-chip"><input type="checkbox" id="mAiEnabled" ${check(inst.enabled)} /> 启用此接入</label>
+              <label class="toggle-chip"><input type="checkbox" id="mAiDefault" ${check(inst === instances[0] || !instances.length)} /> 排在首位（优先使用）</label>
+            </div>
+          </div>
+          ${field("API Base URL",
+            '<input class="input" id="mAiUrl" type="url" value="' + esc(c.base_url || '') + '" ' + (deepseek ? 'readonly' : 'placeholder="https://网关地址/v1"') + ' />',
+            deepseek ? "" : "公网强制 HTTPS，本机／局域网私有 IP 允许 HTTP。")}
+          <div class="ai-modal-field">
+            <div class="ai-field-toolbar">
+              <div class="ai-field-label">
+                <label for="mAiKey">API Key</label>
+                ${c.has_api_key ? '<span class="badge green ai-key-mask" id="mAiKeyStatus">' + esc(c.api_key_masked) + '</span>' : ''}
+              </div>
+              ${c.has_api_key ? '<button type="button" class="btn btn-ghost ai-small-button" id="mAiClearKey" aria-pressed="false">清除密钥</button>' : ''}
+            </div>
+            <input class="input" id="mAiKey" type="password" autocomplete="new-password" placeholder="${c.has_api_key ? '留空沿用已保存密钥' : '请输入 API Key'}" />
+          </div>
+          <div class="ai-modal-field">
+            <div class="ai-field-toolbar">
+              <label for="${deepseek ? "mAiModelSelect" : "mAiModel"}">${deepseek ? "官方模型" : "模型名称（Model ID）"}</label>
+              <button type="button" class="btn btn-ghost ai-small-button" id="mAiFetchModels">拉取模型列表</button>
+            </div>
+            <select class="input" id="mAiModelSelect" aria-label="模型速选" ${deepseek ? "" : "hidden"}></select>
+            <input class="input" id="mAiModel" aria-label="自定义模型 ID" maxlength="120" placeholder="输入模型 ID" value="${esc(c.model || "")}" />
+          </div>
+          <div class="ai-modal-columns${deepseek ? "" : " ai-modal-columns-single"}">
+            ${deepseek ? field("思考模式", '<select class="input" id="mAiThinking"><option value="enabled">开启</option><option value="disabled">关闭</option></select>') : ""}
+            ${deepseek ? field("思考强度", '<select class="input" id="mAiEffort"><option>low</option><option>high</option><option>max</option></select>') : ""}
+            ${field("超时时间（秒）", '<input class="input" id="mAiTimeout" type="number" min="5" max="120" step="1" required value="' + esc(c.timeout_sec) + '" />')}
+          </div>
+          <div id="mAiTestResult" class="ai-test-result hidden" role="status"></div>`,
+        foot: '<button type="button" class="btn btn-ghost" id="mAiTest">测试连通</button><button type="button" class="btn btn-primary" id="mAiSave">保存</button>',
+      });
+      const get = (id) => modal.querySelector("#" + id);
+      const key = get("mAiKey");
+      const select = get("mAiModelSelect");
+      const model = get("mAiModel");
+      const result = get("mAiTestResult");
+      const timeout = get("mAiTimeout");
+      [get("mAiEnabled"), get("mAiDefault")].forEach((checkbox) => {
+        const chip = checkbox.closest(".toggle-chip");
+        const syncCheckedState = () => chip.classList.toggle("active", checkbox.checked);
+        checkbox.addEventListener("change", syncCheckedState);
+        syncCheckedState();
+      });
+      let clear = false;
+      const syncModelSelection = () => {
+        const modelId = model.value.trim();
+        const matchesOption = Array.from(select.options).some((option) => option.value === modelId);
+        select.value = matchesOption ? modelId : "";
+      };
+      const updateModelOptions = (live = []) => {
+        const options = new Map(presets.map(({ id, label }) => [id, label]));
+        live.forEach((id) => { if (!options.has(id)) options.set(id, id); });
+        select.replaceChildren(
+          new Option(deepseek ? "自定义模型 ID" : "从已拉取的模型中选择", ""),
+          ...Array.from(options, ([id, label]) => new Option(label, id)),
+        );
+        syncModelSelection();
+        select.hidden = !deepseek && !options.size;
+        model.hidden = deepseek && Boolean(select.value);
+      };
+      updateModelOptions();
+      select.addEventListener("change", () => {
+        if (select.value) model.value = select.value;
+        model.hidden = deepseek && Boolean(select.value);
+        if (!select.value) model.focus();
+      });
+      if (!deepseek) model.addEventListener("input", syncModelSelection);
+      if (deepseek) {
+        const thinking = get("mAiThinking");
+        const effort = get("mAiEffort");
+        thinking.value = c.thinking_mode || "enabled";
+        effort.value = c.reasoning_effort || "high";
+        const updateThinking = () => { effort.disabled = thinking.value === "disabled"; };
+        thinking.addEventListener("change", updateThinking);
+        updateThinking();
+      }
+      get("mAiClearKey")?.addEventListener("click", (event) => {
+        clear = !clear;
+        key.disabled = clear;
+        event.currentTarget.textContent = clear ? "撤销清除" : "清除密钥";
+        event.currentTarget.setAttribute("aria-pressed", String(clear));
+        const status = get("mAiKeyStatus");
+        status.textContent = clear ? "待清除" : c.api_key_masked;
+        status.classList.toggle("amber", clear);
+        status.classList.toggle("green", !clear);
+      });
+
+      const readConfig = () => ({
+        base_url: get("mAiUrl").value.trim(),
+        model: model.value.trim(),
+        timeout_sec: Number(timeout.value),
+        ...(deepseek ? {
+          thinking_mode: get("mAiThinking").value,
+          reasoning_effort: get("mAiEffort").value,
+        } : {}),
+        ...(clear ? { clear_api_key: true } : { api_key: key.value.trim() }),
+      });
+      const testPayload = () => ({
+        provider: kind,
+        instance_id: isNew ? "__new__" : inst.id,
+        overrides: { ...readConfig(), ...(clear ? { ignore_saved_key: true } : {}) },
+      });
+
+      get("mAiTest").addEventListener("click", (event) => {
+        if (timeout.reportValidity()) runButton(event.currentTarget, () => checkConnection(testPayload(), result));
+      });
+      get("mAiFetchModels").addEventListener("click", (event) => {
+        if (!timeout.reportValidity()) return;
+        runButton(event.currentTarget, async () => {
+          try {
+            const res = await postJson("/api/ai/models", testPayload());
+            updateModelOptions(res.models);
+            if (res.source === "preset") {
+              showResult(result, false, "未获取 DeepSeek 实时模型列表，已显示官方预设。");
+            } else {
+              showResult(result, true, res.models.length ? "已获取 " + res.models.length + " 个模型" : "接口未返回模型列表，可手动填写模型 ID。");
+            }
+          } catch (err) {
+            showResult(result, false, "拉取模型列表失败 · " + err.message);
+          }
+        });
+      });
+      get("mAiSave").addEventListener("click", (event) => {
+        if (!timeout.reportValidity()) return;
+        runButton(event.currentTarget, async () => {
+          const next = {
+            ...inst,
+            name: get("mAiName").value.trim() || providers[kind].name,
+            enabled: get("mAiEnabled").checked,
+            config: readConfig(),
+          };
+          const nextInstances = get("mAiDefault").checked
+            ? [next, ...instances.filter((item) => item !== inst)]
+            : isNew ? [...instances, next] : instances.map((item) => item === inst ? next : item);
+          try {
+            await saveConfig({ provider_instances: nextInstances }, modal);
+          } catch (err) {
+            showResult(result, false, "保存失败 · " + err.message);
+          }
+        });
+      });
+    }
+
+    const chooseInstanceType = (event) => {
+      const trigger = event.currentTarget;
+      const modal = openModal({
+        title: "添加 AI 模型接入",
+        size: "ai-modal-compact",
+        trigger,
+        body: Object.entries(providers).map(([kind, provider]) => `
+          <button type="button" class="notify-scene-card" data-ai-type="${esc(kind)}">
+            ${providerIcon(kind)}
+            <span class="notify-scene-info">
+              <span class="notify-scene-title">${esc(provider.name)}</span>
+              <span class="notify-scene-sub">${esc(provider.description)}</span>
+            </span>
+            <span class="notify-scene-arrow" aria-hidden="true">›</span>
+          </button>`).join(""),
+      });
+      modal.querySelectorAll("[data-ai-type]").forEach((button) => {
+        button.addEventListener("click", () => {
+          const kind = button.dataset.aiType;
+          const suffix = crypto.getRandomValues(new Uint32Array(1))[0].toString(16).padStart(8, "0");
+          const config = kind === "deepseek"
+            ? { base_url: "https://api.deepseek.com", model: "deepseek-flash", timeout_sec: 60 }
+            : { base_url: "", model: "", timeout_sec: 30 };
+          openInstanceEditor({ id: kind + "_" + suffix, name: providers[kind].name, type: kind, enabled: true, config }, trigger, true);
+        });
+      });
+    };
+    root.querySelectorAll("[data-ai-add]").forEach((button) => button.addEventListener("click", chooseInstanceType));
+    let draggedCard = null;
+    let dropTarget = null;
+    const highlightTarget = (element) => {
+      dropTarget?.classList.remove("ai-ch-drop-target");
+      dropTarget = element;
+      dropTarget?.classList.add("ai-ch-drop-target");
+    };
+    const endDrag = () => {
+      draggedCard?.classList.remove("ai-ch-dragging");
+      draggedCard = null;
+      highlightTarget(null);
+    };
+    const moveCard = async (inst, index) => {
+      const reordered = instances.filter((item) => item !== inst);
+      reordered.splice(index, 0, inst);
+      try {
+        await saveConfig({ provider_instances: reordered });
+      } catch (err) { alert("排序保存失败 · " + err.message); }
+    };
+    root.querySelectorAll("[data-ai-edit]").forEach((element, index) => {
+      const inst = instances[index];
+      element.addEventListener("click", (event) => {
+        if (!event.target.closest(".ai-ch-actions") && !savingInstances) {
+          const trigger = event.target.closest("button") || element.querySelector(".ai-ch-edit");
+          openInstanceEditor(inst, trigger);
+        }
+      });
+      element.querySelector(".ai-ch-pin")?.addEventListener("click", (event) => {
+        event.stopPropagation();
+        if (!savingInstances) runButton(event.currentTarget, () => moveCard(inst, 0));
+      });
+      element.addEventListener("dragstart", (event) => {
+        if (savingInstances || instances.length < 2 || event.target.closest(".ai-ch-actions")) {
+          event.preventDefault();
+          return;
+        }
+        event.dataTransfer.effectAllowed = "move";
+        event.dataTransfer.setData("text/plain", inst.id);
+        draggedCard = element;
+        element.classList.add("ai-ch-dragging");
+      });
+      element.addEventListener("dragover", (event) => {
+        if (!draggedCard || draggedCard === element) return;
+        event.preventDefault();
+        event.dataTransfer.dropEffect = "move";
+        if (dropTarget !== element) highlightTarget(element);
+      });
+      element.addEventListener("dragleave", (event) => {
+        if (dropTarget === element && !element.contains(event.relatedTarget)) highlightTarget(null);
+      });
+      element.addEventListener("drop", (event) => {
+        if (!draggedCard || draggedCard === element) return;
+        event.preventDefault();
+        const dragged = instances.find((item) => item.id === draggedCard.dataset.aiEdit);
+        endDrag();
+        if (!savingInstances) moveCard(dragged, index);
+      });
+      element.addEventListener("dragend", endDrag);
+      element.querySelector(".notify-ch-del").addEventListener("click", (event) => {
+        if (savingInstances) return;
+        if (!confirm("删除「" + inst.name + "」？")) return;
+        runButton(event.currentTarget, async () => {
+          try {
+            await saveConfig({ provider_instances: instances.filter((item) => item !== inst) });
+          } catch (err) { alert("删除失败 · " + err.message); }
+        });
+      });
+    });
+    $("aiDefaultTest").addEventListener("click", (event) => {
+      runButton(event.currentTarget, () => checkConnection(
+        { instance_id: defaultRuntime.effective_instance_id, provider: defaultRuntime.effective_provider },
+        $("aiDefaultTestResult"),
+      ));
+    });
+
+    $("aiEditScene").addEventListener("click", (event) => {
+      const optionLabel = (inst) => inst.name
+        + (inst.enabled ? "" : "（已停用）")
+        + (inst.config.has_api_key ? "" : "（未填密钥）");
+      const modal = openModal({
+        title: scene.name + " · 场景配置",
+        icon: sceneIcon,
+        note: "选择模型、勾选要喂给 AI 的数据维度与分析规则",
+        size: "ai-modal-wide",
+        trigger: event.currentTarget,
+        body: `
+          <div class="ai-modal-columns ai-modal-columns-2">
+            ${field("本场景使用的 AI 模型",
+              '<select class="input" id="mAiSceneBinding"><option value="">跟随默认引擎（当前：' + esc(defaultName) + '）</option>'
+                + instances.map((inst) => '<option value="' + esc(inst.id) + '">' + esc(optionLabel(inst)) + '</option>').join("")
+                + '</select>')}
+            ${field("额外竞品品牌过滤词（可选）", '<input class="input" id="mAiBrands" maxlength="2000" placeholder="逗号或空格分隔，避免生成竞品品牌" />')}
+          </div>
+          <section class="ai-source-section" aria-labelledby="mAiSourceTitle">
+            <div class="ai-field-toolbar">
+              <strong id="mAiSourceTitle">投喂给 AI 的数据维度</strong>
+              <span class="badge green" id="mAiSourceCount" aria-live="polite"></span>
+            </div>
+            <div class="card-sub">商品基础信息与当前标题始终自动传入；以下维度可自由增减（默认已勾选当前分析配置）：</div>
+            <div class="ai-source-grid">
+              ${sources.map((source) => `
+                <label class="ai-source-chip">
+                  <input type="checkbox" name="aiDataSource" value="${esc(source.id)}" aria-describedby="mAiSource-${esc(source.id)}" />
+                  <span class="ai-source-name">${esc(source.name)}</span>
+                  <span class="badge" aria-hidden="true">${source.group === "default" ? "默认" : "扩展"}</span>
+                  <span class="card-sub ai-source-desc" id="mAiSource-${esc(source.id)}">${esc(source.desc)}</span>
+                </label>`).join("")}
+            </div>
+          </section>
+          ${field('AI 分析规则提示词（可按店铺习惯微调） <span class="badge" id="mAiSystemCount"></span>',
+            '<textarea class="input ai-prompt-textarea" id="mAiSystemPrompt" rows="8" maxlength="16000" spellcheck="false"></textarea>',
+            '生成参数（Temperature / 最大输出 Token）由系统自动匹配最佳值，无需手动调整。')}
+          <div id="mAiSceneResult" class="ai-test-result hidden" role="status"></div>`,
+        foot: '<button type="button" class="btn btn-ghost ai-reset-prompts" id="mAiReset">恢复默认设置</button>'
+          + '<button type="button" class="btn btn-ghost" data-ai-close>关闭</button><button type="button" class="btn btn-primary" id="mAiSaveScene">保存配置</button>',
+      });
+      const get = (id) => modal.querySelector("#" + id);
+      const binding = get("mAiSceneBinding");
+      const result = get("mAiSceneResult");
+      const brands = get("mAiBrands");
+      const systemPrompt = get("mAiSystemPrompt");
+      const sourceInputs = Array.from(modal.querySelectorAll('input[name="aiDataSource"]'));
+      const selectedSources = () => sourceInputs.filter((input) => input.checked).map((input) => input.value);
+      const countPrompt = () => { get("mAiSystemCount").textContent = fmtInt(systemPrompt.value.length) + " 字"; };
+      const countSources = () => { get("mAiSourceCount").textContent = `已选 ${selectedSources().length} / ${sources.length} 项`; };
+      const fill = (values) => {
+        brands.value = values.title_search_brand_excludes || "";
+        systemPrompt.value = values.title_search_system_prompt || "";
+        const selected = new Set(values.title_search_data_sources);
+        sourceInputs.forEach((input) => { input.checked = selected.has(input.value); });
+        countPrompt();
+        countSources();
+      };
+      binding.value = sceneBinding?.id || "";
+      fill(prompt);
+      systemPrompt.addEventListener("input", countPrompt);
+      sourceInputs.forEach((input) => input.addEventListener("change", countSources));
+      const resetButton = get("mAiReset");
+      const saveButton = get("mAiSaveScene");
+      resetButton.addEventListener("click", () => {
+        if (!confirm("恢复默认提示词与默认投喂数据选项？")) return;
+        runButton(resetButton, async () => {
+          saveButton.disabled = true;
+          try {
+            const res = await postJson("/api/ai/config", { reset_prompts: true });
+            state.titleAiReportKey = null;
+            Object.assign(prompt, res.config.prompts);
+            systemPromptCustomized = res.config.system_prompt_customized;
+            if (modalRoot.isConnected) $("aiEditScene").querySelector(".ai-ch-tags").innerHTML = sceneTags();
+            fill(prompt);
+            showResult(result, true, "已恢复默认提示词与默认投喂数据选项。");
+          } catch (err) { showResult(result, false, "恢复失败 · " + err.message); }
+          finally { saveButton.disabled = false; }
+        });
+      });
+      saveButton.addEventListener("click", () => {
+        runButton(saveButton, async () => {
+          resetButton.disabled = true;
+          try {
+            const prompts = {
+              title_search_brand_excludes: brands.value.trim(),
+              title_search_system_prompt: systemPrompt.value.trim(),
+              title_search_data_sources: selectedSources(),
+            };
+            await saveConfig({ scene_bindings: { ...cfg.scene_bindings, title_search: binding.value }, prompts }, modal);
+          } catch (err) { showResult(result, false, "保存失败 · " + err.message); }
+          finally { resetButton.disabled = false; }
+        });
+      });
     });
   }
 
@@ -4395,45 +5041,13 @@
     ]);
     const auto = sys.autostart || {};
     const desk = sys.desktop_shortcut || {};
-    const ka = sys.keep_awake || {};
     const platLabel = sys.platform === "windows" ? "Windows" : sys.platform === "macos" ? "macOS" : (sys.platform || "未知");
-    const fmtMin = (v) => (v === null || v === undefined ? "未知" : Number(v) === 0 ? "从不休眠" : `${v} 分钟`);
     const isWin = sys.platform === "windows";
     const isMac = sys.platform === "macos";
-    const activeMode = ka.mode || "off";
 
     const autoBadge = auto.enabled
       ? (auto.matches_current_dir ? `<span class="badge green">已开启</span>` : `<span class="badge amber">指向旧目录</span>`)
       : `<span class="badge amber">未开启</span>`;
-
-    const riskBadge = ka.risk_level === "safe"
-      ? `<span class="badge green">已保活</span>`
-      : ka.risk_level === "warning"
-        ? `<span class="badge amber">存在休眠断采风险</span>`
-        : `<span class="badge">状态未知</span>`;
-
-    const modeCards = (ka.modes || []).map((m) => {
-      const isActive = activeMode === m.id;
-      const statusBadge = isActive
-        ? `<span class="badge green">已启用</span>`
-        : `<span class="badge blue">${esc(m.badge)}</span>`;
-      const btnText = isActive ? "当前已启用" : (isWin ? `一键启用方案 ${esc(m.code)}` : "一键开启保活");
-      return `<div class="mode-card ${isActive ? "active" : ""}">
-        <div class="mode-card-head">
-          <div class="mode-card-title">${esc(m.name)}</div>
-          ${statusBadge}
-        </div>
-        <div class="mode-card-desc">${esc(m.summary)}</div>
-        <div class="mode-card-meta"><strong>特点：</strong>${esc(m.pros)}</div>
-        <div class="mode-card-warn"><strong>提示：</strong>${esc(m.warning)}</div>
-        <div class="mode-card-footer">
-          <span class="card-sub">${isActive ? "当前正在生效" : "点击立即生效"}</span>
-          <button class="btn ${isActive ? "" : "btn-primary"} keep-awake-mode-btn" data-mode="${esc(m.id)}" ${isActive ? "disabled" : ""}>
-            ${btnText}
-          </button>
-        </div>
-      </div>`;
-    }).join("");
 
     const autostartCard = isWin ? `
       <div class="card">
@@ -4475,30 +5089,6 @@
         </div>
       </div>`;
 
-    const keepAwakeCard = (ka.modes || []).length ? `
-      <div class="card">
-        <div class="card-header">
-          <div>
-            <div class="card-title">系统保活 · 防自动休眠（${esc(platLabel)}） ${riskBadge}</div>
-            <div class="card-sub">防止电脑长时间无人操作后自动休眠导致定时采集与小时监控中断</div>
-          </div>
-          <div class="toolbar">
-            <button class="btn" id="recheckSleepBtn">检测休眠状态</button>
-            ${activeMode !== "off" ? `<button class="btn" id="disableKeepAwakeBtn">${isWin ? "关闭保活并恢复原设置" : "关闭保活"}</button>` : ""}
-          </div>
-        </div>
-        <div class="status-strip ${ka.risk_level === "safe" ? "safe" : (ka.risk_level === "warning" ? "warning" : "")}">
-          <span>${esc(ka.summary || "")}</span>
-        </div>
-        <div class="settings-kv">
-          <span>${isWin ? "插电自动睡眠" : "系统空闲休眠"}：<strong>${esc(fmtMin(ka.standby_ac_minutes))}</strong></span>
-          ${isWin ? `<span>插电自动休眠：<strong>${esc(fmtMin(ka.hibernate_ac_minutes))}</strong></span>` : ""}
-          <span>进程级保活：<strong>${ka.process_active ? "运行中" : "未运行"}</strong></span>
-          ${isWin ? `<span>当前方案：<strong>${activeMode === "off" ? "未开启" : activeMode === "process" ? "方案 A（进程级）" : activeMode === "power_plan" ? "方案 B（系统电源）" : "方案 C（双保险）"}</strong></span>` : ""}
-        </div>
-        <div class="mode-grid">${modeCards}</div>
-      </div>` : "";
-
     const desktopCard = desk.supported ? `
       <div class="card">
         <div class="card-header">
@@ -4520,7 +5110,6 @@
     $("viewRoot").innerHTML = `
       ${desktopCard}
       ${autostartCard}
-      ${keepAwakeCard}
 
       <div class="card">
         <div class="card-header">
@@ -4552,7 +5141,6 @@
       </div>`;
 
     $("recheckSysBtn")?.addEventListener("click", () => renderSettings());
-    $("recheckSleepBtn")?.addEventListener("click", () => renderSettings());
     $("settingsCheckUpdateBtn")?.addEventListener("click", () => checkForUpdates(true));
 
     $("createDesktopShortcutBtn")?.addEventListener("click", async (e) => {
@@ -4601,34 +5189,6 @@
       } catch (err) {
         alert("关闭开机自启失败：" + err.message);
         e.target.disabled = false;
-      }
-    });
-
-    document.querySelectorAll(".keep-awake-mode-btn").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const mode = btn.dataset.mode;
-        btn.disabled = true;
-        btn.textContent = "正在启用...";
-        try {
-          const res = await postJson("/api/system/keep_awake", { mode });
-          showUpdateBanner({ variant: "success", badge: "系统保活", badgeClass: "green", message: res.message || "已启用保活", showApply: false, dismissText: "知道了" });
-          await renderSettings();
-        } catch (err) {
-          alert("启用保活失败：" + err.message);
-          await renderSettings();
-        }
-      });
-    });
-
-    $("disableKeepAwakeBtn")?.addEventListener("click", async (e) => {
-      e.target.disabled = true;
-      try {
-        const res = await postJson("/api/system/keep_awake", { mode: "off" });
-        showUpdateBanner({ variant: "info", badge: "系统保活", badgeClass: "blue", message: res.message || "已关闭保活", showApply: false, dismissText: "知道了" });
-        await renderSettings();
-      } catch (err) {
-        alert("关闭保活失败：" + err.message);
-        await renderSettings();
       }
     });
 
@@ -5305,7 +5865,1290 @@
     });
   }
 
+  // ==================== A/B 测试模块 ====================
+
+  const AB_VERDICT_META = {
+    pending: { label: "待评估", cls: "" },
+    positive: { label: "有效 · 保留", cls: "green" },
+    neutral: { label: "无明显变化", cls: "blue" },
+    negative: { label: "负向 · 回滚", cls: "red" },
+  };
+
+  const AB_KPI_TABS = [
+    { key: "uv", label: "商品访客数", fmt: "int", goodDir: 1 },
+    { key: "pay_amt", label: "支付金额", fmt: "amt", goodDir: 1 },
+    { key: "pay_buyers", label: "支付买家数", fmt: "int", goodDir: 1 },
+    { key: "pay_units", label: "支付件数", fmt: "int", goodDir: 1 },
+    { key: "pay_rate", label: "支付转化率", fmt: "pct", goodDir: 1 },
+    { key: "cart_cnt", label: "加购件数", fmt: "int", goodDir: 1 },
+    { key: "search_item_uv", label: "手淘搜索访客", fmt: "int", goodDir: 1 },
+    { key: "ad_ctr", label: "推广点击率", fmt: "pct", goodDir: 1 },
+  ];
+
+  const AB_METRIC_GROUPS = [
+    {
+      title: "单品核心表现（生意参谋实时总览）",
+      rows: [
+        { key: "uv", label: "访客数 (UV)", fmt: "int", goodDir: 1 },
+        { key: "pay_amt", label: "支付金额", fmt: "amt", goodDir: 1 },
+        { key: "pay_buyers", label: "支付人数", fmt: "int", goodDir: 1 },
+        { key: "pay_units", label: "支付件数", fmt: "int", goodDir: 1 },
+        { key: "pay_rate", label: "支付转化率", fmt: "pct", goodDir: 1 },
+        { key: "cart_cnt", label: "加购件数", fmt: "int", goodDir: 1 },
+        { key: "cart_rate", label: "加购率", fmt: "pct", goodDir: 1 },
+        { key: "collect_cnt", label: "收藏人数", fmt: "int", goodDir: 1 },
+        { key: "collect_rate", label: "收藏率", fmt: "pct", goodDir: 1 },
+        { key: "aov", label: "客单价", fmt: "amt", goodDir: 0 },
+      ],
+    },
+    {
+      title: "自然搜索表现（手淘搜索-商品及其他）",
+      rows: [
+        { key: "search_item_uv", label: "搜索访客", fmt: "int", goodDir: 1 },
+        { key: "search_item_pay_buyers", label: "搜索成交人数", fmt: "int", goodDir: 1 },
+        { key: "search_item_pay_rate", label: "搜索转化率", fmt: "pct", goodDir: 1 },
+      ],
+    },
+    {
+      title: "付费投流汇总（直通车 + 人群 + 全站）",
+      rows: [
+        { key: "ad_spend", label: "推广花费", fmt: "amt", goodDir: 0 },
+        { key: "ad_impressions", label: "推广展现", fmt: "int", goodDir: 1 },
+        { key: "ad_clicks", label: "推广点击", fmt: "int", goodDir: 1 },
+        { key: "ad_ctr", label: "点击率 (CTR)", fmt: "pct", goodDir: 1 },
+        { key: "ad_cpc", label: "平均点击花费 (CPC)", fmt: "amt", goodDir: -1 },
+        { key: "ad_dir_orders", label: "直接成交笔数", fmt: "int", goodDir: 1 },
+        { key: "ad_gmv", label: "总归因成交额", fmt: "amt", goodDir: 1 },
+        { key: "ad_roi", label: "投产比 (ROI)", fmt: "num2", goodDir: 1 },
+        { key: "ad_carts", label: "推广加购", fmt: "int", goodDir: 1 },
+        { key: "ad_cart_rate", label: "推广加购率", fmt: "pct", goodDir: 1 },
+      ],
+    },
+  ];
+
+  const AB_CHANNEL_GROUPS = [
+    { prefix: "ztc", name: "直通车（关键词推广）" },
+    { prefix: "crowd", name: "人群推广" },
+    { prefix: "site", name: "全站推广" },
+  ];
+
+  function fmtAbVal(v, fmt, isPerHour = false) {
+    if (!isNum(v)) return "—";
+    if (fmt === "amt") return fmtCny(v, 2);
+    if (fmt === "pct") return fmtPct(v, 2);
+    if (fmt === "num2") return fmtNum(v, 2);
+    if (fmt === "int") return isPerHour ? fmtNum(v, 1) : fmtInt(v);
+    return String(v);
+  }
+
+  function fmtAbKpiDiff(cmp, fmt, goodDir = 1) {
+    if (!cmp || cmp.diff === null || cmp.diff === undefined) return `<span class="muted">—</span>`;
+    const diff = Number(cmp.diff);
+    let cls = "muted";
+    let arrow = "—";
+    if (diff > 0) {
+      cls = goodDir >= 0 ? "ab-kpi-up" : "ab-kpi-down";
+      arrow = "▲";
+    } else if (diff < 0) {
+      cls = goodDir >= 0 ? "ab-kpi-down" : "ab-kpi-up";
+      arrow = "▼";
+    }
+    if (fmt === "pct" && cmp.pp !== null && cmp.pp !== undefined) {
+      return `<span class="${cls}">${Math.abs(Number(cmp.pp)).toFixed(2)}pp ${arrow}</span>`;
+    }
+    if (cmp.pct !== null && cmp.pct !== undefined) {
+      return `<span class="${cls}">${(Math.abs(Number(cmp.pct)) * 100).toFixed(2)}% ${arrow}</span>`;
+    }
+    return `<span class="${cls}">${diff > 0 ? "+" : ""}${fmt === "amt" ? fmtCny(diff, 2) : Math.round(diff)}</span>`;
+  }
+
+  function fmtAbDeltaCell(cmp, fmt, goodDir = 1, isPerHour = false) {
+    if (!cmp || cmp.diff === null || cmp.diff === undefined) return `<span class="muted">—</span>`;
+    const diff = Number(cmp.diff);
+    const sign = diff > 0 ? "+" : "";
+    let cls = "muted";
+    if (diff !== 0 && goodDir !== 0) {
+      const isGood = (diff > 0 && goodDir > 0) || (diff < 0 && goodDir < 0);
+      cls = isGood ? "delta-up" : "delta-down";
+    }
+    if (fmt === "pct") {
+      const pp = cmp.pp !== null && cmp.pp !== undefined ? `${cmp.pp > 0 ? "+" : ""}${Number(cmp.pp).toFixed(2)}pp` : "—";
+      const pctStr = cmp.pct !== null && cmp.pct !== undefined ? `${cmp.pct > 0 ? "+" : ""}${(Number(cmp.pct) * 100).toFixed(1)}%` : "";
+      return `<span class="${cls}">${pp}</span>${pctStr ? `<span class="sub-code">${pctStr}</span>` : ""}`;
+    }
+    let diffStr = "";
+    if (fmt === "amt") {
+      diffStr = `${diff > 0 ? "+" : diff < 0 ? "-" : ""}¥${Math.abs(diff).toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+    } else if (fmt === "num2") {
+      diffStr = `${sign}${diff.toFixed(2)}`;
+    } else {
+      diffStr = isPerHour ? `${sign}${diff.toFixed(1)}` : `${sign}${Math.round(diff).toLocaleString("zh-CN")}`;
+    }
+    const pctStr = cmp.pct !== null && cmp.pct !== undefined ? `${cmp.pct > 0 ? "+" : ""}${(Number(cmp.pct) * 100).toFixed(1)}%` : "";
+    return `<span class="${cls}">${diffStr}</span>${pctStr ? `<span class="sub-code">${pctStr}</span>` : ""}`;
+  }
+
+  function _splitIsoToDateHour(isoStr, isEnd = false) {
+    if (!isoStr) return { date: _localTodayIso(), hour: isEnd ? "12" : "00" };
+    const clean = String(isoStr).replace(" ", "T");
+    const datePart = clean.slice(0, 10);
+    const hrPart = clean.slice(11, 13) || "00";
+    if (isEnd && hrPart === "00") {
+      const d = new Date(datePart + "T00:00:00");
+      d.setDate(d.getDate() - 1);
+      const y = d.getFullYear();
+      const m = String(d.getMonth() + 1).padStart(2, "0");
+      const day = String(d.getDate()).padStart(2, "0");
+      return { date: `${y}-${m}-${day}`, hour: "24" };
+    }
+    return { date: datePart, hour: hrPart };
+  }
+
+  function _abSmoothPath(pts) {
+    // Monotone cubic Hermite spline (Fritsch-Carlson) so peaks/valleys sit exactly on data points and never dip below 0
+    const seg = pts.filter(Boolean);
+    const m = seg.length;
+    if (!m) return "";
+    if (m === 1) return `M ${seg[0].x.toFixed(1)} ${seg[0].y.toFixed(1)}`;
+    if (m === 2) return `M ${seg[0].x.toFixed(1)} ${seg[0].y.toFixed(1)} L ${seg[1].x.toFixed(1)} ${seg[1].y.toFixed(1)}`;
+
+    const dx = [];
+    const dy = [];
+    const slopes = [];
+    for (let i = 0; i < m - 1; i++) {
+      const dxi = seg[i + 1].x - seg[i].x;
+      const dyi = seg[i + 1].y - seg[i].y;
+      dx.push(dxi);
+      dy.push(dyi);
+      slopes.push(dxi !== 0 ? dyi / dxi : 0);
+    }
+
+    const tangents = new Array(m);
+    tangents[0] = slopes[0];
+    tangents[m - 1] = slopes[m - 2];
+    for (let i = 1; i < m - 1; i++) {
+      if (slopes[i - 1] * slopes[i] <= 0) {
+        tangents[i] = 0;
+      } else {
+        const w1 = 2 * dx[i] + dx[i - 1];
+        const w2 = dx[i] + 2 * dx[i - 1];
+        tangents[i] = (w1 + w2) / (w1 / slopes[i - 1] + w2 / slopes[i]);
+      }
+    }
+
+    const parts = [`M ${seg[0].x.toFixed(1)} ${seg[0].y.toFixed(1)}`];
+    for (let i = 0; i < m - 1; i++) {
+      const p1 = seg[i];
+      const p2 = seg[i + 1];
+      const h = dx[i] / 3;
+      const cp1x = p1.x + h;
+      const cp1y = p1.y + tangents[i] * h;
+      const cp2x = p2.x - h;
+      const cp2y = p2.y - tangents[i + 1] * h;
+      parts.push(`C ${cp1x.toFixed(1)} ${cp1y.toFixed(1)}, ${cp2x.toFixed(1)} ${cp2y.toFixed(1)}, ${p2.x.toFixed(1)} ${p2.y.toFixed(1)}`);
+    }
+    return parts.join(" ");
+  }
+
+  function _buildAbCurveSvgHtml(W, H, series, metricKey, metricLabel, fmt, opts = {}) {
+    const isDaily = opts.granularity === "daily";
+    const vals = [];
+    series.forEach((pt) => {
+      const tv = pt.test?.[metricKey];
+      const yv = pt.yesterday?.[metricKey];
+      if (isNum(tv)) vals.push(Number(tv));
+      if (!isDaily && isNum(yv)) vals.push(Number(yv));
+    });
+    const rawMax = Math.max(...vals, 0.0001);
+    const maxV = fmt === "pct"
+      ? Math.max(0.01, Math.ceil(rawMax * 100 / 2) * 2 / 100)
+      : Math.max(4, Math.ceil(rawMax * 1.15));
+
+    const padL = 58, padR = 18, padT = 24, padB = 32;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+    const n = series.length;
+    const xAt = (i) => n === 1 ? (padL + plotW / 2) : (padL + (i / (n - 1)) * plotW);
+    const yAt = (v) => padT + plotH - (Math.max(0, Number(v)) / maxV) * plotH;
+
+    let annotationHtml = "";
+    if (!isDaily) {
+      const inIdx = [];
+      series.forEach((pt, i) => { if (pt.in_test) inIdx.push(i); });
+      if (inIdx.length && inIdx.length < n) {
+        const firstI = inIdx[0];
+        const lastI = inIdx[inIdx.length - 1];
+        const stepHalf = n > 1 ? (plotW / (n - 1)) * 0.45 : 20;
+        const bx1 = Math.max(padL, xAt(firstI) - stepHalf);
+        const bx2 = Math.min(W - padR, xAt(lastI) + stepHalf);
+        annotationHtml = `
+          <rect x="${bx1.toFixed(1)}" y="${padT}" width="${Math.max(6, bx2 - bx1).toFixed(1)}" height="${plotH}"
+                fill="rgba(37, 99, 235, 0.08)" rx="4" />
+          <line x1="${bx1.toFixed(1)}" y1="${padT}" x2="${bx1.toFixed(1)}" y2="${padT + plotH}" stroke="#2563eb" stroke-dasharray="4,3" stroke-opacity="0.55" />
+          <line x1="${bx2.toFixed(1)}" y1="${padT}" x2="${bx2.toFixed(1)}" y2="${padT + plotH}" stroke="#2563eb" stroke-dasharray="4,3" stroke-opacity="0.55" />
+          <text x="${((bx1 + bx2) / 2).toFixed(1)}" y="${padT + 13}" text-anchor="middle" fill="#2563eb" font-size="11" font-weight="600">${esc(opts.bandLabel || "A/B 测试时段")}</text>
+        `;
+      }
+    } else {
+      const markerParts = [];
+      series.forEach((pt, i) => {
+        const dTests = pt.tests || [];
+        if (!dTests.length) return;
+        const cx = xAt(i);
+        const firstT = dTests[0];
+        const col = firstT.verdict === "positive" ? "#059669" : (firstT.verdict === "negative" ? "#dc2626" : "#f97316");
+        const tag = dTests.length > 1 ? `${firstT.change_type}+${dTests.length - 1}` : firstT.change_type;
+        markerParts.push(`
+          <line x1="${cx.toFixed(1)}" y1="${padT}" x2="${cx.toFixed(1)}" y2="${padT + plotH}" stroke="${col}" stroke-width="1.5" stroke-dasharray="4,3" stroke-opacity="0.7" />
+          <g class="ab-daily-marker" data-ab-select="${esc(firstT.test_id)}" style="cursor:pointer;">
+            <rect x="${(cx - 22).toFixed(1)}" y="${(padT - 18).toFixed(1)}" width="44" height="16" rx="8" fill="${col}" />
+            <text x="${cx.toFixed(1)}" y="${(padT - 7).toFixed(1)}" text-anchor="middle" fill="#fff" font-size="9.5" font-weight="700">${esc(tag.slice(0, 4))}</text>
+          </g>
+        `);
+      });
+      annotationHtml = markerParts.join("");
+    }
+
+    const yTicks = [0, 0.25, 0.5, 0.75, 1].map((frac) => {
+      const y = padT + plotH * (1 - frac);
+      const v = maxV * frac;
+      const lbl = fmt === "pct" ? `${(v * 100).toFixed(1)}%` : (fmt === "amt" ? `¥${Math.round(v)}` : Math.round(v));
+      return `
+        <line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="var(--border)" stroke-width="1" />
+        <text x="${padL - 8}" y="${(y + 4).toFixed(1)}" text-anchor="end" fill="var(--muted)" font-size="11">${esc(lbl)}</text>
+      `;
+    }).join("");
+
+    const minLabelGap = 46;
+    const xStep = Math.max(1, Math.ceil((n * minLabelGap) / Math.max(200, plotW)));
+    const xTicks = series.map((pt, i) => {
+      if (i % xStep !== 0 && i !== n - 1) return "";
+      return `<text x="${xAt(i).toFixed(1)}" y="${H - 9}" text-anchor="middle" fill="var(--muted)" font-size="11">${esc(pt.hour_label)}</text>`;
+    }).join("");
+
+    const yPts = isDaily ? [] : series.map((pt, i) => isNum(pt.yesterday?.[metricKey]) ? { x: xAt(i), y: yAt(pt.yesterday[metricKey]), v: Number(pt.yesterday[metricKey]) } : null);
+    const tPts = series.map((pt, i) => isNum(pt.test?.[metricKey]) ? { x: xAt(i), y: yAt(pt.test[metricKey]), v: Number(pt.test[metricKey]) } : null);
+
+    const yPath = isDaily ? "" : _abSmoothPath(yPts);
+    const tPath = _abSmoothPath(tPts);
+
+    const dotsHtml = isDaily
+      ? tPts.map((pt, i) => {
+          if (!pt) return "";
+          const hasTest = (series[i].tests || []).length > 0;
+          return `<circle cx="${pt.x.toFixed(1)}" cy="${pt.y.toFixed(1)}" r="${hasTest ? "4.5" : "2.8"}" fill="${hasTest ? "#f97316" : "#2563eb"}" stroke="#fff" stroke-width="1.2" />`;
+        }).join("")
+      : [
+          ...yPts.map((pt, i) => (pt && !yPts[i - 1] && !yPts[i + 1]) ? `<circle cx="${pt.x.toFixed(1)}" cy="${pt.y.toFixed(1)}" r="3.5" fill="#eab308" />` : ""),
+          ...tPts.map((pt, i) => (pt && !tPts[i - 1] && !tPts[i + 1]) ? `<circle cx="${pt.x.toFixed(1)}" cy="${pt.y.toFixed(1)}" r="3.5" fill="#2563eb" />` : ""),
+        ].join("");
+
+    return `
+      <svg id="abCurveSvg" viewBox="0 0 ${W} ${H}" width="100%" height="${H}" style="display:block;">
+        ${yTicks}
+        ${annotationHtml}
+        ${yPath ? `<path d="${yPath}" fill="none" stroke="#eab308" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />` : ""}
+        ${tPath ? `<path d="${tPath}" fill="none" stroke="#2563eb" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />` : ""}
+        ${dotsHtml}
+        <line id="abCrosshair" x1="0" y1="${padT}" x2="0" y2="${padT + plotH}" stroke="var(--muted)" stroke-width="1" stroke-opacity="0.45" style="display:none;" />
+        <circle id="abDotYest" cx="0" cy="0" r="4.5" fill="#eab308" stroke="#fff" stroke-width="1.5" style="display:none;" />
+        <circle id="abDotTest" cx="0" cy="0" r="5" fill="#2563eb" stroke="#fff" stroke-width="1.5" style="display:none;" />
+        ${xTicks}
+        <rect id="abHoverOverlay" x="${padL}" y="${padT}" width="${plotW}" height="${plotH}" fill="transparent" style="cursor:crosshair;" />
+      </svg>
+    `;
+  }
+
+  function renderAbSmoothCurveChart(series, metricKey, metricLabel, fmt, opts = {}) {
+    const isDaily = opts.granularity === "daily";
+    const showScopeToggle = !isDaily && opts.hasSelectedTest;
+    if (!series || !series.length) {
+      return `<div class="empty-state" style="padding:36px 0;">${isDaily ? "暂无近期正式日结数据" : "暂无可展示的分小时实时快照数据"}</div>`;
+    }
+    const vals = [];
+    series.forEach((pt) => {
+      const tv = pt.test?.[metricKey];
+      const yv = pt.yesterday?.[metricKey];
+      if (isNum(tv)) vals.push(Number(tv));
+      if (!isDaily && isNum(yv)) vals.push(Number(yv));
+    });
+    if (!vals.length) {
+      return `<div class="empty-state" style="padding:36px 0;">当前范围暂无「${esc(metricLabel)}」数据</div>`;
+    }
+    const hasHighlightBand = !isDaily && series.some((pt) => pt.in_test) && !series.every((pt) => pt.in_test);
+    return `
+      <div class="ab-curve-wrap" id="abCurveWrap">
+        <div class="ab-curve-legend-row">
+          <div class="ab-chart-legend" style="margin:0;">
+            <span><i class="ab-swatch" style="background:#2563eb;"></i>${isDaily ? `每日${esc(metricLabel)}` : esc(metricLabel)}</span>
+            ${!isDaily ? `<span><i class="ab-swatch" style="background:#eab308;"></i>昨日${esc(metricLabel)}</span>` : ""}
+            ${hasHighlightBand ? `<span><i class="ab-swatch" style="background:rgba(37,99,235,0.2);border:1px dashed #2563eb;"></i>测试时段高亮</span>` : ""}
+            ${isDaily ? `<span><i class="ab-swatch" style="background:#f97316;"></i>A/B 测试改动日（点击顶部徽章查看复盘）</span>` : ""}
+          </div>
+          ${showScopeToggle ? `
+            <div class="preset-group" id="abCurveScopeToggle">
+              <button type="button" class="pill ${state.abTestCurveScope === "day" ? "active" : ""}" data-ab-curve-scope="day">全天曲线</button>
+              <button type="button" class="pill ${state.abTestCurveScope === "window" ? "active" : ""}" data-ab-curve-scope="window">仅测试时段</button>
+            </div>
+          ` : ""}
+        </div>
+        <div class="ab-curve-stage" id="abCurveStage">
+          <div id="abCurveSvgMount" style="width:100%;min-height:260px;"></div>
+          <div class="ab-curve-tooltip hidden" id="abCurveTooltip"></div>
+        </div>
+      </div>
+    `;
+  }
+
+  function bindAbCurveHover(series, metricKey, metricLabel, fmt, opts = {}) {
+    const isDaily = opts.granularity === "daily";
+    const stage = $("abCurveStage");
+    const mount = $("abCurveSvgMount");
+    const tip = $("abCurveTooltip");
+    if (!stage || !mount || !tip || !series || !series.length) return;
+
+    const vals = [];
+    series.forEach((pt) => {
+      if (isNum(pt.test?.[metricKey])) vals.push(Number(pt.test[metricKey]));
+      if (!isDaily && isNum(pt.yesterday?.[metricKey])) vals.push(Number(pt.yesterday[metricKey]));
+    });
+    if (!vals.length) return;
+    const rawMax = Math.max(...vals, 0.0001);
+    const maxV = fmt === "pct"
+      ? Math.max(0.01, Math.ceil(rawMax * 100 / 2) * 2 / 100)
+      : Math.max(4, Math.ceil(rawMax * 1.15));
+
+    const H = 260, padL = 58, padR = 18, padT = 24, padB = 32;
+    const plotH = H - padT - padB;
+    const n = series.length;
+    const yAt = (v) => padT + plotH - (Math.max(0, Number(v)) / maxV) * plotH;
+
+    let lastW = 0;
+    const draw = () => {
+      const W = Math.max(520, Math.round(stage.clientWidth || 960));
+      if (Math.abs(W - lastW) < 4) return;
+      lastW = W;
+      mount.innerHTML = _buildAbCurveSvgHtml(W, H, series, metricKey, metricLabel, fmt, opts);
+
+      const svg = $("abCurveSvg");
+      const crosshair = $("abCrosshair");
+      const dotTest = $("abDotTest");
+      const dotYest = $("abDotYest");
+      if (!svg) return;
+
+      const plotW = W - padL - padR;
+      const xAt = (i) => n === 1 ? (padL + plotW / 2) : (padL + (i / (n - 1)) * plotW);
+
+      if (opts.onMarkerSelect) {
+        mount.querySelectorAll("[data-ab-select]").forEach((el) => {
+          el.addEventListener("click", () => opts.onMarkerSelect(el.dataset.abSelect));
+        });
+      }
+
+      svg.addEventListener("mousemove", (ev) => {
+        const ctm = svg.getScreenCTM();
+        if (!ctm) return;
+        const svgPt = svg.createSVGPoint();
+        svgPt.x = ev.clientX;
+        svgPt.y = ev.clientY;
+        const local = svgPt.matrixTransform(ctm.inverse());
+        const frac = Math.max(0, Math.min(1, (local.x - padL) / plotW));
+        const idx = n === 1 ? 0 : Math.round(frac * (n - 1));
+        const pt = series[idx];
+        if (!pt) return;
+        const cx = xAt(idx);
+        crosshair.setAttribute("x1", cx.toFixed(1));
+        crosshair.setAttribute("x2", cx.toFixed(1));
+        crosshair.style.display = "";
+
+        const tv = pt.test?.[metricKey];
+        const yv = isDaily ? null : pt.yesterday?.[metricKey];
+        if (isNum(tv)) {
+          dotTest.setAttribute("cx", cx.toFixed(1));
+          dotTest.setAttribute("cy", yAt(tv).toFixed(1));
+          dotTest.style.display = "";
+        } else {
+          dotTest.style.display = "none";
+        }
+        if (!isDaily && isNum(yv)) {
+          dotYest.setAttribute("cx", cx.toFixed(1));
+          dotYest.setAttribute("cy", yAt(yv).toFixed(1));
+          dotYest.style.display = "";
+        } else {
+          dotYest.style.display = "none";
+        }
+
+        let bodyHtml = "";
+        if (isDaily) {
+          const dTests = pt.tests || [];
+          bodyHtml = `
+            <div class="ab-tip-head">
+              <strong>${esc(pt.date || pt.hour_label)}</strong>
+              ${dTests.length ? `<span class="badge amber" style="font-size:10px;padding:1px 6px;">${dTests.length} 项测试</span>` : `<span class="muted" style="font-size:10.5px;">正式日结</span>`}
+            </div>
+            <div class="ab-tip-row"><span><i class="ab-swatch" style="background:#2563eb;"></i>${esc(metricLabel)}</span><strong>${esc(fmtAbVal(tv, fmt))}</strong></div>
+            ${dTests.map((dt) => `<div class="ab-tip-diff" style="color:var(--accent);">★ ${esc(dt.change_type)} · ${esc(dt.name)}</div>`).join("")}
+          `;
+        } else {
+          let diffLine = "";
+          if (isNum(tv) && isNum(yv)) {
+            const d = Number(tv) - Number(yv);
+            const cls = d > 0 ? "ab-kpi-up" : (d < 0 ? "ab-kpi-down" : "muted");
+            if (fmt === "pct") {
+              diffLine = `<div class="ab-tip-diff ${cls}">较昨日 ${d > 0 ? "+" : ""}${(d * 100).toFixed(2)}pp</div>`;
+            } else if (Number(yv) > 0) {
+              diffLine = `<div class="ab-tip-diff ${cls}">较昨日 ${d > 0 ? "+" : ""}${((d / Number(yv)) * 100).toFixed(1)}%</div>`;
+            }
+          }
+          bodyHtml = `
+            <div class="ab-tip-head">
+              <strong>${esc(pt.hour_label)}</strong>
+              ${pt.in_test ? `<span class="badge blue" style="font-size:10px;padding:1px 6px;">测试时段</span>` : `<span class="muted" style="font-size:10.5px;">${esc(pt.window)}</span>`}
+            </div>
+            <div class="ab-tip-row"><span><i class="ab-swatch" style="background:#2563eb;"></i>${esc(metricLabel)}</span><strong>${esc(fmtAbVal(tv, fmt))}</strong></div>
+            <div class="ab-tip-row"><span><i class="ab-swatch" style="background:#eab308;"></i>昨日${esc(metricLabel)}</span><strong>${esc(fmtAbVal(yv, fmt))}</strong></div>
+            ${diffLine}
+          `;
+        }
+
+        tip.innerHTML = bodyHtml;
+        tip.classList.remove("hidden");
+
+        const stageRect = stage.getBoundingClientRect();
+        const dotSvgPt = svg.createSVGPoint();
+        dotSvgPt.x = cx;
+        dotSvgPt.y = padT;
+        const dotScreen = dotSvgPt.matrixTransform(ctm);
+        const pxX = dotScreen.x - stageRect.left;
+        const tipW = tip.offsetWidth || 185;
+        const left = pxX + 14 + tipW > stageRect.width ? Math.max(8, pxX - tipW - 14) : (pxX + 14);
+        tip.style.left = `${left}px`;
+        tip.style.top = `18px`;
+      });
+
+      svg.addEventListener("mouseleave", () => {
+        crosshair.style.display = "none";
+        dotTest.style.display = "none";
+        dotYest.style.display = "none";
+        tip.classList.add("hidden");
+      });
+    };
+
+    draw();
+    if (stage._abRo) stage._abRo.disconnect();
+    if (typeof ResizeObserver !== "undefined") {
+      const ro = new ResizeObserver(() => draw());
+      ro.observe(stage);
+      stage._abRo = ro;
+    }
+  }
+
+  function renderAbCalendar(itemTests, activeTestId, monthStr) {
+    const [yy, mm] = monthStr.split("-").map(Number);
+    const firstDay = new Date(yy, mm - 1, 1);
+    const daysInMonth = new Date(yy, mm, 0).getDate();
+    const startOffset = (firstDay.getDay() + 6) % 7;
+    const todayIso = _localTodayIso();
+
+    const testsByDate = {};
+    (itemTests || []).forEach((t) => {
+      const dStr = String(t.start_at || "").slice(0, 10);
+      if (dStr) (testsByDate[dStr] ||= []).push(t);
+    });
+
+    const cells = [];
+    for (let i = 0; i < startOffset; i++) {
+      cells.push(`<div class="ab-cal-cell ab-cal-empty"></div>`);
+    }
+    for (let d = 1; d <= daysInMonth; d++) {
+      const iso = `${yy}-${String(mm).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+      const dayTests = testsByDate[iso] || [];
+      const isToday = iso === todayIso;
+      const hasSelected = dayTests.some((t) => t.test_id === activeTestId);
+      const chips = dayTests.map((t) => {
+        const isSel = t.test_id === activeTestId;
+        const vCls = t.verdict === "positive" ? "pos" : (t.verdict === "negative" ? "neg" : (t.status === "running" ? "run" : "neu"));
+        const hrSpan = t.start_at ? t.start_at.slice(11, 13) + "h" : "";
+        return `
+          <button type="button" class="ab-cal-chip ${vCls} ${isSel ? "active" : ""}" data-ab-select="${esc(t.test_id)}" title="${esc(`${t.change_type} · ${t.name} (${t.window_label})`)}">
+            <span class="ab-cal-dot"></span>
+            <span class="ab-cal-chip-txt">${esc(t.change_type)} ${esc(t.name)}</span>
+            ${hrSpan ? `<span class="ab-cal-chip-hr">${esc(hrSpan)}</span>` : ""}
+          </button>
+        `;
+      }).join("");
+
+      cells.push(`
+        <div class="ab-cal-cell ${isToday ? "is-today" : ""} ${hasSelected ? "has-active" : ""}">
+          <div class="ab-cal-day-head">
+            <span class="ab-cal-day-num">${d}${isToday ? `<span class="ab-cal-today-tag">今</span>` : ""}</span>
+            <button type="button" class="ab-cal-add-btn" data-ab-add-date="${iso}" title="在 ${iso} 新建 A/B 测试">＋</button>
+          </div>
+          <div class="ab-cal-chips">${chips}</div>
+        </div>
+      `);
+    }
+
+    return `
+      <div class="ab-cal-weekdays">
+        <span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span><span>日</span>
+      </div>
+      <div class="ab-cal-grid">${cells.join("")}</div>
+    `;
+  }
+
+  async function renderAbTest() {
+    const listData = await api("/api/ab_tests", { shop: state.shop });
+    const allTests = listData.tests || [];
+    const watched = listData.watched_items || [];
+    const changeTypes = listData.change_types || ["主图", "标题", "详情页", "价格/促销", "投流策略", "SKU/活动", "其他"];
+
+    // Single-link focus: sync with global hourlyFocusItemId
+    if (!state.hourlyFocusItemId || !watched.some((w) => w.item_id === state.hourlyFocusItemId)) {
+      if (watched.length) state.hourlyFocusItemId = watched[0].item_id;
+    }
+    const focusItemId = state.hourlyFocusItemId || "";
+    const activeItem = watched.find((w) => w.item_id === focusItemId) || null;
+
+    const testCountByItem = {};
+    const runningCountByItem = {};
+    allTests.forEach((t) => {
+      testCountByItem[t.item_id] = (testCountByItem[t.item_id] || 0) + 1;
+      if (t.status === "running") runningCountByItem[t.item_id] = (runningCountByItem[t.item_id] || 0) + 1;
+    });
+
+    const itemTests = allTests.filter((t) => (!focusItemId || t.item_id === focusItemId));
+    const filteredTests = itemTests.filter((t) => state.abTestFilterStatus === "all" || t.status === state.abTestFilterStatus);
+
+    if (filteredTests.length && !filteredTests.some((t) => t.test_id === state.abTestSelectedId)) {
+      state.abTestSelectedId = filteredTests[0].test_id;
+    } else if (!filteredTests.length) {
+      state.abTestSelectedId = "";
+    }
+
+    if (!state.abTestCalMonth) {
+      const refDate = filteredTests[0]?.start_at?.slice(0, 7) || _localTodayIso().slice(0, 7);
+      state.abTestCalMonth = refDate;
+    }
+
+    const gran = state.abTestGranularity === "daily" ? "daily" : "live";
+
+    // Always load recent overview curve (live or daily) for the focused link!
+    let curveData = null;
+    if (focusItemId) {
+      try {
+        curveData = await api("/api/ab_tests/curve", {
+          item_id: focusItemId,
+          shop: state.shop,
+          granularity: gran,
+          date: gran === "live" ? state.abTestLiveDate : "",
+          days: gran === "daily" ? state.abTestDailyDays : "",
+          test_id: state.abTestSelectedId || "",
+        });
+      } catch (err) {
+        curveData = { _error: err.message };
+      }
+    }
+
+    let report = null;
+    if (state.abTestSelectedId) {
+      try {
+        report = await api("/api/ab_tests/report", { test_id: state.abTestSelectedId, shop: state.shop });
+      } catch (err) {
+        report = { _error: err.message };
+      }
+    }
+
+    const editingTest = state.abTestEditingId
+      ? itemTests.find((t) => t.test_id === state.abTestEditingId) || null
+      : null;
+
+    const hourOptsStart = Array.from({ length: 24 }, (_, h) => {
+      const s = String(h).padStart(2, "0");
+      return `<option value="${s}">${s}:00</option>`;
+    }).join("");
+    const hourOptsEnd = Array.from({ length: 24 }, (_, idx) => {
+      const h = idx + 1;
+      const s = String(h).padStart(2, "0");
+      return `<option value="${s}">${s}:00</option>`;
+    }).join("");
+
+    const presetDay = state.abTestPresetDate || (curveData?.target_date || _localTodayIso());
+    const defaultStart = editingTest ? _splitIsoToDateHour(editingTest.start_at, false) : { date: presetDay, hour: "00" };
+    const defaultOngoing = editingTest ? !editingTest.end_at : false;
+    const defaultEnd = editingTest && editingTest.end_at
+      ? _splitIsoToDateHour(editingTest.end_at, true)
+      : { date: presetDay, hour: "12" };
+    const defaultType = editingTest ? editingTest.change_type : "主图";
+
+    // 1. Single-link product switcher cards
+    const abSwitcherHtml = renderProductSwitcherCard({
+      title: `选择关注商品（共 ${watched.length} 款）`,
+      subtitle: "单链接聚焦：默认展示当前商品的实时曲线，可切换「实时 / 日」粒度，并结合下方测试日历复盘改动效果",
+      items: watched,
+      activeId: focusItemId,
+      dataAttr: "data-ab-pick-item",
+      actionsHtml: `
+        <button class="btn" id="abGotoWatchBtn">配置关注商品 (${watched.length})</button>
+        <button class="btn btn-primary" id="abNewBtn">＋ 新建测试记录</button>
+      `,
+      renderSub: (w) => {
+        const cnt = testCountByItem[w.item_id] || 0;
+        const runCnt = runningCountByItem[w.item_id] || 0;
+        return {
+          left: `${cnt} 条测试`,
+          right: runCnt ? `<strong style="color:var(--amber);">${runCnt} 进行中</strong>` : `ID ${esc(w.item_id)}`,
+        };
+      },
+    });
+
+    // 2. Create / Edit Form
+    const formHtml = state.abTestShowForm ? `
+      <div class="card ab-form-card">
+        <div class="card-head">
+          <div>
+            <div class="card-title">${editingTest ? "编辑 A/B 测试记录" : "新建 A/B 测试记录"}${activeItem ? ` · ${esc(activeItem.alias || activeItem.title)}` : ""}</div>
+            <div class="card-sub">记录本次改动起止时段后，自动在曲线上高亮标出并生成相邻前时段 / 昨日同时段对比</div>
+          </div>
+          <button class="btn btn-ghost" id="abFormCancelTopBtn">收起</button>
+        </div>
+        <div class="ab-form-grid">
+          <div class="ab-field ab-field-full">
+            <label>测试名称</label>
+            <input type="text" id="abFormName" class="input" placeholder="如：0点更换场景主图 v2" value="${esc(editingTest?.name || "")}" />
+          </div>
+          <div class="ab-field ab-field-full">
+            <label>改动类型</label>
+            <div class="toolbar" id="abFormTypePills">
+              ${changeTypes.map((ct) => `<button type="button" class="pill ${ct === defaultType ? "active" : ""}" data-ab-type="${esc(ct)}">${esc(ct)}</button>`).join("")}
+            </div>
+          </div>
+          <div class="ab-field ab-field-full">
+            <label>快捷时间预设</label>
+            <div class="toolbar">
+              <button type="button" class="btn btn-ghost" data-ab-preset="day_0_12">00:00 → 12:00</button>
+              <button type="button" class="btn btn-ghost" data-ab-preset="day_0_now">00:00 起（进行中）</button>
+              <button type="button" class="btn btn-ghost" data-ab-preset="day_12_23">12:00 → 23:00</button>
+              <button type="button" class="btn btn-ghost" data-ab-preset="now_ongoing">当前整点起（进行中）</button>
+            </div>
+          </div>
+          <div class="ab-field">
+            <label>开始时间</label>
+            <div class="ab-dt-row">
+              <input type="date" id="abFormStartDate" class="input" value="${esc(defaultStart.date)}" />
+              <select id="abFormStartHour" class="input">${hourOptsStart}</select>
+            </div>
+          </div>
+          <div class="ab-field">
+            <label style="display:flex;justify-content:space-between;align-items:center;">
+              <span>结束时间</span>
+              <label class="ab-inline-chk"><input type="checkbox" id="abFormOngoing" ${defaultOngoing ? "checked" : ""} /> <span>进行中（自动取最新整点）</span></label>
+            </label>
+            <div class="ab-dt-row ${defaultOngoing ? "ab-disabled-row" : ""}" id="abFormEndRow">
+              <input type="date" id="abFormEndDate" class="input" value="${esc(defaultEnd.date)}" ${defaultOngoing ? "disabled" : ""} />
+              <select id="abFormEndHour" class="input" ${defaultOngoing ? "disabled" : ""}>${hourOptsEnd}</select>
+            </div>
+          </div>
+          <div class="ab-field ab-field-full">
+            <label>改动说明 / 预期假设（可选）</label>
+            <textarea id="abFormNote" class="input" rows="2" placeholder="例如：原主图为白底图，改为使用场景+核心卖点文案，预期提升点击率和手淘搜索访客">${esc(editingTest?.note || "")}</textarea>
+          </div>
+        </div>
+        <div class="toolbar" style="justify-content:flex-end;margin-top:12px;">
+          <span class="card-sub" id="abFormError" style="color:var(--red);margin-right:auto;"></span>
+          <button class="btn" id="abFormCancelBtn">取消</button>
+          <button class="btn btn-primary" id="abFormSaveBtn">${editingTest ? "保存修改" : "创建测试记录"}</button>
+        </div>
+      </div>
+    ` : "";
+
+    // 3. Always-visible Core Overview + Smooth Curve Card (Live / Daily toggle)
+    const activeKpiMeta = AB_KPI_TABS.find((k) => k.key === state.abTestChartMetric) || AB_KPI_TABS[0];
+    let activeCurveSeries = [];
+    let overviewCardHtml = "";
+
+    if (!focusItemId) {
+      overviewCardHtml = `<div class="card"><div class="empty-state">请先配置关注商品后查看单链接实时/日粒度曲线。</div></div>`;
+    } else if (curveData && curveData._error) {
+      overviewCardHtml = `<div class="card"><div class="empty-state">加载曲线数据失败：${esc(curveData._error)}</div></div>`;
+    } else if (curveData) {
+      const hasRep = Boolean(report && !report._error);
+      const useTestWindowKpis = (gran === "live" && hasRep && state.abTestCurveScope === "window");
+      const kpiTotals = useTestWindowKpis ? report.windows.test.totals : (curveData.kpis?.totals || {});
+      const kpiVsBase = useTestWindowKpis ? report.comparisons.vs_yesterday_same.totals : (curveData.kpis?.vs_baseline || {});
+      const kpiBaseLabel = useTestWindowKpis ? "较昨日同时段" : (curveData.kpis?.baseline_label || "较前日同时段");
+
+      if (gran === "live") {
+        if (hasRep && state.abTestCurveScope === "window") {
+          activeCurveSeries = report.hourly_series || [];
+        } else {
+          activeCurveSeries = curveData.series || [];
+        }
+      } else {
+        activeCurveSeries = curveData.series || [];
+      }
+
+      const availDates = curveData.available_dates || [];
+      const curLiveDate = curveData.target_date || "";
+      const granControlsHtml = gran === "live"
+        ? (availDates.length ? `
+            <select class="select" id="abLiveDateSelect" style="max-width:140px;">
+              ${availDates.slice(0, 14).map((d) => `<option value="${esc(d)}" ${d === curLiveDate ? "selected" : ""}>${esc(d)}${d === _localTodayIso() ? " (今)" : ""}</option>`).join("")}
+            </select>
+          ` : "")
+        : `
+            <div class="preset-group" id="abDailyDaysToggle">
+              <button type="button" class="pill ${state.abTestDailyDays === 7 ? "active" : ""}" data-ab-days="7">近 7 天</button>
+              <button type="button" class="pill ${state.abTestDailyDays === 14 ? "active" : ""}" data-ab-days="14">近 14 天</button>
+              <button type="button" class="pill ${state.abTestDailyDays === 30 ? "active" : ""}" data-ab-days="30">近 30 天</button>
+            </div>
+          `;
+
+      const kpiStripHtml = `
+        <div class="ab-kpi-strip" id="abKpiStrip">
+          ${AB_KPI_TABS.map((k) => {
+            const isAct = k.key === activeKpiMeta.key;
+            const val = kpiTotals[k.key];
+            const cmp = kpiVsBase[k.key];
+            return `
+              <button type="button" class="ab-kpi-tab ${isAct ? "active" : ""}" data-ab-kpi="${k.key}">
+                <div class="ab-kpi-label">${esc(k.label)}</div>
+                <div class="ab-kpi-val">${esc(fmtAbVal(val, k.fmt))}</div>
+                <div class="ab-kpi-cmp">
+                  <span>${esc(kpiBaseLabel.split(" ")[0])}</span>
+                  ${fmtAbKpiDiff(cmp, k.fmt, k.goodDir)}
+                </div>
+              </button>
+            `;
+          }).join("")}
+        </div>
+      `;
+
+      const subInfo = gran === "live"
+        ? (curLiveDate ? `${curLiveDate} 实时累计（截至 ${curveData.latest_hour || "暂无整点"}）· 蓝线当日 vs 黄线昨日${curveData.highlight_test ? ` · 高亮测试：${curveData.highlight_test.name}` : ""}` : "暂无盘中实时快照")
+        : (curveData.start_date ? `正式日结 ${curveData.start_date} ~ ${curveData.end_date}（近 ${curveData.days} 天）· 橙色竖线为历史 A/B 测试改动日` : "暂无正式日结数据");
+
+      overviewCardHtml = `
+        <div class="card ab-overview-card">
+          <div class="card-header" style="margin-bottom:12px;">
+            <div>
+              <div class="card-title">
+                核心概况 · ${esc(activeItem ? (activeItem.alias || activeItem.title) : focusItemId)}
+                <span class="badge blue">${gran === "live" ? "实时粒度" : "日粒度"}</span>
+              </div>
+              <div class="card-sub">${esc(subInfo)}</div>
+            </div>
+            <div class="toolbar">
+              <div class="preset-group" id="abGranularityToggle">
+                <button type="button" class="pill ${gran === "live" ? "active" : ""}" data-ab-gran="live">实时</button>
+                <button type="button" class="pill ${gran === "daily" ? "active" : ""}" data-ab-gran="daily">日</button>
+              </div>
+              ${granControlsHtml}
+            </div>
+          </div>
+
+          ${kpiStripHtml}
+
+          <div id="abCurveHost" style="margin-top:16px;">
+            ${renderAbSmoothCurveChart(activeCurveSeries, activeKpiMeta.key, activeKpiMeta.label, activeKpiMeta.fmt, {
+              granularity: gran,
+              hasSelectedTest: hasRep,
+              bandLabel: curveData.highlight_test ? `${curveData.highlight_test.change_type} · ${curveData.highlight_test.name}` : "A/B 测试时段",
+            })}
+          </div>
+        </div>
+      `;
+    }
+
+    // 4. Selected Test Detail Comparison & Verdict Card (shown when a test record is selected)
+    let testDetailHtml = "";
+    if (report && !report._error) {
+      const t = report.test;
+      const wTest = report.windows.test;
+      const wAdj = report.windows.adjacent_prev;
+      const wYest = report.windows.yesterday_same;
+      const isPerHour = state.abTestMode === "per_hour";
+      const mTest = isPerHour ? wTest.per_hour : wTest.totals;
+      const mAdj = isPerHour ? wAdj.per_hour : wAdj.totals;
+      const mYest = isPerHour ? wYest.per_hour : wYest.totals;
+      const cmpAdj = isPerHour ? report.comparisons.vs_adjacent_prev.per_hour : report.comparisons.vs_adjacent_prev.totals;
+      const cmpYest = isPerHour ? report.comparisons.vs_yesterday_same.per_hour : report.comparisons.vs_yesterday_same.totals;
+      const vm = AB_VERDICT_META[t.verdict] || AB_VERDICT_META.pending;
+      const covDiffWarning = (!wTest.missing && !wAdj.missing && wTest.covered_hours !== wAdj.covered_hours)
+        || (!wTest.missing && !wYest.missing && wTest.covered_hours !== wYest.covered_hours);
+
+      const renderMetricRow = (r) => `
+        <tr>
+          <td>${esc(r.label)}</td>
+          <td class="num"><strong>${fmtAbVal(mTest[r.key], r.fmt, isPerHour)}</strong></td>
+          <td class="num">${fmtAbVal(mAdj[r.key], r.fmt, isPerHour)}</td>
+          <td class="num">${fmtAbDeltaCell(cmpAdj[r.key], r.fmt, r.goodDir, isPerHour)}</td>
+          <td class="num">${fmtAbVal(mYest[r.key], r.fmt, isPerHour)}</td>
+          <td class="num">${fmtAbDeltaCell(cmpYest[r.key], r.fmt, r.goodDir, isPerHour)}</td>
+        </tr>
+      `;
+
+      const channelRowsHtml = state.abTestShowChannels ? AB_CHANNEL_GROUPS.map((cg) => {
+        const subRows = [
+          { key: `${cg.prefix}_spend`, label: `${cg.name} · 花费`, fmt: "amt", goodDir: 0 },
+          { key: `${cg.prefix}_impressions`, label: `${cg.name} · 展现`, fmt: "int", goodDir: 1 },
+          { key: `${cg.prefix}_clicks`, label: `${cg.name} · 点击`, fmt: "int", goodDir: 1 },
+          { key: `${cg.prefix}_ctr`, label: `${cg.name} · 点击率 (CTR)`, fmt: "pct", goodDir: 1 },
+          { key: `${cg.prefix}_cpc`, label: `${cg.name} · CPC`, fmt: "amt", goodDir: -1 },
+          { key: `${cg.prefix}_dir_orders`, label: `${cg.name} · 直接成交`, fmt: "int", goodDir: 1 },
+          { key: `${cg.prefix}_gmv`, label: `${cg.name} · 归因成交额`, fmt: "amt", goodDir: 1 },
+          { key: `${cg.prefix}_roi`, label: `${cg.name} · ROI`, fmt: "num2", goodDir: 1 },
+        ];
+        return `<tr class="ab-group-row"><td colspan="6">${esc(cg.name)}</td></tr>${subRows.map(renderMetricRow).join("")}`;
+      }).join("") : "";
+
+      const covNotes = [
+        ...(wTest.notes || []).map((n) => `测试时段：${n}`),
+        ...(wAdj.notes || []).map((n) => `相邻前时段：${n}`),
+        ...(wYest.notes || []).map((n) => `昨日同时段：${n}`),
+      ];
+
+      testDetailHtml = `
+        <div class="card">
+          <div class="ab-detail-head" style="margin-bottom:10px;">
+            <div>
+              <div class="ab-detail-badges">
+                <span class="badge blue">${esc(t.change_type)}</span>
+                <span class="badge ${t.status === "running" ? "amber" : ""}">${t.status === "running" ? "进行中" : "已结束"}</span>
+                <span class="badge ${vm.cls}">${esc(vm.label)}</span>
+                <span class="muted">测试时段：${esc(t.window_label)}（${t.duration_hours}h${t.auto_resolved_end ? " · 自动取至最新整点" : ""}）</span>
+              </div>
+              <div class="card-title">测试复盘 · ${esc(t.name)}</div>
+            </div>
+            <div class="toolbar">
+              <div class="preset-group" id="abModeToggle">
+                <button type="button" class="pill ${!isPerHour ? "active" : ""}" data-ab-mode="totals">时段合计</button>
+                <button type="button" class="pill ${isPerHour ? "active" : ""}" data-ab-mode="per_hour">小时均值</button>
+              </div>
+              <button type="button" class="btn" id="abToggleChannelsBtn">${state.abTestShowChannels ? "收起分渠道投流" : "展开分渠道投流"}</button>
+              <button class="btn" id="abEditBtn">编辑</button>
+              ${t.status === "running" ? `<button class="btn" id="abCompleteBtn">标记结束</button>` : `<button class="btn" id="abReopenBtn">重新开启</button>`}
+              <button class="btn btn-ghost" id="abDeleteBtn" style="color:var(--red);">删除</button>
+            </div>
+          </div>
+          ${t.note ? `<div class="ab-note-box" style="margin-top:0;margin-bottom:10px;"><strong>改动说明：</strong>${esc(t.note)}</div>` : ""}
+          ${covDiffWarning && !isPerHour ? `<div class="ab-cov-note">提示：各窗口覆盖小时数不同（${wTest.covered_hours}h / ${wAdj.covered_hours}h / ${wYest.covered_hours}h），建议切换为「小时均值」消除时长差异。</div>` : ""}
+          ${covNotes.length ? `<div class="ab-cov-note">覆盖说明：${esc(covNotes.join(" ｜ "))}</div>` : ""}
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>指标</th>
+                  <th class="num">
+                    <div>本次测试时段${isPerHour ? " (均值/h)" : ""}</div>
+                    <div class="th-sub">${esc(wTest.label)} · 覆盖 ${wTest.covered_hours}/${wTest.planned_hours}h</div>
+                  </th>
+                  <th class="num">
+                    <div>相邻前时段${isPerHour ? " (均值/h)" : ""}</div>
+                    <div class="th-sub">${esc(wAdj.label)} · 覆盖 ${wAdj.covered_hours}/${wAdj.planned_hours}h</div>
+                  </th>
+                  <th class="num">较相邻前时段</th>
+                  <th class="num">
+                    <div>昨日同时段${isPerHour ? " (均值/h)" : ""}</div>
+                    <div class="th-sub">${esc(wYest.label)} · 覆盖 ${wYest.covered_hours}/${wYest.planned_hours}h</div>
+                  </th>
+                  <th class="num">较昨日同时段</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${AB_METRIC_GROUPS.map((g) => `
+                  <tr class="ab-group-row"><td colspan="6">${esc(g.title)}</td></tr>
+                  ${g.rows.map(renderMetricRow).join("")}
+                `).join("")}
+                ${channelRowsHtml}
+              </tbody>
+            </table>
+          </div>
+          <div class="ab-verdict-bar">
+            <span class="muted" style="font-weight:600;">复盘结论：</span>
+            <div class="preset-group" id="abVerdictPills">
+              ${Object.entries(AB_VERDICT_META).map(([k, meta]) => `
+                <button type="button" class="pill ${t.verdict === k ? "active" : ""}" data-ab-verdict="${k}">${esc(meta.label)}</button>
+              `).join("")}
+            </div>
+            <input type="text" id="abConclusionInput" class="input" style="flex:1;min-width:180px;" placeholder="填写复盘结论（如：点击率提升明显，保留新主图）" value="${esc(t.conclusion || "")}" />
+            <button class="btn btn-primary" id="abSaveVerdictBtn">保存结论</button>
+          </div>
+        </div>
+      `;
+    }
+
+    // 5. Past Tests Calendar / List Card
+    const isCal = state.abTestViewMode !== "list";
+    const [calY, calM] = state.abTestCalMonth.split("-");
+    const listViewHtml = filteredTests.length ? `
+      <div class="ab-horiz-list">
+        ${filteredTests.map((t) => {
+          const active = t.test_id === state.abTestSelectedId;
+          const vm = AB_VERDICT_META[t.verdict] || AB_VERDICT_META.pending;
+          return `
+            <button type="button" class="ab-list-item ${active ? "active" : ""}" data-ab-select="${esc(t.test_id)}">
+              <div class="ab-list-top">
+                <span class="badge blue">${esc(t.change_type)}</span>
+                <span class="badge ${t.status === "running" ? "amber" : ""}">${t.status === "running" ? "进行中" : "已结束"}</span>
+                ${t.verdict !== "pending" ? `<span class="badge ${vm.cls}">${esc(vm.label)}</span>` : ""}
+              </div>
+              <div class="ab-list-name">${esc(t.name)}</div>
+              <div class="ab-list-window">
+                <span>${esc(t.window_label)}</span>
+                ${t.duration_hours ? `<span class="muted">${t.duration_hours}h</span>` : ""}
+              </div>
+            </button>
+          `;
+        }).join("")}
+      </div>
+    ` : `<div class="empty-state" style="padding:22px 0;">当前商品暂无 A/B 测试记录，点击右上角「＋ 新建测试记录」或日历上的「＋」即可开始记录。</div>`;
+
+    const historyCardHtml = `
+      <div class="card">
+        <div class="card-header" style="margin-bottom:10px;">
+          <div>
+            <div class="card-title">历史测试日历 · ${esc(activeItem ? (activeItem.alias || activeItem.title) : "未选择商品")} <span class="badge">${filteredTests.length} 条</span></div>
+            <div class="card-sub">${isCal ? "点击日历上的测试标签定位曲线并查看多时段对比，点击日期右上角「＋」新建当日测试" : "点击测试卡片查看多时段对比与曲线"}</div>
+          </div>
+          <div class="toolbar">
+            ${isCal ? `
+              <div class="toolbar" style="gap:4px;">
+                <button type="button" class="btn btn-ghost" id="abCalPrevBtn">◀</button>
+                <strong style="min-width:86px;text-align:center;font-variant-numeric:tabular-nums;">${esc(calY)}年${esc(calM)}月</strong>
+                <button type="button" class="btn btn-ghost" id="abCalNextBtn">▶</button>
+                <button type="button" class="btn btn-ghost" id="abCalTodayBtn">本月</button>
+              </div>
+            ` : ""}
+            <div class="preset-group" id="abViewModeToggle">
+              <button type="button" class="pill ${isCal ? "active" : ""}" data-ab-view="calendar">日历</button>
+              <button type="button" class="pill ${!isCal ? "active" : ""}" data-ab-view="list">列表</button>
+            </div>
+            <div class="preset-group" id="abFilterStatus">
+              <button type="button" class="pill ${state.abTestFilterStatus === "all" ? "active" : ""}" data-ab-status="all">全部</button>
+              <button type="button" class="pill ${state.abTestFilterStatus === "running" ? "active" : ""}" data-ab-status="running">进行中</button>
+              <button type="button" class="pill ${state.abTestFilterStatus === "completed" ? "active" : ""}" data-ab-status="completed">已结束</button>
+            </div>
+          </div>
+        </div>
+        ${isCal ? renderAbCalendar(filteredTests, state.abTestSelectedId, state.abTestCalMonth) : listViewHtml}
+      </div>
+    `;
+
+    $("viewRoot").innerHTML = `
+      ${abSwitcherHtml}
+      ${formHtml}
+      ${overviewCardHtml}
+      ${testDetailHtml}
+      ${historyCardHtml}
+    `;
+
+    // Bind product card switcher
+    $("viewRoot").querySelectorAll("[data-ab-pick-item]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const iid = btn.dataset.abPickItem;
+        if (!iid || iid === state.hourlyFocusItemId) return;
+        state.hourlyFocusItemId = iid;
+        state.watchedAdsItemId = iid;
+        state.abTestSelectedId = "";
+        state.abTestLiveDate = "";
+        renderAbTest();
+      });
+    });
+    $("abGotoWatchBtn")?.addEventListener("click", () => switchToTab("sync"));
+
+    const openNewForm = (presetDate = "") => {
+      state.abTestEditingId = "";
+      state.abTestPresetDate = presetDate || (curveData?.target_date || _localTodayIso());
+      state.abTestShowForm = true;
+      renderAbTest();
+    };
+    $("abNewBtn")?.addEventListener("click", () => openNewForm(""));
+
+    // Bind granularity & curve controls
+    $("abGranularityToggle")?.querySelectorAll("[data-ab-gran]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const next = btn.dataset.abGran;
+        if (next === state.abTestGranularity) return;
+        state.abTestGranularity = next;
+        renderAbTest();
+      });
+    });
+    $("abLiveDateSelect")?.addEventListener("change", (e) => {
+      state.abTestLiveDate = e.target.value;
+      renderAbTest();
+    });
+    $("abDailyDaysToggle")?.querySelectorAll("[data-ab-days]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.abTestDailyDays = Number(btn.dataset.abDays) || 14;
+        renderAbTest();
+      });
+    });
+    const mountCurveForMetric = (kpiKey) => {
+      const kMeta = AB_KPI_TABS.find((k) => k.key === kpiKey) || AB_KPI_TABS[0];
+      const host = $("abCurveHost");
+      if (host) {
+        const oldStage = $("abCurveStage");
+        if (oldStage?._abRo) oldStage._abRo.disconnect();
+        host.innerHTML = renderAbSmoothCurveChart(activeCurveSeries, kMeta.key, kMeta.label, kMeta.fmt, {
+          granularity: gran,
+          hasSelectedTest: Boolean(report && !report._error),
+          bandLabel: curveData?.highlight_test ? `${curveData.highlight_test.change_type} · ${curveData.highlight_test.name}` : "A/B 测试时段",
+        });
+        $("abCurveScopeToggle")?.querySelectorAll("[data-ab-curve-scope]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            state.abTestCurveScope = btn.dataset.abCurveScope;
+            renderAbTest();
+          });
+        });
+      }
+      bindAbCurveHover(activeCurveSeries, kMeta.key, kMeta.label, kMeta.fmt, {
+        granularity: gran,
+        bandLabel: curveData?.highlight_test ? `${curveData.highlight_test.change_type} · ${curveData.highlight_test.name}` : "A/B 测试时段",
+        onMarkerSelect: (tid) => {
+          state.abTestSelectedId = tid;
+          renderAbTest();
+        },
+      });
+    };
+
+    $("abKpiStrip")?.querySelectorAll("[data-ab-kpi]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const nextKey = btn.dataset.abKpi;
+        if (!nextKey || nextKey === state.abTestChartMetric) return;
+        state.abTestChartMetric = nextKey;
+        $("abKpiStrip").querySelectorAll("[data-ab-kpi]").forEach((b) => b.classList.toggle("active", b === btn));
+        mountCurveForMetric(nextKey);
+      });
+    });
+    $("abCurveScopeToggle")?.querySelectorAll("[data-ab-curve-scope]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.abTestCurveScope = btn.dataset.abCurveScope;
+        renderAbTest();
+      });
+    });
+    bindAbCurveHover(activeCurveSeries, activeKpiMeta.key, activeKpiMeta.label, activeKpiMeta.fmt, {
+      granularity: gran,
+      bandLabel: curveData?.highlight_test ? `${curveData.highlight_test.change_type} · ${curveData.highlight_test.name}` : "A/B 测试时段",
+      onMarkerSelect: (tid) => {
+        state.abTestSelectedId = tid;
+        renderAbTest();
+      },
+    });
+
+    // Bind calendar / list / daily-marker selection
+    $("abViewModeToggle")?.querySelectorAll("[data-ab-view]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.abTestViewMode = btn.dataset.abView;
+        renderAbTest();
+      });
+    });
+    $("abFilterStatus")?.querySelectorAll("[data-ab-status]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.abTestFilterStatus = btn.dataset.abStatus;
+        renderAbTest();
+      });
+    });
+    const shiftCalMonth = (delta) => {
+      const [y, m] = state.abTestCalMonth.split("-").map(Number);
+      const d = new Date(y, m - 1 + delta, 1);
+      state.abTestCalMonth = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+      renderAbTest();
+    };
+    $("abCalPrevBtn")?.addEventListener("click", () => shiftCalMonth(-1));
+    $("abCalNextBtn")?.addEventListener("click", () => shiftCalMonth(1));
+    $("abCalTodayBtn")?.addEventListener("click", () => {
+      state.abTestCalMonth = _localTodayIso().slice(0, 7);
+      renderAbTest();
+    });
+    $("viewRoot").querySelectorAll("[data-ab-add-date]").forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        openNewForm(btn.dataset.abAddDate);
+      });
+    });
+    $("viewRoot").querySelectorAll("[data-ab-select]").forEach((el) => {
+      el.addEventListener("click", () => {
+        const tid = el.dataset.abSelect;
+        state.abTestSelectedId = tid;
+        const picked = itemTests.find((x) => x.test_id === tid);
+        if (picked && picked.start_at && gran === "live") {
+          state.abTestLiveDate = String(picked.start_at).slice(0, 10);
+        }
+        renderAbTest();
+      });
+    });
+
+    // Bind form
+    if (state.abTestShowForm) {
+      if ($("abFormStartHour")) $("abFormStartHour").value = defaultStart.hour;
+      if ($("abFormEndHour")) $("abFormEndHour").value = defaultEnd.hour;
+
+      let chosenType = defaultType;
+      $("abFormTypePills")?.querySelectorAll("[data-ab-type]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          chosenType = btn.dataset.abType;
+          $("abFormTypePills").querySelectorAll("[data-ab-type]").forEach((b) => b.classList.toggle("active", b === btn));
+        });
+      });
+
+      const syncOngoingUi = () => {
+        const ongoing = $("abFormOngoing")?.checked;
+        $("abFormEndRow")?.classList.toggle("ab-disabled-row", !!ongoing);
+        if ($("abFormEndDate")) $("abFormEndDate").disabled = !!ongoing;
+        if ($("abFormEndHour")) $("abFormEndHour").disabled = !!ongoing;
+      };
+      $("abFormOngoing")?.addEventListener("change", syncOngoingUi);
+
+      $("viewRoot").querySelectorAll("[data-ab-preset]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const day = $("abFormStartDate")?.value || _localTodayIso();
+          const nowHr = String(new Date().getHours()).padStart(2, "0");
+          const p = btn.dataset.abPreset;
+          if (p === "day_0_12") {
+            $("abFormStartDate").value = day;
+            $("abFormStartHour").value = "00";
+            $("abFormOngoing").checked = false;
+            $("abFormEndDate").value = day;
+            $("abFormEndHour").value = "12";
+          } else if (p === "day_0_now") {
+            $("abFormStartDate").value = day;
+            $("abFormStartHour").value = "00";
+            $("abFormOngoing").checked = true;
+          } else if (p === "day_12_23") {
+            $("abFormStartDate").value = day;
+            $("abFormStartHour").value = "12";
+            $("abFormOngoing").checked = false;
+            $("abFormEndDate").value = day;
+            $("abFormEndHour").value = "23";
+          } else if (p === "now_ongoing") {
+            $("abFormStartDate").value = _localTodayIso();
+            $("abFormStartHour").value = nowHr;
+            $("abFormOngoing").checked = true;
+          }
+          syncOngoingUi();
+        });
+      });
+
+      const closeForm = () => {
+        state.abTestShowForm = false;
+        state.abTestEditingId = "";
+        renderAbTest();
+      };
+      $("abFormCancelBtn")?.addEventListener("click", closeForm);
+      $("abFormCancelTopBtn")?.addEventListener("click", closeForm);
+
+      $("abFormSaveBtn")?.addEventListener("click", async () => {
+        const errEl = $("abFormError");
+        if (errEl) errEl.textContent = "";
+        const name = ($("abFormName")?.value || "").trim();
+        const sDate = $("abFormStartDate")?.value || "";
+        const sHour = $("abFormStartHour")?.value || "00";
+        const ongoing = !!$("abFormOngoing")?.checked;
+        const eDate = $("abFormEndDate")?.value || "";
+        const eHour = $("abFormEndHour")?.value || "12";
+        const note = ($("abFormNote")?.value || "").trim();
+
+        const payload = {
+          action: "save",
+          test_id: state.abTestEditingId || undefined,
+          shop: state.shop || undefined,
+          item_id: editingTest?.item_id || focusItemId,
+          name,
+          change_type: chosenType,
+          start_at: sDate ? `${sDate}T${sHour}:00` : "",
+          end_at: ongoing ? "" : (eDate ? `${eDate}T${eHour}:00` : ""),
+          status: ongoing ? "running" : "completed",
+          verdict: editingTest?.verdict || "pending",
+          conclusion: editingTest?.conclusion || "",
+          note,
+        };
+        try {
+          const res = await postJson("/api/ab_tests", payload);
+          state.abTestShowForm = false;
+          state.abTestEditingId = "";
+          if (res.saved?.test_id) {
+            state.abTestSelectedId = res.saved.test_id;
+            state.abTestCalMonth = String(res.saved.start_at || "").slice(0, 7) || state.abTestCalMonth;
+            if (gran === "live") state.abTestLiveDate = String(res.saved.start_at || "").slice(0, 10);
+          }
+          await renderAbTest();
+        } catch (err) {
+          if (errEl) errEl.textContent = err.message || "保存失败";
+        }
+      });
+    }
+
+    // Bind selected test detail actions
+    if (report && !report._error) {
+      const t = report.test;
+      $("abEditBtn")?.addEventListener("click", () => {
+        state.abTestEditingId = t.test_id;
+        state.abTestShowForm = true;
+        renderAbTest();
+      });
+      $("abCompleteBtn")?.addEventListener("click", async () => {
+        await postJson("/api/ab_tests", {
+          action: "verdict",
+          test_id: t.test_id,
+          status: "completed",
+          end_at: t.end_at || t.effective_end_at,
+        });
+        await renderAbTest();
+      });
+      $("abReopenBtn")?.addEventListener("click", async () => {
+        await postJson("/api/ab_tests", {
+          action: "verdict",
+          test_id: t.test_id,
+          status: "running",
+          end_at: "",
+        });
+        await renderAbTest();
+      });
+      $("abDeleteBtn")?.addEventListener("click", async () => {
+        if (!confirm(`确认删除测试记录「${t.name}」？`)) return;
+        await postJson("/api/ab_tests", { action: "delete", test_id: t.test_id, shop: state.shop || undefined });
+        state.abTestSelectedId = "";
+        await renderAbTest();
+      });
+
+      let chosenVerdict = t.verdict || "pending";
+      $("abVerdictPills")?.querySelectorAll("[data-ab-verdict]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          chosenVerdict = btn.dataset.abVerdict;
+          $("abVerdictPills").querySelectorAll("[data-ab-verdict]").forEach((b) => b.classList.toggle("active", b === btn));
+        });
+      });
+      $("abSaveVerdictBtn")?.addEventListener("click", async () => {
+        const btn = $("abSaveVerdictBtn");
+        if (btn) btn.disabled = true;
+        try {
+          await postJson("/api/ab_tests", {
+            action: "verdict",
+            test_id: t.test_id,
+            verdict: chosenVerdict,
+            conclusion: ($("abConclusionInput")?.value || "").trim(),
+          });
+          await renderAbTest();
+        } finally {
+          if (btn) btn.disabled = false;
+        }
+      });
+
+      $("abModeToggle")?.querySelectorAll("[data-ab-mode]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.abTestMode = btn.dataset.abMode;
+          renderAbTest();
+        });
+      });
+      $("abToggleChannelsBtn")?.addEventListener("click", () => {
+        state.abTestShowChannels = !state.abTestShowChannels;
+        renderAbTest();
+      });
+    }
+  }
   async function renderActiveTab() {
+    dismissAiModal?.();
     $("pageTitle").textContent = TAB_TITLES[state.tab] || "喵助理";
     $("historyDateControls").classList.toggle("hidden", !["overview", "analysis", "explorer"].includes(state.tab));
     $("viewRoot").innerHTML = `<div class="empty-state">加载中...</div>`;
@@ -5315,6 +7158,7 @@
       else if (state.tab === "watched_sku") await renderWatchedSku();
       else if (state.tab === "watched_title") await renderWatchedTitle();
       else if (state.tab === "watched_ads") await renderWatchedAds();
+      else if (state.tab === "ab_test") await renderAbTest();
       else if (state.tab === "sync") await renderSyncCenter();
       else if (state.tab === "auth") await renderAuth();
       else if (state.tab === "notify") await renderNotify();
@@ -5397,217 +7241,272 @@
   }
 
   let guideStep = 0;
+  let guidePlatform = "";
+  let guideViewPlatform = "";
+  let guideInDocker = false;
   let guideExtPath = "";
   let guideBuiltinBrowser = null;
+  let guideProfiles = {};
+  let guideEntry = null;
+
+  const guidePlatformLabels = { macos: "macOS", windows: "Windows", linux: "Linux/NAS" };
+  const guideSubtitles = {
+    macos: "当前环境：macOS · 支持免插件直读 Chrome 或插件切多号，纯本地只读运行",
+    windows: "当前环境：Windows · 支持专用后台浏览器或 Edge/Chrome 取数桥，纯本地只读运行",
+    linux: "当前环境：Linux / NAS · 支持内置网页浏览器 (:4321) 扫码常驻，纯本地只读运行",
+  };
+  const guideLoginSteps = {
+    macos: '默认 <strong>「自动（推荐）」</strong>模式可免装插件直读 Chrome 登录态。在 Chrome 分别打开万相台和生意参谋扫码登录即可。需要管理多个店铺或使用非默认浏览器时，再加载取数桥插件。',
+    windows: '推荐到「账号与连接」启用<strong>「后台专用浏览器」</strong>，点「打开登录窗口」或「首次配置向导」进入专用窗口，加载一次取数桥并扫码。专用浏览器与日常浏览器隔离，关闭日常浏览器也能继续采集。也可以在日常 Edge / Chrome 的 <code>edge://extensions</code> / <code>chrome://extensions</code> 开启开发人员模式，加载插件后登录两个后台。',
+    linux: '打开 <strong>NAS 内置网页浏览器</strong>，在里面分别扫码登录万相台与生意参谋。取数桥已内置挂载，扫码后可以常驻取数。',
+  };
 
   function _guideStepsData() {
-    const extPath = guideExtPath || "解压目录\\alimama\\extension\\unpacked";
-    const guideBrowserUrl = resolveBuiltinBrowserUrl(guideBuiltinBrowser);
-    const guideAlimamaHref = guideBrowserUrl || "https://one.alimama.com";
-    const guideSycmHref = guideBrowserUrl || "https://sycm.taobao.com";
+    const platform = guideViewPlatform || "macos";
+    const isLinux = platform === "linux";
+    const defaultNasUrl = resolveBuiltinBrowserUrl({ ...guideBuiltinBrowser, enabled: true }, true);
+    const configuredNasUrl = guideProfiles.linux?.browser_url
+      || (guidePlatform === "linux" || guideInDocker ? guideBuiltinBrowser?.url : "");
+    const nasUrl = authLink(configuredNasUrl, defaultNasUrl);
+    const resourceValue = isLinux ? nasUrl : guideExtPath;
+    const loginLink = (url, label) =>
+      `<a class="btn" href="${esc(url)}" target="_blank" rel="noopener noreferrer">${label} ↗</a>`;
+    const go = (tab, label, primary = false) =>
+      `<button type="button" class="btn${primary ? " btn-primary" : ""}" data-guide-go="${tab}">${label}</button>`;
+    const cards = (items) => items.map(([tone, title, body, badge], index) => `
+      <li class="guide-card guide-numbered guide-tone-${tone}">
+        <span class="guide-number"${badge ? "" : ' aria-hidden="true"'}>${badge || index + 1}</span>
+        <div><h3>${title}</h3><p>${body}</p></div>
+      </li>`).join("");
     return [
       {
-        tab: "1. 装取数桥插件",
-        title: "第一步：在 Edge 或 Chrome 加载「取数桥」插件（只需 1 次）",
-        svg: `<svg viewBox="0 0 680 215" xmlns="http://www.w3.org/2000/svg">
-          <rect x="2" y="2" width="676" height="211" rx="10" fill="#f8fafc" stroke="#cbd5e1"/>
-          <rect x="2" y="2" width="676" height="36" rx="10" fill="#e2e8f0"/>
-          <circle cx="22" cy="20" r="6" fill="#ef4444"/><circle cx="40" cy="20" r="6" fill="#f59e0b"/><circle cx="58" cy="20" r="6" fill="#22c55e"/>
-          <rect x="82" y="8" width="420" height="24" rx="12" fill="#ffffff" stroke="#2563eb" stroke-width="2"/>
-          <text x="98" y="24" font-size="12" fill="#1e293b" font-family="monospace">edge://extensions  或  chrome://extensions</text>
-          <text x="515" y="24" font-size="11" fill="#2563eb" font-weight="700">① 地址栏输入回车</text>
-          <rect x="18" y="52" width="180" height="145" rx="8" fill="#ffffff" stroke="#e2e8f0"/>
-          <text x="34" y="80" font-size="12" fill="#64748b">扩展管理侧边栏</text>
-          <rect x="28" y="138" width="160" height="42" rx="8" fill="#fef3c7" stroke="#d97706" stroke-width="2"/>
-          <text x="38" y="158" font-size="12" fill="#92400e" font-weight="700">② 打开开发人员模式</text>
-          <rect x="148" y="150" width="30" height="16" rx="8" fill="#2563eb"/><circle cx="170" cy="158" r="6" fill="#fff"/>
-          <rect x="214" y="52" width="448" height="145" rx="8" fill="#ffffff" stroke="#e2e8f0"/>
-          <rect x="232" y="68" width="175" height="34" rx="7" fill="#dbeafe" stroke="#2563eb" stroke-width="2"/>
-          <text x="246" y="89" font-size="12" fill="#1d4ed8" font-weight="700">③ 加载解压缩的扩展</text>
-          <path d="M412 85 L445 85" stroke="#2563eb" stroke-width="2" marker-end="url(#arr)"/>
-          <rect x="448" y="62" width="198" height="46" rx="7" fill="#ecfdf5" stroke="#059669" stroke-width="1.5"/>
-          <text x="460" y="82" font-size="11.5" fill="#065f46" font-weight="700">选择 extension\\unpacked</text>
-          <text x="460" y="99" font-size="10.5" fill="#047857">支持 Win 自带 Edge / Chrome</text>
-          <rect x="232" y="122" width="414" height="58" rx="8" fill="#f8fafc" stroke="#e2e8f0"/>
-          <text x="248" y="146" font-size="13" fill="#0f172a" font-weight="700">taobao-cli 取数桥  ✓ 已启用</text>
-          <text x="248" y="166" font-size="11" fill="#64748b">仅读取本店数据，绝不做任何写操作 / 调价 / 改开关</text>
-        </svg>`,
+        tab: "1. 运行原理",
+        title: "喵助理是怎么工作的？（30 秒看懂）",
         html: `
-          <ol class="guide-checklist">
-            <li>打开电脑自带的 <strong>Microsoft Edge</strong>（有 <strong>Chrome</strong> 也可以），在地址栏输入 <code>edge://extensions</code>（Chrome 输入 <code>chrome://extensions</code>）回车。</li>
-            <li>打开页面里的 <strong>「开发人员模式」</strong> 开关（Edge 在左下角，Chrome 在右上角）。</li>
-            <li>点击 <strong>「加载解压缩的扩展」</strong>，选择下面这个文件夹：</li>
-          </ol>
-          <div class="guide-path-box">
-            <code id="guideExtPathCode">${esc(extPath)}</code>
-            <button class="btn" id="guideCopyPathBtn">复制路径</button>
+          <div class="guide-flow">
+            <article class="guide-card guide-tone-blue">
+              <h3>你的浏览器登录态</h3>
+              <p>万相台 + 生意参谋<br>凭证留在浏览器本地</p>
+              <strong class="guide-emphasis">不存密码 · 不外传 Cookie</strong>
+            </article>
+            <article class="guide-card guide-tone-orange">
+              <h3>本地喵助理（只读采集）</h3>
+              <p>按小时 / 每日自动拉数<br>数据存本机 <code>data/</code> 目录</p>
+              <strong class="guide-emphasis">绝不改计划 / 出价 / 开关</strong>
+            </article>
+            <article class="guide-card guide-tone-green">
+              <h3>看板 · 推送 · AI 诊断</h3>
+              <p>小时报 / 日报 / SKU / 标题<br>飞书 / 钉钉 / Bark 推送</p>
+              <strong class="guide-emphasis">AI 一键词根与波动分析</strong>
+            </article>
+          </div>
+          <div class="guide-grid guide-points">
+            <article class="guide-card">
+              <h3>为什么三端方式不同？</h3>
+              <ul>
+                <li><strong>macOS</strong> 可免插件直读 Chrome，装插件可切多号</li>
+                <li><strong>Windows</strong> 受 Chrome 加密限制，走专用后台浏览器或取数桥插件</li>
+                <li><strong>Linux / NAS</strong> 用内置网页浏览器（<code>:4321</code>）扫码，24 小时常驻</li>
+              </ul>
+            </article>
+            <article class="guide-card">
+              <h3>万相台和生意参谋什么关系？</h3>
+              <ul>
+                <li>共用同一套淘宝账号，存一次、切一次即可</li>
+                <li>两个平台的会话独立，可能单边过期</li>
+                <li>账号卡片会分别检测，并以绿 / 红标示状态</li>
+              </ul>
+            </article>
+            <article class="guide-card">
+              <h3>安全与隐私边界</h3>
+              <ul>
+                <li>数据与配置保存在本地电脑 / NAS</li>
+                <li>推荐使用仅有查看权限的店铺子账号</li>
+                <li>店铺接口严格只读，绝不做写操作</li>
+              </ul>
+            </article>
           </div>`,
       },
       {
-        tab: "2. 扫码登录平台",
-        title: "第二步：在同一个浏览器里登录万相台与生意参谋",
-        svg: `<svg viewBox="0 0 680 185" xmlns="http://www.w3.org/2000/svg">
-          <rect x="2" y="2" width="676" height="181" rx="10" fill="#f8fafc" stroke="#cbd5e1"/>
-          <rect x="28" y="28" width="286" height="128" rx="10" fill="#ffffff" stroke="#2563eb" stroke-width="1.5"/>
-          <text x="48" y="60" font-size="15" fill="#1d4ed8" font-weight="700">① 万相台无界版</text>
-          <text x="48" y="84" font-size="12" fill="#475569">one.alimama.com</text>
-          <text x="48" y="110" font-size="11.5" fill="#0f172a">• 手机千牛 / 淘宝 App 扫码登录</text>
-          <text x="48" y="132" font-size="11.5" fill="#059669">• 读取直通车 / 人群 / 全站实时花费</text>
-          <rect x="366" y="28" width="286" height="128" rx="10" fill="#ffffff" stroke="#059669" stroke-width="1.5"/>
-          <text x="386" y="60" font-size="15" fill="#047857" font-weight="700">② 生意参谋</text>
-          <text x="386" y="84" font-size="12" fill="#475569">sycm.taobao.com</text>
-          <text x="386" y="110" font-size="11.5" fill="#0f172a">• 同一个浏览器新标签页打开登录</text>
-          <text x="386" y="132" font-size="11.5" fill="#059669">• 读取单品小时流量 / 日结 / SKU / 标题</text>
-        </svg>`,
+        tab: "2. 连接账号",
+        title: "按你的系统完成首次连接（支持多账号）",
+        header: `<div class="guide-platforms" role="group" aria-label="查看系统连接方式">
+          ${Object.entries(guidePlatformLabels).map(([id, label]) => `
+            <button type="button" aria-pressed="${id === platform}" data-guide-platform="${id}">
+              ${label}${id === guidePlatform ? "<small>本机</small>" : ""}
+            </button>`).join("")}
+        </div>`,
         html: `
-          <ol class="guide-checklist">
-            <li>在刚才装好插件的<strong>同一个浏览器</strong>中，分别打开下方两个后台并扫码登录：</li>
-            <li><strong>安全建议</strong>：建议使用仅带查看权限的<strong>子账号</strong>登录；工具所有接口均严格只读，不会改动任何计划或出价。</li>
+          <ol class="guide-grid">
+            ${cards([
+              ["blue", "登录万相台与生意参谋", guideLoginSteps[platform]],
+              ["green", "一键检测变双绿", "到左侧「账号与连接」点 <strong>「一键检测」</strong>。账号卡片里 <strong>「万相台 · 正常」</strong>和<strong>「生意参谋 · 正常」</strong>两枚标签都变绿，即可开始采集。"],
+              ["orange", "多账号点 + 智能管理", "在「账号与连接」点 <strong>「+」</strong>。浏览器里已登录且未收录的账号可直接「读取并保存为账号」，免重扫。新增第二个店铺时，喵助理会先备份并收起原号，再让你扫码。账号卡片支持一键查活和切号。"],
+            ])}
           </ol>
-          <div class="toolbar">
-            <a class="btn btn-primary" href="${esc(guideAlimamaHref)}" target="_blank" rel="noopener"${guideBrowserUrl ? ` title="打开 NAS 内置浏览器 (${esc(guideBrowserUrl)})"` : ""}>打开万相台 ↗</a>
-            <a class="btn btn-primary" href="${esc(guideSycmHref)}" target="_blank" rel="noopener"${guideBrowserUrl ? ` title="打开 NAS 内置浏览器 (${esc(guideBrowserUrl)})"` : ""}>打开生意参谋 ↗</a>
+          <div class="guide-resource">
+            <h3>${isLinux ? "NAS 内置网页浏览器入口" : "取数桥插件目录"}</h3>
+            ${isLinux ? "" : `<p>${platform === "macos"
+              ? "仅多账号或使用独立浏览器时需要加载插件。"
+              : "在 Edge / Chrome 扩展页开启「开发人员模式」，点「加载解压缩的扩展」并选择此目录。"}</p>`}
+            <div class="guide-path-box">
+              <code id="guideResourceValue">${esc(resourceValue || "暂未获取插件目录")}</code>
+              <button type="button" class="btn" data-guide-copy${resourceValue ? "" : " disabled"}>${isLinux ? "复制地址" : "复制路径"}</button>
+              ${isLinux ? loginLink(nasUrl, "打开网页浏览器扫码") : ""}
+            </div>
+          </div>
+          <div class="toolbar guide-actions">
+            ${go("auth", "去「账号与连接」检测", true)}
+            ${loginLink(isLinux ? nasUrl : "https://one.alimama.com/", "打开万相台")}
+            ${loginLink(isLinux ? nasUrl : "https://sycm.taobao.com/", "打开生意参谋")}
           </div>`,
       },
       {
-        tab: "3. 检测并添加商品",
-        title: "第三步：检测连接，并添加你的主推关注商品",
-        svg: `<svg viewBox="0 0 680 185" xmlns="http://www.w3.org/2000/svg">
-          <rect x="2" y="2" width="676" height="181" rx="10" fill="#f8fafc" stroke="#cbd5e1"/>
-          <rect x="24" y="34" width="190" height="116" rx="10" fill="#ecfdf5" stroke="#059669" stroke-width="1.5"/>
-          <text x="40" y="64" font-size="13" fill="#065f46" font-weight="700">① 账号与连接</text>
-          <text x="40" y="90" font-size="11.5" fill="#047857">万相台：✓ 已连通</text>
-          <text x="40" y="112" font-size="11.5" fill="#047857">生意参谋：✓ 已连通</text>
-          <text x="40" y="134" font-size="11" fill="#64748b">点击「重新检测」变双绿</text>
-          <text x="225" y="96" font-size="20" fill="#94a3b8">→</text>
-          <rect x="250" y="34" width="190" height="116" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="1.5"/>
-          <text x="266" y="64" font-size="13" fill="#1d4ed8" font-weight="700">② 采集中心</text>
-          <text x="266" y="90" font-size="11.5" fill="#1e293b">输入主推商品 ID</text>
-          <text x="266" y="112" font-size="11.5" fill="#1e293b">起个简称（如 188主推）</text>
-          <text x="266" y="134" font-size="11" fill="#64748b">点右上角「立即采集」</text>
-          <text x="451" y="96" font-size="20" fill="#94a3b8">→</text>
-          <rect x="476" y="34" width="180" height="116" rx="10" fill="#fffbeb" stroke="#d97706" stroke-width="1.5"/>
-          <text x="492" y="64" font-size="13" fill="#92400e" font-weight="700">③ 关注商品看板</text>
-          <text x="492" y="90" font-size="11.5" fill="#1e293b">• 小时报 / 往日日报</text>
-          <text x="492" y="112" font-size="11.5" fill="#1e293b">• SKU 销量与库存</text>
-          <text x="492" y="134" font-size="11.5" fill="#1e293b">• 标题词根透视分析</text>
-        </svg>`,
+        tab: "3. 后续怎么用",
+        title: "账号连通后，按这 4 步开始日常盯店",
         html: `
-          <ol class="guide-checklist">
-            <li>点左侧 <strong>「账号与连接」</strong> → 点 <strong>「重新检测」</strong>，看到万相台和生意参谋都变成绿色即可。</li>
-            <li>点左侧 <strong>「采集中心」</strong> 添加你要盯的主推商品 ID，再点右上角 <strong>「立即采集」</strong> 就能看到实时数据。</li>
+          <ol class="guide-grid guide-workflow">
+            ${cards([
+              ["blue", "采集中心（加商品 &amp; 定时抓数）", "填入主推商品 ID 并起个简称（如 <strong>188主推</strong>），点右上角「立即采集」出数。按需开启整点自动采集，次日 09:05 自动补全昨日日结精准数据。"],
+              ["orange", "关注商品看板（日常复盘核心）", "小时报看每小时增量访客、成交、投流 ROI 与异常。日报与 SKU 看多日趋势、各 SKU 动销与库存预警。标题与投流看词根转化和全站计划花费。"],
+              ["green", "通知渠道（可选，强烈推荐）", "接入飞书 / 钉钉 / Bark，自动推送整点战报和每日总结。掉登录、采集失败或指标异动时，第一时间收到手机提醒。"],
+              ["blue", "AI 配置（可选）", "接入 DeepSeek 或 OpenAI 兼容模型，密钥本地加密保存。支持标题词根优化建议，并按卡片顺序自动尝试备用模型。"],
+            ])}
           </ol>
-          <div class="toolbar">
-            <button class="btn btn-primary" id="guideGoAuthBtn">去「账号与连接」检测</button>
-            <button class="btn" id="guideGoSyncBtn">去「采集中心」加商品</button>
+          <div class="toolbar guide-actions">
+            ${go("sync", "去「采集中心」加商品", true)}
+            ${go("notify", "去配通知渠道")}
+            ${go("ai", "去配 AI 模型")}
           </div>`,
       },
       {
-        tab: "4. 桌面图标与自动更新",
-        title: "第四步：在「设置」开启桌面图标、开机自启与防休眠",
-        svg: `<svg viewBox="0 0 680 185" xmlns="http://www.w3.org/2000/svg">
-          <rect x="2" y="2" width="676" height="181" rx="10" fill="#f8fafc" stroke="#cbd5e1"/>
-          <rect x="24" y="26" width="198" height="132" rx="10" fill="#ffffff" stroke="#cbd5e1"/>
-          <text x="40" y="54" font-size="13" fill="#0f172a" font-weight="700">🖥️ 桌面快捷图标</text>
-          <text x="40" y="80" font-size="11.5" fill="#475569">一键生成桌面猫猫图标</text>
-          <text x="40" y="102" font-size="11.5" fill="#475569">双击直接打开网页看板</text>
-          <text x="40" y="124" font-size="11.5" fill="#059669">无黑框 · 不重复启动</text>
-          <rect x="241" y="26" width="198" height="132" rx="10" fill="#ffffff" stroke="#cbd5e1"/>
-          <text x="257" y="54" font-size="13" fill="#0f172a" font-weight="700">⚡ 开机自启 &amp; 保活</text>
-          <text x="257" y="80" font-size="11.5" fill="#475569">重启电脑自动后台拉起</text>
-          <text x="257" y="102" font-size="11.5" fill="#475569">防休眠保活避免断采</text>
-          <text x="257" y="124" font-size="11.5" fill="#059669">支持方案 A/B/C 一键切</text>
-          <rect x="458" y="26" width="198" height="132" rx="10" fill="#eff6ff" stroke="#2563eb" stroke-width="1.5"/>
-          <text x="474" y="54" font-size="13" fill="#1d4ed8" font-weight="700">🚀 网页一键更新</text>
-          <text x="474" y="80" font-size="11.5" fill="#1e293b">有新版本顶部自动提示</text>
-          <text x="474" y="102" font-size="11.5" fill="#1e293b">点一下自动升级并重启</text>
-          <text x="474" y="124" font-size="11.5" fill="#059669">绝不覆盖本地 data/ 数据</text>
-        </svg>`,
+        tab: "4. 注意事项",
+        title: "长期稳定运行必看：5 条核心注意事项",
         html: `
-          <ol class="guide-checklist">
-            <li>点左侧 <strong>「设置」</strong>，可一键生成 <strong>桌面快捷图标</strong>、开启 <strong>Windows 开机自启</strong> 和 <strong>系统防休眠保活</strong>。</li>
-            <li>以后发布新功能时，页面顶部会自动弹出「发现新版本」，点 <strong>「一键更新」</strong> 几秒完成升级，随时可从左下角「新手图文教程」重看本指南。</li>
-          </ol>
-          <div class="toolbar">
-            <button class="btn btn-primary" id="guideGoSettingsBtn">去「设置」一键开启</button>
+          <ul class="guide-grid guide-cautions">
+            ${cards([
+              ["red", "切勿多台设备同时开自动采集", "同一个店铺账号只在 <strong>1 台主力设备</strong>（如 NAS 或常用电脑）启用定时调度。其余设备仅用于查看或调试，避免互踢登录态或触发平台风控。", "危"],
+              ["orange", "切勿在淘宝网页点「退出登录」", "网页手动退出会让阿里服务端作废当前会话。新增第二个账号或切号，请用喵助理的 <strong>「+」</strong>和<strong>「切换」</strong>按钮。", "警"],
+              ["blue", "保持浏览器存活与系统不休眠", "macOS 可以关窗口，避免用 <kbd>Cmd + Q</kbd> 彻底退出 Chrome。Windows 推荐启用「后台专用浏览器」和「系统防休眠保活」。NAS 可用 <code>:4321</code> 让网页浏览器 24 小时常驻。", "稳"],
+              ["neutral", "万相台与生意参谋可能单边过期", "账号卡里单个平台变红时，点该卡对应的 <strong>「重登 ›」</strong> 打开对应页面补扫即可，无需重装。", "常"],
+              ["green", "本地数据安全与一键升级", "数据和配置都保存在本地 <code>data/</code> 目录。有新版本时顶部会自动提示，点 <strong>「一键更新」</strong> 即可升级，更新会保留本地数据。左下角「新手图文教程」可随时重看。", "安"],
+            ])}
+          </ul>
+          <div class="toolbar guide-actions">
+            ${go("auth", "去「账号与连接」开启保活", true)}
+            ${go("settings", "去「设置」配置自启 / 桌面图标")}
           </div>`,
       },
     ];
   }
 
-  function renderGuideStep() {
+  function renderGuideStep({ resetScroll = true } = {}) {
     const steps = _guideStepsData();
     guideStep = Math.max(0, Math.min(guideStep, steps.length - 1));
-    const cur = steps[guideStep];
-    $("guideStepsBar").innerHTML = steps.map((s, idx) =>
-      `<button class="guide-step-pill ${idx === guideStep ? "active" : ""}" data-gstep="${idx}">${esc(s.tab)}</button>`
-    ).join("");
-    $("guideBody").innerHTML = `
-      <div style="font-size:15px;font-weight:700;">${esc(cur.title)}</div>
-      <div class="guide-illus">${cur.svg}</div>
-      ${cur.html}`;
-    $("guidePrevBtn").disabled = guideStep === 0;
-    $("guideNextBtn").textContent = guideStep === steps.length - 1 ? "完成，开始使用" : "下一步";
+    const current = steps[guideStep];
+    $("guideStepsBar").innerHTML = steps.map((step, index) => `
+      <button type="button" class="guide-step-pill" aria-current="${index === guideStep ? "step" : "false"}"
+        data-gstep="${index}">${esc(step.tab)}</button>`).join("");
+    const body = $("guideBody");
+    body.innerHTML = `<div class="guide-step-header"><h2>${esc(current.title)}</h2>${current.header || ""}</div>${current.html}`;
+    if (resetScroll) body.scrollTop = 0;
 
-    $("guideStepsBar").querySelectorAll("[data-gstep]").forEach((b) => b.addEventListener("click", () => {
-      guideStep = Number(b.dataset.gstep);
-      renderGuideStep();
-    }));
-    $("guideCopyPathBtn")?.addEventListener("click", async (e) => {
-      const txt = $("guideExtPathCode")?.textContent || "";
-      try {
-        await navigator.clipboard.writeText(txt);
-        e.target.textContent = "已复制 ✓";
-        setTimeout(() => { e.target.textContent = "复制路径"; }, 1800);
-      } catch {
-        prompt("请手动复制插件文件夹路径：", txt);
-      }
-    });
-    const jumpTab = (tabName) => {
-      closeGuideModal();
-      state.tab = tabName;
-      $("mainNav").querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.tab === tabName));
-      renderActiveTab();
-    };
-    $("guideGoAuthBtn")?.addEventListener("click", () => jumpTab("auth"));
-    $("guideGoSyncBtn")?.addEventListener("click", () => jumpTab("sync"));
-    $("guideGoSettingsBtn")?.addEventListener("click", () => jumpTab("settings"));
+    $("guidePrevBtn").disabled = guideStep === 0;
+    const next = $("guideNextBtn");
+    const complete = guideStep === steps.length - 1;
+    next.textContent = complete ? "完成，开始使用" : "下一步";
+    next.toggleAttribute("data-complete", complete);
   }
 
   function openGuideModal(startStep = 0) {
+    const backdrop = $("guideBackdrop");
+    if (backdrop.classList.contains("hidden")) guideEntry = document.activeElement;
     guideStep = startStep;
+    guideViewPlatform = guidePlatform;
+    $("guideSub").textContent = guideSubtitles[guidePlatform] || "纯本地只读运行，自动适配你的系统连接方式";
     $("guideDontShowChk").checked = localStorage.getItem("miao_guide_dismissed") === "1";
-    $("guideBackdrop").classList.remove("hidden");
+    backdrop.classList.remove("hidden");
     renderGuideStep();
+    $("guideCloseBtn").focus({ preventScroll: true });
   }
 
   function closeGuideModal() {
-    if ($("guideDontShowChk")?.checked) {
-      localStorage.setItem("miao_guide_dismissed", "1");
-    }
+    if ($("guideDontShowChk").checked) localStorage.setItem("miao_guide_dismissed", "1");
+    else localStorage.removeItem("miao_guide_dismissed");
     $("guideBackdrop").classList.add("hidden");
+    guideEntry?.focus({ preventScroll: true });
+    guideEntry = null;
   }
 
   function initGuide() {
-    $("openGuideBtn")?.addEventListener("click", () => openGuideModal(0));
-    $("guideCloseBtn")?.addEventListener("click", () => closeGuideModal());
-    $("guideBackdrop")?.addEventListener("click", (e) => { if (e.target === $("guideBackdrop")) closeGuideModal(); });
-    $("guidePrevBtn")?.addEventListener("click", () => { if (guideStep > 0) { guideStep -= 1; renderGuideStep(); } });
-    $("guideNextBtn")?.addEventListener("click", () => {
-      const total = _guideStepsData().length;
-      if (guideStep < total - 1) { guideStep += 1; renderGuideStep(); }
-      else { localStorage.setItem("miao_guide_dismissed", "1"); closeGuideModal(); }
+    const backdrop = $("guideBackdrop");
+    $("openGuideBtn").addEventListener("click", () => openGuideModal(0));
+    $("guideCloseBtn").addEventListener("click", closeGuideModal);
+    backdrop.addEventListener("click", (event) => {
+      if (event.target === backdrop) closeGuideModal();
+      const button = event.target.closest("button");
+      if (!button) return;
+      if (button.hasAttribute("data-gstep")) {
+        guideStep = Number(button.dataset.gstep);
+        renderGuideStep();
+        $("guideStepsBar").querySelector('[aria-current="step"]').focus();
+      } else if (button.dataset.guidePlatform) {
+        guideViewPlatform = button.dataset.guidePlatform;
+        renderGuideStep({ resetScroll: false });
+        $("guideBody").querySelector('[aria-pressed="true"]').focus({ preventScroll: true });
+      } else if (button.hasAttribute("data-guide-copy")) {
+        authCopy($("guideResourceValue").textContent, button);
+      } else if (button.dataset.guideGo) {
+        closeGuideModal();
+        if (button.dataset.guideGo === "auth") authPlatform = guidePlatform || authPlatform;
+        switchToTab(button.dataset.guideGo);
+        $("mainNav").querySelector(".nav-item.active")?.focus({ preventScroll: true });
+      }
+    });
+    backdrop.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") closeGuideModal();
+      if (event.key !== "Tab") return;
+      const controls = backdrop.querySelectorAll("button:not(:disabled), a[href], input");
+      const first = controls[0];
+      const last = controls[controls.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    });
+    $("guidePrevBtn").addEventListener("click", () => {
+      guideStep -= 1;
+      renderGuideStep();
+      if (!guideStep) $("guideNextBtn").focus();
+    });
+    $("guideNextBtn").addEventListener("click", (event) => {
+      if (event.currentTarget.hasAttribute("data-complete")) {
+        $("guideDontShowChk").checked = true;
+        closeGuideModal();
+      } else {
+        guideStep += 1;
+        renderGuideStep();
+      }
     });
 
-    // Fetch real extension path & auto-open guide on first visit (when not dismissed and auth not yet ready)
-    api("/api/auth/config").then((d) => {
-      if (d?.extension_path) guideExtPath = d.extension_path;
-      if (d?.builtin_browser) guideBuiltinBrowser = d.builtin_browser;
-      const dismissed = localStorage.getItem("miao_guide_dismissed") === "1";
-      const ready = ["alimama", "sycm"].every((platform) => d?.connections?.[platform]?.ok);
-      if (!dismissed && !ready) {
-        openGuideModal(0);
+    api("/api/auth/config").then((info) => {
+      guideInDocker = Boolean(info.in_docker);
+      guidePlatform = info.current_platform || (guideInDocker ? "linux" : "");
+      guideViewPlatform ||= guidePlatform;
+      guideExtPath = info.extension_path || "";
+      guideBuiltinBrowser = info.builtin_browser;
+      guideProfiles = info.profiles || {};
+      if (!backdrop.classList.contains("hidden")) {
+        $("guideSub").textContent = guideSubtitles[guidePlatform] || $("guideSub").textContent;
+        renderGuideStep({ resetScroll: false });
+        return;
       }
+      const dismissed = localStorage.getItem("miao_guide_dismissed") === "1";
+      const ready = ["alimama", "sycm"].every((platform) => info.connections?.[platform]?.ok);
+      if (!dismissed && !ready) openGuideModal(0);
     }).catch(() => {});
   }
 

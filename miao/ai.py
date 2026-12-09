@@ -1,4 +1,4 @@
-"""喵助理 AI 模型接入配置与安全调用层（支持 DeepSeek 官方与自定义 OpenAI 兼容接口）。
+"""喵助理 AI 模型接入配置与安全调用层（支持 DeepSeek 官方与 OpenAI 兼容）。
 
 安全设计：
 1. API Key 使用本机独立密钥文件（data/.ai_secret.key，POSIX 0600）做 Encrypt-then-MAC（HMAC-SHA256 CTR + HMAC-SHA256）加密后写入 SQLite；
@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import base64
+from collections.abc import Iterable
 from datetime import datetime
 import hashlib
 import hmac
@@ -21,6 +22,7 @@ import sqlite3
 import stat
 import time
 from typing import Any
+from uuid import uuid4
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -35,6 +37,37 @@ DEEPSEEK_MODELS = (
 )
 DEEPSEEK_THINKING_MODES = ("enabled", "disabled")
 DEEPSEEK_REASONING_EFFORTS = ("low", "high", "max")
+
+AI_PROVIDERS_META = {
+    "deepseek": {
+        "name": "DeepSeek 官方",
+        "description": "直连 api.deepseek.com，支持 V4 系列模型与深度思考强度配置",
+    },
+    "openai_compat": {
+        "name": "OpenAI 兼容",
+        "description": "支持 OpenRouter / OneAPI / NewAPI / 硅基流动 / 局域网自建网关等 /v1/chat/completions 接口",
+    },
+}
+AI_TITLE_SEARCH_DATA_SOURCES = (
+    {"id": "own_search_terms", "name": "本店搜索词表现", "desc": "近7天流量词、成交词、空耗词与整体转化", "default": True, "group": "default"},
+    {"id": "own_root_stats", "name": "词根统计与标题热力", "desc": "分析词根汇总表现与标题拆分词热力", "default": True, "group": "default"},
+    {"id": "compare_long_window", "name": "近30天长周期对比", "desc": "长短周期交叉验证，避免近7天样本过小误判", "default": True, "group": "default"},
+    {"id": "title_history", "name": "改标题历史记录", "desc": "近7天改名标记、新旧标题差异与改名时间线", "default": True, "group": "default"},
+    {"id": "market_search_rank", "name": "类目市场搜索排行", "desc": "大盘热搜、飙升词、高转化漏覆盖词与修饰词需求", "default": True, "group": "default"},
+    {"id": "item_daily_trend", "name": "近7天单品经营趋势", "desc": "每日访客、支付买家、成交额、转化率与客单价走势", "default": False, "group": "extra"},
+    {"id": "item_sku_sales", "name": "SKU 销售结构", "desc": "各规格销量占比与主推 SKU 卖点参考", "default": False, "group": "extra"},
+    {"id": "item_ad_campaigns", "name": "万相台投流概览", "desc": "关联推广计划近7天花费、点击、成交与 ROI", "default": False, "group": "extra"},
+)
+DEFAULT_TITLE_SEARCH_DATA_SOURCES = [source["id"] for source in AI_TITLE_SEARCH_DATA_SOURCES if source["default"]]
+AI_SCENES_META = {
+    "title_search": {
+        "name": "标题与搜索词优化",
+        "short": "生意参谋词根 + 市场搜索排行诊断",
+        "description": "结合单品近7/30天搜索词与类目市场搜索排行，输出三维度词根优化与 3 套 60 字节组合标题",
+        "tone": "blue",
+        "data_sources": AI_TITLE_SEARCH_DATA_SOURCES,
+    },
+}
 
 _ENC_PREFIX = "enc:v1:"
 _MAX_RESPONSE_BYTES = 256 * 1024
@@ -115,6 +148,7 @@ DEFAULT_AI_PROMPTS: dict[str, Any] = {
     "title_search_temperature": 0.2,
     "title_search_max_tokens": 8192,
     "title_search_brand_excludes": "",
+    "title_search_data_sources": list(DEFAULT_TITLE_SEARCH_DATA_SOURCES),
 }
 
 DEFAULT_AI_CONFIG: dict[str, Any] = {
@@ -131,7 +165,7 @@ DEFAULT_AI_CONFIG: dict[str, Any] = {
         },
         "openai_compat": {
             "enabled": False,
-            "provider_name": "自定义 OpenAI 兼容",
+            "provider_name": AI_PROVIDERS_META["openai_compat"]["name"],
             "base_url": "",
             "api_key_enc": "",
             "model": "",
@@ -146,6 +180,7 @@ class _NoRedirectHandler(HTTPRedirectHandler):
     """Refuse HTTP redirects so Authorization: Bearer tokens cannot leak to another host."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        fp.close()
         raise ValueError(f"出于安全原因已拦截接口重定向（HTTP {code}），请填写最终直连的 API 地址")
 
 
@@ -252,9 +287,9 @@ def _redact_secrets(text: str, secrets: list[str]) -> str:
     out = str(text or "")
     for sec in secrets:
         s = str(sec or "").strip()
-        if s and len(s) >= 6:
+        if s:
             out = out.replace(s, "***REDACTED***")
-    return out
+    return re.sub(r"enc:v1:[A-Za-z0-9_=\-]+", "***REDACTED***", out)
 
 
 def _is_loopback_or_private(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
@@ -280,11 +315,15 @@ def validate_base_url(url: str, *, resolve_dns: bool = False) -> str:
         return ""
     if any(ch.isspace() or ord(ch) < 0x20 for ch in raw):
         raise ValueError("API 地址不能包含空格或控制字符")
-    parsed = urlparse(raw)
+    try:
+        parsed = urlparse(raw)
+        port = parsed.port
+    except ValueError:
+        raise ValueError("API 地址或端口格式无效") from None
     scheme = (parsed.scheme or "").lower()
     if scheme not in ("https", "http"):
         raise ValueError("API 地址仅支持 https://（本机或局域网自建代理可使用 http://）")
-    if parsed.username or parsed.password:
+    if parsed.username is not None or parsed.password is not None:
         raise ValueError("API 地址中不允许包含用户名或密码")
     host = (parsed.hostname or "").strip().lower()
     if not host:
@@ -307,11 +346,11 @@ def validate_base_url(url: str, *, resolve_dns: bool = False) -> str:
         raise ValueError("公网 API 地址必须使用 https:// 加密传输，防止 API Key 明文泄露")
 
     if resolve_dns:
-        port = parsed.port or (443 if scheme == "https" else 80)
+        port = port or (443 if scheme == "https" else 80)
         try:
             infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-        except OSError as exc:
-            raise ValueError(f"无法解析 API 主机名 {host}：{exc}") from None
+        except OSError:
+            raise ValueError("无法解析 API 主机名，请检查 API 地址") from None
         resolved_ips = []
         for info in infos:
             addr = info[4][0]
@@ -352,7 +391,20 @@ def _models_url(base_url: str) -> str:
     return f"{b}/models"
 
 
-def _merge_raw_config(raw: dict[str, Any] | None) -> dict[str, Any]:
+def _normalize_data_sources(raw: Any) -> list[str]:
+    if not isinstance(raw, (list, tuple)):
+        return list(DEFAULT_TITLE_SEARCH_DATA_SOURCES)
+    selected = {value for value in raw if isinstance(value, str)}
+    return [source["id"] for source in AI_TITLE_SEARCH_DATA_SOURCES if source["id"] in selected]
+
+
+def _openai_compat_name(name: str) -> str:
+    if not name.strip() or name == "自定义 OpenAI 兼容":
+        return AI_PROVIDERS_META["openai_compat"]["name"]
+    return name[:60]
+
+
+def _merge_legacy_config(raw: dict[str, Any] | None, *, migrate_model: bool = True) -> dict[str, Any]:
     cfg = json.loads(json.dumps(DEFAULT_AI_CONFIG))
     if not isinstance(raw, dict):
         return cfg
@@ -380,7 +432,7 @@ def _merge_raw_config(raw: dict[str, Any] | None) -> dict[str, Any]:
                 except (TypeError, ValueError):
                     pass
             # Auto-migrate untouched legacy default deepseek-chat -> deepseek-flash
-            if not ds.get("api_key_enc") and not ds.get("enabled") and ds.get("model") == "deepseek-chat":
+            if migrate_model and not ds["api_key_enc"] and not ds["enabled"] and ds["model"] == "deepseek-chat":
                 ds["model"] = "deepseek-flash"
                 if ds.get("timeout_sec") == 30:
                     ds["timeout_sec"] = 60
@@ -391,7 +443,7 @@ def _merge_raw_config(raw: dict[str, Any] | None) -> dict[str, Any]:
             if "enabled" in oc_in:
                 oc["enabled"] = bool(oc_in["enabled"])
             if "provider_name" in oc_in and oc_in["provider_name"] is not None:
-                oc["provider_name"] = (str(oc_in["provider_name"]).strip() or "自定义 OpenAI 兼容")[:60]
+                oc["provider_name"] = _openai_compat_name(str(oc_in["provider_name"]).strip())
             if "base_url" in oc_in and oc_in["base_url"] is not None:
                 oc["base_url"] = str(oc_in["base_url"]).strip()
             if "model" in oc_in and oc_in["model"] is not None:
@@ -406,6 +458,7 @@ def _merge_raw_config(raw: dict[str, Any] | None) -> dict[str, Any]:
     prompts_in = raw.get("prompts")
     if isinstance(prompts_in, dict):
         pr = cfg["prompts"]
+        pr["title_search_data_sources"] = _normalize_data_sources(prompts_in.get("title_search_data_sources"))
         for key in ("title_search_system_prompt", "title_search_user_prompt"):
             if key in prompts_in and prompts_in[key] is not None:
                 val = str(prompts_in[key]).strip()
@@ -425,53 +478,155 @@ def _merge_raw_config(raw: dict[str, Any] | None) -> dict[str, Any]:
     return cfg
 
 
+def _instance_from_provider(key: str, provider: dict[str, Any]) -> dict[str, Any]:
+    config = dict(provider)
+    enabled = config.pop("enabled")
+    name = config.pop("provider_name", AI_PROVIDERS_META[key]["name"])
+    return {"id": f"{key}_default", "name": name, "type": key, "enabled": enabled, "config": config}
+
+
+def _find_instance(instances: list[dict[str, Any]], instance_id: str | None) -> dict[str, Any] | None:
+    return next((instance for instance in instances if instance["id"] == instance_id), None)
+
+
+def _preferred_instance(cfg: dict[str, Any], provider: str) -> dict[str, Any] | None:
+    instances = [instance for instance in cfg["provider_instances"] if instance["type"] == provider]
+    return (
+        _find_instance(instances, cfg["default_instance_id"])
+        or next((instance for instance in instances if instance["enabled"]), None)
+        or (instances[0] if instances else None)
+    )
+
+
+def _sync_legacy_providers(cfg: dict[str, Any]) -> None:
+    default = _find_instance(cfg["provider_instances"], cfg["default_instance_id"])
+    if default:
+        cfg["active_provider"] = default["type"]
+    for key, template in DEFAULT_AI_CONFIG["providers"].items():
+        instance = _preferred_instance(cfg, key)
+        provider = dict(template)
+        if instance:
+            provider.update(instance["config"], enabled=instance["enabled"])
+            if key == "openai_compat":
+                provider["provider_name"] = instance["name"]
+        cfg["providers"][key] = provider
+
+
+def _normalize_bindings(bindings: Any, instances: list[dict[str, Any]]) -> dict[str, str]:
+    if not isinstance(bindings, dict):
+        bindings = {}
+    return {
+        scene: instance["id"] if (instance := _find_instance(instances, bindings.get(scene))) else ""
+        for scene in AI_SCENES_META
+    }
+
+
+def _merge_raw_config(raw: dict[str, Any] | None, db_path: Path = DEFAULT_DB) -> dict[str, Any]:
+    cfg = _merge_legacy_config(raw)
+    raw = raw if isinstance(raw, dict) else {}
+    raw_instances = raw.get("provider_instances")
+    instances = []
+    if isinstance(raw_instances, list):
+        for item in raw_instances:
+            if not isinstance(item, dict):
+                continue
+            kind = item.get("type")
+            instance_id = item.get("id")
+            config = item.get("config")
+            if kind not in ("deepseek", "openai_compat") or not isinstance(instance_id, str) or not instance_id or not isinstance(config, dict):
+                continue
+            normalized = _merge_legacy_config({
+                "providers": {kind: {**config, "enabled": item.get("enabled"), "provider_name": item.get("name")}},
+            }, migrate_model=False)
+            instance = _instance_from_provider(kind, normalized["providers"][kind])
+            name = str(item.get("name") or instance["name"])
+            instance.update(id=instance_id, name=_openai_compat_name(name) if kind == "openai_compat" else name[:60])
+            instances.append(instance)
+    else:
+        for key, provider in cfg["providers"].items():
+            if provider["api_key_enc"] or provider["enabled"] or (key == "openai_compat" and provider["base_url"]):
+                instances.append(_instance_from_provider(key, provider))
+        _move_instance_to_front(instances, f'{cfg["active_provider"]}_default')
+    default = _select_ranked_instance(db_path, instances)
+    cfg["provider_instances"] = instances
+    cfg["default_instance_id"] = default["id"] if default else ""
+    cfg["scene_bindings"] = _normalize_bindings(raw.get("scene_bindings"), instances)
+    if isinstance(raw_instances, list):
+        _sync_legacy_providers(cfg)
+    return cfg
+
+
+def _read_ai_config(conn: sqlite3.Connection, db_path: Path) -> dict[str, Any]:
+    row = conn.execute("SELECT value_json FROM miao_settings WHERE key='ai_config'").fetchone()
+    try:
+        return _merge_raw_config(json.loads(row[0]) if row and row[0] else None, db_path)
+    except (ValueError, TypeError):
+        return _merge_raw_config(None)
+
+
 def _get_raw_ai_config(db_path: Path = DEFAULT_DB) -> dict[str, Any]:
     if not db_path.exists():
         return _merge_raw_config(None)
     try:
         with sqlite3.connect(db_path) as conn:
-            row = conn.execute("SELECT value_json FROM miao_settings WHERE key='ai_config'").fetchone()
-            if row and row[0]:
-                return _merge_raw_config(json.loads(row[0]))
+            return _read_ai_config(conn, db_path)
     except (sqlite3.OperationalError, ValueError, TypeError):
         pass
     return _merge_raw_config(None)
 
 
+def _sanitize_provider(db_path: Path, kind: str, src: dict[str, Any]) -> dict[str, Any]:
+    plain = decrypt_secret(db_path, src["api_key_enc"])
+    item = {
+        "base_url": src["base_url"],
+        "model": src["model"] or ("deepseek-flash" if kind == "deepseek" else ""),
+        "timeout_sec": src["timeout_sec"],
+        "has_api_key": bool(plain),
+        "api_key_masked": mask_api_key(plain),
+    }
+    if kind == "deepseek":
+        item.update(thinking_mode=src["thinking_mode"], reasoning_effort=src["reasoning_effort"])
+    return item
+
+
 def sanitize_ai_config(db_path: Path, raw_cfg: dict[str, Any]) -> dict[str, Any]:
     """Return UI-safe config with NO plaintext or ciphertext API keys exposed."""
-    out: dict[str, Any] = {
-        "active_provider": raw_cfg.get("active_provider") or "deepseek",
-        "providers": {},
-        "prompts": dict(DEFAULT_AI_PROMPTS),
+    if "provider_instances" not in raw_cfg:
+        raw_cfg = _merge_raw_config(raw_cfg, db_path)
+    providers = {}
+    for kind, src in raw_cfg["providers"].items():
+        providers[kind] = dict(_sanitize_provider(db_path, kind, src), enabled=src["enabled"])
+        if kind == "openai_compat":
+            providers[kind]["provider_name"] = src["provider_name"]
+    prompts = raw_cfg["prompts"]
+    return {
+        "active_provider": raw_cfg["active_provider"],
+        "providers": providers,
+        "prompts": prompts,
+        "system_prompt_customized": (
+            (prompts.get("title_search_system_prompt") or "").strip() != DEFAULT_TITLE_SEARCH_SYSTEM_PROMPT.strip()
+        ),
+        "default_instance_id": raw_cfg["default_instance_id"],
+        "scene_bindings": raw_cfg["scene_bindings"],
+        "provider_instances": [
+            {
+                "id": instance["id"],
+                "name": instance["name"],
+                "type": instance["type"],
+                "enabled": instance["enabled"],
+                "config": _sanitize_provider(db_path, instance["type"], instance["config"]),
+            }
+            for instance in raw_cfg["provider_instances"]
+        ],
     }
-    raw_prompts = raw_cfg.get("prompts")
-    if isinstance(raw_prompts, dict):
-        for k in DEFAULT_AI_PROMPTS:
-            if k in raw_prompts and raw_prompts[k] is not None:
-                out["prompts"][k] = raw_prompts[k]
-    for key in ("deepseek", "openai_compat"):
-        src = (raw_cfg.get("providers") or {}).get(key) or {}
-        plain = decrypt_secret(db_path, str(src.get("api_key_enc") or ""))
-        item: dict[str, Any] = {
-            "enabled": bool(src.get("enabled")),
-            "base_url": DEEPSEEK_OFFICIAL_BASE_URL if key == "deepseek" else str(src.get("base_url") or ""),
-            "model": str(src.get("model") or ("deepseek-flash" if key == "deepseek" else "")),
-            "timeout_sec": int(src.get("timeout_sec") or (60 if key == "deepseek" else 30)),
-            "has_api_key": bool(plain),
-            "api_key_masked": mask_api_key(plain) if plain else "",
-        }
-        if key == "deepseek":
-            item["thinking_mode"] = str(src.get("thinking_mode") or "enabled")
-            item["reasoning_effort"] = str(src.get("reasoning_effort") or "high")
-        if key == "openai_compat":
-            item["provider_name"] = str(src.get("provider_name") or "自定义 OpenAI 兼容")
-        out["providers"][key] = item
-    return out
+
+
+def get_ai_config_public(db_path: Path = DEFAULT_DB) -> dict[str, Any]:
+    return sanitize_ai_config(db_path, _get_raw_ai_config(db_path))
 
 
 def get_ai_config(db_path: Path = DEFAULT_DB) -> dict[str, Any]:
-    return sanitize_ai_config(db_path, _get_raw_ai_config(db_path))
+    return get_ai_config_public(db_path)
 
 
 def get_last_ai_test(db_path: Path = DEFAULT_DB) -> dict[str, Any] | None:
@@ -481,7 +636,19 @@ def get_last_ai_test(db_path: Path = DEFAULT_DB) -> dict[str, Any] | None:
         with sqlite3.connect(db_path) as conn:
             row = conn.execute("SELECT value_json FROM miao_settings WHERE key='ai_last_test'").fetchone()
             if row and row[0]:
-                return json.loads(row[0])
+                result = json.loads(row[0])
+                if not isinstance(result, dict):
+                    return None
+                config = _read_ai_config(conn, db_path)
+                # Older receipts may contain an upstream reply recorded before preview redaction.
+                keys = [
+                    decrypt_secret(db_path, item["config"]["api_key_enc"])
+                    for item in config["provider_instances"]
+                ]
+                return {
+                    field: _redact_secrets(value, keys) if isinstance(value, str) else value
+                    for field, value in result.items()
+                }
     except (sqlite3.OperationalError, ValueError, TypeError):
         pass
     return None
@@ -502,70 +669,172 @@ def _save_last_ai_test(db_path: Path, result: dict[str, Any]) -> None:
         pass
 
 
-def save_ai_config(db_path: Path, payload: dict[str, Any]) -> dict[str, Any]:
-    if not isinstance(payload, dict):
-        raise ValueError("配置格式必须为 JSON 对象")
-    existing = _get_raw_ai_config(db_path)
-    merged = json.loads(json.dumps(existing))
+def _update_provider(
+    db_path: Path, kind: str, saved: dict[str, Any], updates: dict[str, Any], *, strict: bool = False,
+) -> dict[str, Any]:
+    target = dict(saved)
+    if updates.get("model") is not None:
+        model = str(updates["model"])
+        if any(ord(char) < 0x20 or 0x7f <= ord(char) <= 0x9f for char in model):
+            raise ValueError("模型名称包含非法字符")
+        target["model"] = model.strip()[:120]
+    if updates.get("timeout_sec") is not None:
+        try:
+            timeout = int(updates["timeout_sec"])
+            fractional = isinstance(updates["timeout_sec"], float) and timeout != updates["timeout_sec"]
+            if strict and (not 5 <= timeout <= 120 or fractional):
+                raise ValueError
+            target["timeout_sec"] = max(5, min(120, timeout))
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError("超时时间必须为 5~120 的整数") from None
 
-    if "active_provider" in payload:
-        ap = str(payload.get("active_provider") or "").strip()
-        if ap not in ("deepseek", "openai_compat"):
-            raise ValueError("active_provider 仅支持 deepseek 或 openai_compat")
-        merged["active_provider"] = ap
+    new_key = str(updates.get("api_key") or "").strip()
+    clear_key = bool(updates.get("clear_api_key"))
+    if kind == "deepseek":
+        target["base_url"] = DEEPSEEK_OFFICIAL_BASE_URL
+        target["model"] = target["model"] or "deepseek-flash"
+        for field, choices, error in (
+            ("thinking_mode", DEEPSEEK_THINKING_MODES, "DeepSeek 思考模式仅支持 enabled 或 disabled"),
+            ("reasoning_effort", DEEPSEEK_REASONING_EFFORTS, "DeepSeek 思考强度仅支持 low、high 或 max"),
+        ):
+            if updates.get(field) is not None:
+                value = str(updates[field]).strip().lower()
+                if value not in choices:
+                    raise ValueError(error)
+                target[field] = value
+    elif updates.get("base_url") is not None:
+        target["base_url"] = validate_base_url(updates["base_url"], resolve_dns=False)
+        if saved["api_key_enc"] and not (new_key or clear_key) and _authority_changed(saved["base_url"], target["base_url"]):
+            raise ValueError("修改了自定义 API 域名，请重新填写对应的 API Key 后再保存")
 
-    in_provs = payload.get("providers")
-    if isinstance(in_provs, dict):
-        for key in ("deepseek", "openai_compat"):
-            p_in = in_provs.get(key)
-            if not isinstance(p_in, dict):
-                continue
-            target = merged["providers"][key]
-            if "enabled" in p_in:
-                target["enabled"] = bool(p_in["enabled"])
-            if "model" in p_in and p_in["model"] is not None:
-                model_val = str(p_in["model"]).strip()
-                if any(ord(c) < 0x20 for c in model_val):
-                    raise ValueError("模型名称包含非法字符")
-                target["model"] = model_val[:120]
-            if "timeout_sec" in p_in and p_in["timeout_sec"] is not None:
-                try:
-                    target["timeout_sec"] = max(5, min(120, int(p_in["timeout_sec"])))
-                except (TypeError, ValueError):
-                    raise ValueError("超时时间必须为 5~120 的整数") from None
-            if key == "deepseek":
-                target["base_url"] = DEEPSEEK_OFFICIAL_BASE_URL
-                if not target["model"]:
-                    target["model"] = "deepseek-flash"
-                if "thinking_mode" in p_in and p_in["thinking_mode"] is not None:
-                    tm = str(p_in["thinking_mode"]).strip().lower()
-                    if tm not in DEEPSEEK_THINKING_MODES:
-                        raise ValueError("DeepSeek 思考模式仅支持 enabled 或 disabled")
-                    target["thinking_mode"] = tm
-                if "reasoning_effort" in p_in and p_in["reasoning_effort"] is not None:
-                    ef = str(p_in["reasoning_effort"]).strip().lower()
-                    if ef not in DEEPSEEK_REASONING_EFFORTS:
-                        raise ValueError("DeepSeek 思考强度仅支持 low、high 或 max")
-                    target["reasoning_effort"] = ef
-            else:
-                if "provider_name" in p_in and p_in["provider_name"] is not None:
-                    target["provider_name"] = (str(p_in["provider_name"]).strip() or "自定义 OpenAI 兼容")[:60]
-                if "base_url" in p_in and p_in["base_url"] is not None:
-                    target["base_url"] = validate_base_url(str(p_in["base_url"]), resolve_dns=False)
+    if clear_key:
+        target["api_key_enc"] = ""
+    elif new_key:
+        target["api_key_enc"] = encrypt_secret(db_path, new_key)
+    return target
 
-            if p_in.get("clear_api_key"):
-                target["api_key_enc"] = ""
-            elif "api_key" in p_in and p_in["api_key"] is not None:
-                new_key = str(p_in["api_key"]).strip()
-                if new_key:
-                    target["api_key_enc"] = encrypt_secret(db_path, new_key)
+
+def _authority_changed(old_url: str, new_url: str) -> bool:
+    try:
+        return urlparse(old_url).netloc.lower() != urlparse(new_url).netloc.lower()
+    except ValueError:
+        return True
+
+
+def _has_usable_config(db_path: Path, instance: dict[str, Any]) -> bool:
+    config = instance["config"]
+    if not config["model"] or not config["base_url"] or not decrypt_secret(db_path, config["api_key_enc"]):
+        return False
+    try:
+        return bool(validate_base_url(config["base_url"], resolve_dns=False))
+    except ValueError:
+        return False
+
+
+def _select_ranked_instance(db_path: Path, instances: list[dict[str, Any]]) -> dict[str, Any] | None:
+    first_usable = None
+    for instance in instances:
+        if _has_usable_config(db_path, instance):
+            if instance["enabled"]:
+                return instance
+            if first_usable is None:
+                first_usable = instance
+    return first_usable or next(iter(instances), None)
+
+
+def _move_instance_to_front(instances: list[dict[str, Any]], instance_id: str | None) -> None:
+    instance = _find_instance(instances, instance_id)
+    if instance:
+        instances.remove(instance)
+        instances.insert(0, instance)
+
+
+def _save_instances(db_path: Path, existing: list[dict[str, Any]], items: Any) -> list[dict[str, Any]]:
+    if not isinstance(items, list):
+        raise ValueError("provider_instances 必须为列表")
+    instances = []
+    used_ids = set()
+    for item in items:
+        if not isinstance(item, dict) or not isinstance(item.get("config"), dict):
+            raise ValueError("AI 接入实例配置无效")
+        kind = item.get("type")
+        if kind not in ("deepseek", "openai_compat"):
+            raise ValueError("未知接入商，仅支持 deepseek 或 openai_compat")
+        instance_id = str(item.get("id") or f"{kind}_{uuid4().hex[:8]}")
+        if not re.fullmatch(r"[a-zA-Z0-9_-]{1,120}", instance_id) or instance_id == "__new__" or instance_id in used_ids:
+            raise ValueError("AI 接入实例 ID 无效或重复")
+        used_ids.add(instance_id)
+        saved = _find_instance(existing, instance_id)
+        if saved and saved["type"] != kind:
+            raise ValueError("不能修改现有 AI 接入实例的类型")
+        template = saved or _instance_from_provider(kind, DEFAULT_AI_CONFIG["providers"][kind])
+        config = dict(item["config"])
+        if kind == "openai_compat" and config.get("base_url") is None:
+            config["base_url"] = template["config"]["base_url"]
+        name = str(item.get("name") or "").strip() or template["name"]
+        instances.append({
+            "id": instance_id,
+            "name": _openai_compat_name(name) if kind == "openai_compat" else name[:60],
+            "type": kind,
+            "enabled": bool(item.get("enabled", saved["enabled"] if saved else True)),
+            "config": _update_provider(db_path, kind, template["config"], config, strict=True),
+        })
+    return instances
+
+
+def _merge_ai_update(db_path: Path, merged: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+    instances = merged["provider_instances"]
+    preferred_id = payload.get("default_instance_id")
+    if "provider_instances" in payload:
+        instances = _save_instances(db_path, instances, payload["provider_instances"])
+        merged["provider_instances"] = instances
+    else:
+        in_provs = payload.get("providers")
+        # Legacy callers may have saved model or timeout settings before adding a key.
+        for kind, old in merged["providers"].items():
+            if old != DEFAULT_AI_CONFIG["providers"][kind] and not _preferred_instance(merged, kind):
+                instances.append(_instance_from_provider(kind, old))
+        if isinstance(in_provs, dict):
+            for kind in AI_PROVIDERS_META:
+                updates = in_provs.get(kind)
+                if not isinstance(updates, dict):
+                    continue
+                instance = _preferred_instance(merged, kind)
+                if instance is None:
+                    instance = _instance_from_provider(kind, merged["providers"][kind])
+                    instances.append(instance)
+                instance["config"] = _update_provider(db_path, kind, instance["config"], updates)
+                if "enabled" in updates:
+                    instance["enabled"] = bool(updates["enabled"])
+                if kind == "openai_compat" and updates.get("provider_name") is not None:
+                    instance["name"] = _openai_compat_name(str(updates["provider_name"]).strip())
+
+        if "active_provider" in payload:
+            kind = str(payload.get("active_provider") or "").strip()
+            if kind not in AI_PROVIDERS_META:
+                raise ValueError("active_provider 仅支持 deepseek 或 openai_compat")
+            merged["active_provider"] = kind
+            instance = _preferred_instance(merged, kind)
+            if instance is None and instances:
+                instance = _instance_from_provider(kind, merged["providers"][kind])
+                instances.append(instance)
+            if "default_instance_id" not in payload and instance:
+                preferred_id = instance["id"]
+
+    _move_instance_to_front(instances, preferred_id)
+    default = _select_ranked_instance(db_path, instances)
+    merged["default_instance_id"] = default["id"] if default else ""
+    merged["scene_bindings"] = _normalize_bindings(payload.get("scene_bindings", merged["scene_bindings"]), instances)
+    _sync_legacy_providers(merged)
 
     if payload.get("reset_prompts"):
-        merged["prompts"] = dict(DEFAULT_AI_PROMPTS)
+        merged["prompts"] = get_default_prompts()
     else:
         in_prompts = payload.get("prompts")
         if isinstance(in_prompts, dict):
             pr = merged.setdefault("prompts", dict(DEFAULT_AI_PROMPTS))
+            if "title_search_data_sources" in in_prompts:
+                pr["title_search_data_sources"] = _normalize_data_sources(in_prompts["title_search_data_sources"])
             for key in ("title_search_system_prompt", "title_search_user_prompt"):
                 if key in in_prompts and in_prompts[key] is not None:
                     val = str(in_prompts[key]).strip()
@@ -583,10 +852,18 @@ def save_ai_config(db_path: Path, payload: dict[str, Any]) -> dict[str, Any]:
                 except (TypeError, ValueError):
                     raise ValueError("最大输出 Token 必须为 512~32768 的整数") from None
 
+    return merged
+
+
+def save_ai_config(db_path: Path, payload: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise ValueError("配置格式必须为 JSON 对象")
     now = datetime.now(CN).isoformat(timespec="seconds")
     with sqlite3.connect(db_path) as conn:
         ensure_miao_schema(conn)
         with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            merged = _merge_ai_update(db_path, _read_ai_config(conn, db_path), payload)
             conn.execute(
                 "INSERT INTO miao_settings(key, value_json, updated_at) VALUES('ai_config', ?, ?) "
                 "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at",
@@ -595,42 +872,63 @@ def save_ai_config(db_path: Path, payload: dict[str, Any]) -> dict[str, Any]:
     return sanitize_ai_config(db_path, merged)
 
 
-def _resolve_provider_runtime(
-    db_path: Path,
-    provider: str | None = None,
-    overrides: dict[str, Any] | None = None,
-) -> tuple[str, str, str, str, int]:
-    raw = _get_raw_ai_config(db_path)
-    prov_key = str(provider or raw.get("active_provider") or "deepseek").strip()
-    if prov_key not in ("deepseek", "openai_compat"):
+def _runtime_source(
+    raw: dict[str, Any], provider: str | None, instance_id: str | None,
+) -> tuple[str, dict[str, Any], dict[str, Any] | None]:
+    if instance_id is not None:
+        instance = None if instance_id == "__new__" else _find_instance(raw["provider_instances"], instance_id)
+    elif provider is None:
+        instance = _find_instance(raw["provider_instances"], raw["default_instance_id"])
+    else:
+        instance = _preferred_instance(raw, provider)
+    if instance:
+        return instance["type"], instance["config"], instance
+    kind = str(provider or raw["active_provider"]).strip()
+    if kind not in AI_PROVIDERS_META:
         raise ValueError("未知接入商，仅支持 deepseek 或 openai_compat")
-    src = dict(raw["providers"][prov_key])
-    ov = overrides if isinstance(overrides, dict) else {}
+    source = DEFAULT_AI_CONFIG["providers"] if instance_id is not None else raw["providers"]
+    return kind, source[kind], None
 
-    if prov_key == "deepseek":
+
+def _provider_runtime(
+    db_path: Path, provider: str | None, overrides: dict[str, Any] | None, instance_id: str | None,
+) -> tuple[tuple[str, str, str, str, int], dict[str, Any]]:
+    kind, src, _ = _runtime_source(_get_raw_ai_config(db_path), provider, instance_id)
+    ov = overrides if isinstance(overrides, dict) else {}
+    override_key = str(ov.get("api_key") or "").strip()
+    saved_key = "" if ov.get("ignore_saved_key") or ov.get("clear_api_key") else src["api_key_enc"]
+    if kind == "deepseek":
         base_url = DEEPSEEK_OFFICIAL_BASE_URL
     else:
-        raw_url = str(ov.get("base_url") if ov.get("base_url") is not None else src.get("base_url") or "").strip()
-        if not raw_url:
-            raise ValueError("请先填写自定义 OpenAI 兼容 API 地址（Base URL）")
-        base_url = validate_base_url(raw_url, resolve_dns=True)
-
-    override_key = str(ov.get("api_key") or "").strip()
-    if prov_key == "openai_compat" and ov.get("base_url") is not None and not override_key:
-        saved_url = str(src.get("base_url") or "").strip()
-        if saved_url and urlparse(base_url).netloc.lower() != urlparse(saved_url).netloc.lower():
+        raw_url = ov["base_url"] if ov.get("base_url") is not None else src["base_url"]
+        base_url = validate_base_url(raw_url, resolve_dns=False)
+        if not base_url:
+            raise ValueError("请先填写 OpenAI 兼容 API 地址（Base URL）")
+        if saved_key and not override_key and _authority_changed(src["base_url"], base_url):
             raise ValueError("修改了自定义 API 域名，请重新填写对应的 API Key 后再测试")
-    api_key = override_key or decrypt_secret(db_path, str(src.get("api_key_enc") or ""))
+
+    api_key = override_key or decrypt_secret(db_path, saved_key)
     if not api_key:
         raise ValueError("请先填写 API Key")
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in api_key):
         raise ValueError("API Key 包含非法控制字符")
 
-    model = str(ov.get("model") if ov.get("model") is not None else src.get("model") or "").strip()
-    if not model and prov_key == "deepseek":
-        model = "deepseek-flash"
-    timeout_sec = max(5, min(120, int(ov.get("timeout_sec") or src.get("timeout_sec") or (60 if prov_key == "deepseek" else 30))))
-    return prov_key, base_url, api_key, model, timeout_sec
+    config = _update_provider(db_path, kind, src, {
+        key: ov[key] for key in ("model", "timeout_sec", "thinking_mode", "reasoning_effort") if key in ov
+    }, strict=True)
+    if kind == "openai_compat":
+        base_url = validate_base_url(base_url, resolve_dns=True)
+    return (kind, base_url, api_key, config["model"], config["timeout_sec"]), config
+
+
+def _resolve_provider_runtime(
+    db_path: Path,
+    provider: str | None = None,
+    overrides: dict[str, Any] | None = None,
+    instance_id: str | None = None,
+) -> tuple[str, str, str, str, int]:
+    runtime, _ = _provider_runtime(db_path, provider, overrides, instance_id)
+    return runtime
 
 
 def _http_json(
@@ -649,10 +947,9 @@ def _http_json(
     }
     if data_bytes is not None:
         headers["Content-Type"] = "application/json"
-    req = Request(url, data=data_bytes, headers=headers, method=method)
-    opener = build_opener(_NoRedirectHandler())
     try:
-        with opener.open(req, timeout=timeout_sec) as resp:
+        req = Request(url, data=data_bytes, headers=headers, method=method)
+        with build_opener(_NoRedirectHandler()).open(req, timeout=timeout_sec) as resp:
             raw = resp.read(_MAX_RESPONSE_BYTES + 1)
             if len(raw) > _MAX_RESPONSE_BYTES:
                 raw = raw[:_MAX_RESPONSE_BYTES]
@@ -671,7 +968,9 @@ def _http_json(
                 err_text = err_raw.strip()
         except Exception:
             err_text = str(exc.reason or "")
-        safe_msg = _redact_secrets(err_text[:300], [api_key])
+        finally:
+            exc.close()
+        safe_msg = _redact_secrets(err_text, [api_key])[:300]
         raise RuntimeError(f"HTTP {exc.code}: {safe_msg or '请求被上游拒绝'}") from None
     except URLError as exc:
         safe_msg = _redact_secrets(str(exc.reason or exc), [api_key])
@@ -679,29 +978,28 @@ def _http_json(
     except ValueError as exc:
         raise RuntimeError(_redact_secrets(str(exc), [api_key])) from None
     except Exception as exc:
-        raise RuntimeError(_redact_secrets(str(exc)[:260], [api_key])) from None
+        raise RuntimeError(_redact_secrets(str(exc), [api_key])[:260]) from None
 
 
 def list_provider_models(
     db_path: Path = DEFAULT_DB,
     provider: str | None = None,
     overrides: dict[str, Any] | None = None,
+    instance_id: str | None = None,
 ) -> dict[str, Any]:
-    prov_key, base_url, api_key, _, timeout_sec = _resolve_provider_runtime(db_path, provider, overrides)
-    if prov_key == "deepseek":
-        # Still try live /models; fallback to official preset list
-        try:
-            data = _http_json(_models_url(base_url), method="GET", api_key=api_key, timeout_sec=min(timeout_sec, 15))
-            ids = sorted({str(m.get("id") or "").strip() for m in (data.get("data") or []) if isinstance(m, dict) and m.get("id")})
-            if ids:
-                return {"ok": True, "provider": prov_key, "models": ids}
-        except Exception:
-            pass
-        return {"ok": True, "provider": prov_key, "models": [m["id"] for m in DEEPSEEK_MODELS]}
-
-    data = _http_json(_models_url(base_url), method="GET", api_key=api_key, timeout_sec=min(timeout_sec, 15))
-    raw_list = data.get("data") if isinstance(data, dict) else []
-    ids = sorted({str(m.get("id") or "").strip() for m in (raw_list or []) if isinstance(m, dict) and m.get("id")})
+    prov_key, base_url, api_key, _, timeout_sec = _resolve_provider_runtime(db_path, provider, overrides, instance_id)
+    try:
+        data = _http_json(_models_url(base_url), method="GET", api_key=api_key, timeout_sec=min(timeout_sec, 15))
+    except RuntimeError:
+        if prov_key != "deepseek":
+            raise
+        data = {}
+    raw_list = data.get("data") if isinstance(data, dict) else None
+    models = raw_list if isinstance(raw_list, list) else []
+    values = {str(item.get("id") or "").strip() for item in models if isinstance(item, dict)}
+    ids = sorted(value for value in values if value and _redact_secrets(value, [api_key]) == value)
+    if not ids and prov_key == "deepseek":
+        return {"ok": True, "provider": prov_key, "models": [m["id"] for m in DEEPSEEK_MODELS], "source": "preset"}
     return {"ok": True, "provider": prov_key, "models": ids[:200]}
 
 
@@ -715,8 +1013,10 @@ def chat_completion(
     max_tokens: int = 1024,
     timeout_override: int | None = None,
     thinking_override: str | None = None,
+    instance_id: str | None = None,
 ) -> dict[str, Any]:
-    prov_key, base_url, api_key, model, timeout_sec = _resolve_provider_runtime(db_path, provider, overrides)
+    runtime, config = _provider_runtime(db_path, provider, overrides, instance_id)
+    prov_key, base_url, api_key, model, timeout_sec = runtime
     if timeout_override is not None:
         timeout_sec = max(timeout_sec, min(180, int(timeout_override)))
     if not model:
@@ -730,10 +1030,8 @@ def chat_completion(
         "max_tokens": max(1, min(max_tok_cap, int(max_tokens))),
     }
     if prov_key == "deepseek":
-        raw_ds = (_get_raw_ai_config(db_path).get("providers") or {}).get("deepseek") or {}
-        ov = overrides if isinstance(overrides, dict) else {}
-        tm = str(thinking_override or ov.get("thinking_mode") or raw_ds.get("thinking_mode") or "enabled").strip().lower()
-        ef = str(ov.get("reasoning_effort") or raw_ds.get("reasoning_effort") or "high").strip().lower()
+        tm = thinking_override or config["thinking_mode"]
+        ef = config["reasoning_effort"]
         if tm in DEEPSEEK_THINKING_MODES:
             payload["thinking"] = {"type": tm}
         if tm == "enabled" and ef in DEEPSEEK_REASONING_EFFORTS:
@@ -754,9 +1052,9 @@ def chat_completion(
     return {
         "ok": True,
         "provider": prov_key,
-        "model": str(resp.get("model") or model) if isinstance(resp, dict) else model,
-        "content": text,
-        "reasoning_content": reasoning,
+        "model": _redact_secrets(str(resp.get("model") or model) if isinstance(resp, dict) else model, [api_key]),
+        "content": _redact_secrets(text, [api_key]),
+        "reasoning_content": _redact_secrets(reasoning, [api_key]),
         "usage": resp.get("usage") if isinstance(resp, dict) else None,
     }
 
@@ -765,11 +1063,16 @@ def test_ai_connection(
     db_path: Path = DEFAULT_DB,
     provider: str | None = None,
     overrides: dict[str, Any] | None = None,
+    instance_id: str | None = None,
 ) -> dict[str, Any]:
     now = datetime.now(CN).isoformat(timespec="seconds")
     t0 = time.monotonic()
-    prov_label = str(provider or _get_raw_ai_config(db_path).get("active_provider") or "deepseek")
+    prov_label = provider if provider in AI_PROVIDERS_META else ""
+    selected = None
+    source = {}
+    ov = overrides if isinstance(overrides, dict) else {}
     try:
+        prov_label, source, selected = _runtime_source(_get_raw_ai_config(db_path), provider, instance_id)
         res = chat_completion(
             db_path,
             [{"role": "user", "content": "请回复 OK"}],
@@ -778,6 +1081,7 @@ def test_ai_connection(
             temperature=0.0,
             max_tokens=32,
             thinking_override="disabled" if prov_label == "deepseek" else None,
+            instance_id=selected["id"] if selected else instance_id,
         )
         elapsed_ms = int(round((time.monotonic() - t0) * 1000))
         out = {
@@ -794,12 +1098,18 @@ def test_ai_connection(
         out = {
             "ok": False,
             "provider": prov_label,
-            "model": str((overrides or {}).get("model") or ""),
+            "model": str(ov.get("model") or source.get("model") or ""),
             "latency_ms": elapsed_ms,
             "reply_preview": "",
             "tested_at": now,
-            "error": str(exc)[:300],
+            "error": str(exc),
         }
+    secrets = [str(ov.get("api_key") or ""), decrypt_secret(db_path, source.get("api_key_enc", ""))]
+    out["instance_id"] = selected["id"] if selected else instance_id or ""
+    out["instance_name"] = selected["name"] if selected else AI_PROVIDERS_META.get(prov_label, {}).get("name", "")
+    for field in ("model", "error", "instance_name", "instance_id"):
+        out[field] = _redact_secrets(out[field], secrets)
+    out["error"] = out["error"][:300]
     _save_last_ai_test(db_path, out)
     return out
 
@@ -839,7 +1149,7 @@ _NON_BRAND_PREFIXES = {
 
 
 def get_default_prompts() -> dict[str, Any]:
-    return dict(DEFAULT_AI_PROMPTS)
+    return dict(DEFAULT_AI_PROMPTS, title_search_data_sources=list(DEFAULT_TITLE_SEARCH_DATA_SOURCES))
 
 
 def tb_title_bytes(text: str) -> int:
@@ -1075,6 +1385,91 @@ def _find_redundant_char_hints(title: str) -> list[str]:
     return hints[:4]
 
 
+def _sum_title_metric(metrics: Iterable[float | None]) -> float | None:
+    values = [value for value in metrics if value is not None]
+    return round(sum(values), 2) if values else None
+
+
+def _title_metric_ratio(numerator: float | None, denominator: float | None, scale: int = 1) -> float | None:
+    return round(numerator * scale / denominator, 2) if numerator is not None and denominator else None
+
+
+def _title_daily_trend(result: dict[str, Any], item_id: str, date_range: str) -> dict[str, Any]:
+    item = next((row for row in result["link_daily_board"] if str(row["item_id"]) == item_id), {})
+    rows = sorted(item.get("rows") or [], key=lambda row: row["date"])[-14:]
+    if not rows:
+        return {"has_data": False}
+    daily = []
+    ad_amounts = []
+    channels = ("ztc", "crowd", "site")
+    for row in rows:
+        metrics = row["metrics"]
+        ad_cost = _sum_title_metric(metrics.get(f"{channel}_spend") for channel in channels)
+        ad_amount = _sum_title_metric(metrics.get(f"{channel}_gmv") for channel in channels)
+        uv, buyers, amount = (metrics.get(key) for key in ("uv", "pay_buyers", "pay_amt"))
+        if all(value is None for value in (uv, buyers, amount, ad_cost, ad_amount)):
+            continue
+        ad_amounts.append(ad_amount)
+        daily.append({
+            "date": row["date"], "uv": uv, "pay_buyers": buyers, "pay_amt": amount,
+            "pay_rate_pct": _title_metric_ratio(buyers, uv, 100),
+            "avg_price": _title_metric_ratio(amount, buyers),
+            "ad_cost": ad_cost, "roi": _title_metric_ratio(ad_amount, ad_cost),
+        })
+    if not daily:
+        return {"has_data": False}
+    summary = {key: _sum_title_metric(row[key] for row in daily) for key in ("uv", "pay_buyers", "pay_amt", "ad_cost")}
+    summary.update(
+        days=len(daily),
+        pay_rate_pct=_title_metric_ratio(summary["pay_buyers"], summary["uv"], 100),
+        avg_price=_title_metric_ratio(summary["pay_amt"], summary["pay_buyers"]),
+        roi=_title_metric_ratio(_sum_title_metric(ad_amounts), summary["ad_cost"]),
+    )
+    return {"has_data": True, "range": date_range, "summary": summary, "daily": daily}
+
+
+def _title_sku_sales(result: dict[str, Any]) -> dict[str, Any]:
+    rows = result.get("rows") or []
+    if not rows:
+        return {"has_data": False}
+    totals = result["totals"]
+    top = sorted(rows, key=lambda row: (-(row.get("pay_amt") or 0), -(row.get("pay_units") or 0)))[:12]
+    return {
+        "has_data": True, "scope": result["scope"], "total_qty": totals["pay_units"], "total_amt": totals["pay_amt"],
+        "top_skus": [
+            {
+                "sku_name": row.get("sku_name"), "pay_qty": row.get("pay_units"), "pay_amt": row.get("pay_amt"),
+                "share_pct": _title_metric_ratio(row.get("pay_units"), totals["pay_units"], 100),
+                "cart_cnt": row.get("cart_cnt"),
+            }
+            for row in top
+        ],
+    }
+
+
+def _title_ad_campaigns(result: dict[str, Any], item_id: str, date_range: str) -> dict[str, Any]:
+    item = next((row for row in result["items"] if str(row["item_id"]) == item_id), {})
+    rows = [row for row in item.get("campaigns", []) if row.get("active_days") or row.get("spend") is not None]
+    if not rows:
+        return {"has_data": False}
+    fields = {"cost": "spend", "click": "clicks", "alipay_amt": "attributed_amount", "alipay_dir_num": "dir_orders", "roi": "roi"}
+    totals = item["summary"]
+    summary = {key: totals.get(source) for key, source in fields.items()}
+    summary["campaign_count"] = len(rows)
+    top = sorted(rows, key=lambda row: -(row.get("spend") or 0))[:10]
+    return {
+        "has_data": True, "range": date_range, "summary": summary,
+        "campaigns": [
+            {
+                "title": row.get("title"), "channel": row.get("scene"),
+                **{key: row.get(source) for key, source in fields.items()},
+                "ctr_pct": round(row["ctr"] * 100, 2) if row.get("ctr") is not None else None,
+            }
+            for row in top
+        ],
+    }
+
+
 def build_title_ai_payload(
     db_path: Path,
     item_id: str,
@@ -1083,10 +1478,12 @@ def build_title_ai_payload(
     start_date: str | None = None,
     end_date: str | None = None,
     extra_brand_excludes: str = "",
+    data_sources: list[str] | None = None,
 ) -> dict[str, Any]:
     """Build a compact, pre-aggregated JSON payload for Title & Search-Term AI optimization."""
     from . import query as mq
 
+    selected_sources = _normalize_data_sources(data_sources)
     iid = str(item_id or "").strip()
     if not iid:
         raise ValueError("缺少商品 ID（item_id）")
@@ -1109,7 +1506,7 @@ def build_title_ai_payload(
             cur_days = (datetime.strptime(cur_end, "%Y-%m-%d") - datetime.strptime(cur_start, "%Y-%m-%d")).days + 1
         except ValueError:
             pass
-        if cur_days <= 14:
+        if "compare_long_window" in selected_sources and cur_days <= 14:
             hist_recs = [
                 h for h in (t_cur.get("history_records") or [])
                 if int(h.get("days") or 0) >= 20 and h.get("has_search_export")
@@ -1126,6 +1523,24 @@ def build_title_ai_payload(
                     start_date=best_h.get("start_date"),
                     end_date=best_h.get("end_date"),
                 )
+
+        extras = {}
+        window = {"shop": active_shop, "start_date": cur_start, "end_date": cur_end}
+        date_range = f"{cur_start} ~ {cur_end}"
+        for source in selected_sources:
+            try:
+                if source == "item_daily_trend":
+                    extras[source] = _title_daily_trend(mq.get_watched_daily(conn, **window), iid, date_range)
+                elif source == "item_sku_sales":
+                    sku = mq.get_watched_sku(conn, item_id=iid, mode="range", **window)
+                    if not sku.get("rows"):
+                        sku = mq.get_watched_sku(conn, shop=active_shop, item_id=iid, mode="live")
+                    extras[source] = _title_sku_sales(sku)
+                elif source == "item_ad_campaigns":
+                    extras[source] = _title_ad_campaigns(mq.get_watched_campaigns(conn, **window), iid, date_range)
+            except Exception:
+                # A missing or unreadable optional dataset must not block title analysis.
+                extras[source] = {"has_data": False}
 
     # Determine authoritative current title (prefer daily_items latest title, fallback to joined title words or watched title)
     title_history = ctx.get("title_history") or []
@@ -1448,10 +1863,28 @@ def build_title_ai_payload(
         },
         "_meta_internal": {
             "scope": str(t_cur.get("scope") or f"{cur_start}_{cur_end}:{iid}"),
+            "start_date": cur_start,
+            "end_date": cur_end,
+            "data_sources": selected_sources,
             "generic_rows": [{"kw": x["kw"], "r7": x["r7"], "pop7_mid": x["pop7_mid"], "pop7": x["pop7"]} for x in generic_items if x["r7"] is not None],
             "brand_list": sorted(brand_set),
         },
     }
+    item = payload["item"]
+    own = payload["own_search_summary"]
+    if "own_root_stats" not in selected_sources:
+        del item["title_words_heatmap"], own["root_stats"]
+    if "title_history" not in selected_sources:
+        del item["changed_within_7d"], item["title_diff"], item["title_history"]
+    if "own_search_terms" not in selected_sources:
+        del own["current_window"], own["top_uv_terms"], own["converting_terms"], own["wasted_terms"]
+    if "compare_long_window" not in selected_sources:
+        del own["compare_long_window"]
+    if not own:
+        del payload["own_search_summary"]
+    if "market_search_rank" not in selected_sources:
+        del payload["market_search_rank"]
+    payload.update(extras)
     return payload
 
 
@@ -1723,27 +2156,38 @@ def _save_title_ai_report(
             )
 
 
-def _pick_effective_provider(db_path: Path, explicit_provider: str | None = None) -> str:
+def get_effective_runtime_info(
+    db_path: Path,
+    scene_id: str = "title_search",
+    explicit_provider: str | None = None,
+    explicit_instance_id: str | None = None,
+) -> dict[str, Any]:
     raw = _get_raw_ai_config(db_path)
-    if explicit_provider in ("deepseek", "openai_compat"):
-        return explicit_provider
-    active = str(raw.get("active_provider") or "deepseek")
-    other = "openai_compat" if active == "deepseek" else "deepseek"
+    instances = raw["provider_instances"]
+    provider = explicit_provider if explicit_provider in AI_PROVIDERS_META else None
+    bound = _find_instance(instances, raw["scene_bindings"].get(scene_id))
+    if explicit_instance_id:
+        selected = _find_instance(instances, explicit_instance_id)
+    elif provider:
+        candidates = [item for item in instances if item["type"] == provider]
+        selected = _select_ranked_instance(db_path, candidates)
+    elif bound:
+        candidates = [bound, *(item for item in instances if item is not bound)]
+        selected = _select_ranked_instance(db_path, candidates)
+    else:
+        selected = _find_instance(instances, raw["default_instance_id"])
+    kind = selected["type"] if selected else provider or raw["active_provider"]
+    return {
+        "ai_ready": bool(selected and _has_usable_config(db_path, selected)),
+        "effective_provider": kind,
+        "effective_instance_id": selected["id"] if selected else "",
+        "effective_instance_name": selected["name"] if selected else "",
+        "effective_model": selected["config"]["model"] if selected else raw["providers"].get(kind, {}).get("model", ""),
+    }
 
-    def _is_usable(pk: str) -> bool:
-        p = (raw.get("providers") or {}).get(pk) or {}
-        key = decrypt_secret(db_path, str(p.get("api_key_enc") or ""))
-        if not key:
-            return False
-        if pk == "openai_compat":
-            return bool(str(p.get("base_url") or "").strip() and str(p.get("model") or "").strip())
-        return True
 
-    if _is_usable(active):
-        return active
-    if _is_usable(other):
-        return other
-    return active
+def _pick_effective_provider(db_path: Path, explicit_provider: str | None = None) -> str:
+    return get_effective_runtime_info(db_path, explicit_provider=explicit_provider)["effective_provider"]
 
 
 def analyze_title_search(
@@ -1754,12 +2198,14 @@ def analyze_title_search(
     start_date: str | None = None,
     end_date: str | None = None,
     provider: str | None = None,
+    instance_id: str | None = None,
     force: bool = True,
 ) -> dict[str, Any]:
     """Run AI optimization diagnosis for an item's title/search-terms + market search rank."""
     cfg = get_ai_config(db_path)
     prompts = cfg.get("prompts") or dict(DEFAULT_AI_PROMPTS)
     extra_brands = str(prompts.get("title_search_brand_excludes") or "")
+    selected_sources = _normalize_data_sources(prompts.get("title_search_data_sources"))
 
     full_payload = build_title_ai_payload(
         db_path,
@@ -1768,17 +2214,25 @@ def analyze_title_search(
         start_date=start_date,
         end_date=end_date,
         extra_brand_excludes=extra_brands,
+        data_sources=selected_sources,
     )
     active_shop = str(full_payload.get("shop") or shop or "")
-    cur_win = (full_payload.get("own_search_summary") or {}).get("current_window") or {}
-    range_parts = str(cur_win.get("range") or "").split("~")
-    s_date = range_parts[0].strip() if len(range_parts) == 2 else str(start_date or "")
-    e_date = range_parts[1].strip() if len(range_parts) == 2 else str(end_date or "")
+    meta = full_payload["_meta_internal"]
+    s_date, e_date = meta["start_date"], meta["end_date"]
 
+    runtime = get_effective_runtime_info(db_path, explicit_provider=provider, explicit_instance_id=instance_id)
+    chosen_provider = runtime["effective_provider"]
+    chosen_instance_id = runtime["effective_instance_id"] or instance_id
     if not force:
         cached = get_cached_title_ai_report(db_path, active_shop, item_id, s_date, e_date)
-        if cached:
-            return {**cached, "cache_hit": True}
+        if cached and cached.get("data_sources", DEFAULT_TITLE_SEARCH_DATA_SOURCES) == selected_sources:
+            cached_id = cached.get("instance_id")
+            if cached_id == chosen_instance_id or (
+                not cached_id and not instance_id
+                and cached.get("provider") == chosen_provider
+                and cached.get("model") == runtime["effective_model"]
+            ):
+                return {**cached, "cache_hit": True, "data_sources": selected_sources}
 
     public_payload = {k: v for k, v in full_payload.items() if k != "_meta_internal"}
     payload_json = json.dumps(public_payload, ensure_ascii=False, separators=(",", ":"))
@@ -1792,7 +2246,6 @@ def analyze_title_search(
 
     temperature = float(prompts.get("title_search_temperature") if prompts.get("title_search_temperature") is not None else 0.2)
     max_tokens = int(prompts.get("title_search_max_tokens") or 8192)
-    chosen_provider = _pick_effective_provider(db_path, provider)
 
     t0 = time.monotonic()
     messages = [
@@ -1803,6 +2256,7 @@ def analyze_title_search(
         db_path,
         messages,
         provider=chosen_provider,
+        instance_id=chosen_instance_id,
         temperature=temperature,
         max_tokens=max_tokens,
         timeout_override=120,
@@ -1814,6 +2268,7 @@ def analyze_title_search(
             db_path,
             messages,
             provider=chosen_provider,
+            instance_id=chosen_instance_id,
             temperature=temperature,
             max_tokens=min(32768, max(max_tokens * 2, 24000)),
             timeout_override=150,
@@ -1822,7 +2277,7 @@ def analyze_title_search(
     elapsed_ms = int(round((time.monotonic() - t0) * 1000))
     if not content:
         if res.get("reasoning_content"):
-            raise RuntimeError("模型在深度思考阶段耗尽了最大输出 Token，未输出正式报告。请到「AI 配置」将最大输出 Token 调高至 12000~16384 或更换非推理模型后重试。")
+            raise RuntimeError("模型在深度思考阶段耗尽了输出额度，未输出正式报告。请降低思考强度或更换非推理模型后重试。")
         raise RuntimeError("AI 模型返回内容为空，请稍后重试或检查模型配置")
 
     validated_titles = validate_ai_title_candidates(content, full_payload)
@@ -1831,6 +2286,7 @@ def analyze_title_search(
     report: dict[str, Any] = {
         "ok": True,
         "cache_hit": False,
+        "data_sources": selected_sources,
         "shop": active_shop,
         "item_id": str(item_id),
         "start_date": s_date,
@@ -1838,6 +2294,8 @@ def analyze_title_search(
         "market_rank_date": str(mkt_meta.get("data_date") or ""),
         "market_has_data": bool(mkt_meta.get("has_data")),
         "provider": res.get("provider") or chosen_provider,
+        "instance_id": chosen_instance_id or "",
+        "instance_name": runtime["effective_instance_name"],
         "model": res.get("model") or "",
         "latency_ms": elapsed_ms,
         "usage": res.get("usage"),

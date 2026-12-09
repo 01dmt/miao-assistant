@@ -43,6 +43,9 @@
             </button>
           </div>
         </div>
+        <button class="nav-item" data-tab="ab_test">
+          <span class="nav-dot"></span>A/B测试
+        </button>
         <button class="nav-item" data-tab="sync">
           <span class="nav-dot"></span>采集中心
         </button>
@@ -135,11 +138,11 @@
 
   <!-- Onboarding Illustrated Guide Modal -->
   <div class="guide-backdrop hidden" id="guideBackdrop">
-    <div class="guide-modal" role="dialog" aria-modal="true" aria-labelledby="guideTitle">
+    <div class="guide-modal" role="dialog" aria-modal="true" aria-labelledby="guideTitle" aria-describedby="guideSub">
       <div class="guide-header">
         <div>
-          <div class="guide-title" id="guideTitle">🐱 欢迎使用喵助理 · 3 分钟上手图文教程</div>
-          <div class="guide-sub">无需安装任何额外软件，使用 Windows 自带 Edge 或 Chrome 即可</div>
+          <div class="guide-title" id="guideTitle">🐱 欢迎使用喵助理 · 首次使用指南</div>
+          <div class="guide-sub" id="guideSub">纯本地只读运行，自动适配你的系统连接方式</div>
         </div>
         <button class="btn btn-ghost" id="guideCloseBtn">关闭</button>
       </div>

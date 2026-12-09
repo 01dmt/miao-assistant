@@ -10,6 +10,8 @@ import stat
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from miao import ai
@@ -215,6 +217,16 @@ class TestMiaoAiSecurityAndConfig(unittest.TestCase):
                 # List models
                 res_models = post("/api/ai/models", {"provider": "openai_compat"})
                 self.assertEqual(res_models["models"], ["mock-claude", "mock-gpt-4o"])
+                instance_id = res_save["config"]["default_instance_id"]
+                self.assertEqual(post("/api/ai/models", {"instance_id": instance_id}), res_models)
+                for path in ("/api/ai/test", "/api/ai/models"):
+                    with self.assertRaises(HTTPError) as error:
+                        post(path, {
+                            "provider": "openai_compat", "instance_id": "__new__",
+                            "overrides": {"base_url": f"http://127.0.0.1:{mock_port}/v1", "model": "mock-gpt-4o"},
+                        })
+                    with error.exception as response:
+                        self.assertIn("API Key", json.load(response)["error"])
 
                 # Test connectivity
                 res_test = post("/api/ai/test", {"provider": "openai_compat"})
@@ -241,6 +253,189 @@ class TestMiaoAiSecurityAndConfig(unittest.TestCase):
                 miao_srv.server_close()
                 mock_srv.shutdown()
                 mock_srv.server_close()
+
+    def test_v2_instance_edits_default_switch_and_legacy_sync(self) -> None:
+        from miao.schema import ensure_miao_schema
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "miao.sqlite3"
+            legacy = {
+                "active_provider": "openai_compat",
+                "providers": {
+                    "deepseek": {"api_key_enc": ai.encrypt_secret(db, "sk-old-deepseek-1111")},
+                    "openai_compat": {
+                        "provider_name": "原网关", "base_url": "http://127.0.0.1:8317/v1", "model": "legacy",
+                        "api_key_enc": ai.encrypt_secret(db, "sk-old-gateway-2222"),
+                    },
+                },
+            }
+            with sqlite3.connect(db) as conn:
+                ensure_miao_schema(conn)
+                conn.execute("INSERT INTO miao_settings VALUES('ai_config', ?, '')", (json.dumps(legacy),))
+            migrated = ai.get_ai_config(db)
+            old_gateway, ds = migrated["provider_instances"]
+            self.assertEqual((old_gateway["id"], ds["id"]), ("openai_compat_default", "deepseek_default"))
+            self.assertEqual(old_gateway["name"], "原网关")
+            self.assertEqual(migrated["default_instance_id"], old_gateway["id"])
+            self.assertEqual(ai.get_effective_runtime_info(db)["effective_instance_id"], old_gateway["id"])
+
+            new_gateway = {
+                "type": "openai_compat", "name": "新网关", "enabled": True,
+                "config": {"base_url": "https://gateway.example.com/v1", "model": "new", "api_key": "sk-new-3333"},
+            }
+            old_gateway["enabled"] = True
+            saved = ai.save_ai_config(db, {"provider_instances": [ds, old_gateway, new_gateway]})
+            new_gateway = saved["provider_instances"][2]
+            self.assertRegex(new_gateway["id"], r"^openai_compat_[a-f0-9]{8}$")
+            self.assertEqual(saved["providers"]["openai_compat"]["model"], "legacy")
+            saved = ai.save_ai_config(db, {
+                "provider_instances": saved["provider_instances"], "default_instance_id": new_gateway["id"],
+            })
+            self.assertEqual(saved["provider_instances"][0]["id"], new_gateway["id"])
+            self.assertEqual(saved["providers"]["openai_compat"]["model"], "new")
+            self.assertEqual(saved["providers"]["openai_compat"]["api_key_masked"], "sk-••••3333")
+
+            updated = ai.save_ai_config(db, {
+                "active_provider": "deepseek",
+                "providers": {"deepseek": {"enabled": True}, "openai_compat": {"model": "legacy-writer"}},
+            })
+            self.assertEqual(updated["default_instance_id"], ds["id"])
+            ds, new_gateway, old_gateway = updated["provider_instances"]
+            self.assertEqual(ds["id"], "deepseek_default")
+            self.assertEqual(old_gateway["config"]["model"], "legacy")
+            self.assertEqual(new_gateway["config"]["model"], "legacy-writer")
+            deleted = ai.save_ai_config(db, {"provider_instances": [old_gateway, new_gateway]})
+            self.assertEqual(deleted["default_instance_id"], old_gateway["id"])
+            self.assertEqual(deleted["active_provider"], "openai_compat")
+            self.assertFalse(deleted["providers"]["deepseek"]["has_api_key"])
+            deleted = ai.save_ai_config(db, {"provider_instances": []})
+            self.assertEqual(deleted["default_instance_id"], "")
+            self.assertFalse(deleted["providers"]["openai_compat"]["has_api_key"])
+
+    def test_v2_order_drives_runtime_and_skips_incomplete_instances(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "miao.sqlite3"
+            deepseek = {
+                "id": "deepseek_first", "type": "deepseek",
+                "config": {"model": "deepseek-v4-pro", "api_key": "sk-deepseek-order-1234"},
+            }
+            gateway = {
+                "id": "gateway", "type": "openai_compat",
+                "config": {"model": "gateway-model", "base_url": "http://127.0.0.1/v1", "api_key": "sk-gateway-order-1234"},
+            }
+
+            def assert_default(instance, instances):
+                saved = ai.save_ai_config(db, {"provider_instances": instances})
+                read = ai.get_ai_config(db)
+                self.assertEqual([item["id"] for item in read["provider_instances"]], [item["id"] for item in instances])
+                for config in (saved, read):
+                    self.assertEqual(config["default_instance_id"], instance["id"])
+                    self.assertEqual(config["active_provider"], instance["type"])
+                runtime = ai.get_effective_runtime_info(db)
+                self.assertEqual(runtime["effective_instance_id"], instance["id"])
+                self.assertEqual(runtime["effective_provider"], instance["type"])
+                provider, _, _, model, _ = ai._resolve_provider_runtime(db)
+                self.assertEqual((provider, model), (instance["type"], instance["config"]["model"]))
+
+            assert_default(deepseek, [deepseek, gateway])
+            assert_default(gateway, [gateway, deepseek])
+            assert_default(deepseek, [dict(gateway, enabled=False), deepseek])
+            assert_default(deepseek, [
+                dict(gateway, enabled=True, config={**gateway["config"], "clear_api_key": True}), deepseek,
+            ])
+            assert_default(gateway, [dict(gateway, enabled=True), deepseek])
+            assert_default(gateway, [dict(gateway, enabled=False), dict(deepseek, enabled=False)])
+
+            raw = ai._get_raw_ai_config(db)
+            raw["default_instance_id"] = deepseek["id"]
+            with sqlite3.connect(db) as conn:
+                conn.execute("UPDATE miao_settings SET value_json = ? WHERE key = 'ai_config'", (json.dumps(raw),))
+            self.assertEqual(ai.get_ai_config(db)["default_instance_id"], gateway["id"])
+
+    def test_v2_secrets_domain_changes_and_isolated_runtime(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "miao.sqlite3"
+            key = "sk-gateway-123"
+            created = ai.save_ai_config(db, {"provider_instances": [{
+                "id": "gateway", "name": "Gateway", "type": "openai_compat",
+                "config": {"base_url": "http://127.0.0.1:8317/v1", "model": "local", "api_key": key},
+            }]})
+            instance = created["provider_instances"][0]
+            token = ai._get_raw_ai_config(db)["provider_instances"][0]["config"]["api_key_enc"]
+            for public in (created, ai.get_ai_config(db)):
+                serialized = json.dumps(public)
+                self.assertNotIn(key, serialized)
+                self.assertNotIn(token, serialized)
+                self.assertNotIn("api_key_enc", serialized)
+            ai._save_last_ai_test(db, {"reply_preview": f"Upstream echoed {key} and {token}"})
+            public_receipt = json.dumps(ai.get_last_ai_test(db))
+            self.assertNotIn(key, public_receipt)
+            self.assertNotIn(token, public_receipt)
+            for test_kwargs in (
+                {"instance_id": "__new__"},
+                {"instance_id": "missing"},
+                {"instance_id": "gateway", "overrides": {"ignore_saved_key": True}},
+                {"overrides": {"ignore_saved_key": True}},
+            ):
+                overrides = {"base_url": "http://127.0.0.1:8317/v1", **test_kwargs.get("overrides", {})}
+                opts = {"provider": "openai_compat", **test_kwargs, "overrides": overrides}
+                with patch.object(ai, "_http_json") as request:
+                    result = ai.test_ai_connection(db, **opts)
+                    self.assertFalse(result["ok"])
+                    self.assertIn("API Key", result["error"])
+                    with self.assertRaisesRegex(ValueError, "API Key"):
+                        ai.list_provider_models(db, **opts)
+                    request.assert_not_called()
+            with patch.object(ai, "_http_json", return_value={"choices": [{"message": {"content": "OK"}}]}) as request:
+                result = ai.test_ai_connection(db, instance_id="gateway")
+                self.assertTrue(result["ok"])
+                self.assertEqual(result["instance_name"], "Gateway")
+                self.assertEqual(ai.get_last_ai_test(db)["instance_id"], "gateway")
+                self.assertEqual(request.call_args.kwargs["api_key"], key)
+                ai.test_ai_connection(db, "openai_compat", overrides={
+                    "base_url": instance["config"]["base_url"], "model": "custom", "api_key": "sk-new-draft",
+                }, instance_id="__new__")
+                self.assertEqual(request.call_args.kwargs["api_key"], "sk-new-draft")
+
+            with self.assertRaisesRegex(ValueError, "重新填写"):
+                ai.list_provider_models(db, instance_id="gateway", overrides={"base_url": "http://127.0.0.1:9999/v1"})
+            with self.assertRaisesRegex(ValueError, "重新填写"):
+                ai.save_ai_config(db, {"provider_instances": [
+                    dict(instance, config={"base_url": "http://127.0.0.1:9999/v1"}),
+                ]})
+            with self.assertRaisesRegex(ValueError, "公网"):
+                ai.save_ai_config(db, {"provider_instances": [
+                    dict(instance, config={"base_url": "http://gateway.example.com/v1", "api_key": "sk-new"}),
+                ]})
+            self.assertEqual(ai.get_ai_config(db), created)
+            cleared = ai.save_ai_config(db, {"provider_instances": [
+                dict(instance, config={"base_url": "http://127.0.0.1:9999/v1", "clear_api_key": True}),
+            ]})
+            self.assertFalse(cleared["provider_instances"][0]["config"]["has_api_key"])
+
+    def test_v2_deepseek_thinking_is_selected_per_instance(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "miao.sqlite3"
+            config = ai.save_ai_config(db, {"provider_instances": [
+                {"id": "pro", "type": "deepseek", "config": {
+                    "api_key": "sk-pro-1234", "model": "deepseek-v4-pro", "thinking_mode": "enabled",
+                    "reasoning_effort": "max", "base_url": "http://127.0.0.1",
+                }},
+                {"id": "flash", "type": "deepseek", "config": {
+                    "api_key": "sk-flash-9876", "thinking_mode": "disabled",
+                }},
+            ]})
+            self.assertEqual(config["provider_instances"][0]["config"]["base_url"], ai.DEEPSEEK_OFFICIAL_BASE_URL)
+            with patch.object(ai, "_http_json", return_value={}) as request:
+                ai.chat_completion(db, [], instance_id="flash")
+                self.assertEqual(request.call_args.kwargs["api_key"], "sk-flash-9876")
+                self.assertEqual(request.call_args.kwargs["body"]["thinking"], {"type": "disabled"})
+                self.assertNotIn("reasoning_effort", request.call_args.kwargs["body"])
+                ai.chat_completion(db, [], instance_id="pro")
+                self.assertEqual(request.call_args.kwargs["api_key"], "sk-pro-1234")
+                self.assertEqual(request.call_args.kwargs["body"]["reasoning_effort"], "max")
+                ai.test_ai_connection(db, "deepseek", instance_id="__new__")
+                self.assertEqual(request.call_count, 2)
 
     def test_prompts_config_and_title_ai_analysis_pipeline(self) -> None:
         from miao.collector import _save_wh_batch
@@ -460,6 +655,70 @@ class TestMiaoAiSecurityAndConfig(unittest.TestCase):
                 rep_get = get("/api/title/ai_report?item_id=9001&start=2026-12-01&end=2026-12-07")
                 self.assertTrue(rep_get["has_report"])
                 self.assertEqual(rep_get["report"]["model"], "mock-deepseek")
+                self.assertEqual(rep_get["report"]["data_sources"], ai.DEFAULT_TITLE_SEARCH_DATA_SOURCES)
+                legacy = {key: value for key, value in rep.items() if key != "data_sources"}
+                ai._save_title_ai_report(db, "测试旗舰店", "9001", "2026-12-01", "2026-12-07", legacy)
+                cached = ai.analyze_title_search(db, "9001", start_date="2026-12-01", end_date="2026-12-07", force=False)
+                self.assertTrue(cached["cache_hit"])
+                self.assertEqual(cached["data_sources"], ai.DEFAULT_TITLE_SEARCH_DATA_SOURCES)
+                ai.save_ai_config(db, {"prompts": {"title_search_data_sources": []}})
+                refreshed = ai.analyze_title_search(db, "9001", start_date="2026-12-01", end_date="2026-12-07", force=False)
+                self.assertFalse(refreshed["cache_hit"])
+                self.assertEqual(refreshed["data_sources"], [])
+                self.assertEqual((refreshed["start_date"], refreshed["end_date"]), ("2026-12-01", "2026-12-07"))
+                self.assertEqual(len(refreshed["validated_titles"]), 3)
+                self.assertTrue(ai.analyze_title_search(db, "9001", start_date="2026-12-01", end_date="2026-12-07", force=False)["cache_hit"])
+                ai.save_ai_config(db, {"prompts": {"title_search_data_sources": ai.DEFAULT_TITLE_SEARCH_DATA_SOURCES}})
+
+                # Bind the scene to a second gateway and exercise the same HTTP entry points.
+                default = res_cfg["config"]["provider_instances"][0]
+                second = {
+                    "id": "scene_gateway", "name": "标题专用网关", "type": "openai_compat", "enabled": True,
+                    "config": {
+                        "base_url": f"http://127.0.0.1:{mock_port}/v1",
+                        "model": "scene-specific-model",
+                        "api_key": "sk-scene-0001",
+                    },
+                }
+                bound = post("/api/ai/config", {
+                    "provider_instances": [default, second],
+                    "scene_bindings": {"title_search": second["id"]},
+                })
+                self.assertNotIn(second["config"]["api_key"], json.dumps(bound))
+                config_info = get("/api/ai/config")
+                self.assertIn("openai_compat", config_info["providers_meta"])
+                self.assertIn("title_search", config_info["scenes_meta"])
+                self.assertNotIn(second["config"]["api_key"], json.dumps(config_info))
+                report_path = "/api/title/ai_report?item_id=9001&start=2026-12-01&end=2026-12-07"
+                route = get(report_path)
+                self.assertTrue(route["ai_ready"])
+                self.assertEqual(route["effective_instance_id"], second["id"])
+                self.assertEqual(route["effective_instance_name"], second["name"])
+                self.assertEqual(route["effective_model"], second["config"]["model"])
+                analyze_args = {"item_id": "9001", "start_date": "2026-12-01", "end_date": "2026-12-07"}
+                report = post("/api/title/ai_analyze", analyze_args)
+                self.assertEqual(report["instance_id"], second["id"])
+                self.assertEqual(received_prompts[-1]["model"], second["config"]["model"])
+                explicit = post("/api/title/ai_analyze", {**analyze_args, "instance_id": default["id"]})
+                self.assertEqual(explicit["model"], "mock-deepseek")
+                self.assertEqual(explicit["instance_id"], default["id"])
+                tested = post("/api/ai/test", {"instance_id": second["id"]})
+                self.assertEqual(tested["instance_name"], second["name"])
+                self.assertEqual(tested["model"], second["config"]["model"])
+                for first, following in ((second, default), (default, second)):
+                    reordered = post("/api/ai/config", {
+                        "provider_instances": [first, following],
+                        "scene_bindings": {"title_search": ""},
+                    })
+                    self.assertEqual(reordered["config"]["default_instance_id"], first["id"])
+                    self.assertEqual(get(report_path)["effective_instance_id"], first["id"])
+                    self.assertEqual(post("/api/title/ai_analyze", analyze_args)["instance_id"], first["id"])
+                    self.assertEqual(received_prompts[-1]["model"], first["config"]["model"])
+                post("/api/ai/config", {"scene_bindings": {"title_search": second["id"]}})
+                deleted = post("/api/ai/config", {"provider_instances": [default]})
+                self.assertEqual(deleted["config"]["scene_bindings"]["title_search"], "")
+                self.assertEqual(get(report_path)["effective_instance_id"], default["id"])
+                self.assertEqual(post("/api/title/ai_analyze", analyze_args)["instance_id"], default["id"])
 
                 # Reset prompts back to default
                 res_reset = post("/api/ai/config", {"reset_prompts": True})
@@ -472,6 +731,138 @@ class TestMiaoAiSecurityAndConfig(unittest.TestCase):
                 miao_srv.server_close()
                 mock_srv.shutdown()
                 mock_srv.server_close()
+
+
+class TestTitleSearchDataSources(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.db = Path(tmp.name) / "test.sqlite3"
+        ai.save_ai_config(self.db, {})
+
+    def test_legacy_openai_display_name(self) -> None:
+        self.assertEqual(ai.AI_PROVIDERS_META["openai_compat"]["name"], "OpenAI 兼容")
+        old_name = "自定义 OpenAI 兼容"
+        config = {"base_url": "https://api.openai.com/v1", "model": "test"}
+        raw = {"providers": {"openai_compat": {**config, "provider_name": old_name}}}
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("UPDATE miao_settings SET value_json=? WHERE key='ai_config'", (json.dumps(raw),))
+        migrated = ai.get_ai_config(self.db)
+        self.assertEqual(migrated["providers"]["openai_compat"]["provider_name"], "OpenAI 兼容")
+        self.assertEqual(migrated["provider_instances"][0]["name"], "OpenAI 兼容")
+        raw["provider_instances"] = [
+            {"id": instance_id, "type": "openai_compat", "name": name, "config": config}
+            for instance_id, name in (("old", old_name), ("relay", "公司中转"), ("router", "OpenRouter"), ("empty", ""))
+        ]
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("UPDATE miao_settings SET value_json=? WHERE key='ai_config'", (json.dumps(raw),))
+        public = ai.get_ai_config(self.db)
+        self.assertEqual(
+            [instance["name"] for instance in public["provider_instances"]],
+            ["OpenAI 兼容", "公司中转", "OpenRouter", "OpenAI 兼容"],
+        )
+
+    def test_sources_and_custom_prompt_persist_and_reset(self) -> None:
+        public = ai.get_ai_config_public(self.db)
+        default_sources = ai.DEFAULT_TITLE_SEARCH_DATA_SOURCES
+        self.assertEqual(len(default_sources), 5)
+        self.assertEqual(public["prompts"]["title_search_data_sources"], default_sources)
+        self.assertFalse(public["system_prompt_customized"])
+        ai.save_ai_config(self.db, {"prompts": {
+            "title_search_data_sources": ["item_sku_sales", "unknown", "own_root_stats", "item_sku_sales", {}],
+            "title_search_system_prompt": "自定义规则",
+        }})
+        public = ai.get_ai_config(self.db)
+        self.assertEqual(public["prompts"]["title_search_data_sources"], ["own_root_stats", "item_sku_sales"])
+        self.assertTrue(public["system_prompt_customized"])
+        ai.save_ai_config(self.db, {"prompts": {"title_search_data_sources": []}})
+        self.assertEqual(ai.get_ai_config(self.db)["prompts"]["title_search_data_sources"], [])
+        reset = ai.save_ai_config(self.db, {"reset_prompts": True})
+        self.assertEqual(reset["prompts"]["title_search_data_sources"], default_sources)
+        self.assertFalse(reset["system_prompt_customized"])
+
+    def _title_data(self) -> dict:
+        return {
+            "has_data": True, "shop": "测试店", "start_date": "2026-12-01", "end_date": "2026-12-07",
+            "words": [{"word": "静音吹风机", "uv": 10}],
+            "se_keyword": [{"keyword": "静音吹风机", "uv": 10, "pay_buyers": 2}],
+            "root_analysis": {"rows": [{"root": "静音", "uv": 10}]},
+            "history_records": [{
+                "days": 30, "has_search_export": True, "start_date": "2026-11-08", "end_date": "2026-12-07",
+            }],
+            "market_search_rank": {
+                "has_data": True, "cate_id": "99", "cate_name": "电吹风",
+                "windows": {"recent7": {"rows": [{"keyword": "静音吹风机", "rank": 3, "popularity": "1000 ~ 2000"}]}},
+            },
+        }
+
+    def test_payload_omits_deselected_dimensions(self) -> None:
+        with patch("miao.query.get_watched_title", return_value=self._title_data()) as titles, \
+             patch("miao.query.get_watched_daily") as daily, \
+             patch("miao.query.get_watched_sku") as sku, \
+             patch("miao.query.get_watched_campaigns") as campaigns:
+            default = ai.build_title_ai_payload(self.db, "9001")
+            self.assertIn("long_uv", default["own_search_summary"]["root_stats"][0])
+            self.assertIn("my_long_uv", default["market_search_rank"]["modifier_root_demand"][0])
+            titles.reset_mock()
+            limited = ai.build_title_ai_payload(self.db, "9001", data_sources=["own_root_stats", "market_search_rank"])
+            titles.assert_called_once()
+            self.assertNotIn("title_history", limited["item"])
+            self.assertNotIn("title_diff", limited["item"])
+            self.assertNotIn("changed_within_7d", limited["item"])
+            self.assertEqual(set(limited["own_search_summary"]), {"root_stats"})
+            self.assertNotIn("long_uv", limited["own_search_summary"]["root_stats"][0])
+            self.assertNotIn("my_long_uv", limited["market_search_rank"]["modifier_root_demand"][0])
+            basic = ai.build_title_ai_payload(self.db, "9001", data_sources=[])
+            self.assertEqual(set(basic), {"shop", "item", "_meta_internal"})
+            self.assertEqual(basic["item"], {
+                "item_id": "9001", "alias": "", "cate_id": "99", "cate_name": "电吹风",
+                "avg_order_price": None, "current_title": "静音吹风机", "current_title_bytes": 10,
+            })
+            self.assertEqual(basic["_meta_internal"]["start_date"], "2026-12-01")
+            self.assertEqual(basic["_meta_internal"]["data_sources"], [])
+            daily.assert_not_called()
+            sku.assert_not_called()
+            campaigns.assert_not_called()
+
+    def test_payload_projects_optional_data_and_tolerates_missing_sources(self) -> None:
+        metrics = {"uv": 50, "pay_buyers": 5, "pay_amt": 240, "ztc_spend": 10, "ztc_gmv": 30}
+        daily_data = {"link_daily_board": [{"item_id": "9001", "rows": [{"date": "2026-12-07", "metrics": metrics}]}]}
+        sku_data = {
+            "scope": "live:9001", "totals": {"pay_units": 5, "pay_amt": 100},
+            "rows": [{"sku_name": "白色", "pay_units": 5, "pay_amt": 100, "cart_cnt": 2, "current_stock": 13}],
+        }
+        campaign_totals = {"spend": 10, "clicks": 8, "attributed_amount": 30, "dir_orders": 2, "roi": 3}
+        ad_data = {"items": [{"item_id": "9001", "summary": campaign_totals, "campaigns": [
+            {**campaign_totals, "title": "投放计划", "scene": "直通车", "ctr": 0.2},
+            {"title": "仅实时", "spend": None, "live_spend": 100},
+        ]}]}
+        sources = ["item_daily_trend", "item_sku_sales", "item_ad_campaigns"]
+        with patch("miao.query.get_watched_title", return_value=self._title_data()), \
+             patch("miao.query.get_watched_daily", return_value=daily_data) as daily, \
+             patch("miao.query.get_watched_sku", side_effect=[{"rows": []}, sku_data]) as sku, \
+             patch("miao.query.get_watched_campaigns", return_value=ad_data) as ads:
+            payload = ai.build_title_ai_payload(self.db, "9001", data_sources=sources)
+            self.assertEqual(payload["item_daily_trend"]["daily"], [{
+                "date": "2026-12-07", "uv": 50, "pay_buyers": 5, "pay_amt": 240,
+                "pay_rate_pct": 10, "avg_price": 48, "ad_cost": 10, "roi": 3,
+            }])
+            self.assertEqual(payload["item_daily_trend"]["summary"]["roi"], 3)
+            self.assertEqual(payload["item_sku_sales"]["top_skus"], [{
+                "sku_name": "白色", "pay_qty": 5, "pay_amt": 100, "share_pct": 100, "cart_cnt": 2,
+            }])
+            self.assertEqual(payload["item_ad_campaigns"]["campaigns"], [{
+                "title": "投放计划", "channel": "直通车", "cost": 10, "click": 8,
+                "ctr_pct": 20, "alipay_amt": 30, "alipay_dir_num": 2, "roi": 3,
+            }])
+            self.assertEqual([call.kwargs["mode"] for call in sku.call_args_list], ["range", "live"])
+            daily.side_effect = sqlite3.OperationalError("no table")
+            sku.side_effect = None
+            sku.return_value = {"rows": []}
+            ads.return_value = {"items": []}
+            missing = ai.build_title_ai_payload(self.db, "9001", data_sources=sources)
+            for source in sources:
+                self.assertEqual(missing[source], {"has_data": False})
 
 
 if __name__ == "__main__":

@@ -388,7 +388,8 @@ class TestMiaoUpdater(unittest.TestCase):
                 prefix="",
             )
 
-            with _MockRemoteServer({"/components.zip": comp_zip}) as comp_srv:
+            component_routes = {"/components.zip": b"invalid zip"}
+            with _MockRemoteServer(component_routes) as comp_srv:
                 remote_ver = {
                     "version": "1.0.36",
                     "released_at": "2026-12-08",
@@ -403,13 +404,28 @@ class TestMiaoUpdater(unittest.TestCase):
                         "miao/server.py": b"# v1.0.36\n",
                     }
                 )
-                with _MockRemoteServer({"/main.zip": main_zip}) as main_srv:
-                    (root / "version.json").write_text(json.dumps({"version": "1.0.35"}), encoding="utf-8")
+                version_bytes = json.dumps(remote_ver).encode("utf-8")
+                self.assertFalse((root / "data" / ".components_rev").exists())
+                with _MockRemoteServer({"/main.zip": main_zip, "/version.json": version_bytes}) as main_srv:
+                    # A manual NAS deployment can copy version.json without copying the components.
+                    (root / "version.json").write_bytes(version_bytes)
                     (root / "data" / "update_config.json").write_text(
-                        json.dumps({"zip_url": f"{main_srv}/main.zip", "mirrors": []}),
+                        json.dumps({
+                            "version_url": f"{main_srv}/version.json",
+                            "zip_url": f"{main_srv}/main.zip",
+                            "mirrors": [],
+                        }),
                         encoding="utf-8",
                     )
+                    self.assertTrue(updater.check_update(root)["has_update"])
+                    failed = updater.apply_update(root)
+                    self.assertFalse(failed["ok"], failed)
+                    self.assertEqual((root / "miao" / "server.py").read_text(encoding="utf-8"), "# v1\n")
+                    self.assertFalse((root / "data" / ".components_rev").exists())
+                    self.assertTrue(updater.check_update(root)["has_update"])
+                    component_routes["/components.zip"] = comp_zip
                     res = updater.apply_update(root)
+                    self.assertFalse(updater.check_update(root)["has_update"])
 
             self.assertTrue(res["ok"], res)
             self.assertEqual(res["components_updated"], 3)

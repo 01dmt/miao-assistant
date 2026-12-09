@@ -25,7 +25,7 @@ from urllib.request import urlopen
 import uuid
 import webbrowser
 
-from . import ai, auth, browser, collector, notify, query as mq, sysops, tray, updater
+from . import ab_test, ai, auth, browser, collector, notify, query as mq, sysops, tray, updater
 from .config import ALIMAMA_ROOT, CN, DEFAULT_DB, ROOT
 from .schema import ensure_miao_schema
 
@@ -460,15 +460,35 @@ def make_handler(
                 if path == "/api/auth/config":
                     self._send_json({
                         "config": auth.get_auth_config(db_path),
+                        "current_platform": auth.current_platform(),
+                        "in_docker": auth.in_docker(),
+                        "profiles": auth.get_auth_profiles(db_path),
+                        "platforms_meta": auth.PLATFORMS_META,
                         "last_check": auth.get_last_auth_check(db_path),
                         "connections": auth.get_auth_connections(db_path),
+                        "account_checks": auth.get_account_checks(db_path),
                         "extension_path": str(ALIMAMA_ROOT / "extension" / "unpacked"),
                         "builtin_browser": auth.get_builtin_browser_info(db_path),
-                        "managed_browser": browser.get_manager().get_status(db_path),
+                        "managed_browser": browser.get_manager().get_status(db_path, include_memory=True),
                     })
                     return
                 if path == "/api/auth/status":
                     self._send_json({"connections": auth.get_auth_connections(db_path)})
+                    return
+                if path == "/api/auth/avatar":
+                    uid = (_first(qs, "uid") or "").strip()
+                    hit = auth.get_cached_avatar(db_path, uid)
+                    if hit is None:
+                        self.send_error(HTTPStatus.NOT_FOUND, "Avatar not found")
+                        return
+                    img_bytes, content_type = hit
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", content_type)
+                    self.send_header("Content-Length", str(len(img_bytes)))
+                    self.send_header("Cache-Control", "public, max-age=86400")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.end_headers()
+                    self.wfile.write(img_bytes)
                     return
                 if path == "/api/browser/status":
                     inc_mem = (_first(qs, "memory") or "").lower() in ("1", "true", "yes")
@@ -492,6 +512,10 @@ def make_handler(
                         "default_prompts": ai.get_default_prompts(),
                         "last_test": ai.get_last_ai_test(db_path),
                         "deepseek_models": list(ai.DEEPSEEK_MODELS),
+                        "providers_meta": ai.AI_PROVIDERS_META,
+                        "scenes_meta": ai.AI_SCENES_META,
+                        "default_runtime": ai.get_effective_runtime_info(db_path, scene_id=""),
+                        "title_search_runtime": ai.get_effective_runtime_info(db_path),
                         "password_protected": bool(password),
                     })
                     return
@@ -504,20 +528,11 @@ def make_handler(
                         with sq_ro(db_path) as conn:
                             meta_info = mq.get_meta(conn, None)
                             shop_arg = str(meta_info.get("active_shop") or "")
-                    cfg = ai.get_ai_config(db_path)
-                    provs = cfg.get("providers") or {}
-                    ds = provs.get("deepseek") or {}
-                    oc = provs.get("openai_compat") or {}
-                    ai_ready = bool(ds.get("has_api_key") or (oc.get("has_api_key") and oc.get("base_url") and oc.get("model")))
-                    eff_prov = ai._pick_effective_provider(db_path)
-                    eff_model = str(((provs.get(eff_prov) or {}).get("model")) or "")
                     cached = ai.get_cached_title_ai_report(db_path, shop_arg, iid, s_date, e_date)
                     self._send_json({
                         "has_report": cached is not None,
                         "report": cached,
-                        "ai_ready": ai_ready,
-                        "effective_provider": eff_prov,
-                        "effective_model": eff_model,
+                        **ai.get_effective_runtime_info(db_path, scene_id="title_search"),
                     })
                     return
                 if path == "/api/title/ai_payload":
@@ -731,6 +746,37 @@ def make_handler(
                             scope=_first(qs, "scope"), search=_first(qs, "q"), limit=2000, offset=0,
                         )
                         self._send_csv(ds.replace("/", "_") + ".csv", data["columns"], data["rows"])
+                    elif path == "/api/ab_tests":
+                        self._send_json(
+                            ab_test.list_ab_tests(
+                                conn,
+                                shop=shop,
+                                item_id=_first(qs, "item_id"),
+                                status=_first(qs, "status"),
+                            )
+                        )
+                    elif path == "/api/ab_tests/report":
+                        tid = _first(qs, "test_id")
+                        if not tid:
+                            self._send_json({"error": "缺少 test_id"}, HTTPStatus.BAD_REQUEST)
+                            return
+                        self._send_json(ab_test.get_ab_test_report(conn, tid, shop=shop))
+                    elif path == "/api/ab_tests/curve":
+                        iid = _first(qs, "item_id")
+                        if not iid:
+                            self._send_json({"error": "缺少 item_id"}, HTTPStatus.BAD_REQUEST)
+                            return
+                        self._send_json(
+                            ab_test.get_item_overview_curve(
+                                conn,
+                                iid,
+                                shop=shop,
+                                granularity=_first(qs, "granularity", "live") or "live",
+                                report_date=_first(qs, "date"),
+                                days=_int_param(qs, "days", 14),
+                                test_id=_first(qs, "test_id"),
+                            )
+                        )
                     elif path == "/api/health":
                         self._send_json(mq.get_data_health(conn, shop))
                     else:
@@ -766,6 +812,30 @@ def make_handler(
                             self._send_json(mq.list_watched_items(conn, shop))
                     else:
                         self._send_json({"error": "action 仅支持 add / remove / update_alias"}, HTTPStatus.BAD_REQUEST)
+                elif path == "/api/ab_tests":
+                    action = str(body.get("action") or "save").strip()
+                    if action == "delete":
+                        ab_test.delete_ab_test(db_path, str(body.get("test_id") or ""))
+                        with sq_ro(db_path) as conn:
+                            self._send_json(ab_test.list_ab_tests(conn, shop=body.get("shop")))
+                    elif action == "verdict":
+                        updated = ab_test.update_ab_test_verdict(
+                            db_path,
+                            str(body.get("test_id") or ""),
+                            status=body.get("status"),
+                            verdict=body.get("verdict"),
+                            conclusion=body.get("conclusion"),
+                            end_at=body.get("end_at"),
+                        )
+                        with sq_ro(db_path) as conn:
+                            report = ab_test.get_ab_test_report(conn, updated["test_id"], shop=updated.get("shop"))
+                        self._send_json({"ok": True, "test": updated, "report": report})
+                    else:
+                        saved = ab_test.save_ab_test(db_path, body)
+                        with sq_ro(db_path) as conn:
+                            listing = ab_test.list_ab_tests(conn, shop=saved.get("shop"))
+                        listing["saved"] = saved
+                        self._send_json(listing)
                 elif path == "/api/jobs":
                     action = str(body.get("action") or "save").strip()
                     if action == "delete":
@@ -854,6 +924,7 @@ def make_handler(
                         start_date=s_date,
                         end_date=e_date,
                         provider=prov,
+                        instance_id=str(body.get("instance_id") or "").strip() or None,
                         force=force,
                     )
                     self._send_json(report)
@@ -862,7 +933,15 @@ def make_handler(
                     self._send_json({"thresholds": saved})
                 elif path == "/api/auth/config":
                     saved = auth.save_auth_config(db_path, body)
-                    self._send_json({"config": saved})
+                    self._send_json({
+                        "config": auth.get_auth_config(db_path),
+                        "saved": saved,
+                        "platform": str(body.get("platform") or "").strip() or auth.current_platform(),
+                        "profiles": auth.get_auth_profiles(db_path),
+                        "current_platform": auth.current_platform(),
+                        "builtin_browser": auth.get_builtin_browser_info(db_path),
+                        "connections": auth.get_auth_connections(db_path),
+                    })
                 elif path == "/api/auth/check":
                     self._send_json(auth.check_auth_status(db_path))
                 elif path == "/api/auth/account":
@@ -920,12 +999,14 @@ def make_handler(
                 elif path == "/api/ai/test":
                     provider = str(body.get("provider") or "").strip() or None
                     overrides = body.get("overrides") if isinstance(body.get("overrides"), dict) else None
-                    res = ai.test_ai_connection(db_path, provider=provider, overrides=overrides)
+                    instance_id = str(body.get("instance_id") or "").strip() or None
+                    res = ai.test_ai_connection(db_path, provider=provider, overrides=overrides, instance_id=instance_id)
                     self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
                 elif path == "/api/ai/models":
                     provider = str(body.get("provider") or "").strip() or None
                     overrides = body.get("overrides") if isinstance(body.get("overrides"), dict) else None
-                    self._send_json(ai.list_provider_models(db_path, provider=provider, overrides=overrides))
+                    instance_id = str(body.get("instance_id") or "").strip() or None
+                    self._send_json(ai.list_provider_models(db_path, provider=provider, overrides=overrides, instance_id=instance_id))
                 elif path == "/api/update/apply":
                     should_restart = bool(body.get("restart", True))
                     result = updater.apply_update(repo_root)
@@ -992,12 +1073,13 @@ def _start_daily_auto_scheduler(
     db_path: Path,
     stop_event: threading.Event,
     enable_hourly: bool = False,
+    enable_daily: bool = True,
     attempted_daily_slots: set[str] | None = None,
     attempted_hourly_slots: set[str] | None = None,
 ) -> None:
     """Background daemon:
-    - Always runs daily settled backfill at 09:05 (and retries at 12:05 if missing).
-    - When enable_hourly=True (e.g. Docker/NAS deployment without launchd), also runs
+    - Runs daily settled backfill at 09:05 (and retries at 12:05 if missing) when enable_daily=True.
+    - When enable_hourly=True (e.g. Docker/NAS/Windows deployment without launchd), also runs
       enabled hourly jobs at :00 each hour.
     """
     daily_slots = attempted_daily_slots if attempted_daily_slots is not None else set()
@@ -1021,7 +1103,7 @@ def _start_daily_auto_scheduler(
                         if due_ids:
                             print(f"[{now.strftime('%H:%M:%S')}] 内置整点调度触发：{slot}:00（任务={due_ids}）", flush=True)
                             _trigger_async_sync_jobs(db_path, due_ids, trigger="schedule")
-                if now.hour in (9, 12) and 5 <= now.minute <= 20:
+                if enable_daily and now.hour in (9, 12) and 5 <= now.minute <= 20:
                     if slot in daily_slots:
                         continue
                     with _SYNC_LOCK:
@@ -1222,10 +1304,13 @@ def main(argv: list[str] | None = None) -> int:
     sysops.restore_keep_awake_on_startup(args.db.parent)
     browser.on_server_startup(args.db)
     scheduler_stop = threading.Event()
+    raw_daily_env = (os.environ.get("MIAO_ENABLE_DAILY_SCHEDULER") or "").strip().lower()
+    enable_daily = raw_daily_env not in ("0", "false", "no", "off")
     _start_daily_auto_scheduler(
         args.db,
         scheduler_stop,
         enable_hourly=enable_hourly,
+        enable_daily=enable_daily,
         attempted_daily_slots=attempted_daily_slots,
         attempted_hourly_slots=attempted_hourly_slots,
     )
@@ -1315,7 +1400,14 @@ def main(argv: list[str] | None = None) -> int:
         tray_icon.start()
 
     print(f"🐱 喵助理已启动：http://{args.host}:{args.port}/" + (" (已启用访问密码)" if password else ""), flush=True)
-    print(f"数据源：{args.db}" + (" | 内置整点采集已开启" if enable_hourly else ""), flush=True)
+    sched_flags = []
+    if enable_hourly:
+        sched_flags.append("内置整点采集已开启")
+    else:
+        sched_flags.append("内置整点采集已关闭")
+    if not enable_daily:
+        sched_flags.append("内置日结补抓已关闭")
+    print(f"数据源：{args.db} | {'，'.join(sched_flags)}", flush=True)
     if args.open:
         webbrowser.open(url)
     try:

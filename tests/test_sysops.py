@@ -34,8 +34,37 @@ class TestMiaoSysops(unittest.TestCase):
         self.assertEqual(sysops.parse_powercfg_ac_seconds(cn_out), 0)
 
     def test_parse_pmset_sleep(self) -> None:
-        sample = "System-wide power settings:\n sleep                15\n displaysleep         10\n"
-        self.assertEqual(sysops.parse_pmset_sleep_minutes(sample), 15)
+        sample = (
+            "System-wide power settings:\n"
+            " displaysleep         10\n"
+            " sleep                1 (sleep prevented by powerd, sharingd, caffeinate, caffeinate)\n"
+        )
+        self.assertEqual(sysops.parse_pmset_sleep_minutes(sample), 1)
+        details = sysops.parse_pmset_details(sample)
+        self.assertEqual(details["sleep_minutes"], 1)
+        self.assertEqual(details["display_sleep_minutes"], 10)
+        self.assertEqual(details["sleep_prevented_by"], ["powerd", "sharingd", "caffeinate"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            policy = {
+                "platform": "macos",
+                "standby_ac_minutes": 1,
+                "hibernate_ac_minutes": None,
+                "display_sleep_minutes": 10,
+                "sleep_prevented_by": ["powerd", "caffeinate"],
+                "will_auto_sleep": True,
+                "error": None,
+            }
+            with patch.object(sysops, "inspect_sleep_policy", return_value=policy), \
+                 patch.object(sysops._KEEP_AWAKE_MGR, "_active", False):
+                st = sysops.get_system_status(data_dir=Path(tmp))
+            ka = st["keep_awake"]
+            self.assertEqual(ka["display_sleep_minutes"], 10)
+            self.assertIn("10 分钟后熄屏", ka["summary"])
+            self.assertIn("熄屏 1 分钟后自动睡眠", ka["summary"])
+            self.assertIn("合计约 11 分钟", ka["summary"])
+            self.assertIn("powerd, caffeinate", ka["summary"])
+            self.assertNotIn("接通电源 1 分钟后自动睡眠", ka["summary"])
 
     def test_windows_autostart_toggle(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

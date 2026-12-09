@@ -107,7 +107,7 @@ def get_browser_config(db_path: Path = DEFAULT_DB) -> dict[str, Any]:
                 ).fetchone()
                 if row:
                     saved = json.loads(row[0])
-                    if isinstance(saved, dict):
+                    if isinstance(saved, dict) and saved.get("platform", "windows") == _platform_name():
                         for k in cfg:
                             if k in saved and saved[k] is not None:
                                 cfg[k] = saved[k]
@@ -166,7 +166,7 @@ def save_browser_config(db_path: Path, payload: dict[str, Any]) -> dict[str, Any
                 INSERT INTO miao_settings(key, value_json, updated_at) VALUES(?, ?, ?)
                 ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at
                 """,
-                (SETTINGS_KEY, json.dumps(merged, ensure_ascii=False), now),
+                (SETTINGS_KEY, json.dumps({**merged, "platform": _platform_name()}, ensure_ascii=False), now),
             )
     return merged
 
@@ -1341,6 +1341,8 @@ def get_manager() -> ManagedBrowserManager:
 
 def on_server_startup(db_path: Path = DEFAULT_DB) -> None:
     """Auto-start the hidden dedicated browser on Miao startup when configured for resident mode."""
+    if _platform_name() != "windows":
+        return
     cfg = get_browser_config(db_path)
     if not cfg.get("enabled") or not cfg.get("auto_start") or cfg.get("idle_release"):
         return

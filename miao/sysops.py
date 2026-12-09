@@ -335,15 +335,44 @@ def parse_powercfg_ac_seconds(output: str) -> int | None:
     return None
 
 
+def parse_pmset_details(output: str) -> dict[str, Any]:
+    """Parse sleep, displaysleep, and active sleep blockers from macOS `pmset -g` output."""
+    sleep_min: int | None = None
+    display_sleep_min: int | None = None
+    prevented_by: list[str] = []
+    if not output:
+        return {
+            "sleep_minutes": None,
+            "display_sleep_minutes": None,
+            "sleep_prevented_by": [],
+        }
+    for line in output.splitlines():
+        m_sleep = re.match(r"^\s*sleep\s+(\d+)\b(.*)$", line)
+        if m_sleep:
+            sleep_min = int(m_sleep.group(1))
+            rest = m_sleep.group(2) or ""
+            m_prev = re.search(r"sleep prevented by\s+([^)]+)", rest, re.IGNORECASE)
+            if m_prev:
+                seen: set[str] = set()
+                for item in m_prev.group(1).split(","):
+                    name = item.strip()
+                    if name and name not in seen:
+                        seen.add(name)
+                        prevented_by.append(name)
+            continue
+        m_disp = re.match(r"^\s*displaysleep\s+(\d+)\b", line)
+        if m_disp:
+            display_sleep_min = int(m_disp.group(1))
+    return {
+        "sleep_minutes": sleep_min,
+        "display_sleep_minutes": display_sleep_min,
+        "sleep_prevented_by": prevented_by,
+    }
+
+
 def parse_pmset_sleep_minutes(output: str) -> int | None:
     """Parse sleep timeout minutes from macOS `pmset -g` output."""
-    if not output:
-        return None
-    for line in output.splitlines():
-        m = re.match(r"^\s*sleep\s+(\d+)\b", line)
-        if m:
-            return int(m.group(1))
-    return None
+    return parse_pmset_details(output)["sleep_minutes"]
 
 
 def _run_cmd_text(cmd: list[str], timeout: float = 5.0) -> str:
@@ -368,6 +397,8 @@ def inspect_sleep_policy() -> dict[str, Any]:
     plat = _platform_name()
     standby_min: int | None = None
     hibernate_min: int | None = None
+    display_sleep_min: int | None = None
+    sleep_prevented_by: list[str] = []
     error: str | None = None
 
     if plat == "windows":
@@ -385,7 +416,10 @@ def inspect_sleep_policy() -> dict[str, Any]:
     elif plat == "macos":
         try:
             out = _run_cmd_text(["pmset", "-g"])
-            standby_min = parse_pmset_sleep_minutes(out)
+            details = parse_pmset_details(out)
+            standby_min = details["sleep_minutes"]
+            display_sleep_min = details["display_sleep_minutes"]
+            sleep_prevented_by = details["sleep_prevented_by"]
         except Exception as exc:
             error = f"读取 macOS 电源策略失败：{exc}"
 
@@ -397,6 +431,8 @@ def inspect_sleep_policy() -> dict[str, Any]:
         "platform": plat,
         "standby_ac_minutes": standby_min,
         "hibernate_ac_minutes": hibernate_min,
+        "display_sleep_minutes": display_sleep_min,
+        "sleep_prevented_by": sleep_prevented_by,
         "will_auto_sleep": will_auto_sleep,
         "error": error,
     }
@@ -502,23 +538,42 @@ def get_system_status(
     power_safe = policy["will_auto_sleep"] is False
     effective_awake = bool(proc_active or power_safe)
 
+    display_min = policy.get("display_sleep_minutes")
+    prevented_by = list(policy.get("sleep_prevented_by") or [])
+
     if effective_awake:
         risk_level = "safe"
         if proc_active and power_safe:
             summary = "已开启双保险保活：系统插电从不休眠，且进程级保活正在运行。"
         elif proc_active:
-            s_txt = f"（系统原设置为 {policy['standby_ac_minutes']} 分钟后睡眠，当前已被进程保活拦截）" if policy["standby_ac_minutes"] else ""
+            if policy["platform"] == "macos" and display_min and policy["standby_ac_minutes"]:
+                s_txt = f"（系统原设置为 {display_min} 分钟后熄屏、熄屏 {policy['standby_ac_minutes']} 分钟后睡眠，当前已被进程保活拦截）"
+            elif policy["standby_ac_minutes"]:
+                s_txt = f"（系统原设置为 {policy['standby_ac_minutes']} 分钟后睡眠，当前已被进程保活拦截）"
+            else:
+                s_txt = ""
             summary = f"进程级保活运行中：主机不会自动休眠，显示器可正常熄屏省电{s_txt}。"
         else:
             summary = "系统电源策略已设为插电从不休眠，后台采集不会因休眠中断。"
     elif policy["will_auto_sleep"] is True:
         risk_level = "warning"
-        parts = []
-        if policy["standby_ac_minutes"]:
-            parts.append(f"接通电源 {policy['standby_ac_minutes']} 分钟后自动睡眠")
-        if policy["hibernate_ac_minutes"]:
-            parts.append(f"{policy['hibernate_ac_minutes']} 分钟后自动休眠")
-        summary = f"存在断采风险：当前系统{'、'.join(parts)}，建议启用下方保活方案。"
+        if policy["platform"] == "macos":
+            sleep_m = policy["standby_ac_minutes"]
+            if display_min and display_min > 0 and sleep_m:
+                base = f"系统设为 {display_min} 分钟后熄屏，熄屏 {sleep_m} 分钟后自动睡眠（合计约 {display_min + sleep_m} 分钟）"
+            elif display_min == 0 and sleep_m:
+                base = f"系统显示器设为从不熄屏，系统睡眠阈值为 {sleep_m} 分钟"
+            else:
+                base = f"当前系统空闲 {sleep_m} 分钟后自动睡眠"
+            ext_hint = f"；当前有其他进程临时阻止睡眠（{', '.join(prevented_by[:4])}），退出后仍可能休眠" if prevented_by else ""
+            summary = f"存在断采风险：{base}{ext_hint}，如需持续定时采集建议启用下方保活方案。"
+        else:
+            parts = []
+            if policy["standby_ac_minutes"]:
+                parts.append(f"接通电源 {policy['standby_ac_minutes']} 分钟后自动睡眠")
+            if policy["hibernate_ac_minutes"]:
+                parts.append(f"{policy['hibernate_ac_minutes']} 分钟后自动休眠")
+            summary = f"存在断采风险：当前系统{'、'.join(parts)}，建议启用下方保活方案。"
     else:
         risk_level = "unknown"
         summary = policy["error"] or "未能读取系统电源超时设置，建议直接开启【方案 A · 进程级保活】。"
@@ -538,6 +593,8 @@ def get_system_status(
             "saved_power_plan": settings.get("saved_power_plan"),
             "standby_ac_minutes": policy["standby_ac_minutes"],
             "hibernate_ac_minutes": policy["hibernate_ac_minutes"],
+            "display_sleep_minutes": display_min,
+            "sleep_prevented_by": prevented_by,
             "will_auto_sleep": policy["will_auto_sleep"],
             "effective_awake": effective_awake,
             "risk_level": risk_level,

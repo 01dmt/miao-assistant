@@ -297,7 +297,7 @@ def get_watched_daily(
                 SELECT report_date, entity_id, metric, value
                 FROM warehouse_metric
                 WHERE shop = ? AND dataset = 'alimama.campaigns' AND report_date IN ({placeholders})
-                  AND metric IN ('charge', 'click', 'alipayDirNum', 'alipayInshopAmt', 'cartInshopNum', 'itemColInshopNum')
+                  AND metric IN ('charge', 'adPv', 'click', 'alipayDirNum', 'alipayInshopAmt', 'cartInshopNum', 'itemColInshopNum')
                 """,
                 (active_shop, *settled_dates),
             ):
@@ -322,10 +322,11 @@ def get_watched_daily(
                 if watched_order and iid not in watched_order:
                     continue
                 bucket = ad_by_item_day.setdefault((iid, dt), {}).setdefault(
-                    ch, {"spend": 0.0, "gmv": 0.0, "clicks": 0.0, "dir_orders": 0.0, "carts": 0.0, "collects": 0.0}
+                    ch, {"spend": 0.0, "gmv": 0.0, "impressions": 0.0, "clicks": 0.0, "dir_orders": 0.0, "carts": 0.0, "collects": 0.0}
                 )
                 bucket["spend"] += cm.get("charge", 0.0)
                 bucket["gmv"] += cm.get("alipayInshopAmt", 0.0)
+                bucket["impressions"] += cm.get("adPv", 0.0)
                 bucket["clicks"] += cm.get("click", 0.0)
                 bucket["dir_orders"] += cm.get("alipayDirNum", 0.0)
                 bucket["carts"] += cm.get("cartInshopNum", 0.0)
@@ -405,6 +406,7 @@ def get_watched_daily(
                         "ztc_spend": round(ztc["spend"], 2) if ztc else None,
                         "ztc_gmv": round(ztc["gmv"], 2) if ztc else None,
                         "ztc_roi": round(ztc["gmv"] / ztc["spend"], 2) if (ztc and ztc["spend"] > 0) else None,
+                        "ztc_impressions": ztc["impressions"] if ztc else None,
                         "ztc_clicks": ztc["clicks"] if ztc else None,
                         "ztc_dir_orders": ztc["dir_orders"] if ztc else None,
                         "ztc_carts": ztc["carts"] if ztc else None,
@@ -412,6 +414,7 @@ def get_watched_daily(
                         "crowd_spend": round(crw["spend"], 2) if crw else None,
                         "crowd_gmv": round(crw["gmv"], 2) if crw else None,
                         "crowd_roi": round(crw["gmv"] / crw["spend"], 2) if (crw and crw["spend"] > 0) else None,
+                        "crowd_impressions": crw["impressions"] if crw else None,
                         "crowd_clicks": crw["clicks"] if crw else None,
                         "crowd_dir_orders": crw["dir_orders"] if crw else None,
                         "crowd_carts": crw["carts"] if crw else None,
@@ -419,6 +422,7 @@ def get_watched_daily(
                         "site_spend": round(sit["spend"], 2) if sit else None,
                         "site_gmv": round(sit["gmv"], 2) if sit else None,
                         "site_roi": round(sit["gmv"] / sit["spend"], 2) if (sit and sit["spend"] > 0) else None,
+                        "site_impressions": sit["impressions"] if sit else None,
                         "site_clicks": sit["clicks"] if sit else None,
                         "site_dir_orders": sit["dir_orders"] if sit else None,
                         "site_carts": sit["carts"] if sit else None,

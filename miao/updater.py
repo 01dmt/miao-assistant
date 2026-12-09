@@ -202,13 +202,15 @@ def check_update(root: Path = ROOT, timeout: float = 8.0) -> dict[str, Any]:
         return res
 
     remote_ver = str(remote.get("version")).strip()
+    newer = is_newer_version(remote_ver, res["local_version"])
+    same_version = not newer and not is_newer_version(res["local_version"], remote_ver)
     res.update(
         {
             "remote_version": remote_ver,
             "released_at": str(remote.get("released_at") or ""),
             "notes": str(remote.get("notes") or ""),
             "source_used": source_used,
-            "has_update": is_newer_version(remote_ver, res["local_version"]),
+            "has_update": newer or (same_version and _components_need_sync(root, remote)),
         }
     )
     return res
@@ -274,16 +276,27 @@ def _copy_tree_safe(src_root: Path, dst_root: Path) -> int:
     return updated_count
 
 
-def _read_installed_components_rev(root: Path, local_version: dict[str, Any]) -> str:
-    marker = root / COMPONENTS_REV_REL
-    if marker.is_file():
-        try:
-            val = marker.read_text(encoding="utf-8").strip()
-            if val:
-                return val
-        except OSError:
-            pass
-    return str(local_version.get("components_rev") or "").strip()
+def _read_installed_components_rev(root: Path) -> str:
+    try:
+        return (root / COMPONENTS_REV_REL).read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError):
+        return ""
+
+
+def _component_targets(root: Path) -> dict[str, Path]:
+    parent = root.resolve().parent
+    paths = {
+        "sycm-cli": parent / "sycm-cli",
+        "alimama": parent / "alimama",
+        "runtime-packages": parent / "runtime" / "python" / "Lib" / "site-packages",
+    }
+    return {name: path for name, path in paths.items() if path.is_dir() and not (path / ".git").exists()}
+
+
+def _components_need_sync(root: Path, version: dict[str, Any]) -> bool:
+    rev = str(version.get("components_rev") or "").strip()
+    url = str(version.get("components_zip_url") or "").strip()
+    return bool(rev and url and rev != _read_installed_components_rev(root) and _component_targets(root))
 
 
 def _write_installed_components_rev(root: Path, rev: str) -> None:
@@ -305,15 +318,8 @@ def _sync_sibling_components(
     timeout: float = 90.0,
 ) -> dict[str, Any]:
     """Download and safely update sibling sycm-cli / alimama / bundled site-packages (portable/Docker only)."""
-    parent = root.resolve().parent
-    sycm_dst = parent / "sycm-cli"
-    alimama_dst = parent / "alimama"
-    site_pkgs_dst = parent / "runtime" / "python" / "Lib" / "site-packages"
-
-    can_update_sycm = sycm_dst.is_dir() and not (sycm_dst / ".git").exists()
-    can_update_alimama = alimama_dst.is_dir() and not (alimama_dst / ".git").exists()
-    can_update_pkgs = site_pkgs_dst.is_dir()
-    if not (can_update_sycm or can_update_alimama or can_update_pkgs):
+    targets = _component_targets(root)
+    if not targets:
         return {"skipped": True, "updated_files": 0, "targets": []}
 
     sep = "&" if "?" in components_zip_url else "?"
@@ -347,18 +353,13 @@ def _sync_sibling_components(
         else:
             comp_root = extract_dir
 
-        if can_update_sycm and (comp_root / "sycm-cli").is_dir():
-            n = _copy_tree_safe(comp_root / "sycm-cli", sycm_dst)
+        missing = [name for name in targets if not (comp_root / name).is_dir()]
+        if missing:
+            raise ValueError(f"组件更新包缺少：{', '.join(missing)}")
+        for name, target in targets.items():
+            n = _copy_tree_safe(comp_root / name, target)
             updated_total += n
-            targets_updated.append(f"sycm-cli({n})")
-        if can_update_alimama and (comp_root / "alimama").is_dir():
-            n = _copy_tree_safe(comp_root / "alimama", alimama_dst)
-            updated_total += n
-            targets_updated.append(f"alimama({n})")
-        if can_update_pkgs and (comp_root / "runtime-packages").is_dir():
-            n = _copy_tree_safe(comp_root / "runtime-packages", site_pkgs_dst)
-            updated_total += n
-            targets_updated.append(f"runtime-packages({n})")
+            targets_updated.append(f"{name}({n})")
 
     return {
         "skipped": False,
@@ -374,7 +375,6 @@ def apply_update(root: Path = ROOT, timeout: float = 60.0) -> dict[str, Any]:
 
     try:
         local = load_local_version(root)
-        prev_comp_rev = _read_installed_components_rev(root, local)
         repo = local["repo"]
         branch = local["branch"]
         custom_zip_url = str(local.get("zip_url") or "").strip()
@@ -420,27 +420,24 @@ def apply_update(root: Path = ROOT, timeout: float = 60.0) -> dict[str, Any]:
             if not (src_root / "miao" / "server.py").is_file():
                 raise ValueError("更新包结构异常（缺少 miao/server.py），已中止覆盖")
 
+            release = load_local_version(src_root)
+            components_updated = 0
+            components_targets: list[str] = []
+            if _components_need_sync(root, release):
+                try:
+                    comp_res = _sync_sibling_components(
+                        root, str(release["components_zip_url"]).strip(), local["mirrors"], timeout=max(timeout, 90.0)
+                    )
+                except Exception as exc:
+                    return {"ok": False, "error": f"底层组件同步失败，主程序未更新：{exc}"}
+                components_updated = comp_res["updated_files"]
+                components_targets = comp_res["targets"]
+
             updated_files = _copy_tree_safe(src_root, root)
+            if components_targets:
+                _write_installed_components_rev(root, str(release["components_rev"]).strip())
 
         new_local = load_local_version(root)
-        new_comp_rev = str(new_local.get("components_rev") or "").strip()
-        comp_zip_url = str(new_local.get("components_zip_url") or "").strip()
-        components_updated = 0
-        components_targets: list[str] = []
-        components_warning = ""
-        if new_comp_rev and comp_zip_url and new_comp_rev != prev_comp_rev:
-            try:
-                comp_res = _sync_sibling_components(
-                    root, comp_zip_url, new_local.get("mirrors", []), timeout=max(timeout, 90.0)
-                )
-                components_updated = int(comp_res.get("updated_files") or 0)
-                components_targets = list(comp_res.get("targets") or [])
-                _write_installed_components_rev(root, new_comp_rev)
-            except Exception as exc:
-                components_warning = f"主程序已更新，但底层组件同步失败（下次更新将自动重试）：{exc}"
-        elif new_comp_rev:
-            _write_installed_components_rev(root, new_comp_rev)
-
         return {
             "ok": True,
             "from_version": str(local.get("version") or "0.0.0"),
@@ -449,7 +446,7 @@ def apply_update(root: Path = ROOT, timeout: float = 60.0) -> dict[str, Any]:
             "updated_files": updated_files + components_updated,
             "components_updated": components_updated,
             "components_targets": components_targets,
-            "components_warning": components_warning,
+            "components_warning": "",
             "source_used": source_used,
             "restart_required": True,
             "updated_at": _now_iso(),
