@@ -1,7 +1,7 @@
 {
-  "version": "1.0.36",
-  "released_at": "2026-12-08",
-  "notes": "上线通知渠道 V2（新增钉钉加签机器人、多实例渠道与按场景订阅、通知消息实时预览与单渠道测试）；热更新引擎升级支持同步覆盖同级 sycm-cli、alimama 与便携版 Python 依赖（如 xlrd），后续升级取数引擎与依赖也可一键热更",
+  "version": "1.0.37",
+  "released_at": "2026-12-09",
+  "notes": "升级 AI 配置 V3.2（OpenAI 兼容/场景卡片/投喂数据勾选）、三端账号与连接 V2（含店铺头像缓存与系统保活）、首次使用指南 V2 及 A/B 测试",
   "repo": "01dmt/miao-assistant",
   "branch": "main",
   "components_rev": "2026-12-08-1",
