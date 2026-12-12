@@ -222,11 +222,15 @@ def _int_param(qs: dict[str, list[str]], key: str, default: int) -> int:
         return default
 
 
-def _trigger_async_sync(db_path: Path, job_id: str, *, trigger: str = "ui") -> dict:
-    return _trigger_async_sync_jobs(db_path, [job_id], trigger=trigger)
+def _trigger_async_sync(
+    db_path: Path, job_id: str, *, trigger: str = "ui", shop: str | None = None,
+) -> dict:
+    return _trigger_async_sync_jobs(db_path, [job_id], trigger=trigger, shop=shop)
 
 
-def _trigger_async_sync_jobs(db_path: Path, job_ids: list[str], *, trigger: str = "ui") -> dict:
+def _trigger_async_sync_jobs(
+    db_path: Path, job_ids: list[str], *, trigger: str = "ui", shop: str | None = None,
+) -> dict:
     clean_ids = [j for j in job_ids if j]
     if not clean_ids:
         return {"accepted": False, "running": False, "job_id": None, "message": "没有可执行的采集任务"}
@@ -259,7 +263,9 @@ def _trigger_async_sync_jobs(db_path: Path, job_ids: list[str], *, trigger: str 
         try:
             for jid in clean_ids:
                 try:
-                    res = collector.run_sync_job(db_path, jid, trigger=trigger, progress_cb=make_progress(jid))
+                    res = collector.run_sync_job(
+                        db_path, jid, trigger=trigger, shop=shop, progress_cb=make_progress(jid),
+                    )
                     with _SYNC_LOCK:
                         _ACTIVE_SYNC["last_result"] = res
                         _ACTIVE_SYNC["logs"] = res.get("logs", [])[-30:]
@@ -848,7 +854,8 @@ def make_handler(
                         self._send_json({"jobs": mq.list_sync_jobs(conn)})
                 elif path == "/api/sync/trigger":
                     job_id = str(body.get("job_id") or "watched_hourly").strip()
-                    self._send_json(_trigger_async_sync(db_path, job_id))
+                    shop_arg = str(body.get("shop") or "").strip() or None
+                    self._send_json(_trigger_async_sync(db_path, job_id, shop=shop_arg))
                 elif path == "/api/sync/backfill_daily":
                     lookback = int(body.get("lookback_days") or 30)
                     dates_arg = body.get("dates")

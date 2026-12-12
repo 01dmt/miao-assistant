@@ -1354,6 +1354,7 @@ def run_sync_job(
             result,
             trigger=trigger,
             is_hourly_job=is_hourly,
+            shop=active_shop,
         )
         if nres and not nres.get("skipped"):
             result["notify"] = nres

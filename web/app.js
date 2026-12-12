@@ -368,7 +368,7 @@
 
   async function triggerSync(jobId = "watched_hourly") {
     try {
-      const res = await postJson("/api/sync/trigger", { job_id: jobId });
+      const res = await postJson("/api/sync/trigger", { job_id: jobId, shop: state.shop });
       updateSyncPill(true, res.message || "采集中...");
       renderSyncPanel({
         running: true,

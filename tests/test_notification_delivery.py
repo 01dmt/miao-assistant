@@ -1,11 +1,14 @@
+import json
 import sqlite3
 from contextlib import ExitStack
 from datetime import datetime, timedelta
+from http.server import HTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
 import unittest
 from unittest.mock import patch
+from urllib.request import Request, urlopen
 
 from miao import collector, notify, query, server
 from miao.config import CN
@@ -125,6 +128,56 @@ class NotificationDeliveryTests(unittest.TestCase):
                 "SELECT shop, business_date, scene, event_key, instance_id, state, attempts "
                 "FROM notification_delivery ORDER BY shop, business_date, scene, event_key, instance_id"
             ).fetchall()
+
+    def test_live_sync_http_keeps_explicit_shop_in_collection_report_and_ledger(self):
+        other_shop, other_item = "第二店铺", "000000002"
+        self.now = self.now.replace(hour=10, minute=0)
+        self.configure(("hourly", ["hourly_report"]))
+        collector.save_sync_job(self.db, {
+            "job_id": "qa_hourly", "name": "小时采集", "target_mode": "watched",
+            "capabilities": ["sycm.item_overview"], "schedule_hourly": True,
+        })
+        with sqlite3.connect(self.db) as conn:
+            self.watch(conn, other_shop, other_item)
+
+        default_shop = collector._infer_shop(self.db)
+        shop, item = (other_shop, other_item) if default_shop == SHOP else (SHOP, ITEM)
+        with sqlite3.connect(self.db) as conn:
+            conn.execute(
+                "UPDATE watched_items SET alias = '目标商品' WHERE shop = ? AND item_id = ?", (shop, item),
+            )
+        fetched = []
+
+        def fetch(platform, args, **kwargs):
+            fetched.extend(arg for arg in args if arg.startswith("itemId="))
+            return {"code": 0, "data": {"data": {"payAmt": 123}}}
+
+        with HTTPServer(("127.0.0.1", 0), server.make_handler(self.db)) as httpd:
+            http_thread = Thread(target=httpd.handle_request, daemon=True)
+            http_thread.start()
+            request = Request(
+                f"http://127.0.0.1:{httpd.server_port}/api/sync/trigger",
+                data=json.dumps({"job_id": "qa_hourly", "shop": shop}).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+            with patch.object(server.threading, "Thread", InlineThread), \
+                 patch.dict(server._ACTIVE_SYNC, running=False), \
+                 patch.object(collector, "_call_json_cli", side_effect=fetch):
+                with urlopen(request, timeout=5) as response:
+                    self.assertTrue(json.load(response)["accepted"])
+            http_thread.join(timeout=5)
+
+        self.assertEqual(fetched, [f"itemId={item}"])
+        with sqlite3.connect(self.db) as conn:
+            rows = conn.execute(
+                "SELECT shop, entity_id FROM warehouse_row WHERE dataset='sycm.live_item_overview'"
+            ).fetchall()
+        self.assertEqual(rows, [(shop, item)])
+        self.assertEqual(len(self.deliveries), 1)
+        self.assertIn("「目标商品」", self.deliveries[0][3])
+        self.assertEqual(self.ledger(), [
+            (shop, self.now.date().isoformat(), "hourly_report", "10:00", "hourly", "sent", 1),
+        ])
 
     def test_precompleted_yesterday_and_restart(self):
         self.configure(("daily", ["daily_summary"]))
