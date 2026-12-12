@@ -139,20 +139,130 @@
     const diff = Number(cur) / Number(prev) - 1;
     return `<span class="${diff >= 0 ? "delta-up" : "delta-down"}">${diff >= 0 ? "+" : ""}${(diff * 100).toFixed(1)}%</span>`;
   };
-  const calcFeeAndRoi = (m) => {
-    if (!m) return { feeRatio: null, roi: null, attributedAmount: null };
-    const totalSpend = (isNum(m.ztc_spend) ? Math.max(0, Number(m.ztc_spend)) : 0)
-      + (isNum(m.crowd_spend) ? Math.max(0, Number(m.crowd_spend)) : 0)
-      + (isNum(m.site_spend) ? Math.max(0, Number(m.site_spend)) : 0);
-    const payAmt = isNum(m.pay_amt) ? Number(m.pay_amt) : null;
-    const feeRatio = (payAmt !== null && payAmt > 0 && totalSpend > 0) ? totalSpend / payAmt : null;
-    const attributedValues = [m.ztc_gmv, m.crowd_gmv, m.site_gmv].filter(isNum);
-    const attributedAmount = attributedValues.length
-      ? attributedValues.reduce((sum, value) => sum + Number(value), 0)
-      : null;
-    const roi = (attributedAmount !== null && totalSpend > 0) ? attributedAmount / totalSpend : null;
-    return { feeRatio, roi, attributedAmount };
-  };
+  // Preserve decimal inputs through addition and halfway rounding.
+  function reportDecimal(value) {
+    if ((typeof value !== "number" && typeof value !== "string") || !isNum(value)) return null;
+    const match = String(value).trim().match(/^([+-]?)(\d*)(?:\.(\d*))?(?:e([+-]?\d+))?$/i);
+    if (!match) return null;
+    const [, sign, integer, fraction = "", exponent = "0"] = match;
+    if (!integer && !fraction) return null;
+    const places = fraction.length - Number(exponent);
+    if (!Number.isSafeInteger(places) || Math.abs(places) > 400) return null;
+    return { units: BigInt(`${sign}${integer}${fraction}`), places };
+  }
+
+  function sumReportAmounts(amounts) {
+    if (!amounts.length || amounts.includes(null)) return null;
+    const places = Math.max(...amounts.map((amount) => amount.places));
+    const units = amounts.reduce((sum, amount) => sum + amount.units * 10n ** BigInt(places - amount.places), 0n);
+    return { units, places };
+  }
+
+  const reportAmountNumber = (amount) => amount ? Number(`${amount.units}e${-amount.places}`) : null;
+
+  function divideReportAmounts(numerator, denominator, digits) {
+    if (!numerator || !denominator || denominator.units === 0n) return null;
+    const places = digits + denominator.places - numerator.places;
+    let dividend = numerator.units * 10n ** BigInt(Math.max(places, 0));
+    let divisor = denominator.units * 10n ** BigInt(Math.max(-places, 0));
+    const sign = (dividend < 0n) === (divisor < 0n) ? 1n : -1n;
+    if (dividend < 0n) dividend = -dividend;
+    if (divisor < 0n) divisor = -divisor;
+    const rounded = (2n * dividend + divisor) / (2n * divisor);
+    return reportAmountNumber({ units: sign * rounded, places: digits });
+  }
+
+  const REPORT_AD_CHANNELS = [
+    { key: "ztc", label: "直通车", color: "#2563eb" },
+    { key: "crowd", label: "人群推广", color: "#f97316" },
+    { key: "site", label: "全站推广", color: "#10b981" },
+  ];
+  const REPORT_AD_FIELDS = ["impressions", "clicks", "ad_orders", "dir_orders", "carts", "collects"];
+
+  function calculateReportPaidMetrics(m, comparablePayWindow = true) {
+    const channels = {};
+    const spendAmounts = [];
+    const attributedAmounts = [];
+    for (const { key } of REPORT_AD_CHANNELS) {
+      const active = m[`${key}_active`];
+      const spend = reportDecimal(m[`${key}_spend`]);
+      const attributed = reportDecimal(m[`${key}_gmv`]);
+      const participates = active !== false && (active === true || spend !== null || attributed !== null
+        || REPORT_AD_FIELDS.some((field) => reportDecimal(m[`${key}_${field}`]) !== null));
+      channels[key] = {
+        participates,
+        spend: participates ? reportAmountNumber(spend) : null,
+        attributed: participates ? reportAmountNumber(attributed) : null,
+        roi: participates ? divideReportAmounts(attributed, spend, 2) : null,
+      };
+      if (participates) {
+        spendAmounts.push(spend);
+        attributedAmounts.push(attributed);
+      }
+    }
+    if (REPORT_AD_CHANNELS.every(({ key }) => m[`${key}_active`] === false)) {
+      spendAmounts.push(reportDecimal(0));
+      attributedAmounts.push(reportDecimal(0));
+    }
+    const spend = sumReportAmounts(spendAmounts);
+    const attributed = sumReportAmounts(attributedAmounts);
+    const pay = reportDecimal(m.pay_amt);
+    return {
+      channels,
+      spend: reportAmountNumber(spend),
+      attributedAmount: reportAmountNumber(attributed),
+      roi: divideReportAmounts(attributed, spend, 2),
+      // The report displays the fee ratio to one decimal place as a percentage.
+      feeRatio: comparablePayWindow && pay?.units > 0n ? divideReportAmounts(spend, pay, 3) : null,
+    };
+  }
+
+  function hourlyReportWindows(row, isDelta, slots) {
+    const sources = [
+      ["商品", row.rank_window], ["推广", row.ad_window], ["搜索", row.flow_window],
+    ];
+    const windows = sources.map(([, window]) => {
+      const match = String(window ?? "").match(/^(\d\d:\d\d)\s*→\s*(\d\d:\d\d)$/);
+      return match ? { start: match[1], end: match[2] } : null;
+    });
+    const [rank, ads] = windows;
+    const comparablePayWindow = rank && ads
+      ? rank.end === ads.end && (!isDelta || rank.start === ads.start)
+      : row.rank_window === undefined && row.ad_window === undefined;
+    const minutes = (time) => Number(time.slice(0, 2)) * 60 + Number(time.slice(3));
+    const labels = sources.map(([label, rawWindow], index) => {
+      const window = windows[index];
+      if (!window) return `${label} ${rawWindow || "缺数据"}`;
+      const slot = slots[index];
+      const end = slot?.snapshot_at?.slice(11, 19) || window.end;
+      if (!isDelta) return `${label} 截至 ${end}`;
+      const start = slot?.prev_snapshot_at?.slice(11, 19) || window.start;
+      const span = minutes(window.end) - minutes(window.start);
+      const gap = window.start === "00:00" && !slot?.prev_snapshot_at && span > 81
+        ? "（自日初）" : span > 81 ? "（跨整点）" : "";
+      return `${label} ${start} → ${end}${gap}`;
+    });
+    return { label: labels.join(" · "), comparablePayWindow };
+  }
+
+  function dailyReportSource(row, paid) {
+    const m = row.metrics || {};
+    const item = [m.pay_amt, m.uv, m.pay_units, m.pay_buyers, m.cart_cnt, m.collect_cnt].some(isNum);
+    const search = [m.search_item_uv, m.search_item_pay_buyers].some(isNum);
+    const channels = Object.values(paid.channels);
+    let ads = paid.spend === 0 && paid.attributedAmount === 0 ? "无投放" : "缺数据";
+    if (channels.some((channel) => channel.participates)) {
+      ads = paid.spend === null || paid.attributedAmount === null ? "字段缺失" : "日结";
+    }
+    const hasNegativeRevision = channels.some((channel) => channel.spend < 0 || channel.attributed < 0);
+    return [
+      row.snapshot_time ? `快照 ${shortTs(row.snapshot_time)}` : null,
+      `商品 ${item ? "日结" : "缺数据"}`,
+      `推广 ${ads}`,
+      `搜索 ${search ? "日结" : "缺数据"}`,
+      hasNegativeRevision ? "推广含负值" : null,
+    ].filter(Boolean).join(" · ");
+  }
 
   async function api(path, params = {}) {
     const usp = new URLSearchParams();
@@ -174,13 +284,13 @@
     return data;
   }
 
-  function renderDonutChart(slices) {
-    const total = slices.reduce((s, x) => s + Math.max(0, Number(x.value) || 0), 0);
+  function renderDonutChart(slices, total) {
+    const showShares = total > 0 && !slices.some((slice) => slice.value < 0);
     const R = 22, C = 2 * Math.PI * R;
     let offset = 0;
-    const arcs = total > 0
-      ? slices.filter((s) => (Number(s.value) || 0) > 0).map((s) => {
-          const val = Number(s.value) || 0;
+    const arcs = showShares
+      ? slices.filter((s) => s.value > 0).map((s) => {
+          const val = s.value;
           const len = (val / total) * C;
           const seg = `<circle cx="30" cy="30" r="${R}" fill="none" stroke="${s.color}" stroke-width="11"
             stroke-dasharray="${len.toFixed(2)} ${(C - len).toFixed(2)}"
@@ -192,11 +302,10 @@
       : `<circle cx="30" cy="30" r="${R}" fill="none" stroke="var(--border)" stroke-width="11" />`;
 
     const legend = slices.map((s) => {
-      const val = Math.max(0, Number(s.value) || 0);
-      const pct = total > 0 ? ((val / total) * 100).toFixed(1) + "%" : "0.0%";
+      const pct = showShares && s.value !== null ? fmtPct(s.value / total) : "";
       return `<div class="pie-legend-row">
         <span class="pie-legend-left"><i class="pie-swatch" style="background:${s.color}"></i>${esc(s.label)}</span>
-        <span style="font-variant-numeric:tabular-nums;"><strong>${fmtCny(val, 0)}</strong> <span style="color:var(--muted);">${pct}</span></span>
+        <span style="font-variant-numeric:tabular-nums;"><strong>${fmtCny(s.value, 2)}</strong> <span style="color:var(--muted);">${pct}</span></span>
       </div>`;
     }).join("");
 
@@ -211,14 +320,18 @@
     if (!rows.length) return `<div class="empty-state">暂无数据</div>`;
     const W = Math.max(460, rows.length * 36), H = 175, padL = 42, padR = 12, padT = 16, padB = 28;
     const innerW = W - padL - padR, innerH = H - padT - padB;
-    const maxV = Math.max(...rows.map((r) => Number(r[yKey]) || 0), 1);
+    const values = rows.map((r) => Number(r[yKey]) || 0);
+    const maxV = Math.max(1, ...values);
+    const minV = Math.min(0, ...values);
+    const scale = innerH / (maxV - minV);
+    const zeroY = padT + maxV * scale;
     const step = innerW / rows.length;
     const barW = Math.max(10, Math.min(24, step * 0.58));
     const bars = rows.map((r, i) => {
       const v = Number(r[yKey]) || 0;
-      const h = (v / maxV) * innerH;
+      const h = Math.abs(v) * scale;
       const x = padL + i * step + (step - barW) / 2;
-      const y = padT + innerH - h;
+      const y = v >= 0 ? zeroY - h : zeroY;
       return `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" rx="3" fill="${color}"><title>${esc(r.title || r[xKey])} ${label}: ${v}</title></rect>
               <text x="${(x + barW / 2).toFixed(1)}" y="${H - 8}" text-anchor="middle" font-size="10" fill="var(--muted)">${esc(r[xKey])}时</text>`;
     }).join("");
@@ -666,7 +779,7 @@
     downloadCsvRecords(records, filename);
   }
 
-  function downloadDailyTable(rows, filename) {
+  function downloadDailyTable(rows, itemId, filename) {
     const columns = [
       "日期", "成交金额", "访客", "支付件数", "支付人数", "支付率",
       "加购", "加购率", "收藏", "收藏率",
@@ -674,6 +787,7 @@
       "直通车花费", "直通车ROI", "直通车PPC", "直通车点击", "直通车成交", "直通车转化率", "直通车加购", "直通车加购率", "直通车收藏", "直通车收藏率",
       "人群花费", "人群ROI", "人群PPC", "人群点击", "人群成交", "人群转化率", "人群加购", "人群加购率", "人群收藏", "人群收藏率",
       "全站花费", "全站ROI", "全站PPC", "全站点击", "全站成交", "全站转化率", "全站加购", "全站加购率", "全站收藏", "全站收藏率",
+      "商品 ID", "付费合计", "归因成交", "数据来源",
     ];
     const integer = (v) => (isNum(v) ? Math.round(Number(v)) : "");
     const amount = (v) => (isNum(v) ? Number(v).toFixed(2) : "");
@@ -686,7 +800,7 @@
       columns,
       ...rows.map((r) => {
         const m = r.metrics || {};
-        const { feeRatio, roi } = calcFeeAndRoi(m);
+        const { feeRatio, roi, channels, spend, attributedAmount } = r.paid;
         return [
           r.date || "",
           amount(m.pay_amt),
@@ -703,9 +817,9 @@
           rate(m.search_item_pay_buyers, m.search_item_uv),
           isNum(feeRatio) ? fmtPct(feeRatio, 1) : "",
           isNum(roi) ? Number(roi).toFixed(2) : "",
-          amount(m.ztc_spend),
-          amount(m.ztc_roi),
-          amount(calcPpc(m.ztc_spend, m.ztc_clicks)),
+          amount(channels.ztc.spend),
+          amount(channels.ztc.roi),
+          amount(calcPpc(channels.ztc.spend, m.ztc_clicks)),
           integer(m.ztc_clicks),
           integer(m.ztc_dir_orders),
           rate(m.ztc_dir_orders, m.ztc_clicks),
@@ -713,9 +827,9 @@
           rate(m.ztc_carts, m.ztc_clicks),
           integer(m.ztc_collects),
           rate(m.ztc_collects, m.ztc_clicks),
-          amount(m.crowd_spend),
-          amount(m.crowd_roi),
-          amount(calcPpc(m.crowd_spend, m.crowd_clicks)),
+          amount(channels.crowd.spend),
+          amount(channels.crowd.roi),
+          amount(calcPpc(channels.crowd.spend, m.crowd_clicks)),
           integer(m.crowd_clicks),
           integer(m.crowd_dir_orders),
           rate(m.crowd_dir_orders, m.crowd_clicks),
@@ -723,9 +837,9 @@
           rate(m.crowd_carts, m.crowd_clicks),
           integer(m.crowd_collects),
           rate(m.crowd_collects, m.crowd_clicks),
-          amount(m.site_spend),
-          amount(m.site_roi),
-          amount(calcPpc(m.site_spend, m.site_clicks)),
+          amount(channels.site.spend),
+          amount(channels.site.roi),
+          amount(calcPpc(channels.site.spend, m.site_clicks)),
           integer(m.site_clicks),
           integer(m.site_dir_orders),
           rate(m.site_dir_orders, m.site_clicks),
@@ -733,6 +847,10 @@
           rate(m.site_carts, m.site_clicks),
           integer(m.site_collects),
           rate(m.site_collects, m.site_clicks),
+          itemId,
+          amount(spend),
+          amount(attributedAmount),
+          r.sourceLabel,
         ];
       }),
     ];
@@ -1961,31 +2079,34 @@
     const activeLink = board.find((b) => b.item_id === state.hourlyFocusItemId) || null;
     const allRows = activeLink ? activeLink.rows : [];
     const daysOpt = state.dailyRangeDays || "14";
-    const linkRows = daysOpt === "all" ? allRows : allRows.slice(-Number(daysOpt));
-
-    if (!state.dailyPaidDate || !linkRows.some((r) => r.date === state.dailyPaidDate)) {
-      state.dailyPaidDate = linkRows.length ? linkRows[linkRows.length - 1].date : "";
+    const endDate = data.date_range?.max_date || allRows.at(-1)?.date;
+    const rowsByDate = new Map(allRows.map((row) => [row.date, row]));
+    const linkRows = [];
+    if (activeLink && endDate && (daysOpt !== "all" || allRows.length)) {
+      const start = new Date(`${daysOpt === "all" ? allRows[0].date : endDate}T00:00:00Z`);
+      if (daysOpt !== "all") start.setUTCDate(start.getUTCDate() - Number(daysOpt) + 1);
+      const end = new Date(`${endDate}T00:00:00Z`);
+      for (const day = start; day <= end; day.setUTCDate(day.getUTCDate() + 1)) {
+        const date = day.toISOString().slice(0, 10);
+        const row = rowsByDate.get(date) || { date, missing: true, metrics: {} };
+        const paid = calculateReportPaidMetrics(row.metrics || {});
+        linkRows.push({ ...row, paid, sourceLabel: dailyReportSource(row, paid) });
+      }
     }
+    const displayRows = [...linkRows].reverse();
     const paidRow = linkRows.find((r) => r.date === state.dailyPaidDate)
-      || (linkRows.length ? linkRows[linkRows.length - 1] : null);
-    const pm = paidRow ? (paidRow.metrics || {}) : {};
-    const ztcSp = Math.max(0, Number(pm.ztc_spend) || 0);
-    const crwSp = Math.max(0, Number(pm.crowd_spend) || 0);
-    const sitSp = Math.max(0, Number(pm.site_spend) || 0);
-    const totalPaidSpend = ztcSp + crwSp + sitSp;
-    const linkPayAmt = isNum(pm.pay_amt) ? Number(pm.pay_amt) : null;
-    const { feeRatio: totalFeeRatio, roi: totalRoi, attributedAmount } = calcFeeAndRoi(pm);
-    const paidSlices = [
-      { label: "直通车", value: ztcSp, color: "#2563eb" },
-      { label: "人群推广", value: crwSp, color: "#f97316" },
-      { label: "全站推广", value: sitSp, color: "#10b981" },
-    ];
+      || displayRows.find((r) => !r.missing) || displayRows[0];
+    state.dailyPaidDate = paidRow?.date || "";
+    const { feeRatio: totalFeeRatio, roi: totalRoi, spend: totalPaidSpend, attributedAmount, channels } =
+      paidRow?.paid || calculateReportPaidMetrics({});
+    const linkPayAmt = paidRow?.metrics?.pay_amt;
+    const paidSlices = REPORT_AD_CHANNELS.map((channel) => ({ ...channel, value: channels[channel.key].spend }));
 
     const uvChartRows = linkRows.filter((r) => isNum(r.metrics?.uv)).map((r) => ({
       day: r.date.slice(5), title: r.date, val: Math.max(0, Number(r.metrics.uv) || 0),
     }));
-    const spendChartRows = linkRows.filter((r) => isNum(r.metrics?.ztc_spend)).map((r) => ({
-      day: r.date.slice(5), title: r.date, val: Math.max(0, Number(r.metrics.ztc_spend) || 0),
+    const spendChartRows = linkRows.filter((r) => isNum(r.paid.channels.ztc.spend)).map((r) => ({
+      day: r.date.slice(5), title: r.date, val: r.paid.channels.ztc.spend,
     }));
 
     const dailySwitcherHtml = renderProductSwitcherCard({
@@ -2048,11 +2169,11 @@
               <th class="num">ROI</th>
             </tr></thead>
             <tbody>
-              ${[...linkRows].reverse().map((r) => {
+              ${displayRows.map((r) => {
                 const m = r.metrics || {};
-                const { feeRatio, roi } = calcFeeAndRoi(m);
+                const { feeRatio, roi } = r.paid;
                 return `<tr>
-                  <td><strong>${esc(r.date)}</strong></td>
+                  <td><strong>${esc(r.date)}</strong><span class="sub-code">${esc(r.sourceLabel)}</span></td>
                   <td class="num col-group-start"><strong>${fmtCny(m.pay_amt, 2)}</strong></td>
                   <td class="num"><strong>${fmtInt(m.uv)}</strong></td>
                   <td class="num col-group-start"><strong>${fmtInt(m.pay_units)}</strong></td>
@@ -2089,7 +2210,7 @@
                 <div class="mini-kpi-label">综合 ROI</div>
                 <div class="mini-kpi-val">${isNum(totalRoi) ? fmtNum(totalRoi, 2) + "x" : "—"}</div>
               </div>
-              ${renderDonutChart(paidSlices)}
+              ${renderDonutChart(paidSlices, totalPaidSpend)}
             </div>
           </div>
 
@@ -2111,14 +2232,14 @@
                 <th class="num">全站收藏</th><th class="num">全站收藏率</th>
               </tr></thead>
               <tbody>
-                ${[...linkRows].reverse().map((r) => {
+                ${displayRows.map((r) => {
                   const m = r.metrics || {};
                   const active = paidRow && r.date === paidRow.date;
                   return `<tr class="clickable" data-daily-paid-date="${esc(r.date)}" style="${active ? "background:var(--accent-soft);" : ""}">
                     <td><strong>${esc(r.date)}</strong></td>
-                    <td class="num"><strong>${fmtCny(m.ztc_spend, 2)}</strong></td>
-                    <td class="num"><strong>${isNum(m.ztc_roi) ? fmtNum(m.ztc_roi, 2) : "—"}</strong></td>
-                    <td class="num">${fmtCny(calcPpc(m.ztc_spend, m.ztc_clicks), 2)}</td>
+                    <td class="num"><strong>${fmtCny(r.paid.channels.ztc.spend, 2)}</strong></td>
+                    <td class="num"><strong>${fmtNum(r.paid.channels.ztc.roi, 2)}</strong></td>
+                    <td class="num">${fmtCny(calcPpc(r.paid.channels.ztc.spend, m.ztc_clicks), 2)}</td>
                     <td class="num"><strong>${fmtInt(m.ztc_clicks)}</strong></td>
                     <td class="num"><strong>${fmtInt(m.ztc_dir_orders)}</strong></td>
                     <td class="num" style="color:var(--muted);">${fmtRate(m.ztc_dir_orders, m.ztc_clicks)}</td>
@@ -2126,9 +2247,9 @@
                     <td class="num" style="color:var(--muted);">${fmtRate(m.ztc_carts, m.ztc_clicks)}</td>
                     <td class="num"><strong>${fmtInt(m.ztc_collects)}</strong></td>
                     <td class="num" style="color:var(--muted);">${fmtRate(m.ztc_collects, m.ztc_clicks)}</td>
-                    <td class="num"><strong>${fmtCny(m.crowd_spend, 2)}</strong></td>
-                    <td class="num"><strong>${isNum(m.crowd_roi) ? fmtNum(m.crowd_roi, 2) : "—"}</strong></td>
-                    <td class="num">${fmtCny(calcPpc(m.crowd_spend, m.crowd_clicks), 2)}</td>
+                    <td class="num"><strong>${fmtCny(r.paid.channels.crowd.spend, 2)}</strong></td>
+                    <td class="num"><strong>${fmtNum(r.paid.channels.crowd.roi, 2)}</strong></td>
+                    <td class="num">${fmtCny(calcPpc(r.paid.channels.crowd.spend, m.crowd_clicks), 2)}</td>
                     <td class="num"><strong>${fmtInt(m.crowd_clicks)}</strong></td>
                     <td class="num"><strong>${fmtInt(m.crowd_dir_orders)}</strong></td>
                     <td class="num" style="color:var(--muted);">${fmtRate(m.crowd_dir_orders, m.crowd_clicks)}</td>
@@ -2136,9 +2257,9 @@
                     <td class="num" style="color:var(--muted);">${fmtRate(m.crowd_carts, m.crowd_clicks)}</td>
                     <td class="num"><strong>${fmtInt(m.crowd_collects)}</strong></td>
                     <td class="num" style="color:var(--muted);">${fmtRate(m.crowd_collects, m.crowd_clicks)}</td>
-                    <td class="num"><strong>${fmtCny(m.site_spend, 2)}</strong></td>
-                    <td class="num"><strong>${isNum(m.site_roi) ? fmtNum(m.site_roi, 2) : "—"}</strong></td>
-                    <td class="num">${fmtCny(calcPpc(m.site_spend, m.site_clicks), 2)}</td>
+                    <td class="num"><strong>${fmtCny(r.paid.channels.site.spend, 2)}</strong></td>
+                    <td class="num"><strong>${fmtNum(r.paid.channels.site.roi, 2)}</strong></td>
+                    <td class="num">${fmtCny(calcPpc(r.paid.channels.site.spend, m.site_clicks), 2)}</td>
                     <td class="num"><strong>${fmtInt(m.site_clicks)}</strong></td>
                     <td class="num"><strong>${fmtInt(m.site_dir_orders)}</strong></td>
                     <td class="num" style="color:var(--muted);">${fmtRate(m.site_dir_orders, m.site_clicks)}</td>
@@ -2197,12 +2318,11 @@
     });
     $("exportDailyTableBtn")?.addEventListener("click", () => {
       if (!activeLink || !linkRows.length) return;
-      const displayRows = [...linkRows].reverse();
       const itemLabel = String(activeLink.alias || activeLink.item_id).replace(/[\\/:*?"<>|\s]+/g, "_");
       const rangeLabel = daysOpt === "all" ? `全部${linkRows.length}天` : `近${daysOpt}天`;
       const firstDate = linkRows[0]?.date || "";
       const lastDate = linkRows[linkRows.length - 1]?.date || "";
-      downloadDailyTable(displayRows, `日报_${itemLabel}_${rangeLabel}_${firstDate}_${lastDate}.csv`);
+      downloadDailyTable(displayRows, activeLink.item_id, `日报_${itemLabel}_${rangeLabel}_${firstDate}_${lastDate}.csv`);
     });
     $("backfillDailyBtn")?.addEventListener("click", async () => {
       try {
@@ -2246,7 +2366,25 @@
       state.hourlyFocusItemId = board.length ? board[0].item_id : "";
     }
     const activeLink = board.find((b) => b.item_id === state.hourlyFocusItemId) || null;
-    const linkRows = activeLink ? activeLink.rows : [];
+    const sourceByHour = [data.item_hourly || [], data.ad_hourly || [], flowRows]
+      .map((rows) => new Map(rows.map((row) => [row.hour, row])));
+    const linkRows = (activeLink?.rows || []).map((row) => {
+      const metrics = (isDelta ? row.delta : row.cumulative) || {};
+      const { label, comparablePayWindow } = hourlyReportWindows(
+        row, isDelta, sourceByHour.map((slots) => slots.get(row.hour)),
+      );
+      const paid = calculateReportPaidMetrics(metrics, comparablePayWindow);
+      const channels = Object.values(paid.channels);
+      const sourceLabel = [
+        label,
+        !comparablePayWindow && isNum(metrics.pay_amt) && paid.spend !== null
+          ? "商品与推广窗口不同，费比留空" : "",
+        channels.some((channel) => channel.participates) && (paid.spend === null || paid.attributedAmount === null)
+          ? "推广字段缺失" : "",
+        channels.some((channel) => channel.spend < 0 || channel.attributed < 0) ? "推广含负值" : "",
+      ].filter(Boolean).join(" · ");
+      return { ...row, metrics, paid, sourceLabel };
+    });
 
     const validPaidRows = linkRows.filter((r) => !r.missing);
     if (!state.hourlyPaidHour || !linkRows.some((r) => r.hour === state.hourlyPaidHour)) {
@@ -2256,18 +2394,10 @@
     }
     const paidRow = linkRows.find((r) => r.hour === state.hourlyPaidHour)
       || (validPaidRows.length ? validPaidRows[validPaidRows.length - 1] : null);
-    const pm = paidRow ? (isDelta ? paidRow.delta : paidRow.cumulative) : {};
-    const ztcSp = Math.max(0, Number(pm.ztc_spend) || 0);
-    const crwSp = Math.max(0, Number(pm.crowd_spend) || 0);
-    const sitSp = Math.max(0, Number(pm.site_spend) || 0);
-    const totalPaidSpend = ztcSp + crwSp + sitSp;
-    const linkPayAmt = isNum(pm.pay_amt) ? Number(pm.pay_amt) : null;
-    const { feeRatio: totalFeeRatio, roi: totalRoi, attributedAmount } = calcFeeAndRoi(pm);
-    const paidSlices = [
-      { label: "直通车", value: ztcSp, color: "#2563eb" },
-      { label: "人群推广", value: crwSp, color: "#f97316" },
-      { label: "全站推广", value: sitSp, color: "#10b981" },
-    ];
+    const { feeRatio: totalFeeRatio, roi: totalRoi, spend: totalPaidSpend, attributedAmount, channels } =
+      paidRow?.paid || calculateReportPaidMetrics({});
+    const linkPayAmt = paidRow?.metrics.pay_amt;
+    const paidSlices = REPORT_AD_CHANNELS.map((channel) => ({ ...channel, value: channels[channel.key].spend }));
 
     if (!state.hourlySelectedFlow || !flowRows.some((r) => r.hour === state.hourlySelectedFlow)) {
       state.hourlySelectedFlow = flowRows.length ? flowRows[flowRows.length - 1].hour : "";
@@ -2278,11 +2408,11 @@
     const selFocusFlow = focusFlowSeries.find((r) => r.hour === state.hourlySelectedFlow)
       || (focusFlowSeries.length ? focusFlowSeries[focusFlowSeries.length - 1] : null);
 
-    const uvChartRows = linkRows.filter((r) => isNum(isDelta ? r.delta.uv : r.cumulative.uv)).map((r) => ({
-      hour: r.hour.slice(0, 2), title: `${r.hour}`, val: Math.max(0, Number(isDelta ? r.delta.uv : r.cumulative.uv) || 0),
+    const uvChartRows = linkRows.filter((r) => isNum(r.metrics.uv)).map((r) => ({
+      hour: r.hour.slice(0, 2), title: r.hour, val: Number(r.metrics.uv),
     }));
-    const spendChartRows = linkRows.filter((r) => isNum(isDelta ? r.delta.ztc_spend : r.cumulative.ztc_spend)).map((r) => ({
-      hour: r.hour.slice(0, 2), title: `${r.hour}`, val: Math.max(0, Number(isDelta ? r.delta.ztc_spend : r.cumulative.ztc_spend) || 0),
+    const spendChartRows = linkRows.filter((r) => isNum(r.paid.channels.ztc.spend)).map((r) => ({
+      hour: r.hour.slice(0, 2), title: r.hour, val: r.paid.channels.ztc.spend,
     }));
 
     const alertsHtml = alerts.length
@@ -2375,10 +2505,10 @@
             </tr></thead>
             <tbody>
               ${[...linkRows].reverse().map((r) => {
-                const m = isDelta ? r.delta : r.cumulative;
-                const { feeRatio, roi } = calcFeeAndRoi(m);
+                const m = r.metrics;
+                const { feeRatio, roi } = r.paid;
                 return `<tr${r.missing ? ` style="opacity:0.55;"` : ""}>
-                  <td><strong>${esc(r.hour)}</strong>${!r.missing && isDelta && r.span_hours && r.span_hours > 1.35 ? `<span class="span-tag" title="距上一有效快照 ${r.span_hours.toFixed(1)} 小时">${r.span_hours.toFixed(1)}h</span>` : ""}</td>
+                  <td><strong>${esc(r.hour)}</strong><span class="sub-code">${esc(r.sourceLabel)}</span></td>
                   <td class="num col-group-start"><strong>${fmtCny(m.pay_amt, 2)}</strong></td>
                   <td class="num"><strong>${fmtInt(m.uv)}</strong></td>
                   <td class="num col-group-start"><strong>${fmtInt(m.pay_units)}</strong></td>
@@ -2403,6 +2533,7 @@
           <div class="paid-header-bar">
             <div>
               <div class="card-title">付费统计 · ${esc(paidRow?.hour || "—")} <span class="badge ${isDelta ? "amber" : "blue"}">${modeLabel}</span></div>
+              ${paidRow ? `<div class="card-sub">${esc(paidRow.sourceLabel)}</div>` : ""}
               <div class="card-sub" style="margin-top:3px;">直通车 · 人群推广 · 全站推广（万相台口径 · 直接成交笔数 · 点击下方任意整点行切换时段）</div>
               <div class="card-sub" style="margin-top:2px;">付费合计 <strong>${fmtCny(totalPaidSpend, 2)}</strong> ｜ 归因成交 <strong>${fmtCny(attributedAmount, 2)}</strong> ｜ 单品成交 <strong>${fmtCny(linkPayAmt, 2)}</strong></div>
             </div>
@@ -2415,7 +2546,7 @@
                 <div class="mini-kpi-label">综合 ROI</div>
                 <div class="mini-kpi-val">${isNum(totalRoi) ? fmtNum(totalRoi, 2) + "x" : "—"}</div>
               </div>
-              ${renderDonutChart(paidSlices)}
+              ${renderDonutChart(paidSlices, totalPaidSpend)}
             </div>
           </div>
 
@@ -2438,15 +2569,17 @@
               </tr></thead>
               <tbody>
                 ${[...linkRows].reverse().map((r) => {
-                  const m = isDelta ? r.delta : r.cumulative;
+                  const m = r.metrics;
                   const active = paidRow && r.hour === paidRow.hour;
-                  const badZtc = isDelta && isNum(m.ztc_spend) && m.ztc_spend >= (thresholds.high_spend_zero_dir_orders ?? 80) && (!m.ztc_dir_orders);
-                  const badCrw = isDelta && isNum(m.crowd_spend) && m.crowd_spend >= (thresholds.high_spend_zero_dir_orders ?? 80) && (!m.crowd_dir_orders);
+                  const { ztc, crowd, site } = r.paid.channels;
+                  const threshold = thresholds.high_spend_zero_dir_orders ?? 80;
+                  const badZtc = isDelta && ztc.spend !== null && ztc.spend >= threshold && isNum(m.ztc_dir_orders) && Number(m.ztc_dir_orders) === 0;
+                  const badCrw = isDelta && crowd.spend !== null && crowd.spend >= threshold && isNum(m.crowd_dir_orders) && Number(m.crowd_dir_orders) === 0;
                   return `<tr class="clickable" data-paid-hour="${esc(r.hour)}" style="${active ? "background:var(--accent-soft);" : ""}">
                     <td><strong>${esc(r.hour)}</strong></td>
-                    <td class="num" style="${badZtc ? "color:var(--red);font-weight:800;" : ""}"><strong>${fmtCny(m.ztc_spend, 2)}</strong></td>
-                    <td class="num"><strong>${isNum(m.ztc_roi) ? fmtNum(m.ztc_roi, 2) : "—"}</strong></td>
-                    <td class="num">${fmtCny(calcPpc(m.ztc_spend, m.ztc_clicks), 2)}</td>
+                    <td class="num" style="${badZtc ? "color:var(--red);font-weight:800;" : ""}"><strong>${fmtCny(ztc.spend, 2)}</strong></td>
+                    <td class="num"><strong>${fmtNum(ztc.roi, 2)}</strong></td>
+                    <td class="num">${fmtCny(calcPpc(ztc.spend, m.ztc_clicks), 2)}</td>
                     <td class="num"><strong>${fmtInt(m.ztc_clicks)}</strong></td>
                     <td class="num"><strong>${fmtInt(m.ztc_dir_orders)}</strong></td>
                     <td class="num" style="color:var(--muted);">${fmtRate(m.ztc_dir_orders, m.ztc_clicks)}</td>
@@ -2454,9 +2587,9 @@
                     <td class="num" style="color:var(--muted);">${fmtRate(m.ztc_carts, m.ztc_clicks)}</td>
                     <td class="num"><strong>${fmtInt(m.ztc_collects)}</strong></td>
                     <td class="num" style="color:var(--muted);">${fmtRate(m.ztc_collects, m.ztc_clicks)}</td>
-                    <td class="num" style="${badCrw ? "color:var(--red);font-weight:800;" : ""}"><strong>${fmtCny(m.crowd_spend, 2)}</strong></td>
-                    <td class="num"><strong>${isNum(m.crowd_roi) ? fmtNum(m.crowd_roi, 2) : "—"}</strong></td>
-                    <td class="num">${fmtCny(calcPpc(m.crowd_spend, m.crowd_clicks), 2)}</td>
+                    <td class="num" style="${badCrw ? "color:var(--red);font-weight:800;" : ""}"><strong>${fmtCny(crowd.spend, 2)}</strong></td>
+                    <td class="num"><strong>${fmtNum(crowd.roi, 2)}</strong></td>
+                    <td class="num">${fmtCny(calcPpc(crowd.spend, m.crowd_clicks), 2)}</td>
                     <td class="num"><strong>${fmtInt(m.crowd_clicks)}</strong></td>
                     <td class="num"><strong>${fmtInt(m.crowd_dir_orders)}</strong></td>
                     <td class="num" style="color:var(--muted);">${fmtRate(m.crowd_dir_orders, m.crowd_clicks)}</td>
@@ -2464,9 +2597,9 @@
                     <td class="num" style="color:var(--muted);">${fmtRate(m.crowd_carts, m.crowd_clicks)}</td>
                     <td class="num"><strong>${fmtInt(m.crowd_collects)}</strong></td>
                     <td class="num" style="color:var(--muted);">${fmtRate(m.crowd_collects, m.crowd_clicks)}</td>
-                    <td class="num">${fmtCny(m.site_spend, 2)}</td>
-                    <td class="num">${isNum(m.site_roi) ? fmtNum(m.site_roi, 2) : "—"}</td>
-                    <td class="num">${fmtCny(calcPpc(m.site_spend, m.site_clicks), 2)}</td>
+                    <td class="num">${fmtCny(site.spend, 2)}</td>
+                    <td class="num">${fmtNum(site.roi, 2)}</td>
+                    <td class="num">${fmtCny(calcPpc(site.spend, m.site_clicks), 2)}</td>
                     <td class="num">${fmtInt(m.site_clicks)}</td>
                     <td class="num">${fmtInt(m.site_dir_orders)}</td>
                     <td class="num" style="color:var(--muted);">${fmtRate(m.site_dir_orders, m.site_clicks)}</td>
