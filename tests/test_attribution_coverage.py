@@ -276,6 +276,25 @@ class AttributionCoverageTest(unittest.TestCase):
         self.assertIsNone(totals["spend"])
         self.assertEqual(totals["shop_channels"]["crowd"]["spend"], 10)
 
+    def test_daily_metrics_feed_shared_roi_and_fee_ratio(self):
+        self.watch("a")
+        self.mapping([("keyword", "9", "a")])
+        self.save("sycm.daily_items", "rank", [("a", "a", {}, {"payAmt": 1_000})])
+        for spend, attributed, roi, fee_ratio in (
+            (80, 250, 3.13, 0.08),
+            (0, 0, None, 0),
+            (80, None, None, 0.08),
+        ):
+            with self.subTest(spend=spend, attributed=attributed):
+                self.plans(DAY, "15d", [self.campaign("9", "onebpSearch", spend, attributed)])
+                board = query.get_watched_daily(self.conn, SHOP)["link_daily_board"]
+                metrics = board[0]["rows"][0]["metrics"]
+                totals = calculate_paid_metrics(metrics)
+                self.assertEqual(metrics["ztc_roi"], roi)
+                self.assertEqual(totals["roi"], roi)
+                self.assertEqual(totals["attributed_gmv"], attributed)
+                self.assertEqual(totals["fee_ratio"], fee_ratio)
+
     def test_same_time_live_mapping_and_unique_shop_totals(self):
         self.watch("a", "b")
         self.mapping([("keyword", "9", "a"), ("keyword", "9", "b"), ("crowd", "9", "a")])
