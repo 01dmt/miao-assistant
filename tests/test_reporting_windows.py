@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from miao import _base_query, collector, notify, query
 from miao.config import CN
+from miao.report_metrics import calculate_paid_metrics
 from miao.schema import ensure_miao_schema
 
 
@@ -247,6 +248,23 @@ class ReportingWindowTests(unittest.TestCase):
         self.assertEqual(row["ad_span_hours"], 0)
         self.assertEqual(row["cumulative"]["ztc_spend"], 200)
         self.assertIsNone(row["delta"]["ztc_spend"])
+
+    def test_later_mapping_does_not_promote_unallocated_hourly_ad_to_zero(self):
+        self.batch(AD, "08:00", [plan(charge=120, alipayInshopAmt=250)])
+        self.batch(AD, "10:00", [plan(charge=200, alipayInshopAmt=500)])
+        self.batch(ITEMS, "10:00", [item(payAmt=1000)])
+        self.batch("alimama.promo_units", "12:00", [
+            ("unit", "", {"campaign_id": "plan", "item_id": ITEM}, {}),
+        ])
+        result = self.hourly()
+        row = self.row_at(result, "10:00")
+        paid = calculate_paid_metrics(row["delta"])
+        self.assertEqual(row["ad_window"], "08:00 → 10:00")
+        self.assertIsNone(paid["spend"])
+        self.assertIsNone(paid["attributed_gmv"])
+        self.assertIsNone(paid["roi"])
+        shop_delta = result["ad_hourly"][-1]["delta"]
+        self.assertEqual((shop_delta["spend"], shop_delta["attributed_amount"], shop_delta["roi"]), (80, 250, 3.13))
 
     def test_daily_flow_missing_field_record_and_confirmed_empty(self):
         for day, flow in (

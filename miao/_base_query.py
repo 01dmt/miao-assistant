@@ -1675,6 +1675,7 @@ def get_hourly_live(
                 "scene": attrs.get("originalSceneName") or attrs.get("scene1Name") or "",
                 "biz_code": attrs.get("bizCode") or "",
                 "present": cur is not None,
+                "previous_present": prv is not None,
                 **campaign_window,
                 **measures,
                 **{f"{mode}_{key}": value for mode in ("cum", "delta")
@@ -1889,9 +1890,11 @@ def get_hourly_live(
 
     # --- 4. Unified per-link hourly operating board (combines rank + flow + keyword-ad campaigns) ---
     ad_by_scope_item = {}
+    ad_unknown_mapping_by_scope = {}
     mappings_by_time = {}
     for slot in ad_hourly:
         by_item = {}
+        unknown_mapping = {"cumulative": set(), "delta": set()}
         keys = {(c["channel"], c["campaign_id"]) for c in slot["campaigns"]}
         ambiguous = _ambiguous_campaign_ids(keys)
         for campaign in slot["campaigns"]:
@@ -1906,6 +1909,12 @@ def get_hourly_live(
                     mappings_by_time[observed_at] = _promo_item_map(conn, active_shop, target_date, observed_at)
             current_items = _mapped_campaign_items(mappings_by_time[current_at], key, ambiguous)
             previous_items = _mapped_campaign_items(mappings_by_time[previous_at], key, ambiguous)
+            # A shop-level plan without an effective mapping cannot prove zero for any product.
+            if campaign["present"] and not current_items:
+                unknown_mapping["cumulative"].add(channel)
+                unknown_mapping["delta"].add(channel)
+            if campaign["previous_present"] and not previous_items:
+                unknown_mapping["delta"].add(channel)
             for iid in current_items | previous_items:
                 by_item.setdefault(iid, {}).setdefault(channel, []).append({
                     **campaign,
@@ -1913,6 +1922,7 @@ def get_hourly_live(
                     "delta_unallocated": current_items != {iid} or previous_items != {iid},
                 })
         ad_by_scope_item[slot["logical_slot"]] = by_item
+        ad_unknown_mapping_by_scope[slot["logical_slot"]] = unknown_mapping
 
     grouped = _align_hourly_sources(item_hourly, ad_hourly, flow_hourly, all_snapshots=all_snapshots)
     all_hours = list(grouped)
@@ -1997,6 +2007,7 @@ def get_hourly_live(
             it_rec = next((it for it in it_slot["items"] if it["item_id"] == iid), None) if it_slot else None
             fl_rec = fl_slot["items"].get(iid) if fl_slot else None
             ad_channels = ad_by_scope_item.get(ad_slot["logical_slot"], {}).get(iid, {}) if ad_slot else {}
+            unknown_mapping = ad_unknown_mapping_by_scope[ad_slot["logical_slot"]] if ad_slot else {}
             if not (it_rec or fl_rec or ad_channels) and (all_snapshots or iid not in watched_order):
                 continue
 
@@ -2037,8 +2048,10 @@ def get_hourly_live(
                 },
                 "ad_channel_windows": ad_channel_windows,
                 "ad_unallocated_channels": {
-                    name: [channel for channel, camps in ad_channels.items()
-                           if any(c[f"{mode}_unallocated"] for c in camps)]
+                    name: sorted(unknown_mapping.get(name, set()) | {
+                        channel for channel, camps in ad_channels.items()
+                        if any(c[f"{mode}_unallocated"] for c in camps)
+                    })
                     for name, mode in (("cumulative", "cum"), ("delta", "delta"))
                 },
             }
@@ -2064,8 +2077,9 @@ def get_hourly_live(
                     complete = ad_slot and not site_missing and ad_slot["batch_availability"] != "partial" and (
                         mode == "cum" or ad_slot["prev_availability"] != "partial"
                     )
-                    metrics[f"{channel}_active"] = True if camps else (False if complete else None)
-                    resolved = complete and camps and channel not in row["ad_unallocated_channels"][name]
+                    unallocated = channel in row["ad_unallocated_channels"][name]
+                    metrics[f"{channel}_active"] = True if camps or unallocated else (False if complete else None)
+                    resolved = complete and camps and not unallocated
                     sums = _aggregate_measures(camps, mode, ad_fields, require_same_window=(mode == "delta")) if resolved else {}
                     metrics.update({f"{channel}_{ad_keys.get(key, key)}": sums.get(key) for key in ad_fields})
                     metrics[f"{channel}_roi"] = round_roi(sums.get("attributed"), sums.get("spend"))
