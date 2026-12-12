@@ -271,7 +271,9 @@ class MiaoAssistantTests(unittest.TestCase):
             {"alias": "A", "watched": True, "rows": [{"date": date, "metrics": metrics}]},
             {"alias": "B", "watched": True, "rows": [{"date": date, "metrics": no_attribution}]},
         ]
-        with mock.patch.object(mq, "get_watched_daily", return_value={"link_daily_board": daily_board}):
+        plan_totals = {"spend": 250, "attributed_gmv": 500}
+        with mock.patch.object(mq, "get_watched_daily", return_value={"link_daily_board": daily_board}), \
+             mock.patch.object(mq, "query_watched_daily_ad_totals", return_value=plan_totals):
             _, subtitle, body, _ = notify.build_daily_summary_message(self.db_path, date)
         self.assertIn("费比20.0% · 综合ROI 2.50", body)
         self.assertIn("综合ROI 0.00", body)

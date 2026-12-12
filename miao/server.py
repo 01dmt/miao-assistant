@@ -276,7 +276,9 @@ def _trigger_async_sync_jobs(db_path: Path, job_ids: list[str], *, trigger: str 
     return {"accepted": True, "running": True, "job_id": first_id, "message": "已开始采集，实时进度同步中..."}
 
 
-def _trigger_async_daily_backfill(db_path: Path, lookback_days: int = 30, dates: list[str] | None = None) -> dict:
+def _trigger_async_daily_backfill(
+    db_path: Path, lookback_days: int = 30, dates: list[str] | None = None, *, trigger: str = "ui",
+) -> dict:
     with _SYNC_LOCK:
         if _ACTIVE_SYNC["running"]:
             return {"accepted": False, "running": True, "job_id": _ACTIVE_SYNC["job_id"], "message": "已有采集任务在运行中，请稍候..."}
@@ -304,7 +306,7 @@ def _trigger_async_daily_backfill(db_path: Path, lookback_days: int = 30, dates:
                 db_path,
                 dates=dates,
                 lookback_days=lookback_days,
-                trigger="ui",
+                trigger=trigger,
                 progress_cb=on_progress,
             )
             with _SYNC_LOCK:
@@ -1103,17 +1105,15 @@ def _start_daily_auto_scheduler(
                         if due_ids:
                             print(f"[{now.strftime('%H:%M:%S')}] 内置整点调度触发：{slot}:00（任务={due_ids}）", flush=True)
                             _trigger_async_sync_jobs(db_path, due_ids, trigger="schedule")
-                if enable_daily and now.hour in (9, 12) and 5 <= now.minute <= 20:
-                    if slot in daily_slots:
-                        continue
-                    with _SYNC_LOCK:
-                        if _ACTIVE_SYNC["running"]:
-                            continue
-                    missing = collector.find_missing_daily_dates(db_path, lookback_days=7)
-                    daily_slots.add(slot)
-                    if missing:
-                        print(f"[{now.strftime('%H:%M:%S')}] 内置定时触发 {now.hour:02d}:05 日结补抓（待补 {len(missing)} 天）", flush=True)
-                        _trigger_async_daily_backfill(db_path, lookback_days=7)
+                if enable_daily:
+                    due_hour = 12 if (now.hour, now.minute) >= (12, 5) else 9
+                    daily_slot = f"{now.date()}-{due_hour:02d}"
+                    if (now.hour, now.minute) >= (9, 5) and daily_slot not in daily_slots:
+                        result = _trigger_async_daily_backfill(
+                            db_path, lookback_days=7, trigger=f"schedule_{due_hour:02d}",
+                        )
+                        if result.get("accepted"):
+                            daily_slots.add(daily_slot)
             except Exception:
                 pass
 

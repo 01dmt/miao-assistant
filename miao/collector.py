@@ -1555,8 +1555,8 @@ def find_missing_daily_dates(
                 elif ds == "alimama.campaigns" and sc == "15d" and daily_batch_coverage(ds, st, rc, source_count, note) in ("complete", "empty"):
                     has_ad.add(str(dt))
                 elif ds == "sycm.daily_item_flow" and st in ("matched_count", "returned", "empty"):
-                    parts = str(sc or "").split(":")
-                    if len(parts) >= 3 and parts[0] == "day":
+                    parts = str(sc or "").split(":", 2)
+                    if len(parts) == 3 and parts[:2] == ["day", dt]:
                         has_flow.add((str(dt), parts[2]))
     out: list[tuple[str, bool, bool, list[str]]] = []
     for d in days:
@@ -1580,8 +1580,10 @@ def backfill_daily_settled(
 ) -> dict[str, Any]:
     """Backfill missing settled daily data (`sycm.daily_items` + `alimama.campaigns` + `sycm.daily_item_flow`) for past dates."""
     active_shop = _infer_shop(db_path, shop)
-    run_id = f"daily_{datetime.now(CN).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:4]}"
-    started_at = datetime.now(CN).isoformat(timespec="seconds")
+    now = datetime.now(CN)
+    report_date = (now.date() - timedelta(days=1)).isoformat()
+    run_id = f"daily_{now.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:4]}"
+    started_at = now.isoformat(timespec="seconds")
     logs: list[str] = []
 
     watched_titles: dict[str, str] = {}
@@ -1592,9 +1594,8 @@ def backfill_daily_settled(
                 watched_titles[iid] = title
 
     if dates:
-        yesterday_iso = (datetime.now(CN).date() - timedelta(days=1)).isoformat()
         all_watched = list(watched_titles.keys())
-        plan = [(d.strip(), True, True, list(all_watched)) for d in sorted(set(dates)) if d.strip() and d.strip() <= yesterday_iso]
+        plan = [(d.strip(), True, True, list(all_watched)) for d in sorted(set(dates)) if d.strip() and d.strip() <= report_date]
     else:
         plan = find_missing_daily_dates(db_path, active_shop, lookback_days=lookback_days)
 
@@ -1631,10 +1632,30 @@ def backfill_daily_settled(
             emit(f"等待重试 {label}（{attempt}/{total}）...")
         return _on_retry
 
+    def deliver_daily_report() -> dict[str, Any] | None:
+        # Explicit historical-only requests do not trigger yesterday's delivery.
+        if dates and not any(d.strip() == report_date for d in dates):
+            return None
+        try:
+            from .notify import notify_daily_ready
+
+            return notify_daily_ready(db_path, shop=active_shop, report_date=report_date)
+        except Exception as exc:
+            log(f"[日报通知] 异常：{exc}")
+            return None
+
     if not plan:
         msg = f"近 {lookback_days} 天（截至昨日）的日结数据已全部完整，无需补抓。"
         log(msg)
-        return {"run_id": run_id, "job_id": "daily_backfill", "status": "ok", "summary": msg, "filled_dates": [], "logs": logs}
+        result = {"run_id": run_id, "job_id": "daily_backfill", "status": "ok", "summary": msg, "filled_dates": [], "logs": logs}
+        notification = deliver_daily_report()
+        if notification is not None:
+            result["notify"] = notification
+        return result
+
+    # An unrelated historical gap should not delay a ready report for yesterday.
+    yesterday_in_plan = any(day == report_date for day, *_ in plan)
+    notification = None if yesterday_in_plan else deliver_daily_report()
 
     with sqlite3.connect(db_path) as conn:
         ensure_miao_schema(conn)
@@ -1765,7 +1786,7 @@ def backfill_daily_settled(
                 )
 
     emit(f"补全结束：{summary}")
-    return {
+    result = {
         "run_id": run_id,
         "job_id": "daily_backfill",
         "status": status,
@@ -1774,6 +1795,11 @@ def backfill_daily_settled(
         "logs": logs,
         "failures": failures,
     }
+    if yesterday_in_plan:
+        notification = deliver_daily_report()
+    if notification is not None:
+        result["notify"] = notification
+    return result
 
 
 def _parse_sku_list_entries(payload: dict) -> tuple[str, list[dict[str, Any]]]:
@@ -2478,27 +2504,30 @@ def fetch_item_title_analysis(
 
 
 def run_scheduled_jobs(db_path: Path = DEFAULT_DB) -> int:
-    """Run all enabled hourly-scheduled sync jobs, plus automatic 09:00 / 12:00 daily backfill."""
-    with sqlite3.connect(db_path) as conn:
-        conn.row_factory = sqlite3.Row
-        ensure_miao_schema(conn)
-        jobs = conn.execute(
-            "SELECT job_id FROM sync_jobs WHERE enabled=1 AND schedule_hourly=1 ORDER BY job_id"
-        ).fetchall()
+    """Run the external hourly schedule and its 09:05 / 12:05 daily slots."""
+    now = datetime.now(CN)
+    daily_at = now.replace(minute=5, second=0, microsecond=0) if now.hour in (9, 12) else None
     rc = 0
-    if not jobs:
-        print("没有启用的整点调度任务。", flush=True)
-    else:
+    if daily_at is None or now < daily_at:
+        with sqlite3.connect(db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            ensure_miao_schema(conn)
+            jobs = conn.execute(
+                "SELECT job_id FROM sync_jobs WHERE enabled=1 AND schedule_hourly=1 ORDER BY job_id"
+            ).fetchall()
+        if not jobs:
+            print("没有启用的整点调度任务。", flush=True)
         for j in jobs:
             res = run_sync_job(db_path, j["job_id"], trigger="schedule")
             if res["status"] == "error":
                 rc = 2
 
-    # Daily settled backfill at 09:xx (primary) and 12:xx (fallback retry if 09:00 was delayed)
-    now_hour = datetime.now(CN).hour
-    if now_hour in (9, 12):
-        missing = find_missing_daily_dates(db_path, lookback_days=7)
-        if missing:
-            print(f"[{datetime.now(CN).strftime('%H:%M:%S')}] 触发 {now_hour:02d}:00 定时日结抓取（待补 {len(missing)} 天）", flush=True)
-            backfill_daily_settled(db_path, lookback_days=7, trigger=f"schedule_{now_hour:02d}")
+    if daily_at is not None:
+        # Existing external schedules may only wake at :00. Keep their runner through the :05 slot.
+        wait_seconds = (daily_at - datetime.now(CN)).total_seconds()
+        if wait_seconds > 0:
+            time.sleep(wait_seconds)
+        result = backfill_daily_settled(db_path, lookback_days=7, trigger=f"schedule_{daily_at.hour:02d}")
+        if result["status"] == "error":
+            rc = 2
     return rc

@@ -2,22 +2,25 @@
 from __future__ import annotations
 
 import base64
-from datetime import datetime
+from contextlib import closing
+from datetime import datetime, timedelta
 import hashlib
 import hmac
 import json
 from pathlib import Path
 import sqlite3
+import socket
 import time
-from typing import Any
+from typing import Any, Optional
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote_plus, urlparse
 from urllib.request import Request, urlopen
 import uuid
 
 from . import query as mq
-from .collector import FAILURE_LABELS, PLATFORM_LABELS
+from .collector import FAILURE_LABELS, PLATFORM_LABELS, _infer_shop, daily_batch_coverage
 from .config import CN, DEFAULT_DB
+from .report_metrics import calculate_paid_metrics, round_roi
 from .schema import ensure_miao_schema
 
 CHANNELS_META: list[dict[str, Any]] = [
@@ -171,13 +174,13 @@ def _normalize_dingtalk_cfg(dt_in: dict[str, Any] | None) -> dict[str, Any]:
     return dt
 
 
-def _normalize_channel_instance(raw: dict[str, Any]) -> dict[str, Any] | None:
+def _normalize_channel_instance(raw: dict[str, Any], fallback_id: str) -> dict[str, Any] | None:
     if not isinstance(raw, dict):
         return None
     ctype = str(raw.get("type") or "").strip().lower()
     if ctype not in ("bark", "feishu", "dingtalk"):
         return None
-    cid = str(raw.get("id") or "").strip() or f"{ctype}_{uuid.uuid4().hex[:8]}"
+    cid = str(raw.get("id") or "").strip() or fallback_id
     default_names = {"bark": "Bark 推送", "feishu": "飞书通知", "dingtalk": "钉钉机器人"}
     name = str(raw.get("name") or "").strip() or default_names[ctype]
     enabled = bool(raw.get("enabled", True))
@@ -251,7 +254,7 @@ def _migrate_legacy_channels_to_instances(channels: dict[str, Any], hr: dict[str
     return instances
 
 
-def _deep_merge_notify_config(raw: dict[str, Any] | None) -> dict[str, Any]:
+def _deep_merge_notify_config(raw: dict[str, Any] | None, *, new_ids: bool = False) -> dict[str, Any]:
     cfg = json.loads(json.dumps(DEFAULT_NOTIFY_CONFIG))
     if not isinstance(raw, dict):
         return cfg
@@ -274,8 +277,9 @@ def _deep_merge_notify_config(raw: dict[str, Any] | None) -> dict[str, Any]:
     if "channel_instances" in raw and isinstance(raw["channel_instances"], list):
         insts: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
-        for item in raw["channel_instances"]:
-            norm = _normalize_channel_instance(item)
+        for index, item in enumerate(raw["channel_instances"]):
+            fallback = f"instance_{uuid.uuid4().hex}" if new_ids else f"legacy_instance_{index}"
+            norm = _normalize_channel_instance(item, fallback)
             if norm and norm["id"] not in seen_ids:
                 seen_ids.add(norm["id"])
                 insts.append(norm)
@@ -313,7 +317,7 @@ def save_notify_config(db_path: Path, payload: dict[str, Any]) -> dict[str, Any]
             for ch_key, ch_val in (existing.get("channels") or {}).items():
                 if ch_key not in in_chs:
                     in_chs[ch_key] = ch_val
-    cfg = _deep_merge_notify_config(merged_in)
+    cfg = _deep_merge_notify_config(merged_in, new_ids=True)
     now = datetime.now(CN).isoformat(timespec="seconds")
     with sqlite3.connect(db_path) as conn:
         ensure_miao_schema(conn)
@@ -352,6 +356,21 @@ def _save_last_notify_result(db_path: Path, result: dict[str, Any]) -> None:
                 )
     except Exception:
         pass
+
+
+def _http_delivery_uncertain(status: int) -> bool:
+    return status == 408 or status >= 500
+
+
+def _network_delivery_uncertain(exc: URLError) -> bool:
+    return not isinstance(exc.reason, (socket.gaierror, ConnectionRefusedError))
+
+
+def _unconfirmed_response(channel: str, status: int) -> dict[str, Any]:
+    return {
+        "channel": channel, "ok": False, "http_status": status, "uncertain": True,
+        "error": "渠道未返回可解析的确认信息",
+    }
 
 
 def send_bark(
@@ -401,22 +420,24 @@ def send_bark(
             try:
                 data = json.loads(raw)
             except ValueError:
-                data = {"raw": raw}
-            ok = resp.status == 200 and (not isinstance(data, dict) or data.get("code", 200) == 200)
+                return _unconfirmed_response("bark", resp.status)
+            if not isinstance(data, dict) or "code" not in data:
+                return _unconfirmed_response("bark", resp.status)
+            ok = resp.status == 200 and data["code"] == 200
             return {
                 "channel": "bark",
                 "ok": ok,
                 "http_status": resp.status,
-                "message": (data.get("message") if isinstance(data, dict) else raw) or "ok",
-                "error": None if ok else (data.get("message") if isinstance(data, dict) else raw),
+                "message": data.get("message") or "ok",
+                "error": None if ok else data.get("message"),
             }
     except HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")[:300]
-        return {"channel": "bark", "ok": False, "http_status": exc.code, "error": f"HTTP {exc.code}: {detail}"}
+        return {"channel": "bark", "ok": False, "http_status": exc.code, "uncertain": _http_delivery_uncertain(exc.code), "error": f"HTTP {exc.code}: {detail}"}
     except URLError as exc:
-        return {"channel": "bark", "ok": False, "error": f"网络错误：{exc.reason}"}
+        return {"channel": "bark", "ok": False, "uncertain": _network_delivery_uncertain(exc), "error": f"网络错误：{exc.reason}"}
     except Exception as exc:
-        return {"channel": "bark", "ok": False, "error": str(exc)}
+        return {"channel": "bark", "ok": False, "uncertain": True, "error": str(exc)}
 
 
 def _feishu_sign(timestamp: str, secret: str) -> str:
@@ -557,10 +578,12 @@ def _send_feishu_app(
             try:
                 data = json.loads(raw)
             except ValueError:
-                data = {"raw": raw}
-            code = data.get("code", 0) if isinstance(data, dict) else 0
+                return _unconfirmed_response("feishu", resp.status)
+            if not isinstance(data, dict) or "code" not in data:
+                return _unconfirmed_response("feishu", resp.status)
+            code = data["code"]
             ok = resp.status == 200 and code == 0
-            msg = (data.get("msg") or "ok") if isinstance(data, dict) else raw
+            msg = data.get("msg") or "ok"
             return {
                 "channel": "feishu",
                 "ok": ok,
@@ -570,11 +593,11 @@ def _send_feishu_app(
             }
     except HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")[:300]
-        return {"channel": "feishu", "ok": False, "http_status": exc.code, "error": f"发消息 HTTP {exc.code}: {detail}"}
+        return {"channel": "feishu", "ok": False, "http_status": exc.code, "uncertain": _http_delivery_uncertain(exc.code), "error": f"发消息 HTTP {exc.code}: {detail}"}
     except URLError as exc:
-        return {"channel": "feishu", "ok": False, "error": f"发消息网络错误：{exc.reason}"}
+        return {"channel": "feishu", "ok": False, "uncertain": _network_delivery_uncertain(exc), "error": f"发消息网络错误：{exc.reason}"}
     except Exception as exc:
-        return {"channel": "feishu", "ok": False, "error": str(exc)}
+        return {"channel": "feishu", "ok": False, "uncertain": True, "error": str(exc)}
 
 
 def send_feishu(
@@ -623,10 +646,12 @@ def send_feishu(
             try:
                 data = json.loads(raw)
             except ValueError:
-                data = {"raw": raw}
-            code = data.get("code", data.get("StatusCode", 0)) if isinstance(data, dict) else 0
+                return _unconfirmed_response("feishu", resp.status)
+            if not isinstance(data, dict) or ("code" not in data and "StatusCode" not in data):
+                return _unconfirmed_response("feishu", resp.status)
+            code = data.get("code", data.get("StatusCode"))
             ok = resp.status == 200 and code == 0
-            msg = (data.get("msg") or data.get("StatusMessage") or "ok") if isinstance(data, dict) else raw
+            msg = data.get("msg") or data.get("StatusMessage") or "ok"
             return {
                 "channel": "feishu",
                 "ok": ok,
@@ -636,11 +661,11 @@ def send_feishu(
             }
     except HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")[:300]
-        return {"channel": "feishu", "ok": False, "http_status": exc.code, "error": f"HTTP {exc.code}: {detail}"}
+        return {"channel": "feishu", "ok": False, "http_status": exc.code, "uncertain": _http_delivery_uncertain(exc.code), "error": f"HTTP {exc.code}: {detail}"}
     except URLError as exc:
-        return {"channel": "feishu", "ok": False, "error": f"网络错误：{exc.reason}"}
+        return {"channel": "feishu", "ok": False, "uncertain": _network_delivery_uncertain(exc), "error": f"网络错误：{exc.reason}"}
     except Exception as exc:
-        return {"channel": "feishu", "ok": False, "error": str(exc)}
+        return {"channel": "feishu", "ok": False, "uncertain": True, "error": str(exc)}
 
 
 def _feishu_is_configured(feishu_cfg: dict[str, Any]) -> bool:
@@ -730,10 +755,12 @@ def send_dingtalk(
             try:
                 data = json.loads(raw)
             except ValueError:
-                data = {"raw": raw}
-            errcode = data.get("errcode", 0) if isinstance(data, dict) else 0
+                return _unconfirmed_response("dingtalk", resp.status)
+            if not isinstance(data, dict) or "errcode" not in data:
+                return _unconfirmed_response("dingtalk", resp.status)
+            errcode = data["errcode"]
             ok = resp.status == 200 and errcode == 0
-            msg = (data.get("errmsg") or "ok") if isinstance(data, dict) else raw
+            msg = data.get("errmsg") or "ok"
             return {
                 "channel": "dingtalk",
                 "ok": ok,
@@ -743,11 +770,11 @@ def send_dingtalk(
             }
     except HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")[:300]
-        return {"channel": "dingtalk", "ok": False, "http_status": exc.code, "error": f"HTTP {exc.code}: {detail}"}
+        return {"channel": "dingtalk", "ok": False, "http_status": exc.code, "uncertain": _http_delivery_uncertain(exc.code), "error": f"HTTP {exc.code}: {detail}"}
     except URLError as exc:
-        return {"channel": "dingtalk", "ok": False, "error": f"网络错误：{exc.reason}"}
+        return {"channel": "dingtalk", "ok": False, "uncertain": _network_delivery_uncertain(exc), "error": f"网络错误：{exc.reason}"}
     except Exception as exc:
-        return {"channel": "dingtalk", "ok": False, "error": str(exc)}
+        return {"channel": "dingtalk", "ok": False, "uncertain": True, "error": str(exc)}
 
 
 def _send_instance(
@@ -860,6 +887,152 @@ def dispatch_notification(
     return out
 
 
+_DELIVERY_LEASE_SECONDS = 120
+_HOURLY_SCENES = {"hourly_report", "hourly_alert", "sync_failure"}
+_Message = tuple[str, str, str, Optional[str]]
+
+
+def _dispatch_automatic(
+    db_path: Path,
+    cfg: dict[str, Any],
+    shop: str,
+    business_date: str,
+    event_key: str,
+    messages: dict[str, _Message],
+    scenes: set[str],
+    *,
+    skip_reason: str = "没有订阅或无需推送",
+) -> dict[str, Any]:
+    """Record a stable payload before sending and claim each recipient independently."""
+    subscribers = {
+        (scene, inst["id"]): inst
+        for inst in cfg["channel_instances"] if inst["enabled"]
+        for scene in inst["scenes"] if scene in scenes
+    }
+    if not subscribers:
+        return {"ok": False, "skipped": True, "reason": skip_reason, "results": []}
+
+    results: list[dict[str, Any]] = []
+    changed = False
+    now = datetime.now(CN)
+    with closing(sqlite3.connect(db_path)) as conn:
+        ensure_miao_schema(conn)
+        with conn:
+            conn.executemany(
+                """
+                INSERT OR IGNORE INTO notification_delivery
+                    (shop, business_date, scene, event_key, instance_id, payload_json, state, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)
+                """,
+                [
+                    (shop, business_date, scene, event_key, instance_id, json.dumps(messages[scene], ensure_ascii=False),
+                     now.isoformat(timespec="seconds"))
+                    for scene, instance_id in subscribers if scene in messages
+                ],
+            )
+        scene_params = ", ".join("?" for _ in scenes)
+        rows = conn.execute(
+            f"""
+            SELECT business_date, scene, event_key, instance_id, payload_json, state,
+                   attempts, lease_until, result_json
+            FROM notification_delivery
+            WHERE shop = ? AND scene IN ({scene_params})
+              AND ((business_date = ? AND event_key = ?)
+                   OR state IN ('pending', 'failed', 'sending'))
+            ORDER BY business_date, event_key, scene DESC, instance_id
+            """,
+            (shop, *sorted(scenes), business_date, event_key),
+        ).fetchall()
+        for day, scene, key, instance_id, payload, state, attempts, lease_until, saved in rows:
+            inst = subscribers.get((scene, instance_id))
+            if inst is None:
+                continue
+            identity = (shop, day, scene, key, instance_id)
+            current = datetime.now(CN)
+            stamp = current.isoformat(timespec="seconds")
+            attributes = {
+                "channel_id": instance_id, "channel_name": inst["name"], "channel": inst["type"],
+                "scene": scene, "business_date": day, "event_key": key,
+            }
+            with conn:
+                claimed = conn.execute(
+                    """
+                    UPDATE notification_delivery
+                    SET state = 'sending', attempts = attempts + 1, lease_until = ?, updated_at = ?
+                    WHERE (shop, business_date, scene, event_key, instance_id) = (?, ?, ?, ?, ?)
+                      AND attempts = ? AND state IN ('pending', 'failed')
+                    """,
+                    (current.timestamp() + _DELIVERY_LEASE_SECONDS, stamp, *identity, attempts),
+                ).rowcount if state in ("pending", "failed") else 0
+            if claimed:
+                title, subtitle, body, level = json.loads(payload)
+                try:
+                    result = _send_instance(inst, title, body, subtitle=subtitle, level=level)
+                except Exception:
+                    result = {"ok": False, "uncertain": True, "error": "发送异常，无法确认渠道是否已接收"}
+                state = "sent" if result.get("ok") else ("uncertain" if result.get("uncertain") else "failed")
+                with conn:
+                    conn.execute(
+                        """
+                        UPDATE notification_delivery
+                        SET state = ?, result_json = ?, lease_until = NULL, updated_at = ?
+                        WHERE (shop, business_date, scene, event_key, instance_id) = (?, ?, ?, ?, ?)
+                          AND attempts = ?
+                        """,
+                        (state, json.dumps(result, ensure_ascii=False),
+                         datetime.now(CN).isoformat(timespec="seconds"), *identity, attempts + 1),
+                    )
+                results.append({**result, **attributes, "state": state})
+                changed = True
+                continue
+
+            if state == "sending" and lease_until is not None and lease_until <= current.timestamp():
+                lost = {"ok": False, "uncertain": True, "error": "发送占用已超时，无法确认渠道是否已接收"}
+                with conn:
+                    expired = conn.execute(
+                        """
+                        UPDATE notification_delivery SET state = 'uncertain', result_json = ?, updated_at = ?
+                        WHERE (shop, business_date, scene, event_key, instance_id) = (?, ?, ?, ?, ?)
+                          AND state = 'sending' AND attempts = ?
+                        """,
+                        (json.dumps(lost, ensure_ascii=False), stamp, *identity, attempts),
+                    ).rowcount
+                changed = changed or bool(expired)
+            state, saved = conn.execute(
+                """
+                SELECT state, result_json FROM notification_delivery
+                WHERE (shop, business_date, scene, event_key, instance_id) = (?, ?, ?, ?, ?)
+                """,
+                identity,
+            ).fetchone()
+            result = json.loads(saved) if saved and state in ("sent", "failed", "uncertain") else {}
+            if state == "sending":
+                result["error"] = "渠道正在发送"
+            results.append({**result, **attributes, "state": state, "ok": state == "sent", "reused": True})
+
+    if not results:
+        return {"ok": False, "skipped": True, "reason": skip_reason, "results": []}
+    all_sent = all(row["ok"] for row in results)
+    primary_scene = next(iter(messages), results[0]["scene"])
+    title, subtitle, body, _ = messages.get(primary_scene, ("", "", "", None))
+    outcome = {
+        "ok": all_sent,
+        "partial": not all_sent and any(row["ok"] for row in results),
+        "skipped": not changed,
+        "uncertain": any(row["state"] == "uncertain" for row in results),
+        "event": event_key,
+        "scene": primary_scene,
+        "sent_at": now.isoformat(timespec="seconds"),
+        "title": title,
+        "subtitle": subtitle,
+        "body": body,
+        "results": results,
+    }
+    if changed:
+        _save_last_notify_result(db_path, outcome)
+    return outcome
+
+
 def _fm(v: Any, digits: int = 0) -> str:
     if v is None:
         return "—"
@@ -888,17 +1061,49 @@ def _fpct(v: Any) -> str:
         return "—"
 
 
-def _paid_attributed_amount(metrics: dict[str, Any]) -> float | None:
-    values = [metrics[key] for key in ("ztc_gmv", "crowd_gmv", "site_gmv") if metrics.get(key) is not None]
-    return sum(values) if values else None
+def _money(value: float | None) -> str:
+    return _fm(value, digits=2 if value is not None and value % 1 else 0)
 
 
-def _hourly_paid_metrics(metrics: dict[str, Any]) -> tuple[float | None, str]:
-    spends = [metrics[key] for key in ("ztc_spend", "crowd_spend", "site_spend") if metrics.get(key) is not None]
-    attributed = _paid_attributed_amount(metrics)
-    roi_spend = sum(max(0.0, spend) for spend in spends)
-    roi = f"{attributed / roi_spend:.2f}" if attributed is not None and roi_spend > 0 else "—"
-    return (sum(spends) if spends else None), roi
+def _roi(value: float | None) -> str:
+    return f"{value:.2f}" if value is not None else "—"
+
+
+def _hourly_window(row: dict[str, Any], source: str, *, use_span: bool = True) -> str:
+    window = row.get(f"{source}_window")
+    if window:
+        return str(window)
+    span = row.get("span_hours")
+    if use_span and span is not None and span > 0:
+        return f"跨度 {span:g} 小时"
+    return "区间未知"
+
+
+def _hourly_data(
+    db_path: Path, *, shop: str | None = None, report_date: str | None = None, hour: str | None = None,
+) -> dict[str, Any]:
+    with closing(mq.connect_ro(db_path)) as conn:
+        conn.execute("BEGIN")
+        for all_snapshots in (False, True):
+            hourly = mq.get_hourly_live(conn, shop, report_date, all_snapshots=all_snapshots)
+            if report_date and hourly.get("report_date") != report_date:
+                return {"report_date": report_date}
+            current_rows = any(
+                not row.get("missing") and (hour is None or str(row.get("hour", "")).startswith(hour[:2]))
+                for item in hourly.get("link_hourly_board") or [] if item.get("watched")
+                for row in item.get("rows") or []
+            )
+            if current_rows:
+                break
+        if hour is not None:
+            hourly["link_hourly_board"] = [
+                {**item, "rows": [r for r in item.get("rows") or [] if str(r.get("hour", "")).startswith(hour[:2])]}
+                for item in hourly.get("link_hourly_board") or []
+            ]
+            hourly["alerts"] = [
+                alert for alert in hourly.get("alerts") or [] if str(alert.get("hour", "")).startswith(hour[:2])
+            ]
+        return hourly
 
 
 def _extract_failure_reasons(sync_result: dict[str, Any]) -> list[str]:
@@ -932,6 +1137,8 @@ def _extract_failure_reasons(sync_result: dict[str, Any]) -> list[str]:
 def build_hourly_report_message(
     db_path: Path,
     sync_result: dict[str, Any] | None = None,
+    *,
+    hourly: dict[str, Any] | None = None,
 ) -> tuple[str, str, str, str | None]:
     """Build mobile-friendly (title, subtitle, body, bark_level_override) for hourly sync."""
     now_hm = datetime.now(CN).strftime("%H:%M")
@@ -957,11 +1164,8 @@ def build_hourly_report_message(
             lines.append("请在取数用的浏览器中重新登录受影响的平台。")
         return title, subtitle, "\n".join(lines), "timeSensitive"
 
-    with mq.connect_ro(db_path) as conn:
-        hourly = mq.get_hourly_live(conn, all_snapshots=False)
-        watched_with_rows = [b for b in (hourly.get("link_hourly_board") or []) if b.get("watched") and b.get("rows")]
-        if not watched_with_rows:
-            hourly = mq.get_hourly_live(conn, all_snapshots=True)
+    if hourly is None:
+        hourly = _hourly_data(db_path)
 
     board = [b for b in (hourly.get("link_hourly_board") or []) if b.get("watched")]
     latest_hour = ""
@@ -982,17 +1186,25 @@ def build_hourly_report_message(
         d = latest.get("delta") or {}
         c = latest.get("cumulative") or {}
 
-        d_paid, d_roi = _hourly_paid_metrics(d)
-        c_paid, c_roi = _hourly_paid_metrics(c)
-        c_gmv = c.get("pay_amt")
-        c_fee_ratio = (c_paid / c_gmv) if (c_paid is not None and c_gmv and c_gmv > 0) else None
+        d_paid = calculate_paid_metrics(d)
+        c_paid = calculate_paid_metrics(c)
+        paid_line = f"花费{_money(d_paid['spend'])} · ROI {_roi(d_paid['roi'])}"
+        buyers_line = f"实付{_fi(d.get('pay_buyers'))}人"
+        ad_window = _hourly_window(latest, "ad", use_span=not latest.get("rank_window"))
+        rank_window = _hourly_window(latest, "rank", use_span=not latest.get("ad_window"))
+        if not any(k in latest for k in ("ad_window", "rank_window", "span_hours")):
+            increment = f"本时 ▸ {paid_line} · {buyers_line}"
+        elif ad_window == rank_window:
+            increment = f"增量 {ad_window} ▸ {paid_line} · {buyers_line}"
+        else:
+            increment = f"推广 {ad_window} ▸ {paid_line}\n单品 {rank_window} ▸ {buyers_line}"
         body_sections.append(
             f"「{label}」\n"
-            f"本时 ▸ 花费{_fm(d_paid)} · ROI {d_roi} · 实付{_fi(d.get('pay_buyers'))}人\n"
-            f"今日 ▸ GMV{_fm(c_gmv)} · ROI {c_roi} · 费比{_fpct(c_fee_ratio)}"
+            f"{increment}\n"
+            f"今日 ▸ GMV{_money(c.get('pay_amt'))} · ROI {_roi(c_paid['roi'])} · 费比{_fpct(c_paid['fee_ratio'])}"
         )
 
-    hr_label = latest_hour or now_hm
+    hr_label = " ".join(filter(None, (hourly.get("report_date"), latest_hour or now_hm)))
     if status == "partial":
         reason_suffix = f" · {failure_label}" if failure_label else ""
         title = f"⚠️ {hr_label} 小时报(部分失败){reason_suffix}"
@@ -1018,92 +1230,153 @@ def build_hourly_report_message(
     return title, subtitle, "\n\n".join(body_sections), level_override
 
 
-def build_daily_summary_message(db_path: Path, report_date: str | None = None) -> tuple[str, str, str, str | None]:
-    """Build a settled daily briefing for watched items using the latest settled day."""
-    daily: dict[str, Any] = {}
-    try:
-        with mq.connect_ro(db_path) as conn:
-            daily = mq.get_watched_daily(conn)
-    except Exception:
-        daily = {}
+def _daily_summary(conn: sqlite3.Connection, shop: str, target_date: str) -> _Message:
+    daily = mq.get_watched_daily(conn, shop, target_date, target_date)
+    board = [item for item in daily.get("link_daily_board") or [] if item.get("watched")]
+    rows = [
+        (link, next((r.get("metrics") or {} for r in link.get("rows") or [] if r.get("date") == target_date), None))
+        for link in board
+    ]
 
-    board = [b for b in (daily.get("link_daily_board") or []) if b.get("watched")]
-    if not board:
-        board = (daily.get("link_daily_board") or [])[:3]
+    def total(metric: str) -> float | None:
+        values = [metrics.get(metric) if metrics is not None else None for _, metrics in rows]
+        return sum(values) if values and all(value is not None for value in values) else None
 
-    # Find target date (latest date across watched items)
-    target_date = report_date or ""
-    if not target_date:
-        all_dates = sorted({r["date"] for b in board for r in (b.get("rows") or []) if r.get("date")})
-        target_date = all_dates[-1] if all_dates else ""
+    pay_amt, uv, pay_buyers = (total(key) for key in ("pay_amt", "uv", "pay_buyers"))
+    plans = mq.query_watched_daily_ad_totals(conn, target_date, shop)
+    spend, attributed = plans.get("spend"), plans.get("attributed_gmv")
+    paid = calculate_paid_metrics({"pay_amt": pay_amt, "ztc_spend": spend, "ztc_gmv": attributed})
+    subtitle = (
+        f"合计 {_money(pay_amt)} · {_fi(uv)}访 · {_fi(pay_buyers)}付 · 费{_money(spend)}"
+        f" · 费比{_fpct(paid['fee_ratio'])} · ROI {_roi(round_roi(attributed, spend))}"
+    )
 
-    if not target_date:
-        return (
-            "📅 日报总结 · 暂无正式日结数据",
-            "请先执行一次日结补全",
-            "当前本地库尚未有关注商品的正式日结数据；每日 09:05 / 12:05 会自动补抓昨日日结。",
-            None,
-        )
-
-    tot_gmv = tot_uv = tot_pay = tot_paid = 0.0
-    attributed_amounts: list[float] = []
-    lines: list[str] = []
-    for link in board[:5]:
-        row = next((r for r in (link.get("rows") or []) if r.get("date") == target_date), None)
-        if not row:
-            continue
-        m = row.get("metrics") or {}
-        label = link.get("alias") or (link.get("title") or link.get("item_id"))[:12]
-        gmv = float(m.get("pay_amt") or 0)
-        uv = int(round(float(m.get("uv") or 0)))
-        pay = int(round(float(m.get("pay_buyers") or 0)))
-        ztc = max(0.0, float(m.get("ztc_spend") or 0))
-        crw = max(0.0, float(m.get("crowd_spend") or 0))
-        sit = max(0.0, float(m.get("site_spend") or 0))
-        paid = ztc + crw + sit
-        attributed = _paid_attributed_amount(m)
-        if attributed is not None:
-            attributed_amounts.append(attributed)
-        tot_gmv += gmv; tot_uv += uv; tot_pay += pay; tot_paid += paid
-        fee_str = _fpct(paid / gmv) if (gmv > 0 and paid > 0) else "—"
-        roi_str = f"{attributed / paid:.2f}" if attributed is not None and paid > 0 else "—"
-        cvr_str = _fpct(pay / uv) if uv > 0 else "—"
-        ch_parts = []
-        if ztc > 0: ch_parts.append(f"直{_fm(ztc)}")
-        if crw > 0: ch_parts.append(f"人{_fm(crw)}")
-        if sit > 0: ch_parts.append(f"全{_fm(sit)}")
+    lines = []
+    details = [(link, metrics) for link, metrics in rows if metrics is not None]
+    for link, metrics in details[:5]:
+        label = link.get("alias") or str(link.get("title") or link.get("item_id"))[:12]
+        buyers, visitors = metrics.get("pay_buyers"), metrics.get("uv")
+        cvr = buyers / visitors if buyers is not None and visitors else None
+        item_paid = calculate_paid_metrics(metrics)
+        channels = [
+            f"{name}{_money(metrics[f'{key}_spend'])}"
+            for key, name in (("ztc", "直"), ("crowd", "人"), ("site", "全"))
+            if metrics.get(f"{key}_spend") is not None
+        ]
+        channel_text = f"（{' / '.join(channels)}）" if channels else ""
         lines.append(
-            f"▸ {label}  {_fm(gmv)} · {_fi(uv)}访 · {_fi(pay)}付(转化{cvr_str})\n"
-            f"  付费{_fm(paid)}（{' / '.join(ch_parts) if ch_parts else '无付费'}） · 费比{fee_str} · 综合ROI {roi_str}"
+            f"▸ {label}  {_money(metrics.get('pay_amt'))} · {_fi(visitors)}访 · {_fi(buyers)}付(转化{_fpct(cvr)})\n"
+            f"  付费{_money(item_paid['spend'])}{channel_text}"
+            f" · 费比{_fpct(item_paid['fee_ratio'])} · 综合ROI {_roi(item_paid['roi'])}"
         )
-
-    tot_fee = _fpct(tot_paid / tot_gmv) if (tot_gmv > 0 and tot_paid > 0) else "—"
-    tot_roi = f"{sum(attributed_amounts) / tot_paid:.2f}" if attributed_amounts and tot_paid > 0 else "—"
-    title = f"📅 {target_date} 日报总结"
-    subtitle = f"合计 {_fm(tot_gmv)} · {_fi(tot_uv)}访 · {_fi(tot_pay)}付 · 费{_fm(tot_paid)} · 费比{tot_fee} · ROI {tot_roi}"
+    if len(details) > 5:
+        lines.append(f"另有 {len(details) - 5} 款关注商品，已计入合计。")
+    if len(details) < len(rows):
+        lines.append(f"{len(rows) - len(details)} 款关注商品缺少当日日结明细。")
     body = "\n\n".join(lines) if lines else f"{target_date} 暂无关注商品日结明细。"
-    return title, subtitle, body, None
+    return f"📅 {target_date} 日报总结", subtitle, body, None
 
 
-def build_hourly_alert_message(db_path: Path) -> tuple[str, str, str, str | None]:
-    """Build an alert-only notification for active hourly anomalies."""
-    hourly: dict[str, Any] = {}
+def build_daily_summary_message(
+    db_path: Path, report_date: str | None = None, *, shop: str | None = None,
+) -> _Message:
+    """Build a preview for the requested business day, defaulting to yesterday in China."""
+    day = report_date or (datetime.now(CN).date() - timedelta(days=1)).isoformat()
     try:
-        with mq.connect_ro(db_path) as conn:
-            hourly = mq.get_hourly_live(conn)
-    except Exception:
-        hourly = {}
+        with closing(mq.connect_ro(db_path)) as conn:
+            conn.execute("BEGIN")
+            return _daily_summary(conn, _infer_shop(db_path, shop), day)
+    except (FileNotFoundError, sqlite3.OperationalError):
+        return f"📅 {day} 日报总结", "暂无正式日结数据", "请先执行日结补全。", None
+
+
+def _daily_gaps(conn: sqlite3.Connection, shop: str, day: str) -> list[str]:
+    watched = [row[0] for row in conn.execute(
+        "SELECT item_id FROM watched_items WHERE shop = ? AND enabled = 1", (shop,),
+    )]
+    if not watched:
+        return ["没有启用的关注商品"]
+    required = {
+        ("sycm.daily_items", "rank"),
+        ("alimama.campaigns", "15d"),
+        *(("sycm.daily_item_flow", f"day:{day}:{item_id}") for item_id in watched),
+    }
+    for dataset, scope, status, count, source_count, note in conn.execute(
+        """
+        SELECT dataset, scope, status, row_count, source_count, note FROM warehouse_batch
+        WHERE shop = ? AND report_date = ?
+          AND dataset IN ('sycm.daily_items', 'alimama.campaigns', 'sycm.daily_item_flow')
+        """,
+        (shop, day),
+    ):
+        if dataset == "sycm.daily_item_flow":
+            ready = ((status == "empty" and count == 0) or
+                     (status in ("returned", "matched_count") and count > 0)) and (
+                source_count is None or source_count <= count
+            )
+        else:
+            ready = daily_batch_coverage(dataset, status, count, source_count, note) in ("complete", "empty")
+        if ready:
+            required.discard((dataset, scope))
+    return [f"{dataset}/{scope}" for dataset, scope in sorted(required)]
+
+
+def notify_daily_ready(
+    db_path: Path, *, shop: str, report_date: str,
+) -> dict[str, Any] | None:
+    """Check timed and external daily triggers against the same settled source coverage."""
+    cfg = get_notify_config(db_path)
+    if not cfg["enabled"]:
+        return None
+    if not any(inst["enabled"] and "daily_summary" in inst["scenes"] for inst in cfg["channel_instances"]):
+        return {"ok": False, "skipped": True, "reason": "没有订阅日报的渠道", "results": []}
+    with closing(mq.connect_ro(db_path)) as conn:
+        conn.execute("BEGIN")
+        gaps = _daily_gaps(conn, shop, report_date)
+        messages = {"daily_summary": _daily_summary(conn, shop, report_date)} if not gaps else {}
+    outcome = _dispatch_automatic(
+        db_path, cfg, shop, report_date, "daily", messages, {"daily_summary"},
+        skip_reason="日报来源未齐备" if gaps else "没有订阅日报的渠道",
+    )
+    if gaps:
+        outcome["missing_sources"] = gaps
+    return outcome
+
+
+def build_hourly_alert_message(db_path: Path, *, hourly: dict[str, Any] | None = None) -> _Message:
+    """Build an alert-only notification for active hourly anomalies."""
+    if hourly is None:
+        try:
+            hourly = _hourly_data(db_path)
+        except (FileNotFoundError, sqlite3.OperationalError):
+            hourly = {}
 
     alerts = hourly.get("alerts") or []
     report_date = hourly.get("report_date") or datetime.now(CN).strftime("%Y-%m-%d")
     if not alerts:
         return (
             "🚨 异动告警 · 当前暂无触发异动",
-            f"{report_date} 各关注商品指标均在阈值内",
-            "示例格式（触发时自动推送）：\n• 188主推 · 18:00 手淘搜索-商品及其他起量（+65%）\n• 138 · 18:00 付费费比偏高（38.2% > 阈值 30%）",
+            f"{report_date} 当前未发现达到阈值的异动",
+            "示例格式（触发时自动推送）\n• 188主推 · 18:00 手淘搜索-商品及其他起量（+65%）",
             None,
         )
-    lines = [f"• {a.get('title')}" + (f"\n  {a.get('detail')}" if a.get("detail") else "") for a in alerts[:8]]
+    rows = {
+        (item.get("item_id"), row.get("hour")): row
+        for item in hourly.get("link_hourly_board") or [] for row in item.get("rows") or []
+    }
+    lines = []
+    for alert in alerts[:8]:
+        row = rows.get((alert.get("item_id"), alert.get("hour")), {})
+        code = alert.get("code")
+        source = "rank" if code == "low_cvr" else "flow" if code == "search_positive" else "ad"
+        window = _hourly_window(row, source, use_span=source == "rank" or not row.get("rank_window"))
+        detail = (alert.get("detail") or "").replace("本小时", "该区间").replace("上小时", "上一取数区间")
+        line = f"• {alert.get('title')}"
+        if row:
+            line += f"（来源 {window}）"
+        if detail:
+            line += f"\n  {detail}"
+        lines.append(line)
     return (
         f"🚨 异动告警 · 发现 {len(alerts)} 项异常",
         f"{report_date} 关注商品触发阈值提醒",
@@ -1174,69 +1447,61 @@ def notify_hourly_sync_result(
     *,
     trigger: str = "manual",
     is_hourly_job: bool = True,
+    shop: str | None = None,
 ) -> dict[str, Any] | None:
-    """Hook called after a sync job finishes to push notifications by scene subscription."""
+    """Route success, anomaly and collection failure independently per subscribed instance."""
     if not is_hourly_job:
         return None
     cfg = get_notify_config(db_path)
-    if not cfg.get("enabled"):
-        return None
-    hr_cfg = cfg.get("hourly_report") or {}
-    if hr_cfg.get("only_scheduled") and trigger != "schedule":
+    if not cfg["enabled"] or (cfg["hourly_report"]["only_scheduled"] and trigger != "schedule"):
         return None
 
+    active_shop = _infer_shop(db_path, shop or sync_result.get("shop"))
+    now = datetime.now(CN)
+    started_at = sync_result.get("started_at")
+    if not started_at and sync_result.get("run_id"):
+        with closing(mq.connect_ro(db_path)) as conn:
+            row = conn.execute(
+                "SELECT started_at FROM sync_runs WHERE run_id = ?", (sync_result["run_id"],),
+            ).fetchone()
+            started_at = row[0] if row else None
+    started = datetime.fromisoformat(started_at) if started_at else now
+    started = started.astimezone(CN) if started.tzinfo is not None else started.replace(tzinfo=CN)
+    day = started.date().isoformat()
+    hour = started.strftime("%H:00")
     status = sync_result.get("status", "ok")
-    if status in ("error", "partial"):
-        title, subtitle, body, level_override = build_hourly_report_message(db_path, sync_result)
-        return dispatch_notification(
-            db_path,
-            title,
-            body,
-            subtitle=subtitle,
-            level=level_override or "timeSensitive",
-            event=f"hourly_{status}",
-            scene="sync_failure",
-        )
+    subscribed = {
+        scene for inst in cfg["channel_instances"] if inst["enabled"]
+        for scene in inst["scenes"]
+    } & _HOURLY_SCENES
+    if not subscribed:
+        return {"ok": False, "skipped": True, "reason": "没有订阅小时通知的渠道", "results": []}
 
-    # status == "ok": send hourly_report to channels subscribed to hourly_report
-    title, subtitle, body, level_override = build_hourly_report_message(db_path, sync_result)
-    res_main = dispatch_notification(
-        db_path,
-        title,
-        body,
-        subtitle=subtitle,
-        level=level_override,
-        event="hourly_ok",
-        scene="hourly_report",
-    )
-    # Also check if there are alerts for channels subscribed ONLY to hourly_alert (not hourly_report)
-    try:
-        with mq.connect_ro(db_path) as conn:
-            alerts = (mq.get_hourly_live(conn).get("alerts") or [])
-    except Exception:
-        alerts = []
-    if alerts:
-        alert_only_ids = [
-            x["id"]
-            for x in (cfg.get("channel_instances") or [])
-            if x.get("enabled")
-            and "hourly_alert" in (x.get("scenes") or [])
-            and "hourly_report" not in (x.get("scenes") or [])
-        ]
-        if alert_only_ids:
-            atitle, asub, abody, alevel = build_hourly_alert_message(db_path)
-            for cid in alert_only_ids:
-                dispatch_notification(
-                    db_path,
-                    atitle,
-                    abody,
-                    subtitle=asub,
-                    level=alevel,
-                    event="hourly_alert",
-                    scene="hourly_alert",
-                    channel_id=cid,
-                )
-    return res_main
+    messages: dict[str, _Message] = {}
+    if status in ("error", "partial") and "sync_failure" in subscribed:
+        # A partial collection can still report useful data in the failure message.
+        # Anomalies from that collection are held until a successful run.
+        hourly = _hourly_data(db_path, shop=active_shop, report_date=day, hour=hour) if status == "partial" else {}
+        title, subtitle, body, level = build_hourly_report_message(db_path, sync_result, hourly=hourly)
+        messages["sync_failure"] = (title, subtitle, body, level or "timeSensitive")
+    elif status == "ok" and subscribed.intersection(("hourly_report", "hourly_alert")):
+        hourly = _hourly_data(
+            db_path, shop=active_shop, report_date=day if started_at else None, hour=hour if started_at else None,
+        )
+        if not started_at:
+            day = hourly.get("report_date") or day
+            hours = [
+                row["hour"] for item in hourly.get("link_hourly_board") or [] if item.get("watched")
+                for row in item.get("rows") or [] if not row.get("missing") and row.get("hour")
+            ]
+            if hours:
+                hour = f"{max(hours)[:2]}:00"
+        if "hourly_report" in subscribed:
+            messages["hourly_report"] = build_hourly_report_message(db_path, sync_result, hourly=hourly)
+        if "hourly_alert" in subscribed and hourly.get("alerts"):
+            messages["hourly_alert"] = build_hourly_alert_message(db_path, hourly=hourly)
+
+    return _dispatch_automatic(db_path, cfg, active_shop, day, hour, messages, _HOURLY_SCENES)
 
 
 def send_test_notification(

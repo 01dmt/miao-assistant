@@ -38,6 +38,16 @@ EOF
     </dict>
 EOF
     done
+    for h in 9 12; do
+      cat <<EOF
+    <dict>
+      <key>Hour</key>
+      <integer>$h</integer>
+      <key>Minute</key>
+      <integer>5</integer>
+    </dict>
+EOF
+    done
     cat <<EOF
   </array>
   <key>RunAtLoad</key>
@@ -61,7 +71,7 @@ case "$cmd" in
     write_plist
     launchctl bootout "gui/$UID_NUM/$LABEL" 2>/dev/null || true
     launchctl bootstrap "gui/$UID_NUM" "$PLIST"
-    echo "已安装并启用喵助理整点调度：${LABEL}（每天 01:00~23:00 整点，排除 00:00）"
+    echo "已安装并启用喵助理调度：${LABEL}（01:00~23:00 整点；09:05、12:05 日结）"
     ;;
   uninstall)
     launchctl bootout "gui/$UID_NUM/$LABEL" 2>/dev/null || true
@@ -70,7 +80,7 @@ case "$cmd" in
     ;;
   status)
     if launchctl print "gui/$UID_NUM/$LABEL" >/dev/null 2>&1; then
-      echo "状态：已启用 ($LABEL) · 每天 01:00~23:00 整点"
+      echo "状态：已启用 ($LABEL) · 01:00~23:00 整点；09:05、12:05 日结"
     else
       echo "状态：未启用 ($LABEL)"
     fi

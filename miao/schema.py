@@ -208,6 +208,23 @@ CREATE TABLE IF NOT EXISTS miao_settings (
     updated_at TEXT NOT NULL
 ) WITHOUT ROWID;
 
+CREATE TABLE IF NOT EXISTS notification_delivery (
+    shop TEXT NOT NULL,
+    business_date TEXT NOT NULL,
+    scene TEXT NOT NULL,
+    event_key TEXT NOT NULL,
+    instance_id TEXT NOT NULL,
+    payload_json TEXT NOT NULL CHECK(json_valid(payload_json)),
+    state TEXT NOT NULL CHECK(state IN ('pending', 'sending', 'sent', 'failed', 'uncertain')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    lease_until REAL,
+    result_json TEXT CHECK(json_valid(result_json)),
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(shop, business_date, scene, event_key, instance_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS notification_delivery_pending
+    ON notification_delivery(shop, scene, state, business_date, event_key);
+
 CREATE TABLE IF NOT EXISTS ab_tests (
     test_id TEXT PRIMARY KEY,
     shop TEXT NOT NULL,
