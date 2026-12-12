@@ -6,6 +6,7 @@ Uses only Python's standard library.
 """
 from __future__ import annotations
 
+from collections import Counter
 from datetime import date, datetime, timedelta
 import json
 from pathlib import Path
@@ -18,6 +19,125 @@ from .report_metrics import round_roi
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DB = ROOT / "data" / "shop_data.sqlite3"
 ALIMAMA_FIELDS_PATH = ROOT / "tb" / "platforms" / "alimama" / "fields.json"
+DAILY_CAMPAIGN_SCOPE = "15d"
+
+
+def _campaign_channel(attrs: dict, title: str = "") -> str:
+    for field in ("bizCode", "originalBizCode", "biz"):
+        channel = {
+            "onebpSearch": "ztc", "keyword": "ztc",
+            "onebpDisplay": "crowd", "crowd": "crowd",
+            "onebpSite": "site", "wholesite": "site",
+        }.get(attrs.get(field))
+        if channel:
+            return channel
+    scene = str(attrs.get("originalSceneName") or attrs.get("scene1Name") or attrs.get("scene") or "")
+    if "关键词" in scene:
+        return "ztc"
+    if "人群" in scene:
+        return "crowd"
+    if "全站" in scene or "全站" in title:
+        return "site"
+    return ""
+
+
+def _campaign_key(row: sqlite3.Row) -> tuple[str, str]:
+    attrs = json.loads(row["attrs"])
+    return _campaign_channel(attrs, row["title"] or ""), str(attrs.get("campaign_id") or row["entity_id"])
+
+
+def _latest_campaign_status(conn: sqlite3.Connection, shop: str) -> dict:
+    rows = conn.execute(
+        """
+        SELECT e.entity_id, e.title, e.attrs, e.scope,
+               json_extract(e.attrs, '$.originalSceneName') AS scene,
+               json_extract(e.attrs, '$.displayStatus') AS display_status,
+               json_extract(e.attrs, '$.dayBudget') AS day_budget,
+               e.observed_at AS status_observed_at
+        FROM warehouse_entities e
+        WHERE e.shop = ? AND e.dataset = 'alimama.campaign_status'
+          AND e.scope IN (
+            SELECT MAX(scope) FROM warehouse_batch
+            WHERE shop = ? AND dataset = 'alimama.campaign_status' AND status IN ('matched_count', 'empty')
+            GROUP BY substr(scope, 1, instr(scope, '/') - 1)
+          )
+        """,
+        (shop, shop),
+    )
+    statuses = {}
+    for row in rows:
+        channel, cid = _campaign_key(row)
+        if not channel:
+            channel = _campaign_channel({"biz": row["scope"].partition("/")[0]})
+        statuses[(channel, cid)] = dict(row)
+    return statuses
+
+
+def _latest_campaign_live(conn: sqlite3.Connection, shop: str) -> dict:
+    rows = conn.execute(
+        """
+        SELECT l.*, r.entity_id, r.attrs
+        FROM latest_ad_campaign_live l
+        JOIN warehouse_row r ON r.shop=l.shop AND r.dataset='alimama.live_campaigns'
+          AND r.report_date=l.report_date AND r.entity_id=l.campaign_id
+          AND r.scope=(
+              SELECT MAX(scope) FROM warehouse_batch
+              WHERE shop=l.shop AND dataset='alimama.live_campaigns' AND status='matched_count'
+          )
+        WHERE l.shop=?
+        ORDER BY COALESCE(l.spend, 0) DESC, l.title
+        """,
+        (shop,),
+    )
+    return {_campaign_key(row): dict(row) for row in rows}
+
+
+def _promo_item_map(conn: sqlite3.Connection, shop: str, day: str, at: str | None = None) -> dict:
+    """Use the latest effective mapping snapshot, including confirmed empty snapshots."""
+    rows = conn.execute(
+        """
+        WITH snapshot AS (
+            SELECT report_date, scope FROM warehouse_batch
+            WHERE shop = ? AND dataset = 'alimama.promo_units'
+              AND status IN ('matched_count', 'returned', 'empty')
+              AND report_date <= ? AND (? IS NULL OR julianday(observed_at) <= julianday(?))
+            ORDER BY report_date DESC, julianday(observed_at) DESC, scope DESC LIMIT 1
+        )
+        SELECT r.attrs FROM warehouse_row r JOIN snapshot USING (report_date, scope)
+        WHERE r.shop = ? AND r.dataset = 'alimama.promo_units'
+        """,
+        (shop, day, at, at, shop),
+    )
+    mapping: dict[tuple[str, str], Counter] = {}
+    for (raw_attrs,) in rows:
+        attrs = json.loads(raw_attrs)
+        if attrs.get("item_id") and attrs.get("campaign_id"):
+            key = (_campaign_channel(attrs), str(attrs["campaign_id"]))
+            mapping.setdefault(key, Counter())[str(attrs["item_id"])] += 1
+    return mapping
+
+
+def _mapped_campaign_items(mapping: dict, key: tuple[str, str], ambiguous_ids: set[str]) -> set[str]:
+    channel, cid = key
+    if key in mapping:
+        return set(mapping[key])
+    if cid not in ambiguous_ids and not any((other, cid) in mapping for other in ("ztc", "crowd", "site") if other != channel):
+        return set(mapping.get(("", cid), ()))
+    return set()
+
+
+def _promo_unit_count(mapping: dict, key: tuple[str, str], iid: str, ambiguous_ids: set[str]) -> int:
+    if iid in _mapped_campaign_items(mapping, key, ambiguous_ids):
+        return mapping.get(key, mapping.get(("", key[1]), {})).get(iid, 0)
+    return 0
+
+
+def _ambiguous_campaign_ids(keys) -> set[str]:
+    channels_by_id: dict[str, set[str]] = {}
+    for channel, cid in keys:
+        channels_by_id.setdefault(cid, set()).add(channel)
+    return {cid for cid, channels in channels_by_id.items() if len(channels) > 1}
+
 
 # Common SYCM & Alimama Chinese field labels (supplementing fields.json & metric_dictionary)
 BUILTIN_METRIC_LABELS: dict[str, tuple[str, str]] = {
@@ -527,34 +647,14 @@ def get_live_overview(conn: sqlite3.Connection, shop: str | None = None) -> dict
         ad_hours = [dict(r) for r in h_rows]
 
     # 4. Latest alimama.live_campaigns + latest campaign_status
-    camp_rows = conn.execute(
-        """
-        WITH status_latest AS (
-          SELECT e.entity_id AS campaign_id,
-                 json_extract(e.attrs, '$.displayStatus') AS display_status,
-                 json_extract(e.attrs, '$.dayBudget') AS day_budget,
-                 e.observed_at AS status_observed_at
-          FROM warehouse_entities e
-          WHERE e.shop = ? AND e.dataset = 'alimama.campaign_status'
-            AND e.scope IN (
-              SELECT MAX(scope) FROM warehouse_batch
-              WHERE shop = ? AND dataset = 'alimama.campaign_status' AND status IN ('matched_count', 'empty')
-              GROUP BY substr(scope, 1, instr(scope, '/') - 1)
-            )
-        )
-        SELECT l.report_date, l.observed_at, l.campaign_id, l.title, l.scene,
-               l.spend, l.impressions, l.clicks, l.attributed_amount,
-               s.display_status, s.day_budget, s.status_observed_at
-        FROM latest_ad_campaign_live l
-        LEFT JOIN status_latest s USING (campaign_id)
-        WHERE l.shop = ?
-        ORDER BY COALESCE(l.spend, 0) DESC, l.title
-        """,
-        (active_shop, active_shop, active_shop),
-    ).fetchall()
+    campaign_statuses = _latest_campaign_status(conn, active_shop)
     live_campaigns = []
-    for r in camp_rows:
-        d = dict(r)
+    for key, row in _latest_campaign_live(conn, active_shop).items():
+        d = {name: value for name, value in row.items() if name not in ("entity_id", "attrs", "shop")}
+        d["channel"], d["campaign_id"] = key
+        status = campaign_statuses.get(key, {})
+        for field in ("display_status", "day_budget", "status_observed_at"):
+            d[field] = status.get(field)
         d["ctr"] = _round(_safe_div(d["clicks"], d["impressions"]), 4)
         d["cpc"] = _round(_safe_div(d["spend"], d["clicks"]), 2)
         d["roi"] = _round(_safe_div(d["attributed_amount"], d["spend"]), 2)
@@ -799,63 +899,55 @@ def get_campaigns(
 ) -> dict[str, Any]:
     active_shop = _default_shop(conn, shop)
     min_d, max_d = _date_bounds(conn, active_shop)
+    bounds = conn.execute(
+        "SELECT MIN(report_date), MAX(report_date) FROM warehouse_batch "
+        "WHERE shop=? AND dataset='alimama.campaigns' AND scope=?", (active_shop, DAILY_CAMPAIGN_SCOPE),
+    ).fetchone()
+    min_d = min((day for day in (min_d, bounds[0]) if day), default=None)
+    max_d = max((day for day in (max_d, bounds[1]) if day), default=None)
     s = start_date or min_d or ""
     e = end_date or max_d or ""
 
-    rows = conn.execute(
+    historical = {}
+    for row in conn.execute(
         """
-        WITH hist AS (
-          SELECT entity_id AS campaign_id, MAX(title) AS title,
-                 COUNT(DISTINCT report_date) AS active_days,
-                 SUM(CASE WHEN metric = 'charge' THEN value ELSE 0 END) AS spend,
-                 SUM(CASE WHEN metric = 'adPv' THEN value ELSE 0 END) AS impressions,
-                 SUM(CASE WHEN metric = 'click' THEN value ELSE 0 END) AS clicks,
-                 SUM(CASE WHEN metric = 'cartInshopNum' THEN value ELSE 0 END) AS carts,
-                 SUM(CASE WHEN metric = 'alipayInshopAmt' THEN value ELSE 0 END) AS attributed_amount,
-                 SUM(CASE WHEN metric = 'alipayInshopNum' THEN value ELSE 0 END) AS attributed_orders
-          FROM warehouse_values
-          WHERE shop = ? AND dataset = 'alimama.campaigns' AND report_date BETWEEN ? AND ?
-          GROUP BY entity_id
-        ), status_latest AS (
-          SELECT e.entity_id AS campaign_id, e.title,
-                 json_extract(e.attrs, '$.originalSceneName') AS scene,
-                 json_extract(e.attrs, '$.displayStatus') AS display_status,
-                 json_extract(e.attrs, '$.dayBudget') AS day_budget,
-                 e.observed_at AS status_observed_at
-          FROM warehouse_entities e
-          WHERE e.shop = ? AND e.dataset = 'alimama.campaign_status'
-            AND e.scope IN (
-              SELECT MAX(scope) FROM warehouse_batch
-              WHERE shop = ? AND dataset = 'alimama.campaign_status' AND status IN ('matched_count', 'empty')
-              GROUP BY substr(scope, 1, instr(scope, '/') - 1)
-            )
-        ), live AS (
-          SELECT campaign_id, title, scene, spend AS live_spend, attributed_amount AS live_attributed, observed_at AS live_observed_at
-          FROM latest_ad_campaign_live WHERE shop = ?
-        ), all_ids AS (
-          SELECT campaign_id FROM hist
-          UNION SELECT campaign_id FROM status_latest
-          UNION SELECT campaign_id FROM live
-        )
-        SELECT a.campaign_id,
-               COALESCE(h.title, st.title, l.title, a.campaign_id) AS title,
-               COALESCE(st.scene, l.scene, '') AS scene,
-               st.display_status, st.day_budget,
-               h.active_days, h.spend, h.impressions, h.clicks, h.carts,
-               h.attributed_amount, h.attributed_orders,
-               l.live_spend, l.live_attributed, l.live_observed_at
-        FROM all_ids a
-        LEFT JOIN hist h USING (campaign_id)
-        LEFT JOIN status_latest st USING (campaign_id)
-        LEFT JOIN live l USING (campaign_id)
-        ORDER BY COALESCE(h.spend, 0) DESC, COALESCE(l.live_spend, 0) DESC, a.campaign_id
+        SELECT r.report_date, r.entity_id, r.title, r.attrs,
+               MAX(CASE WHEN m.metric = 'charge' THEN m.value END) AS spend,
+               MAX(CASE WHEN m.metric = 'adPv' THEN m.value END) AS impressions,
+               MAX(CASE WHEN m.metric = 'click' THEN m.value END) AS clicks,
+               MAX(CASE WHEN m.metric = 'cartInshopNum' THEN m.value END) AS carts,
+               MAX(CASE WHEN m.metric = 'alipayInshopAmt' THEN m.value END) AS attributed_amount,
+               MAX(CASE WHEN m.metric = 'alipayInshopNum' THEN m.value END) AS attributed_orders
+        FROM warehouse_row r
+        LEFT JOIN warehouse_metric m USING (shop, dataset, report_date, scope, entity_id)
+        WHERE r.shop=? AND r.dataset='alimama.campaigns' AND r.scope=? AND r.report_date BETWEEN ? AND ?
+        GROUP BY r.report_date, r.entity_id
+        ORDER BY (json_extract(r.attrs, '$.campaign_id') IS NOT NULL) DESC, r.report_date DESC
         """,
-        (active_shop, s, e, active_shop, active_shop, active_shop),
-    ).fetchall()
+        (active_shop, DAILY_CAMPAIGN_SCOPE, s, e),
+    ):
+        historical.setdefault(_campaign_key(row), {}).setdefault(row["report_date"], row)
 
+    statuses = _latest_campaign_status(conn, active_shop)
+    live = _latest_campaign_live(conn, active_shop)
     campaigns = []
-    for r in rows:
-        d = dict(r)
+    for key in sorted(historical.keys() | statuses.keys() | live.keys()):
+        hist = list(historical.get(key, {}).values())
+        status_row = statuses.get(key, {})
+        live_row = live.get(key, {})
+        channel, cid = key
+        d = {
+            "campaign_id": cid, "channel": channel,
+            "title": (hist[0]["title"] if hist else None) or status_row.get("title") or live_row.get("title") or cid,
+            "scene": status_row.get("scene") or live_row.get("scene") or "",
+            "display_status": status_row.get("display_status"), "day_budget": status_row.get("day_budget"),
+            "active_days": len(hist) if hist else None,
+            "live_spend": live_row.get("spend"), "live_attributed": live_row.get("attributed_amount"),
+            "live_observed_at": live_row.get("observed_at"),
+        }
+        for field in ("spend", "impressions", "clicks", "carts", "attributed_amount", "attributed_orders"):
+            values = [row[field] for row in hist]
+            d[field] = sum(values) if values and None not in values else None
         d["spend"] = _round(d["spend"], 2)
         d["attributed_amount"] = _round(d["attributed_amount"], 2)
         d["live_spend"] = _round(d["live_spend"], 2)
@@ -864,6 +956,8 @@ def get_campaigns(
         d["cvr"] = _round(_safe_div(d["attributed_orders"], d["clicks"]), 4)
         d["roi"] = _round(_safe_div(d["attributed_amount"], d["spend"]), 2)
         campaigns.append(d)
+
+    campaigns.sort(key=lambda row: (-(row["spend"] or 0), -(row["live_spend"] or 0), row["campaign_id"]))
 
     # Scene daily summary
     scene_rows = conn.execute(
@@ -891,6 +985,7 @@ def get_campaigns(
         "shop": active_shop,
         "period": {"start_date": s, "end_date": e},
         "count": len(campaigns),
+        "ad_attribution_scope": DAILY_CAMPAIGN_SCOPE,
         "rows": campaigns,
         "scenes": scenes,
     }
@@ -1361,15 +1456,20 @@ def _read_live_entities(conn, shop, report_date, dataset, slots, fields):
             FROM warehouse_entities e
             LEFT JOIN warehouse_metric v USING (shop, dataset, report_date, scope, entity_id)
             WHERE e.shop = ? AND e.report_date = ? AND e.dataset = ? AND e.scope IN ({placeholders})
-            GROUP BY e.scope, e.entity_id, e.title, e.attrs""",
+            GROUP BY e.scope, e.entity_id, e.title, e.attrs
+            ORDER BY (json_extract(e.attrs, '$.campaign_id') IS NOT NULL) DESC, e.entity_id""",
         [*metrics, shop, report_date, dataset, *scopes],
     ):
         attrs = json.loads(row["attrs"] or "{}")
-        snapshots.setdefault(row["scope"], {})[row["entity_id"]] = {
-            "title": row["title"] or row["entity_id"], "attrs": attrs,
+        entity = row["entity_id"]
+        title = row["title"] or entity
+        if dataset == "alimama.live_campaigns":
+            entity = (_campaign_channel(attrs, title), str(attrs.get("campaign_id") or entity))
+        snapshots.setdefault(row["scope"], {}).setdefault(entity, {
+            "title": title, "attrs": attrs,
             "observed_at": attrs.get("observed_at"),
             **{key: row[key] for key in fields},
-        }
+        })
     return snapshots
 
 
@@ -1569,7 +1669,8 @@ def get_hourly_live(
             measures = _snapshot_measures(cur, prv, campaign_window, ad_fields)
             attrs = meta["attrs"]
             campaigns.append({
-                "campaign_id": cid,
+                "campaign_id": cid[1],
+                "channel": cid[0],
                 "title": meta["title"],
                 "scene": attrs.get("originalSceneName") or attrs.get("scene1Name") or "",
                 "biz_code": attrs.get("bizCode") or "",
@@ -1787,18 +1888,31 @@ def get_hourly_live(
         prev_fl_at, prev_fl_scope, previous_flow = observed, scope, current_flow
 
     # --- 4. Unified per-link hourly operating board (combines rank + flow + keyword-ad campaigns) ---
-    camp_to_items: dict[str, set[str]] = {}
-    for r in conn.execute(
-        """
-        SELECT json_extract(attrs, '$.campaign_id') AS cid,
-               json_extract(attrs, '$.item_id') AS iid
-        FROM warehouse_entities
-        WHERE shop = ? AND dataset = 'alimama.promo_units'
-        """,
-        (active_shop,),
-    ):
-        if r["cid"] and r["iid"]:
-            camp_to_items.setdefault(str(r["cid"]), set()).add(str(r["iid"]))
+    ad_by_scope_item = {}
+    mappings_by_time = {}
+    for slot in ad_hourly:
+        by_item = {}
+        keys = {(c["channel"], c["campaign_id"]) for c in slot["campaigns"]}
+        ambiguous = _ambiguous_campaign_ids(keys)
+        for campaign in slot["campaigns"]:
+            channel = campaign["channel"]
+            if not channel:
+                continue
+            key = (channel, campaign["campaign_id"])
+            current_at = campaign["observed_at"]
+            previous_at = campaign["prev_snapshot_at"] or current_at
+            for observed_at in (current_at, previous_at):
+                if observed_at not in mappings_by_time:
+                    mappings_by_time[observed_at] = _promo_item_map(conn, active_shop, target_date, observed_at)
+            current_items = _mapped_campaign_items(mappings_by_time[current_at], key, ambiguous)
+            previous_items = _mapped_campaign_items(mappings_by_time[previous_at], key, ambiguous)
+            for iid in current_items | previous_items:
+                by_item.setdefault(iid, {}).setdefault(channel, []).append({
+                    **campaign,
+                    "cum_unallocated": current_items != {iid},
+                    "delta_unallocated": current_items != {iid} or previous_items != {iid},
+                })
+        ad_by_scope_item[slot["logical_slot"]] = by_item
 
     grouped = _align_hourly_sources(item_hourly, ad_hourly, flow_hourly, all_snapshots=all_snapshots)
     all_hours = list(grouped)
@@ -1835,8 +1949,8 @@ def get_hourly_live(
         for iid, it in s["items"].items():
             link_titles[iid] = it["title"] or link_titles.get(iid, iid)
             link_rank_score.setdefault(iid, 0.0)
-    for iids in camp_to_items.values():
-        for iid in iids:
+    for by_item in ad_by_scope_item.values():
+        for iid in by_item:
             link_rank_score.setdefault(iid, 0.0)
 
     # Prioritize watched items at the top of link_hourly_board
@@ -1867,36 +1981,6 @@ def get_hourly_live(
         key=lambda iid: (0 if iid in watched_order else 1, watched_order.get(iid, 999999), -link_rank_score[iid], iid),
     )
     link_hourly_board: list[dict[str, Any]] = []
-    prefixes: dict[str, set[str]] = {}
-    for iid in ordered_links:
-        if len(iid) >= 9:
-            prefixes.setdefault(iid[:9], set()).add(iid)
-
-    ad_by_hour_item = {}
-    for hour, (_, ad_slot, _) in grouped.items():
-        by_item = {}
-        for campaign in ad_slot["campaigns"] if ad_slot else ():
-            cid, scene, biz = campaign["campaign_id"], campaign["scene"], campaign["biz_code"]
-            is_site = "全站" in scene or biz == "onebpSite" or "全站" in campaign["title"]
-            if scene == "关键词推广" or biz == "onebpSearch":
-                channel = "ztc"
-            elif "人群" in scene or biz == "onebpDisplay":
-                channel = "crowd"
-            elif is_site:
-                channel = "site"
-            else:
-                continue
-            mapped = set(camp_to_items.get(cid, ()))
-            if is_site and not mapped:
-                for prefix, ids in prefixes.items():
-                    if prefix in campaign["title"]:
-                        mapped.update(ids)
-            for iid in mapped:
-                by_item.setdefault(iid, {}).setdefault(channel, []).append(
-                    {**campaign, "shared_campaign": len(mapped) > 1},
-                )
-        ad_by_hour_item[hour] = by_item
-
     item_keys = {
         "pay_amt": "payAmt", "uv": "itmUv", "pay_units": "payItmCnt", "pay_buyers": "payByrCnt",
         "cart_cnt": "itemCartCnt", "collect_cnt": "itemCltByrCnt",
@@ -1912,7 +1996,7 @@ def get_hourly_live(
             it_slot, ad_slot, fl_slot = grouped.get(hr, (None, None, None))
             it_rec = next((it for it in it_slot["items"] if it["item_id"] == iid), None) if it_slot else None
             fl_rec = fl_slot["items"].get(iid) if fl_slot else None
-            ad_channels = ad_by_hour_item.get(hr, {}).get(iid, {})
+            ad_channels = ad_by_scope_item.get(ad_slot["logical_slot"], {}).get(iid, {}) if ad_slot else {}
             if not (it_rec or fl_rec or ad_channels) and (all_snapshots or iid not in watched_order):
                 continue
 
@@ -1952,6 +2036,11 @@ def get_hourly_live(
                     if timing else None for name, timing in timings.items()
                 },
                 "ad_channel_windows": ad_channel_windows,
+                "ad_unallocated_channels": {
+                    name: [channel for channel, camps in ad_channels.items()
+                           if any(c[f"{mode}_unallocated"] for c in camps)]
+                    for name, mode in (("cumulative", "cum"), ("delta", "delta"))
+                },
             }
             if ad_channel_windows and all(window is not None for window in ad_channel_windows.values()):
                 windows = list(ad_channel_windows.values())
@@ -1976,7 +2065,7 @@ def get_hourly_live(
                         mode == "cum" or ad_slot["prev_availability"] != "partial"
                     )
                     metrics[f"{channel}_active"] = True if camps else (False if complete else None)
-                    resolved = complete and camps and not any(c["shared_campaign"] for c in camps)
+                    resolved = complete and camps and channel not in row["ad_unallocated_channels"][name]
                     sums = _aggregate_measures(camps, mode, ad_fields, require_same_window=(mode == "delta")) if resolved else {}
                     metrics.update({f"{channel}_{ad_keys.get(key, key)}": sums.get(key) for key in ad_fields})
                     metrics[f"{channel}_roi"] = round_roi(sums.get("attributed"), sums.get("spend"))
@@ -1989,7 +2078,10 @@ def get_hourly_live(
                 "alias": watched_alias.get(iid, ""),
                 "pict_url": watched_pict.get(iid, ""),
                 "watched": iid in watched_order,
-                "ztc_campaign_count": len([c for c, iids in camp_to_items.items() if iid in iids]),
+                "ztc_campaign_count": len({
+                    c["campaign_id"] for by_item in ad_by_scope_item.values()
+                    for c in by_item.get(iid, {}).get("ztc", ())
+                }),
                 "rows": rows_out,
             })
 

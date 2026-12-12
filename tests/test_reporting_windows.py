@@ -300,10 +300,10 @@ class ReportingWindowTests(unittest.TestCase):
             if args[0] == "report-realtime":
                 FixedClock.current = datetime(2026, 11, 28, 0, 1, tzinfo=CN)
                 self.assertEqual(args[2], DAY)
-                return {"data": {"list": [{"campaignId": "plan", "charge": 10, "bizCode": "onebpSearch"}]}}
+                return {"data": {"count": 1, "list": [{"campaignId": "plan", "charge": 10, "bizCode": "onebpSearch"}]}}
             self.assertIn("onebpSite", args[1])
             FixedClock.current = datetime(2026, 11, 28, 0, 2, tzinfo=CN)
-            return {"data": {"list": []}}
+            return {"data": {"count": 0, "list": []}}
 
         with patch.object(collector, "_call_json_cli", side_effect=fetch) as get_source, patch.object(
             notify, "notify_hourly_sync_result", return_value={"skipped": True},

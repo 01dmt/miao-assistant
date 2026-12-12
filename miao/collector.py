@@ -15,6 +15,7 @@ from typing import Any, Callable
 import uuid
 
 from . import browser as managed_browser
+from ._base_query import _ambiguous_campaign_ids, _campaign_channel, _mapped_campaign_items, _promo_item_map
 from .auth import build_tb_env, build_tb_subprocess_spec, decode_subprocess_output, record_collection_auth
 from .config import ALIMAMA_ROOT, CN, DEFAULT_DB, DEFAULT_EXTENSION_ID, SYCM_ROOT
 from .schema import ensure_miao_schema
@@ -254,6 +255,7 @@ def _save_wh_batch(
     *,
     status: str = "matched_count",
     note: str = "",
+    source_count: int | None = -1,
 ) -> None:
     # Deduplicate by entity_id (keep latest entry) so repeated platform rows never trigger UNIQUE error
     dedup: dict[str, tuple[str, str, dict, dict[str, Any]]] = {}
@@ -262,6 +264,16 @@ def _save_wh_batch(
     clean_rows = list(dedup.values())
 
     with conn:
+        if dataset in ("sycm.daily_items", "alimama.campaigns") and not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+        if status in ("partial", "missing", "error") and dataset in ("sycm.daily_items", "alimama.campaigns"):
+            previous = conn.execute(
+                "SELECT status, row_count, source_count, note FROM warehouse_batch "
+                "WHERE shop=? AND dataset=? AND report_date=? AND scope=?",
+                (shop, dataset, report_date, scope),
+            ).fetchone()
+            if previous and daily_batch_coverage(dataset, *previous) in ("complete", "empty"):
+                return
         # Explicitly delete child tables first — SQLite disables PRAGMA foreign_keys by default,
         # so DELETE FROM warehouse_batch alone does not cascade to warehouse_row / warehouse_metric.
         conn.execute(
@@ -281,7 +293,8 @@ def _save_wh_batch(
             INSERT INTO warehouse_batch(shop, dataset, report_date, observed_at, scope, row_count, source_count, status, note)
             VALUES(?,?,?,?,?,?,?,?,?)
             """,
-            (shop, dataset, report_date, observed_at, scope, len(clean_rows), len(clean_rows), status, note),
+            (shop, dataset, report_date, observed_at, scope, len(clean_rows),
+             len(clean_rows) if source_count == -1 else source_count, status, note),
         )
         for entity_id, title, attrs, metrics in clean_rows:
             conn.execute(
@@ -1102,107 +1115,95 @@ def run_sync_job(
                     ok_parts.append(f"SKU实时 {len(sku_rows)}行")
 
             # 5. alimama.live_campaigns (universalBP: 关键词+人群 + onebpSite: 货品全站推广)
-            seen_cids_this_run: set[str] = set()
+            seen_cids_this_run: set[tuple[str, str]] = set()
             if "alimama.live_campaigns" in caps:
                 emit("正在采集：[万相台计划实时]")
                 try:
-                    out_p = stage / "adliveplan.json"
-                    payload = _call_json_cli(
-                        "alimama",
-                        ["report-realtime", "--date", day, "--dim", "campaign", "--limit", "100", "--all-fields"],
-                        out_file=out_p,
-                        on_retry=make_retry_cb("[万相台计划实时]"),
-                        db_path=db_path,
+                    def fetch_live(page: int):
+                        if page > 1 and delay > 0:
+                            time.sleep(delay)
+                        return _call_json_cli(
+                            "alimama",
+                            ["report-realtime", "--date", day, "--dim", "campaign", "--limit", "100",
+                             "--offset", str((page - 1) * 100), "--window", "15", "--all-fields"],
+                            out_file=stage / f"adliveplan-{page}.json",
+                            on_retry=make_retry_cb("[万相台计划实时]"), db_path=db_path,
+                        )
+
+                    rows, _, universal_status, universal_detail = _collect_pages(
+                        fetch_live, _parse_alimama_daily_campaigns, platform="alimama", page_size=100,
                     )
                     ad_observed_at = datetime.now(CN).isoformat(timespec="seconds")
-                    data = payload.get("data") if isinstance(payload, dict) else None
-                    if not isinstance(data, dict) or not isinstance(data.get("list"), list):
-                        raise CollectionError("alimama", "response", "report-realtime", "data.list 字段格式异常")
-                    entries = list(data["list"])
-                    seen_cids = {str(r.get("campaignId")) for r in entries if isinstance(r, dict) and r.get("campaignId") is not None}
+                    if delay > 0:
+                        time.sleep(max(delay, 1.8))
 
-                    # 万相台 universalBP 实时报表不含货品全站推广 (onebpSite)，需单独补查一次 onebpSite 实时接口
-                    site_added = 0
-                    site_available = False
-                    site_observed_at = ad_observed_at
-                    site_cids: set[str] = set()
-                    metric_keys = (
-                        "charge", "adPv", "click", "ctr", "ecpc", "cartInshopNum", "cartDirNum", "cartIndirNum",
-                        "itemColInshopNum", "shopColDirNum", "colCartNum", "alipayInshopAmt", "alipayInshopNum",
-                        "alipayDirAmt", "alipayDirNum", "alipayIndirAmt", "alipayIndirNum", "roi", "cvr",
-                        "cartRate", "cartCost",
-                    )
-                    try:
-                        if delay > 0:
-                            time.sleep(max(delay, 1.8))
-                        site_body = json.dumps(
-                            {
-                                "bizCode": "onebpSite",
-                                "fromRealTime": True,
-                                "source": "baseReport",
-                                "from": "pcBaseReport",
-                                "byPage": True,
-                                "byPageWithoutCount": False,
-                                "totalTag": True,
-                                "needCountAccelerate": True,
-                                "rptType": "real_time",
-                                "queryDomains": ["campaign"],
-                                "queryFieldIn": list(metric_keys),
-                                "startTime": day,
-                                "endTime": day,
-                                "splitType": "hour",
-                                "effectEqual": 15,
-                                "havingList": [],
-                                "pageSize": 100,
-                                "pageNo": 1,
-                                "offset": 0,
-                                "orderField": "charge",
-                                "orderBy": "desc",
-                                "unifyType": "zhai",
-                            },
-                            ensure_ascii=False,
-                        )
-                        site_payload = _call_json_cli(
+                    def fetch_site(page: int):
+                        if page > 1 and delay > 0:
+                            time.sleep(delay)
+                        body = json.dumps({
+                            "bizCode": "onebpSite", "fromRealTime": True, "source": "baseReport",
+                            "from": "pcBaseReport", "byPage": True, "byPageWithoutCount": False,
+                            "totalTag": True, "needCountAccelerate": True, "rptType": "real_time",
+                            "queryDomains": ["campaign"], "queryFieldIn": list(_ALIMAMA_LIVE_AD_METRICS),
+                            "startTime": day, "endTime": day, "splitType": "hour", "effectEqual": 15,
+                            "havingList": [], "pageSize": 100, "pageNo": page, "offset": (page - 1) * 100,
+                            "orderField": "charge", "orderBy": "desc", "unifyType": "zhai",
+                        })
+                        return _call_json_cli(
                             "alimama",
-                            ["api", "/report/query.json?bizCode=onebpSite", "--method", "POST", "--body", site_body],
-                            on_retry=make_retry_cb("[万相台全站实时]"),
-                            db_path=db_path,
+                            ["api", "/report/query.json?bizCode=onebpSite", "--method", "POST", "--body", body],
+                            on_retry=make_retry_cb("[万相台全站实时]"), db_path=db_path,
                         )
-                        site_data = site_payload.get("data") if isinstance(site_payload, dict) else None
-                        if not isinstance(site_data, dict) or not isinstance(site_data.get("list"), list):
-                            raise CollectionError("alimama", "response", "onebpSite", "data.list 字段格式异常")
-                        site_list = site_data["list"]
-                        site_available = True
-                        site_observed_at = datetime.now(CN).isoformat(timespec="seconds")
-                        for sr in site_list:
-                            if not isinstance(sr, dict) or sr.get("campaignId") is None:
-                                continue
-                            scid = str(sr["campaignId"])
-                            if scid not in seen_cids:
-                                entries.append(sr)
-                                seen_cids.add(scid)
-                                site_cids.add(scid)
-                                site_added += 1
-                    except Exception as site_exc:
-                        err_parts.append("alimama.live_campaigns.onesite")
-                        _record_collection_failure(log, failures, "alimama", "[万相台全站实时]", site_exc)
 
-                    ad_rows = []
-                    attr_keys = ("sceneId", "bizCode", "originalSceneId", "originalSceneName", "scene1Name", "displayStatus", "onlineStatus", "gmtModified", "dayBudget", "totalBudget")
-                    for r in entries:
-                        if not isinstance(r, dict) or r.get("campaignId") is None:
+                    may_query_site = not (
+                        isinstance(universal_detail, CollectionError)
+                        and universal_detail.category in ("login", "risk", "bridge")
+                    )
+                    if may_query_site:
+                        site_rows, _, site_status, site_detail = _collect_pages(
+                            fetch_site, lambda payload: _parse_alimama_daily_campaigns(payload, biz="onebpSite"),
+                            platform="alimama", page_size=100,
+                        )
+                    else:
+                        site_rows, site_status, site_detail = [], "missing", None
+                    site_observed_at = datetime.now(CN).isoformat(timespec="seconds")
+                    statuses = (
+                        ("alimama.live_campaigns", "[万相台计划实时]", universal_status, universal_detail),
+                        ("alimama.live_campaigns.onesite", "[万相台全站实时]", site_status, site_detail),
+                    )
+                    ad_rows = {}
+                    for shard_rows, observed_at in ((rows, ad_observed_at), (site_rows, site_observed_at)):
+                        for entity_id, title, attrs, metrics in shard_rows:
+                            ad_rows[entity_id] = (entity_id, title, {**attrs, "observed_at": observed_at}, metrics)
+                    complete = True
+                    for cap, label, coverage, detail in statuses:
+                        if coverage in ("matched_count", "empty"):
                             continue
-                        cid = str(r["campaignId"])
-                        attrs = {k: r[k] for k in attr_keys if k in r and r[k] is not None}
-                        attrs["observed_at"] = site_observed_at if cid in site_cids else ad_observed_at
-                        metrics = {k: r[k] for k in metric_keys if k in r}
-                        ad_rows.append((cid, str(r.get("campaignName") or cid), attrs, metrics))
-                    _save_wh_batch(conn, active_shop, "alimama.live_campaigns", day, live_scope,
-                                   ad_observed_at, ad_rows, note=live_note if site_available else f"{live_note} [全站实时缺失]")
-                    seen_cids_this_run.update(cid for cid, _, _, _ in ad_rows)
-                    ok_parts.append(f"万相台计划 {len(ad_rows)}条")
+                        complete = False
+                        if detail is None:
+                            continue
+                        err_parts.append(cap)
+                        _record_collection_failure(
+                            log, failures, "alimama", label, detail if isinstance(detail, Exception) else RuntimeError(detail),
+                        )
+                    if complete:
+                        status = "matched_count" if ad_rows else "empty"
+                        ok_parts.append(f"万相台计划 {len(ad_rows)}条")
+                    else:
+                        status = "partial" if ad_rows else ("error" if "error" in (universal_status, site_status) else "partial")
+                    note = f"{live_note} 实时分页：universalBP={universal_status} onebpSite={site_status}"
+                    if site_status not in ("matched_count", "empty"):
+                        note += " [全站实时缺失]"
+                    _save_wh_batch(
+                        conn, active_shop, "alimama.live_campaigns", day, live_scope, ad_observed_at, list(ad_rows.values()),
+                        status=status, source_count=len(ad_rows) if complete else None, note=note,
+                    )
+                    seen_cids_this_run.update(
+                        (_campaign_channel(attrs, title), str(attrs["campaign_id"]))
+                        for _, title, attrs, _ in ad_rows.values()
+                    )
                     emit(done_delta=1)
-                    log(f"[万相台计划实时] 成功 ({len(ad_rows)} 条，含全站 {site_added} 条)")
+                    log(f"[万相台计划实时] {status}（{len(ad_rows)} 条）")
                 except Exception as exc:
                     err_parts.append("alimama.live_campaigns")
                     emit(done_delta=1)
@@ -1216,35 +1217,30 @@ def run_sync_job(
                 try:
                     st_total = 0
                     st_scenes_ok = 0
-                    st_attr_keys = (
-                        "displayStatus", "onlineStatus", "gmtCreate", "gmtModified",
-                        "sceneId", "bizCode", "originalSceneName", "dayBudget",
-                        "totalBudget", "launchPeriodDisplayTime",
-                    )
-                    for scene_idx, (scene_key, cmd_name) in enumerate((
-                        ("wholesite", "promo-wholesite"),
-                        ("keyword", "promo-keyword"),
-                        ("crowd", "promo-crowd"),
+                    for scene_idx, (scene_key, biz) in enumerate((
+                        ("wholesite", "onebpSite"), ("keyword", "onebpSearch"), ("crowd", "onebpDisplay"),
                     )):
                         if scene_idx > 0 and delay > 0:
                             time.sleep(max(delay, 2.0))
-                        out_p = stage / f"status_{scene_key}.json"
-                        payload = _call_json_cli(
-                            "alimama",
-                            [cmd_name, "--status", "start", "pause", "end", "--limit", "100"],
-                            out_file=out_p,
-                            on_retry=make_retry_cb(f"[计划状态:{scene_key}]"),
-                            db_path=db_path,
+                        label = f"[计划状态:{scene_key}]"
+
+                        def fetch_status(page: int):
+                            if page > 1 and delay > 0:
+                                time.sleep(delay)
+                            return _call_json_cli(
+                                "alimama",
+                                [f"promo-{scene_key}", "--status", "start", "pause", "end", "--limit", "100", "--page", str(page)],
+                                out_file=stage / f"status_{scene_key}-{page}.json",
+                                on_retry=make_retry_cb(label), db_path=db_path,
+                            )
+
+                        entries, count, st_status, detail = _collect_pages(
+                            fetch_status, lambda payload: _parse_alimama_daily_campaigns(payload, biz=biz),
+                            platform="alimama", page_size=100,
                         )
-                        d_obj = payload.get("data") if isinstance(payload, dict) else {}
-                        entries = list((d_obj or {}).get("list") or [])
                         st_stamp = datetime.now(CN).isoformat(timespec="seconds")
                         st_rows = []
-                        for r in entries:
-                            if not isinstance(r, dict) or r.get("campaignId") is None:
-                                continue
-                            cid = str(r["campaignId"])
-                            attrs = {k: r[k] for k in st_attr_keys if k in r and r[k] is not None}
+                        for entity_id, title, attrs, _ in entries:
                             # Normalize dayBudget to float when present
                             raw_b = attrs.get("dayBudget")
                             if isinstance(raw_b, dict):
@@ -1257,17 +1253,23 @@ def run_sync_job(
                                     attrs.pop("dayBudget", None)
                             elif isinstance(raw_b, (int, float)):
                                 attrs["dayBudget"] = float(raw_b)
-                            st_rows.append((cid, str(r.get("campaignName") or cid), attrs, {}))
-                            seen_cids_this_run.add(cid)
-                        st_status = "matched_count" if st_rows else "empty"
+                            st_rows.append((entity_id, title, attrs, {}))
+                            seen_cids_this_run.add((_campaign_channel(attrs, title), str(attrs["campaign_id"])))
                         _save_wh_batch(
                             conn, active_shop, "alimama.campaign_status", day,
                             f"{scene_key}/{st_stamp}", st_stamp, st_rows,
-                            status=st_status, note=f"喵助理任务 {job_id}",
+                            status=st_status, source_count=count, note=f"实时计划状态分页：{st_status}",
                         )
-                        st_total += len(st_rows)
-                        st_scenes_ok += 1
-                    ok_parts.append(f"计划状态 {st_total}条")
+                        if st_status in ("matched_count", "empty"):
+                            st_total += len(st_rows)
+                            st_scenes_ok += 1
+                        else:
+                            err_parts.append(f"alimama.campaign_status.{scene_key}")
+                            _record_collection_failure(
+                                log, failures, "alimama", label, detail if isinstance(detail, Exception) else RuntimeError(detail),
+                            )
+                    if st_scenes_ok:
+                        ok_parts.append(f"计划状态 {st_total}条")
                     emit(done_delta=1)
                     log(f"[万相台计划状态] 成功 ({st_scenes_ok} 场景，共 {st_total} 条)")
                 except Exception as exc:
@@ -1281,27 +1283,9 @@ def run_sync_job(
             if "alimama.promo_units" in caps:
                 skip_pu = False
                 if job_id == "watched_hourly" and seen_cids_this_run:
-                    latest_pu = conn.execute(
-                        "SELECT MAX(scope) FROM warehouse_batch WHERE shop = ? AND dataset = 'alimama.promo_units'",
-                        (active_shop,),
-                    ).fetchone()
-                    latest_pu_scope = latest_pu[0] if latest_pu else None
-                    if latest_pu_scope:
-                        known_mapped = {
-                            str(r[0])
-                            for r in conn.execute(
-                                """
-                                SELECT DISTINCT json_extract(attrs, '$.campaign_id')
-                                FROM warehouse_entities
-                                WHERE shop = ? AND dataset = 'alimama.promo_units' AND scope = ?
-                                """,
-                                (active_shop, latest_pu_scope),
-                            )
-                            if r[0]
-                        }
-                        unmapped_cids = seen_cids_this_run - known_mapped
-                        if known_mapped and not unmapped_cids:
-                            skip_pu = True
+                    mapping = _promo_item_map(conn, active_shop, day)
+                    ambiguous = _ambiguous_campaign_ids(seen_cids_this_run)
+                    skip_pu = all(_mapped_campaign_items(mapping, key, ambiguous) for key in seen_cids_this_run)
                 if skip_pu:
                     emit(done_delta=1)
                     log("[万相台单元映射] 无新增未映射计划，跳过本次拉取（降低请求频次）")
@@ -1332,8 +1316,12 @@ def run_sync_job(
                             eid = f"{biz}:{agid}:{iid}"
                             attrs = {"item_id": iid, "campaign_id": cid, "adgroup_id": agid, "campaignName": r.get("campaignName") or "", "biz": biz}
                             pu_rows.append((eid, str(r.get("title") or r.get("itemName") or iid), attrs, {}))
-                        if pu_rows:
-                            _save_wh_batch(conn, active_shop, "alimama.promo_units", day, stamp, stamp, pu_rows, status="returned", note=f"喵助理任务 {job_id}")
+                        confirmed_empty = isinstance(payload, dict) and payload.get("unitCount") == 0 and payload.get("units") == []
+                        if pu_rows or confirmed_empty:
+                            _save_wh_batch(
+                                conn, active_shop, "alimama.promo_units", day, stamp, stamp, pu_rows,
+                                status="returned" if pu_rows else "empty", note=f"喵助理任务 {job_id}",
+                            )
                             ok_parts.append(f"推广单元映射 {len(pu_rows)}条")
                             emit(done_delta=1)
                             log(f"[万相台单元映射] 成功 ({len(pu_rows)} 条)")
@@ -1378,14 +1366,7 @@ def run_sync_job(
 
 def _parse_sycm_daily_items(payload: dict) -> list[tuple[str, str, dict, dict[str, Any]]]:
     """Parse `sycm item-list` JSON into warehouse rows."""
-    d = payload
-    if isinstance(d, dict) and isinstance(d.get("data"), dict):
-        d = d["data"]
-    if isinstance(d, dict) and isinstance(d.get("data"), dict):
-        d = d["data"]
-    entries = d.get("data") if isinstance(d, dict) else (d if isinstance(d, list) else [])
-    if not isinstance(entries, list):
-        raise RuntimeError("sycm item-list 返回结构不含列表")
+    entries, _ = _page_data("sycm", payload)
 
     metric_keys = (
         "payAmt", "itmUv", "itmPv", "payItmCnt", "payByrCnt", "itemCartCnt", "itemCartByrCnt",
@@ -1420,32 +1401,123 @@ def _parse_sycm_daily_items(payload: dict) -> list[tuple[str, str, dict, dict[st
     return rows
 
 
-def _parse_alimama_daily_campaigns(payload: dict) -> list[tuple[str, str, dict, dict[str, Any]]]:
-    """Parse `alimama report-campaign` JSON into warehouse rows."""
-    data = payload.get("data") if isinstance(payload, dict) else {}
-    entries = data.get("list") if isinstance(data, dict) else (payload if isinstance(payload, list) else [])
-    if not isinstance(entries, list):
-        raise RuntimeError("alimama report-campaign 返回结构不含列表")
+_ALIMAMA_LIVE_AD_METRICS = (
+    "charge", "adPv", "click", "ctr", "ecpc", "cartInshopNum", "cartDirNum", "cartIndirNum",
+    "itemColInshopNum", "shopColDirNum", "colCartNum", "alipayInshopAmt", "alipayInshopNum",
+    "alipayDirAmt", "alipayDirNum", "alipayIndirAmt", "alipayIndirNum", "roi", "cvr",
+    "cartRate", "cartCost",
+)
+_ALIMAMA_AD_METRICS = _ALIMAMA_LIVE_AD_METRICS + (
+    "alipayInshopUv", "alipayInshopCost", "colCartCost", "itemColCartCost",
+    "gmvInshopNum", "inshopUv", "inshopPotentialUv", "inshopPotentialUvRate",
+    "newAlipayInshopUv", "newAlipayInshopUvRate", "leadsNum", "lzNum",
+)
 
-    attr_keys = ("sceneId", "originalSceneId", "originalSceneName", "scene1Name", "bizCode", "originalBizCode")
-    metric_keys = (
-        "charge", "adPv", "click", "ctr", "ecpc", "cartInshopNum", "cartDirNum", "cartIndirNum",
-        "itemColInshopNum", "shopColDirNum", "colCartNum", "alipayInshopAmt", "alipayInshopNum",
-        "alipayDirAmt", "alipayDirNum", "alipayIndirAmt", "alipayIndirNum", "roi", "cvr",
-        "cartRate", "cartCost", "alipayInshopUv", "alipayInshopCost", "colCartCost", "itemColCartCost",
-        "gmvInshopNum", "inshopUv", "inshopPotentialUv", "inshopPotentialUvRate",
-        "newAlipayInshopUv", "newAlipayInshopUvRate", "leadsNum", "lzNum",
-    )
+
+def _parse_alimama_daily_campaigns(payload: dict, *, biz: str | None = None) -> list[tuple[str, str, dict, dict[str, Any]]]:
+    """Parse `alimama report-campaign` JSON into warehouse rows."""
+    entries, _ = _page_data("alimama", payload)
+
+    attr_keys = ("sceneId", "originalSceneId", "originalSceneName", "scene1Name", "bizCode", "originalBizCode",
+                 "displayStatus", "onlineStatus", "gmtCreate", "gmtModified", "dayBudget", "totalBudget",
+                 "launchPeriodDisplayTime")
     rows: list[tuple[str, str, dict, dict[str, Any]]] = []
     for r in entries:
-        if not isinstance(r, dict) or r.get("campaignId") is None:
+        if not isinstance(r, dict) or not str(r.get("campaignId") or "").strip():
             continue
         cid = str(r["campaignId"]).strip()
         title = str(r.get("campaignName") or cid)
         attrs = {k: r[k] for k in attr_keys if k in r and r[k] is not None}
-        metrics = {k: r[k] for k in metric_keys if k in r and r[k] is not None}
-        rows.append((cid, title, attrs, metrics))
+        if biz is not None:
+            attrs["bizCode"] = biz
+        attrs["campaign_id"] = cid
+        metrics = {k: r[k] for k in _ALIMAMA_AD_METRICS if k in r and r[k] is not None}
+        rows.append((_campaign_entity_id(cid, title, attrs), title, attrs, metrics))
     return rows
+
+
+def _campaign_entity_id(cid: str, title: str, attrs: dict[str, Any]) -> str:
+    channel = _campaign_channel(attrs, title)
+    return f"{channel}:{cid}" if channel else cid
+
+
+def _page_data(platform: str, payload: Any) -> tuple[list, int | None]:
+    list_key, count_key = ("data", "recordCount") if platform == "sycm" else ("list", "count")
+    envelope = payload
+    while isinstance(envelope, dict):
+        if envelope.get("success") is False or envelope.get("code") not in (None, 0, "0", 200, "200"):
+            raise RuntimeError("分页接口返回失败")
+        entries = envelope.get(list_key)
+        if isinstance(entries, list):
+            raw_count = envelope.get(count_key)
+            count = int(raw_count) if not isinstance(raw_count, bool) and str(raw_count).isdigit() else None
+            return entries, count
+        envelope = envelope.get("data")
+    if isinstance(envelope, list):
+        return envelope, None
+    raise RuntimeError("分页接口返回结构不含列表")
+
+
+def _collect_pages(fetch, parse, *, platform: str, page_size: int, max_pages: int = 100, short_page_ends: bool = False):
+    """Return unique rows, declared count, warehouse status and stop reason."""
+    rows = {}
+    expected = None
+    for page in range(1, max_pages + 1):
+        try:
+            payload = fetch(page)
+            if payload is None:
+                return list(rows.values()), expected, "missing", "分页接口无响应"
+            entries, count = _page_data(platform, payload)
+            parsed = parse(payload)
+        except Exception as exc:
+            return list(rows.values()), expected, "error", exc
+        if expected is None:
+            expected = count
+        page_rows = {row[0]: row for row in parsed}
+        overlap = rows.keys() & page_rows.keys()
+        for key, row in page_rows.items():
+            rows.setdefault(key, row)
+        if (count is not None and count != expected) or overlap or len(page_rows) != len(entries):
+            break
+        if count is not None and len(rows) == count:
+            return list(rows.values()), count, "matched_count" if rows else "empty", "已匹配声明总数"
+        if expected is None and short_page_ends and len(entries) < page_size:
+            return list(rows.values()), None, "returned" if rows else "empty", "已返回末页"
+        if len(entries) != page_size or (expected is not None and len(rows) > expected):
+            break
+    return list(rows.values()), expected, "partial", "无法验证完整覆盖"
+
+
+def _parse_daily_flow_roots(payload: dict) -> list[tuple[str, dict]]:
+    entries, _ = _page_data("sycm", payload)
+    roots = []
+    for node in entries:
+        if not isinstance(node, dict):
+            continue
+        page_id = node.get("pageId")
+        if isinstance(page_id, dict):
+            page_id = page_id.get("value")
+        if page_id:
+            roots.append((str(page_id), node))
+    return roots
+
+
+def daily_batch_coverage(dataset: str, status: str, row_count: int, source_count: int | None, note: str) -> str:
+    if status == "error":
+        return "failed"
+    if status == "missing":
+        return "unavailable"
+    if status == "partial" or (source_count is not None and source_count != row_count):
+        return "truncated"
+    if status == "empty" and row_count == 0 and source_count == 0 and not note.startswith("喵助理往日日结补全"):
+        return "empty"
+    if status == "matched_count" and row_count > 0 and source_count == row_count:
+        if not note.startswith("喵助理往日日结补全"):
+            return "complete"
+    limit = 50 if dataset == "sycm.daily_items" else 100
+    if row_count >= limit:
+        return "truncated"
+    return "legacy" if row_count > 0 else "unavailable"
 
 
 def find_missing_daily_dates(
@@ -1470,19 +1542,19 @@ def find_missing_daily_dates(
                     (active_shop,),
                 ).fetchall()
             ]
-            for ds, dt, sc, rc, st in conn.execute(
+            for ds, dt, sc, rc, st, source_count, note in conn.execute(
                 """
-                SELECT dataset, report_date, scope, row_count, status
+                SELECT dataset, report_date, scope, row_count, status, source_count, note
                 FROM warehouse_batch
                 WHERE shop = ? AND dataset IN ('sycm.daily_items', 'alimama.campaigns', 'sycm.daily_item_flow')
                 """,
                 (active_shop,),
             ):
-                if ds == "sycm.daily_items" and (rc or 0) > 0:
+                if ds == "sycm.daily_items" and sc == "rank" and daily_batch_coverage(ds, st, rc, source_count, note) in ("complete", "empty"):
                     has_sycm.add(str(dt))
-                elif ds == "alimama.campaigns" and (rc or 0) > 0:
+                elif ds == "alimama.campaigns" and sc == "15d" and daily_batch_coverage(ds, st, rc, source_count, note) in ("complete", "empty"):
                     has_ad.add(str(dt))
-                elif ds == "sycm.daily_item_flow" and ((rc or 0) > 0 or st in ("returned", "empty")):
+                elif ds == "sycm.daily_item_flow" and st in ("matched_count", "returned", "empty"):
                     parts = str(sc or "").split(":")
                     if len(parts) >= 3 and parts[0] == "day":
                         has_flow.add((str(dt), parts[2]))
@@ -1592,82 +1664,82 @@ def backfill_daily_settled(
             for d, need_sycm, need_ad, flow_iids in plan:
                 day_ok = True
                 stamp = datetime.now(CN).isoformat(timespec="seconds")
-                if need_sycm:
-                    emit(f"正在补全 {d} 生意参谋单品日结...")
-                    try:
-                        out_p = stage / f"sycm-items-{d}.json"
-                        payload = _call_json_cli(
-                            "sycm",
-                            ["item-list", "--date", d, "--limit", "50"],
-                            out_file=out_p,
-                            on_retry=make_retry_cb(f"[日结单品] {d}"),
-                            db_path=db_path,
-                        )
-                        rows = _parse_sycm_daily_items(payload)
-                        if not rows:
-                            raise RuntimeError("平台暂未生成该日单品日结数据（返回 0 条），稍后自动补抓")
-                        _save_wh_batch(
-                            conn, active_shop, "sycm.daily_items", d, "rank", stamp, rows,
-                            status="returned", note="喵助理往日日结补全",
-                        )
-                        ok_count += 1
-                        emit(done_delta=1)
-                        log(f"[日结单品] {d} 成功 ({len(rows)} 款)")
-                    except Exception as exc:
-                        day_ok = False
-                        err_parts.append(f"sycm:{d}")
-                        emit(done_delta=1)
-                        _record_collection_failure(log, failures, "sycm", f"[日结单品] {d}", exc)
-                    time.sleep(delay)
+                for needed, platform, dataset, scope, page_size, parser, label in (
+                    (need_sycm, "sycm", "sycm.daily_items", "rank", 50, _parse_sycm_daily_items, "日结单品"),
+                    (need_ad, "alimama", "alimama.campaigns", "15d", 100, _parse_alimama_daily_campaigns, "日结计划"),
+                ):
+                    if not needed:
+                        continue
+                    emit(f"正在补全 {d} {label}...")
+                    on_retry = make_retry_cb(f"[{label}] {d}")
 
-                if need_ad:
-                    emit(f"正在补全 {d} 万相台计划日结...")
+                    def fetch(page: int):
+                        if page > 1 and delay > 0:
+                            time.sleep(delay)
+                        if platform == "sycm":
+                            args = ["item-list", "--date", d, "--limit", str(page_size), "--page", str(page)]
+                        else:
+                            args = ["report-campaign", "--date", d, "--limit", str(page_size),
+                                    "--offset", str((page - 1) * page_size), "--window", "15", "--all-fields"]
+                        return _call_json_cli(
+                            platform, args, out_file=stage / f"{platform}-{d}-{page}.json",
+                            on_retry=on_retry, db_path=db_path,
+                        )
+
                     try:
-                        out_p = stage / f"alimama-plans-{d}.json"
-                        payload = _call_json_cli(
-                            "alimama",
-                            ["report-campaign", "--date", d, "--limit", "100", "--all-fields"],
-                            out_file=out_p,
-                            on_retry=make_retry_cb(f"[日结计划] {d}"),
-                            db_path=db_path,
-                        )
-                        rows = _parse_alimama_daily_campaigns(payload)
+                        rows, count, coverage, detail = _collect_pages(fetch, parser, platform=platform, page_size=page_size)
                         _save_wh_batch(
-                            conn, active_shop, "alimama.campaigns", d, "15d", stamp, rows,
-                            status="matched_count" if rows else "empty", note="喵助理往日日结补全（15天归因）",
+                            conn, active_shop, dataset, d, scope, stamp, rows, status=coverage,
+                            source_count=count, note=f"日结分页：{detail}" if isinstance(detail, str) else "日结分页：分片请求失败",
                         )
+                        if coverage not in ("matched_count", "empty"):
+                            if isinstance(detail, Exception):
+                                raise detail
+                            raise RuntimeError(detail)
                         ok_count += 1
-                        emit(done_delta=1)
-                        log(f"[日结计划] {d} 成功 ({len(rows)} 条)")
+                        log(f"[{label}] {d} 成功 ({len(rows)} 条)")
                     except Exception as exc:
                         day_ok = False
-                        err_parts.append(f"alimama:{d}")
-                        emit(done_delta=1)
-                        _record_collection_failure(log, failures, "alimama", f"[日结计划] {d}", exc)
+                        err_parts.append(f"{platform}:{d}")
+                        _record_collection_failure(log, failures, platform, f"[{label}] {d}", exc)
+                    emit(done_delta=1)
                     time.sleep(delay)
 
                 for iid in flow_iids:
                     title = watched_titles.get(iid, iid)
                     emit(f"正在补全 {d} 手淘搜索-商品及其他 ({title})...")
                     try:
-                        payload = _call_json_cli(
-                            "sycm",
-                            [
-                                "api", "/flow/v3/item/source/v3.json",
-                                "--param", f"itemId={iid}", "--param", "device=2", "--param", "belong=all",
-                                "--param", "dateType=day", "--param", f"dateRange={d}|{d}",
-                                "--param", "page=1", "--param", "pageSize=50",
-                                "--param", "order=desc", "--param", "orderBy=uv",
-                                "--param", "indexCode=uv,payByrCnt,payAmt,payRate",
-                            ],
-                            on_retry=make_retry_cb(f"[日结流量来源] {d} {iid}"),
-                            db_path=db_path,
+                        def fetch_flow(page: int):
+                            if page > 1 and delay > 0:
+                                time.sleep(delay)
+                            return _call_json_cli(
+                                "sycm",
+                                [
+                                    "api", "/flow/v3/item/source/v3.json",
+                                    "--param", f"itemId={iid}", "--param", "device=2", "--param", "belong=all",
+                                    "--param", "dateType=day", "--param", f"dateRange={d}|{d}",
+                                    "--param", f"page={page}", "--param", "pageSize=50",
+                                    "--param", "order=desc", "--param", "orderBy=uv",
+                                    "--param", "indexCode=uv,payByrCnt,payAmt,payRate",
+                                ],
+                                on_retry=make_retry_cb(f"[日结流量来源] {d} {iid}"),
+                                db_path=db_path,
+                            )
+
+                        roots, count, coverage, detail = _collect_pages(
+                            fetch_flow, _parse_daily_flow_roots, platform="sycm", page_size=50,
+                            short_page_ends=True,
                         )
-                        rows = _flatten_flow_rows(iid, title, payload)
+                        rows = _flatten_flow_rows(iid, title, {"code": 0, "data": [node for _, node in roots]})
                         _save_wh_batch(
                             conn, active_shop, "sycm.daily_item_flow", d, f"day:{d}:{iid}", stamp, rows,
-                            status="returned" if rows else "empty", note="喵助理日结流量来源（含手淘搜索-商品及其他）",
+                            status=coverage, source_count=count,
+                            note="喵助理日结流量来源（总数为根节点，行数含子节点）",
                         )
+                        if coverage not in ("matched_count", "returned", "empty"):
+                            if isinstance(detail, Exception):
+                                raise detail
+                            raise RuntimeError(detail)
                         ok_count += 1
                         emit(done_delta=1)
                         log(f"[日结流量来源] {d} {iid} 成功 ({len(rows)} 节点)")

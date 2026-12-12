@@ -120,6 +120,7 @@ class TestCollectorRetry(unittest.TestCase):
     def test_backfill_daily_settled_writes_both_datasets(self) -> None:
         sycm_payload = {
             "data": {
+                "recordCount": 1,
                 "data": [
                     {
                         "item": {"itemId": "934622231301", "title": "188主推吹风机"},
@@ -133,6 +134,7 @@ class TestCollectorRetry(unittest.TestCase):
         }
         ad_payload = {
             "data": {
+                "count": 1,
                 "list": [
                     {
                         "campaignId": "778899",
@@ -577,6 +579,7 @@ class TestCollectorRetry(unittest.TestCase):
                 return {
                     "code": 0,
                     "data": {
+                        "recordCount": 1,
                         "data": [
                             {
                                 "item": {"itemId": "934622231301", "title": "测试商品"},
@@ -591,7 +594,7 @@ class TestCollectorRetry(unittest.TestCase):
                     },
                 }
             if platform == "alimama":
-                return {"data": {"list": []}}
+                return {"data": {"count": 0, "list": []}}
             if platform == "sycm" and argv[0] == "api" and "/flow/v3/item/source/v3.json" in argv:
                 return {
                     "code": 0,
@@ -650,6 +653,7 @@ class TestCollectorRetry(unittest.TestCase):
             if platform == "alimama" and argv[0] == "report-realtime":
                 return {
                     "data": {
+                        "count": 1,
                         "list": [
                             {
                                 "campaignId": 1001,
@@ -665,6 +669,7 @@ class TestCollectorRetry(unittest.TestCase):
             if platform == "alimama" and argv[0] == "api" and "onebpSite" in argv[1]:
                 return {
                     "data": {
+                        "count": 1,
                         "list": [
                             {
                                 "campaignId": 84962623901,
@@ -697,7 +702,8 @@ class TestCollectorRetry(unittest.TestCase):
             self.assertEqual(res["status"], "ok")
             with sqlite3.connect(db) as conn:
                 rows = conn.execute(
-                    "SELECT entity_id, json_extract(attrs, '$.bizCode') FROM warehouse_row WHERE dataset='alimama.live_campaigns'"
+                    "SELECT json_extract(attrs, '$.campaign_id'), json_extract(attrs, '$.bizCode') "
+                    "FROM warehouse_row WHERE dataset='alimama.live_campaigns'"
                 ).fetchall()
             by_cid = {r[0]: r[1] for r in rows}
             self.assertEqual(by_cid.get("1001"), "onebpSearch")

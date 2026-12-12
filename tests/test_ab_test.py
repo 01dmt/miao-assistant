@@ -127,14 +127,14 @@ class TestAbTestModule(unittest.TestCase):
                 "INSERT INTO watched_items (shop, item_id, alias, title, pict_url, enabled, added_at) VALUES (?, ?, ?, ?, '', 1, '2026-12-01T00:00:00+08:00')",
                 (self.shop, self.item_id, "主推爆款A", "夏季清凉防晒衣女款"),
             )
-            # Map campaign to item via alimama.promo_units
-            pu_scope = "2026-12-09T12:00:10+08:00"
+            # The same promotion mapping is effective before both comparison days.
+            pu_scope = "2026-12-08T00:00:00+08:00"
             conn.execute(
-                "INSERT INTO warehouse_batch VALUES (?, 'alimama.promo_units', '2026-12-09', ?, ?, 1, 1, 'matched_count', '')",
+                "INSERT INTO warehouse_batch VALUES (?, 'alimama.promo_units', '2026-12-08', ?, ?, 1, 1, 'matched_count', '')",
                 (self.shop, pu_scope, pu_scope),
             )
             conn.execute(
-                "INSERT INTO warehouse_row VALUES (?, 'alimama.promo_units', '2026-12-09', ?, 'u1', 'unit', ?)",
+                "INSERT INTO warehouse_row VALUES (?, 'alimama.promo_units', '2026-12-08', ?, 'u1', 'unit', ?)",
                 (self.shop, pu_scope, json.dumps({"campaign_id": "camp_ztc_1", "item_id": self.item_id})),
             )
 

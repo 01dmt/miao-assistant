@@ -9,7 +9,9 @@ import sqlite3
 from typing import Any
 
 from . import _base_query as _bq
+from .collector import daily_batch_coverage
 from .config import ALIMAMA_FIELDS_PATH, CN, DEFAULT_ALERT_THRESHOLDS, DEFAULT_DB
+from .report_metrics import round_roi
 
 # Redirect base query defaults to 喵助理's own DB & alimama fields.json
 _bq.DEFAULT_DB = DEFAULT_DB
@@ -163,15 +165,96 @@ def get_hourly_live(
     return data
 
 
-def _classify_ad_channel(scene: str, biz: str, title: str) -> str | None:
-    is_site = ("全站" in scene) or (biz == "onebpSite") or ("全站" in title)
-    if scene == "关键词推广" or biz == "onebpSearch":
-        return "ztc"
-    if "人群" in scene or biz == "onebpDisplay":
-        return "crowd"
-    if is_site:
-        return "site"
-    return None
+_DAILY_AD_FIELDS = {
+    "spend": "charge", "gmv": "alipayInshopAmt", "impressions": "adPv", "clicks": "click",
+    "dir_orders": "alipayDirNum", "carts": "cartInshopNum", "collects": "itemColInshopNum",
+    "attributed_orders": "alipayInshopNum",
+}
+
+
+def _daily_campaign_plans(conn: sqlite3.Connection, shop: str, day: str) -> tuple[list[dict], str]:
+    batch = conn.execute(
+        "SELECT status, row_count, source_count, note FROM warehouse_batch "
+        "WHERE shop=? AND dataset='alimama.campaigns' AND report_date=? AND scope=?",
+        (shop, day, _bq.DAILY_CAMPAIGN_SCOPE),
+    ).fetchone()
+    if not batch:
+        return [], "unavailable"
+    coverage = daily_batch_coverage("alimama.campaigns", *batch)
+    plans: dict[tuple[str, str], dict] = {}
+    for row in conn.execute(
+        """
+        SELECT r.entity_id, r.title, r.attrs, m.metric, m.value
+        FROM warehouse_row r
+        LEFT JOIN warehouse_metric m USING (shop, dataset, report_date, scope, entity_id)
+        WHERE r.shop=? AND r.dataset='alimama.campaigns' AND r.report_date=? AND r.scope=?
+        ORDER BY (json_extract(r.attrs, '$.campaign_id') IS NOT NULL) DESC, r.entity_id
+        """,
+        (shop, day, _bq.DAILY_CAMPAIGN_SCOPE),
+    ):
+        entity, title, raw_attrs, metric, value = row
+        attrs = json.loads(raw_attrs)
+        cid = str(attrs.get("campaign_id") or entity)
+        channel = _bq._campaign_channel(attrs, title or "")
+        key = (channel, cid)
+        plan = plans.setdefault(key, {"entity_id": entity, "campaign_id": cid, "title": title or cid,
+                                      "channel": channel, "metrics": {}})
+        if metric is not None and entity == plan["entity_id"]:
+            plan["metrics"][metric] = float(value)
+
+    mapping = _bq._promo_item_map(conn, shop, day, f"{day}T23:59:59.999999+08:00")
+    ambiguous = _bq._ambiguous_campaign_ids(plans)
+    for key, plan in plans.items():
+        plan["item_ids"] = sorted(_bq._mapped_campaign_items(mapping, key, ambiguous))
+    return list(plans.values()), coverage
+
+
+def _sum_known(values) -> float | None:
+    values = list(values)
+    return sum(values) if all(value is not None for value in values) else None
+
+
+def _aggregate_daily_plans(plans: list[dict]) -> dict:
+    return {
+        field: _sum_known(p["metrics"].get(metric) for p in plans)
+        for field, metric in _DAILY_AD_FIELDS.items()
+    }
+
+
+def _watched_plan_totals(plans: list[dict], coverage: str, watched: set[str]) -> dict:
+    selected = [p for p in plans if watched.intersection(p["item_ids"])]
+    by_channel: dict[str, list[dict]] = {}
+    for plan in selected:
+        by_channel.setdefault(plan["channel"] or "unknown", []).append(plan)
+    channels = {ch: _aggregate_daily_plans(rows) for ch, rows in by_channel.items()}
+    shop_by_channel: dict[str, list[dict]] = {}
+    for plan in plans:
+        shop_by_channel.setdefault(plan["channel"] or "unknown", []).append(plan)
+    unmapped = sum(not p["item_ids"] for p in plans)
+    reliable = coverage in ("complete", "empty", "legacy") and not (unmapped and watched)
+    return {
+        "scope": _bq.DAILY_CAMPAIGN_SCOPE,
+        "coverage": coverage,
+        "plan_count": len(selected),
+        "channels": channels,
+        "shop_channels": {ch: _aggregate_daily_plans(rows) for ch, rows in shop_by_channel.items()},
+        "spend": _sum_known(ch["spend"] for ch in channels.values()) if reliable else None,
+        "attributed_gmv": _sum_known(ch["gmv"] for ch in channels.values()) if reliable else None,
+        "unallocated_plan_count": sum(len(p["item_ids"]) > 1 for p in selected),
+        "unmapped_plan_count": unmapped,
+    }
+
+
+def query_watched_daily_ad_totals(
+    conn: sqlite3.Connection, day: str, shop: str | None = None,
+) -> dict[str, Any]:
+    """Return unique 15-day attribution plan totals for the enabled watched set."""
+    active_shop = _default_shop(conn, shop)
+    watched = {str(r[0]) for r in conn.execute(
+        "SELECT item_id FROM watched_items WHERE shop=? AND enabled=1", (active_shop,),
+    )}
+    plans, coverage = _daily_campaign_plans(conn, active_shop, day)
+    return {"shop": active_shop, "day": day, **_watched_plan_totals(plans, coverage, watched)}
 
 
 def get_watched_daily(
@@ -216,23 +299,6 @@ def get_watched_daily(
     except sqlite3.OperationalError:
         pass
 
-    # Campaign -> item_ids mapping from alimama.promo_units
-    camp_to_items: dict[str, set[str]] = {}
-    try:
-        for r in conn.execute(
-            """
-            SELECT json_extract(attrs, '$.campaign_id') AS cid,
-                   json_extract(attrs, '$.item_id') AS iid
-            FROM warehouse_entities
-            WHERE shop = ? AND dataset = 'alimama.promo_units'
-            """,
-            (active_shop,),
-        ):
-            if r["cid"] and r["iid"]:
-                camp_to_items.setdefault(str(r["cid"]), set()).add(str(r["iid"]))
-    except sqlite3.OperationalError:
-        pass
-
     # Discover all settled daily dates
     daily_dates: set[str] = set()
     try:
@@ -240,9 +306,11 @@ def get_watched_daily(
             """
             SELECT DISTINCT report_date
             FROM warehouse_batch
-            WHERE shop = ? AND dataset IN ('sycm.daily_items', 'alimama.campaigns') AND row_count > 0
+            WHERE shop = ? AND ((dataset = 'sycm.daily_items' AND scope = 'rank')
+                           OR (dataset = 'alimama.campaigns' AND scope = ?))
+              AND (row_count > 0 OR status = 'empty')
             """,
-            (active_shop,),
+            (active_shop, _bq.DAILY_CAMPAIGN_SCOPE),
         ):
             daily_dates.add(str(r["report_date"]))
     except sqlite3.OperationalError:
@@ -260,6 +328,8 @@ def get_watched_daily(
     # Per-item per-date metrics map: item_id -> date -> row dict
     per_item_days: dict[str, dict[str, dict[str, Any]]] = {iid: {} for iid in watched_order}
 
+    ad_totals_by_day: dict[str, dict] = {}
+
     # 2. Load settled daily dates from sycm.daily_items + alimama.campaigns
     if settled_dates:
         placeholders = ",".join("?" for _ in settled_dates)
@@ -270,7 +340,7 @@ def get_watched_daily(
                 f"""
                 SELECT report_date, entity_id, metric, value
                 FROM warehouse_metric
-                WHERE shop = ? AND dataset = 'sycm.daily_items' AND report_date IN ({placeholders})
+                WHERE shop = ? AND dataset = 'sycm.daily_items' AND scope = 'rank' AND report_date IN ({placeholders})
                   AND metric IN ('payAmt', 'itmUv', 'payItmCnt', 'payByrCnt', 'itemCartCnt', 'itemCltByrCnt', 'seGuideUv', 'seGuidePayByrCnt')
                 """,
                 (active_shop, *settled_dates),
@@ -282,71 +352,16 @@ def get_watched_daily(
         except sqlite3.OperationalError:
             pass
 
-        # 2b. alimama.campaigns -> mapped to items by channel
-        camp_meta: dict[tuple[str, str], dict[str, str]] = {}
-        try:
-            for r in conn.execute(
-                f"""
-                SELECT report_date, entity_id, title, attrs
-                FROM warehouse_row
-                WHERE shop = ? AND dataset = 'alimama.campaigns' AND report_date IN ({placeholders})
-                """,
-                (active_shop, *settled_dates),
-            ):
-                attrs = {}
-                try:
-                    attrs = json.loads(r["attrs"] or "{}")
-                except ValueError:
-                    pass
-                camp_meta[(str(r["report_date"]), str(r["entity_id"]))] = {
-                    "title": str(r["title"] or ""),
-                    "scene": str(attrs.get("originalSceneName") or attrs.get("scene1Name") or ""),
-                    "biz": str(attrs.get("bizCode") or ""),
-                }
-        except sqlite3.OperationalError:
-            pass
-
-        camp_metrics: dict[tuple[str, str], dict[str, float]] = {}
-        try:
-            for r in conn.execute(
-                f"""
-                SELECT report_date, entity_id, metric, value
-                FROM warehouse_metric
-                WHERE shop = ? AND dataset = 'alimama.campaigns' AND report_date IN ({placeholders})
-                  AND metric IN ('charge', 'adPv', 'click', 'alipayDirNum', 'alipayInshopAmt', 'cartInshopNum', 'itemColInshopNum')
-                """,
-                (active_shop, *settled_dates),
-            ):
-                camp_metrics.setdefault((str(r["report_date"]), str(r["entity_id"])), {})[str(r["metric"])] = float(r["value"])
-        except sqlite3.OperationalError:
-            pass
-
-        # Aggregate campaigns per (item_id, date, channel)
-        ad_by_item_day: dict[tuple[str, str], dict[str, dict[str, float]]] = {}
-        candidate_iids = list(watched_order.keys()) or list({k[0] for k in item_metrics_by_day})
-        for (dt, cid), cm in camp_metrics.items():
-            meta = camp_meta.get((dt, cid), {})
-            ch = _classify_ad_channel(meta.get("scene", ""), meta.get("biz", ""), meta.get("title", ""))
-            if not ch:
-                continue
-            mapped_iids = set(camp_to_items.get(cid, ()))
-            if ch == "site":
-                for iid in candidate_iids:
-                    if len(iid) >= 9 and iid[:9] in meta.get("title", ""):
-                        mapped_iids.add(iid)
-            for iid in mapped_iids:
-                if watched_order and iid not in watched_order:
-                    continue
-                bucket = ad_by_item_day.setdefault((iid, dt), {}).setdefault(
-                    ch, {"spend": 0.0, "gmv": 0.0, "impressions": 0.0, "clicks": 0.0, "dir_orders": 0.0, "carts": 0.0, "collects": 0.0}
-                )
-                bucket["spend"] += cm.get("charge", 0.0)
-                bucket["gmv"] += cm.get("alipayInshopAmt", 0.0)
-                bucket["impressions"] += cm.get("adPv", 0.0)
-                bucket["clicks"] += cm.get("click", 0.0)
-                bucket["dir_orders"] += cm.get("alipayDirNum", 0.0)
-                bucket["carts"] += cm.get("cartInshopNum", 0.0)
-                bucket["collects"] += cm.get("itemColInshopNum", 0.0)
+        ad_by_item_day: dict[tuple[str, str], dict[str, list[dict]]] = {}
+        candidate_iids = set(watched_order) or {key[0] for key in item_metrics_by_day}
+        for dt in settled_dates:
+            plans, coverage = _daily_campaign_plans(conn, active_shop, dt)
+            ad_totals_by_day[dt] = _watched_plan_totals(plans, coverage, set(watched_order))
+            ad_totals_by_day[dt]["plans"] = plans
+            for campaign in plans:
+                ch = campaign["channel"]
+                for iid in candidate_iids.intersection(campaign["item_ids"]):
+                    ad_by_item_day.setdefault((iid, dt), {}).setdefault(ch, []).append(campaign)
 
         # 2c. sycm.daily_item_flow -> exact 无线端「手淘搜索-商品及其他」settled daily UV & payByrCnt
         flow_fetched: set[tuple[str, str]] = set()
@@ -409,9 +424,29 @@ def get_watched_daily(
                     continue
                 im = im or {}
                 am = am or {}
-                ztc = am.get("ztc")
-                crw = am.get("crowd")
-                sit = am.get("site")
+                ad_metrics = {}
+                channel_status = {}
+                coverage = ad_totals_by_day[dt]["coverage"]
+                for channel in ("ztc", "crowd", "site"):
+                    channel_plans = am.get(channel, [])
+                    if any(len(p["item_ids"]) > 1 for p in channel_plans):
+                        status = "unallocated"
+                    elif coverage in ("truncated", "failed", "unavailable"):
+                        status = coverage
+                    elif ad_totals_by_day[dt]["unmapped_plan_count"] or am.get(""):
+                        status = "mapping_unknown"
+                    elif channel_plans:
+                        status = "available"
+                    else:
+                        status = "inactive"
+                    bucket = _aggregate_daily_plans(channel_plans) if status == "available" else {}
+                    if status == "available" and (bucket["spend"] is None or bucket["gmv"] is None):
+                        status = "missing_fields"
+                    channel_status[channel] = status
+                    ad_metrics[f"{channel}_active"] = status != "inactive"
+                    for field in _DAILY_AD_FIELDS:
+                        ad_metrics[f"{channel}_{field}"] = bucket.get(field)
+                    ad_metrics[f"{channel}_roi"] = round_roi(bucket.get("gmv"), bucket.get("spend"))
                 confirmed_empty = (iid, dt) in flow_empty and fm is None
                 search_uv = 0.0 if confirmed_empty else (fm or {}).get("uv")
                 search_pay = 0.0 if confirmed_empty else (fm or {}).get("payByrCnt")
@@ -419,6 +454,8 @@ def get_watched_daily(
                     "date": dt,
                     "source": "daily",
                     "snapshot_time": None,
+                    "ad_channel_status": channel_status,
+                    "ad_attribution_scope": _bq.DAILY_CAMPAIGN_SCOPE,
                     "metrics": {
                         "pay_amt": im.get("payAmt"),
                         "uv": im.get("itmUv"),
@@ -428,30 +465,7 @@ def get_watched_daily(
                         "collect_cnt": im.get("itemCltByrCnt"),
                         "search_item_uv": search_uv,
                         "search_item_pay_buyers": search_pay,
-                        "ztc_spend": round(ztc["spend"], 2) if ztc else None,
-                        "ztc_gmv": round(ztc["gmv"], 2) if ztc else None,
-                        "ztc_roi": round(ztc["gmv"] / ztc["spend"], 2) if (ztc and ztc["spend"] > 0) else None,
-                        "ztc_impressions": ztc["impressions"] if ztc else None,
-                        "ztc_clicks": ztc["clicks"] if ztc else None,
-                        "ztc_dir_orders": ztc["dir_orders"] if ztc else None,
-                        "ztc_carts": ztc["carts"] if ztc else None,
-                        "ztc_collects": ztc["collects"] if ztc else None,
-                        "crowd_spend": round(crw["spend"], 2) if crw else None,
-                        "crowd_gmv": round(crw["gmv"], 2) if crw else None,
-                        "crowd_roi": round(crw["gmv"] / crw["spend"], 2) if (crw and crw["spend"] > 0) else None,
-                        "crowd_impressions": crw["impressions"] if crw else None,
-                        "crowd_clicks": crw["clicks"] if crw else None,
-                        "crowd_dir_orders": crw["dir_orders"] if crw else None,
-                        "crowd_carts": crw["carts"] if crw else None,
-                        "crowd_collects": crw["collects"] if crw else None,
-                        "site_spend": round(sit["spend"], 2) if sit else None,
-                        "site_gmv": round(sit["gmv"], 2) if sit else None,
-                        "site_roi": round(sit["gmv"] / sit["spend"], 2) if (sit and sit["spend"] > 0) else None,
-                        "site_impressions": sit["impressions"] if sit else None,
-                        "site_clicks": sit["clicks"] if sit else None,
-                        "site_dir_orders": sit["dir_orders"] if sit else None,
-                        "site_carts": sit["carts"] if sit else None,
-                        "site_collects": sit["collects"] if sit else None,
+                        **ad_metrics,
                     },
                 }
 
@@ -481,16 +495,16 @@ def get_watched_daily(
     try:
         for r in conn.execute(
             """
-            SELECT dataset, report_date, scope, row_count, status
+            SELECT dataset, report_date, scope, row_count, status, source_count, note
             FROM warehouse_batch
             WHERE shop = ? AND dataset IN ('sycm.daily_items', 'alimama.campaigns', 'sycm.daily_item_flow')
             """,
             (active_shop,),
         ):
             ds = str(r["dataset"])
-            if ds == "sycm.daily_items" and (r["row_count"] or 0) > 0:
+            if ds == "sycm.daily_items" and r["scope"] == "rank" and daily_batch_coverage(ds, r["status"], r["row_count"], r["source_count"], r["note"]) in ("complete", "empty"):
                 settled_sycm.add(str(r["report_date"]))
-            elif ds == "alimama.campaigns" and (r["row_count"] or 0) > 0:
+            elif ds == "alimama.campaigns" and r["scope"] == _bq.DAILY_CAMPAIGN_SCOPE and daily_batch_coverage(ds, r["status"], r["row_count"], r["source_count"], r["note"]) in ("complete", "empty"):
                 settled_ad.add(str(r["report_date"]))
             elif ds == "sycm.daily_item_flow" and r["status"] in ("matched_count", "returned", "empty"):
                 parts = str(r["scope"] or "").split(":")
@@ -512,6 +526,7 @@ def get_watched_daily(
         "available_dates": all_dates_full,
         "missing_daily_dates": missing_daily_dates,
         "link_daily_board": board,
+        "daily_ad_totals": ad_totals_by_day,
     }
 
 
@@ -1085,7 +1100,7 @@ def get_watched_campaigns(
     min_d, max_d = _bq._date_bounds(conn, active_shop)
     # Also consider alimama.campaigns bounds if wider than default bounds
     camp_bounds = conn.execute(
-        "SELECT MIN(report_date) AS min_d, MAX(report_date) AS max_d FROM warehouse_batch WHERE shop = ? AND dataset = 'alimama.campaigns'",
+        "SELECT MIN(report_date) AS min_d, MAX(report_date) AS max_d FROM warehouse_batch WHERE shop = ? AND dataset = 'alimama.campaigns' AND scope = '15d'",
         (active_shop,),
     ).fetchone()
     if camp_bounds:
@@ -1123,7 +1138,7 @@ def get_watched_campaigns(
             """
             SELECT DISTINCT report_date
             FROM warehouse_batch
-            WHERE shop = ? AND dataset = 'alimama.campaigns' AND row_count > 0
+            WHERE shop = ? AND dataset = 'alimama.campaigns' AND scope = '15d' AND row_count > 0
             ORDER BY report_date DESC
             """,
             (active_shop,),
@@ -1155,13 +1170,20 @@ def get_watched_campaigns(
 
     # Hourly snapshots for target_hourly_date
     hourly_slots: list[tuple[str, str]] = []
-    hourly_snap_data: dict[str, dict[str, dict[str, Any]]] = {}
+    hourly_snap_data = {}
+    hourly_observed = {}
+    hourly_fields = {
+        "spend": ("charge", 2), "impressions": ("adPv", 0), "clicks": ("click", 0),
+        "carts": ("cartInshopNum", 0), "collects": ("itemColInshopNum", 0),
+        "dir_orders": ("alipayDirNum", 0), "attributed": ("alipayInshopAmt", 2),
+        "orders": ("alipayInshopNum", 0),
+    }
     hourly_budget_map: dict[str, dict[str, float | None]] = {}
     if target_hourly_date:
         # Load hourly campaign budget snapshots from alimama.campaign_status on target_hourly_date
         for r in conn.execute(
             """
-            SELECT e.observed_at, e.entity_id AS campaign_id,
+            SELECT e.observed_at, e.entity_id, e.attrs, e.title,
                    json_extract(e.attrs, '$.dayBudget') AS day_budget
             FROM warehouse_entities e
             WHERE e.shop = ? AND e.dataset = 'alimama.campaign_status'
@@ -1176,110 +1198,54 @@ def get_watched_campaigns(
                 val = r["day_budget"]
                 if val is not None:
                     try:
-                        hourly_budget_map.setdefault(hr_key, {})[str(r["campaign_id"])] = float(val)
+                        hourly_budget_map.setdefault(hr_key, {})[_bq._campaign_key(r)] = float(val)
                     except (TypeError, ValueError):
                         pass
-        day_scopes = [
-            r["scope"]
-            for r in conn.execute(
+        hourly_observed = {
+            r["scope"]: r["observed_at"] for r in conn.execute(
                 """
-                SELECT scope FROM warehouse_batch
+                SELECT scope, observed_at FROM warehouse_batch
                 WHERE shop = ? AND dataset = 'alimama.live_campaigns'
                   AND report_date = ? AND status = 'matched_count'
-                ORDER BY scope
                 """,
                 (active_shop, target_hourly_date),
             )
-        ]
-        hourly_slots = _bq._pick_hourly_slots(day_scopes)
-        if hourly_slots:
-            chosen = [ts for _, ts in hourly_slots]
-            ph = ",".join("?" for _ in chosen)
-            for r in conn.execute(
-                f"""
-                SELECT e.scope, e.entity_id AS campaign_id, e.title,
-                       json_extract(e.attrs, '$.originalSceneName') AS scene,
-                       json_extract(e.attrs, '$.bizCode') AS biz_code,
-                       MAX(CASE WHEN v.metric = 'charge' THEN v.value END) AS spend,
-                       MAX(CASE WHEN v.metric = 'adPv' THEN v.value END) AS impressions,
-                       MAX(CASE WHEN v.metric = 'click' THEN v.value END) AS clicks,
-                       MAX(CASE WHEN v.metric = 'cartInshopNum' THEN v.value END) AS carts,
-                       MAX(CASE WHEN v.metric = 'itemColInshopNum' THEN v.value END) AS collects,
-                       MAX(CASE WHEN v.metric = 'alipayDirNum' THEN v.value END) AS dir_orders,
-                       MAX(CASE WHEN v.metric = 'alipayInshopAmt' THEN v.value END) AS attributed_amount,
-                       MAX(CASE WHEN v.metric = 'alipayInshopNum' THEN v.value END) AS attributed_orders
-                FROM warehouse_entities e
-                LEFT JOIN warehouse_metric v USING (shop, dataset, report_date, scope, entity_id)
-                WHERE e.shop = ? AND e.dataset = 'alimama.live_campaigns'
-                  AND e.report_date = ? AND e.scope IN ({ph})
-                GROUP BY e.scope, e.entity_id, e.title, e.attrs
-                """,
-                [active_shop, target_hourly_date, *chosen],
-            ):
-                cid = str(r["campaign_id"])
-                hourly_snap_data.setdefault(r["scope"], {})[cid] = {
-                    "campaign_id": cid,
-                    "title": r["title"] or cid,
-                    "scene": _normalize_ad_scene(r["scene"], r["biz_code"], r["title"]),
-                    "spend": float(r["spend"] or 0),
-                    "impressions": float(r["impressions"] or 0),
-                    "clicks": float(r["clicks"] or 0),
-                    "carts": float(r["carts"] or 0),
-                    "collects": float(r["collects"] or 0),
-                    "dir_orders": float(r["dir_orders"] or 0),
-                    "attributed_amount": float(r["attributed_amount"] or 0),
-                    "attributed_orders": float(r["attributed_orders"] or 0),
-                }
+        }
+        hourly_slots = _bq._pick_hourly_slots(list(hourly_observed))
+        hourly_snap_data = _bq._read_live_entities(
+            conn, active_shop, target_hourly_date, "alimama.live_campaigns", hourly_slots, hourly_fields,
+        )
 
-    # Historical daily campaign rollup
-    hist_map: dict[str, dict[str, Any]] = {}
-    for r in conn.execute(
-        """
-        SELECT entity_id AS campaign_id, MAX(title) AS title,
-               COUNT(DISTINCT report_date) AS active_days,
-               SUM(CASE WHEN metric = 'charge' THEN value ELSE 0 END) AS spend,
-               SUM(CASE WHEN metric = 'adPv' THEN value ELSE 0 END) AS impressions,
-               SUM(CASE WHEN metric = 'click' THEN value ELSE 0 END) AS clicks,
-               SUM(CASE WHEN metric = 'cartInshopNum' THEN value ELSE 0 END) AS carts,
-               SUM(CASE WHEN metric = 'itemColInshopNum' THEN value ELSE 0 END) AS collects,
-               SUM(CASE WHEN metric = 'alipayDirNum' THEN value ELSE 0 END) AS dir_orders,
-               SUM(CASE WHEN metric = 'alipayInshopAmt' THEN value ELSE 0 END) AS attributed_amount,
-               SUM(CASE WHEN metric = 'alipayInshopNum' THEN value ELSE 0 END) AS attributed_orders
-        FROM warehouse_values
-        WHERE shop = ? AND dataset = 'alimama.campaigns' AND report_date BETWEEN ? AND ?
-        GROUP BY entity_id
-        """,
-        (active_shop, s, e),
-    ):
-        hist_map[str(r["campaign_id"])] = dict(r)
+    # Use business-day membership for each historical contribution.
+    historical: dict[tuple[str, str], list[dict]] = {}
+    item_history: dict[str, dict[tuple[str, str], list[dict]]] = {}
+    for day in avail_daily_dates:
+        if not s <= day <= e:
+            continue
+        plans, coverage = _daily_campaign_plans(conn, active_shop, day)
+        for plan in plans:
+            key = (plan["channel"], plan["campaign_id"])
+            plan["coverage"] = coverage
+            historical.setdefault(key, []).append(plan)
+            for iid in plan["item_ids"]:
+                item_history.setdefault(iid, {}).setdefault(key, []).append(plan)
 
-    # Latest campaign status & budget
-    status_map: dict[str, dict[str, Any]] = {}
-    for r in conn.execute(
-        """
-        SELECT e.entity_id AS campaign_id, e.title,
-               json_extract(e.attrs, '$.originalSceneName') AS scene,
-               json_extract(e.attrs, '$.displayStatus') AS display_status,
-               json_extract(e.attrs, '$.dayBudget') AS day_budget,
-               e.observed_at AS status_observed_at
-        FROM warehouse_entities e
-        WHERE e.shop = ? AND e.dataset = 'alimama.campaign_status'
-          AND e.scope IN (
-            SELECT MAX(scope) FROM warehouse_batch
-            WHERE shop = ? AND dataset = 'alimama.campaign_status' AND status IN ('matched_count', 'empty')
-            GROUP BY substr(scope, 1, instr(scope, '/') - 1)
-          )
-        """,
-        (active_shop, active_shop),
-    ):
-        status_map[str(r["campaign_id"])] = dict(r)
+    def rollup(plans: list[dict]) -> dict:
+        sums = _aggregate_daily_plans(plans)
+        sums["attributed_amount"] = sums.pop("gmv")
+        return {**sums, "title": plans[0]["title"], "active_days": len(plans)}
+
+    hist_map = {key: rollup(plans) for key, plans in historical.items()}
+
+    status_map = _bq._latest_campaign_status(conn, active_shop)
 
     # Latest live campaign snapshot
     live_map: dict[str, dict[str, Any]] = {}
     if latest_live_scope:
         for r in conn.execute(
             """
-            SELECT e.entity_id AS campaign_id, e.title, e.observed_at AS live_observed_at,
+            SELECT e.entity_id, e.attrs, e.title, e.report_date,
+                   COALESCE(json_extract(e.attrs, '$.observed_at'), e.observed_at) AS live_observed_at,
                    json_extract(e.attrs, '$.originalSceneName') AS scene,
                    json_extract(e.attrs, '$.bizCode') AS biz_code,
                    MAX(CASE WHEN v.metric = 'charge' THEN v.value END) AS live_spend,
@@ -1297,62 +1263,39 @@ def get_watched_campaigns(
             """,
             (active_shop, latest_live_scope),
         ):
-            live_map[str(r["campaign_id"])] = dict(r)
+            live_map[_bq._campaign_key(r)] = dict(r)
 
-    # Item -> campaigns mapping from latest promo_units snapshot (deduplicated across scopes)
-    latest_pu_row = conn.execute(
-        "SELECT MAX(scope) AS scope FROM warehouse_batch WHERE shop = ? AND dataset = 'alimama.promo_units'",
-        (active_shop,),
-    ).fetchone()
-    latest_pu_scope = latest_pu_row["scope"] if latest_pu_row else None
+    all_known_cids = set(hist_map) | set(status_map) | set(live_map)
+    ambiguous = _bq._ambiguous_campaign_ids(all_known_cids)
+    latest_mapping = _bq._promo_item_map(conn, active_shop, "9999-12-31")
+    effective_mappings = {}
 
-    item_to_camps: dict[str, dict[str, dict[str, Any]]] = {}
-    pu_sql = """
-        SELECT json_extract(attrs, '$.item_id') AS item_id,
-               json_extract(attrs, '$.campaign_id') AS campaign_id,
-               json_extract(attrs, '$.biz') AS biz,
-               json_extract(attrs, '$.campaignName') AS campaign_name,
-               json_extract(attrs, '$.on') AS unit_on
-        FROM warehouse_entities
-        WHERE shop = ? AND dataset = 'alimama.promo_units'
-    """
-    pu_params: list[Any] = [active_shop]
-    if latest_pu_scope:
-        pu_sql += " AND scope = ?"
-        pu_params.append(latest_pu_scope)
-    for r in conn.execute(pu_sql, pu_params):
-        iid = str(r["item_id"] or "").strip()
-        cid = str(r["campaign_id"] or "").strip()
-        if not iid or not cid:
-            continue
-        rec = item_to_camps.setdefault(iid, {}).setdefault(
-            cid,
-            {"biz": "", "campaign_name": "", "unit_count": 0, "unit_on": False},
-        )
-        rec["unit_count"] += 1
-        if r["biz"]:
-            rec["biz"] = str(r["biz"])
-        if r["campaign_name"]:
-            rec["campaign_name"] = str(r["campaign_name"])
-        if r["unit_on"]:
-            rec["unit_on"] = True
+    def effective_items(day, key, at, ambiguous_ids):
+        snapshot = (day, at)
+        if snapshot not in effective_mappings:
+            effective_mappings[snapshot] = _bq._promo_item_map(conn, active_shop, day, at)
+        return _bq._mapped_campaign_items(effective_mappings[snapshot], key, ambiguous_ids)
 
-    all_known_cids = set(hist_map.keys()) | set(status_map.keys()) | set(live_map.keys())
+    live_items_by_key = {
+        key: effective_items(row["report_date"], key, row["live_observed_at"], ambiguous)
+        for key, row in live_map.items()
+    }
 
-    def _build_campaign_row(cid: str, unit_meta: dict[str, Any] | None) -> dict[str, Any]:
-        h = hist_map.get(cid)
+    def _build_campaign_row(cid: tuple[str, str], iid: str) -> dict[str, Any]:
+        item_plans = item_history.get(iid, {}).get(cid, [])
+        h = rollup(item_plans) if item_plans else None
         st = status_map.get(cid)
-        lv = live_map.get(cid)
+        live_item_ids = live_items_by_key.get(cid, set())
+        lv = live_map.get(cid) if iid in live_item_ids else None
         title = (
             (st and st.get("title"))
             or (lv and lv.get("title"))
             or (h and h.get("title"))
-            or (unit_meta and unit_meta.get("campaign_name"))
-            or cid
+            or cid[1]
         )
         scene = _normalize_ad_scene(
             (st and st.get("scene")) or (lv and lv.get("scene")),
-            (lv and lv.get("biz_code")) or (unit_meta and unit_meta.get("biz")),
+            (lv and lv.get("biz_code")) or {"ztc": "onebpSearch", "crowd": "onebpDisplay", "site": "onebpSite"}.get(cid[0]),
             title,
         )
         h_spend = h["spend"] if h else None
@@ -1368,13 +1311,17 @@ def get_watched_campaigns(
         l_ord = lv["live_orders"] if lv else None
 
         return {
-            "campaign_id": cid,
+            "campaign_id": cid[1],
+            "channel": cid[0],
+            "historical_unallocated": any(len(p["item_ids"]) > 1 for p in item_plans),
+            "historical_incomplete": any(p["coverage"] not in ("complete", "legacy") for p in item_plans),
+            "live_unallocated": bool(lv) and len(live_item_ids) > 1,
             "title": title,
             "scene": scene,
             "display_status": st["display_status"] if st else None,
             "day_budget": _bq._round(st["day_budget"], 2) if (st and st.get("day_budget") is not None) else None,
             "status_observed_at": st["status_observed_at"] if st else None,
-            "unit_count": unit_meta["unit_count"] if unit_meta else 0,
+            "unit_count": _bq._promo_unit_count(latest_mapping, cid, iid, ambiguous),
             "active_days": int(h["active_days"]) if h else 0,
             "spend": _bq._round(h_spend, 2),
             "impressions": int(round(h_imp)) if h_imp is not None else None,
@@ -1387,7 +1334,7 @@ def get_watched_campaigns(
             "dir_orders": int(round(h["dir_orders"])) if (h and h["dir_orders"] is not None) else None,
             "attributed_amount": _bq._round(h_attr, 2),
             "attributed_orders": int(round(h_ord)) if h_ord is not None else None,
-            "roi": _bq._round(_bq._safe_div(h_attr, h_spend), 2),
+            "roi": round_roi(h_attr, h_spend),
             "live_observed_at": lv["live_observed_at"] if lv else None,
             "live_spend": _bq._round(l_spend, 2),
             "live_impressions": int(round(l_imp)) if l_imp is not None else None,
@@ -1399,28 +1346,18 @@ def get_watched_campaigns(
             "live_dir_orders": int(round(lv["live_dir_orders"])) if (lv and lv["live_dir_orders"] is not None) else None,
             "live_attributed": _bq._round(l_attr, 2),
             "live_orders": int(round(l_ord)) if l_ord is not None else None,
-            "live_roi": _bq._round(_bq._safe_div(l_attr, l_spend), 2),
+            "live_roi": round_roi(l_attr, l_spend),
         }
 
     items_out: list[dict[str, Any]] = []
     for w in watched_list:
         iid = str(w["item_id"])
-        mapped = dict(item_to_camps.get(iid, {}))
-        if len(iid) >= 9:
-            prefix = iid[:9]
-            for cid in all_known_cids:
-                if cid in mapped:
-                    continue
-                st = status_map.get(cid)
-                lv = live_map.get(cid)
-                h = hist_map.get(cid)
-                title = (st and st.get("title")) or (lv and lv.get("title")) or (h and h.get("title")) or ""
-                scene_raw = (st and st.get("scene")) or (lv and lv.get("scene")) or ""
-                biz_raw = (lv and lv.get("biz_code")) or ""
-                if ("全站" in scene_raw or biz_raw == "onebpSite" or "全站" in title) and prefix in title:
-                    mapped[cid] = {"biz": "wholesite", "campaign_name": title, "unit_count": 0, "unit_on": True}
-
-        camp_rows = [_build_campaign_row(cid, mapped[cid]) for cid in mapped]
+        mapped = set(item_history.get(iid, {}))
+        mapped.update(key for key in all_known_cids if (
+            iid in _bq._mapped_campaign_items(latest_mapping, key, ambiguous)
+            or iid in live_items_by_key.get(key, ())
+        ))
+        camp_rows = [_build_campaign_row(key, iid) for key in mapped]
         camp_rows.sort(
             key=lambda x: (
                 float(x["live_spend"] or 0),
@@ -1431,190 +1368,108 @@ def get_watched_campaigns(
             reverse=True,
         )
 
-        hist_has = any(c["spend"] is not None for c in camp_rows)
-        live_has = any(c["live_spend"] is not None for c in camp_rows)
-        h_spend = sum(float(c["spend"] or 0) for c in camp_rows) if hist_has else None
-        h_imp = sum(int(c["impressions"] or 0) for c in camp_rows) if hist_has else None
-        h_clk = sum(int(c["clicks"] or 0) for c in camp_rows) if hist_has else None
-        h_carts = sum(int(c["carts"] or 0) for c in camp_rows) if hist_has else None
-        h_cols = sum(int(c["collects"] or 0) for c in camp_rows) if hist_has else None
-        h_dir = sum(int(c["dir_orders"] or 0) for c in camp_rows) if hist_has else None
-        h_attr = sum(float(c["attributed_amount"] or 0) for c in camp_rows) if hist_has else None
-        h_ord = sum(int(c["attributed_orders"] or 0) for c in camp_rows) if hist_has else None
+        hist_rows = [c for c in camp_rows if c["active_days"]]
+        live_rows = [c for c in camp_rows if c["live_observed_at"]]
+        hist_unallocated = any(c["historical_unallocated"] for c in hist_rows)
+        live_unallocated = any(c["live_unallocated"] for c in live_rows)
+        hist_unavailable = hist_unallocated or any(c["historical_incomplete"] for c in hist_rows)
 
-        l_spend = sum(float(c["live_spend"] or 0) for c in camp_rows) if live_has else None
-        l_imp = sum(int(c["live_impressions"] or 0) for c in camp_rows) if live_has else None
-        l_clk = sum(int(c["live_clicks"] or 0) for c in camp_rows) if live_has else None
-        l_carts = sum(int(c["live_carts"] or 0) for c in camp_rows) if live_has else None
-        l_cols = sum(int(c["live_collects"] or 0) for c in camp_rows) if live_has else None
-        l_dir = sum(int(c["live_dir_orders"] or 0) for c in camp_rows) if live_has else None
-        l_attr = sum(float(c["live_attributed"] or 0) for c in camp_rows) if live_has else None
-        l_ord = sum(int(c["live_orders"] or 0) for c in camp_rows) if live_has else None
+        def item_total(rows, key, unavailable):
+            return _sum_known(c[key] for c in rows) if rows and not unavailable else None
 
-        scene_buckets: dict[str, dict[str, Any]] = {}
-        for c in camp_rows:
-            sc = c["scene"]
-            b = scene_buckets.setdefault(
-                sc,
-                {
-                    "scene": sc,
-                    "campaign_count": 0,
-                    "active_count": 0,
-                    "spend": 0.0,
-                    "attributed_amount": 0.0,
-                    "live_spend": 0.0,
-                    "live_attributed": 0.0,
-                },
+        h_spend, h_imp, h_clk, h_carts, h_cols, h_dir, h_attr, h_ord = (
+            item_total(hist_rows, field, hist_unavailable) for field in (
+                "spend", "impressions", "clicks", "carts", "collects", "dir_orders",
+                "attributed_amount", "attributed_orders",
             )
-            b["campaign_count"] += 1
-            if c["display_status"] == "start":
-                b["active_count"] += 1
-            b["spend"] += float(c["spend"] or 0)
-            b["attributed_amount"] += float(c["attributed_amount"] or 0)
-            b["live_spend"] += float(c["live_spend"] or 0)
-            b["live_attributed"] += float(c["live_attributed"] or 0)
+        )
+        l_spend, l_imp, l_clk, l_carts, l_cols, l_dir, l_attr, l_ord = (
+            item_total(live_rows, field, live_unallocated) for field in (
+                "live_spend", "live_impressions", "live_clicks", "live_carts", "live_collects",
+                "live_dir_orders", "live_attributed", "live_orders",
+            )
+        )
+
         scene_summary = []
-        for b in scene_buckets.values():
-            b["spend"] = _bq._round(b["spend"], 2)
-            b["attributed_amount"] = _bq._round(b["attributed_amount"], 2)
-            b["roi"] = _bq._round(_bq._safe_div(b["attributed_amount"], b["spend"]), 2)
-            b["live_spend"] = _bq._round(b["live_spend"], 2)
-            b["live_attributed"] = _bq._round(b["live_attributed"], 2)
-            b["live_roi"] = _bq._round(_bq._safe_div(b["live_attributed"], b["live_spend"]), 2)
-            scene_summary.append(b)
+        for scene in {c["scene"] for c in camp_rows}:
+            campaigns = [c for c in camp_rows if c["scene"] == scene]
+            hist = [c for c in hist_rows if c["scene"] == scene]
+            live = [c for c in live_rows if c["scene"] == scene]
+            historical_unknown = any(c["historical_unallocated"] or c["historical_incomplete"] for c in hist)
+            live_unknown = any(c["live_unallocated"] for c in live)
+            spend = item_total(hist, "spend", historical_unknown)
+            attributed = item_total(hist, "attributed_amount", historical_unknown)
+            live_spend = item_total(live, "live_spend", live_unknown)
+            live_attributed = item_total(live, "live_attributed", live_unknown)
+            scene_summary.append({
+                "scene": scene, "campaign_count": len(campaigns),
+                "active_count": sum(c["display_status"] == "start" for c in campaigns),
+                "spend": spend, "attributed_amount": attributed, "roi": round_roi(attributed, spend),
+                "live_spend": live_spend, "live_attributed": live_attributed,
+                "live_roi": round_roi(live_attributed, live_spend),
+            })
         scene_summary.sort(key=lambda x: (x["live_spend"] or 0, x["spend"] or 0), reverse=True)
 
         # Build per-item hourly campaign series for target_hourly_date
-        mapped_cids = set(mapped.keys())
         item_hourly: list[dict[str, Any]] = []
         prev_ts: str | None = None
-        prev_map: dict[str, dict[str, Any]] = {}
+        prev_map: dict[tuple[str, str], dict[str, Any]] = {}
+        previous_membership = {}
         for hour_label, ts in hourly_slots:
             snap_all = hourly_snap_data.get(ts, {})
-            cur_map = {cid: snap_all[cid] for cid in mapped_cids if cid in snap_all}
-            slot_cids = set(cur_map.keys()) | set(prev_map.keys())
-            span_hours = (
-                round((_bq._parse_iso_seconds(ts) - _bq._parse_iso_seconds(prev_ts)) / 3600, 2)
-                if prev_ts
-                else None
-            )
-            tot_c_sp = tot_c_imp = tot_c_clk = tot_c_cart = tot_c_col = tot_c_dir = tot_c_attr = tot_c_ord = 0.0
-            tot_d_sp = tot_d_imp = tot_d_clk = tot_d_cart = tot_d_col = tot_d_dir = tot_d_attr = tot_d_ord = 0.0
+            slot_ambiguous = ambiguous | _bq._ambiguous_campaign_ids(snap_all)
+            observed = hourly_observed[ts]
+            membership = {
+                key: effective_items(target_hourly_date, key, row["observed_at"] or observed, slot_ambiguous)
+                for key, row in snap_all.items()
+            }
+            cur_map = {key: row for key, row in snap_all.items() if iid in membership[key]}
+            slot_cids = cur_map.keys() | prev_map.keys()
+            cum_unallocated = any(membership.get(key) != {iid} for key in cur_map)
+            delta_unallocated = cum_unallocated or (bool(prev_ts) and any(
+                membership.get(key) != previous_membership.get(key) for key in slot_cids
+            ))
+            prev_observed = hourly_observed.get(prev_ts)
+            window = _bq._snapshot_window(target_hourly_date, ts, observed, prev_observed, prev_ts)
             hr_budgets = hourly_budget_map.get(hour_label, {})
-            tot_budget_vals: list[float] = []
-            slot_camps: list[dict[str, Any]] = []
-            for cid in slot_cids:
-                cur = cur_map.get(cid)
-                prv = prev_map.get(cid)
-                b_val = hr_budgets.get(cid)
-                if b_val is not None:
-                    tot_budget_vals.append(b_val)
-                c_sp = cur["spend"] if cur else 0.0
-                c_imp = cur["impressions"] if cur else 0.0
-                c_clk = cur["clicks"] if cur else 0.0
-                c_cart = cur["carts"] if cur else 0.0
-                c_col = cur["collects"] if cur else 0.0
-                c_dir = cur["dir_orders"] if cur else 0.0
-                c_attr = cur["attributed_amount"] if cur else 0.0
-                c_ord = cur["attributed_orders"] if cur else 0.0
-
-                p_sp = prv["spend"] if prv else 0.0
-                p_imp = prv["impressions"] if prv else 0.0
-                p_clk = prv["clicks"] if prv else 0.0
-                p_cart = prv["carts"] if prv else 0.0
-                p_col = prv["collects"] if prv else 0.0
-                p_dir = prv["dir_orders"] if prv else 0.0
-                p_attr = prv["attributed_amount"] if prv else 0.0
-                p_ord = prv["attributed_orders"] if prv else 0.0
-
-                d_sp = c_sp - p_sp
-                d_imp = c_imp - p_imp
-                d_clk = c_clk - p_clk
-                d_cart = c_cart - p_cart
-                d_col = c_col - p_col
-                d_dir = c_dir - p_dir
-                d_attr = c_attr - p_attr
-                d_ord = c_ord - p_ord
-
-                tot_c_sp += c_sp; tot_c_imp += c_imp; tot_c_clk += c_clk; tot_c_cart += c_cart
-                tot_c_col += c_col; tot_c_dir += c_dir; tot_c_attr += c_attr; tot_c_ord += c_ord
-                tot_d_sp += d_sp; tot_d_imp += d_imp; tot_d_clk += d_clk; tot_d_cart += d_cart
-                tot_d_col += d_col; tot_d_dir += d_dir; tot_d_attr += d_attr; tot_d_ord += d_ord
-
-                meta_src = cur or prv
-                slot_camps.append(
-                    {
-                        "campaign_id": cid,
-                        "title": meta_src["title"],
-                        "scene": meta_src["scene"],
-                        "day_budget": _bq._round(b_val, 2) if b_val is not None else None,
-                        "cum_spend": _bq._round(c_sp, 2),
-                        "cum_impressions": int(round(c_imp)),
-                        "cum_clicks": int(round(c_clk)),
-                        "cum_ctr": _bq._round(_bq._safe_div(c_clk, c_imp), 4) if c_imp > 0 else None,
-                        "cum_cpc": _bq._round(_bq._safe_div(c_sp, c_clk), 2) if c_clk > 0 else None,
-                        "cum_carts": int(round(c_cart)),
-                        "cum_collects": int(round(c_col)),
-                        "cum_dir_orders": int(round(c_dir)),
-                        "cum_attributed": _bq._round(c_attr, 2),
-                        "cum_orders": int(round(c_ord)),
-                        "cum_roi": _bq._round(_bq._safe_div(c_attr, c_sp), 2) if c_sp > 0 else None,
-                        "delta_spend": _bq._round(d_sp, 2),
-                        "delta_impressions": int(round(d_imp)),
-                        "delta_clicks": int(round(d_clk)),
-                        "delta_ctr": _bq._round(_bq._safe_div(d_clk, d_imp), 4) if d_imp > 0 else None,
-                        "delta_cpc": _bq._round(_bq._safe_div(d_sp, d_clk), 2) if d_clk > 0 else None,
-                        "delta_carts": int(round(d_cart)),
-                        "delta_collects": int(round(d_col)),
-                        "delta_dir_orders": int(round(d_dir)),
-                        "delta_attributed": _bq._round(d_attr, 2),
-                        "delta_orders": int(round(d_ord)),
-                        "delta_roi": _bq._round(_bq._safe_div(d_attr, d_sp), 2) if d_sp > 0 else None,
-                    }
+            slot_camps = []
+            budget_values = []
+            for cid in sorted(slot_cids):
+                cur, prv = cur_map.get(cid), prev_map.get(cid)
+                meta = cur or prv
+                budget = hr_budgets.get(cid)
+                if budget is not None:
+                    budget_values.append(budget)
+                campaign_window = _bq._snapshot_window(
+                    target_hourly_date, ts, (cur or {}).get("observed_at") or observed,
+                    (prv or {}).get("observed_at") or prev_observed, prev_ts,
                 )
+                measures = _bq._snapshot_measures(cur, prv, campaign_window, hourly_fields)
+                attrs = meta["attrs"]
+                slot_camps.append({
+                    "campaign_id": cid[1], "channel": cid[0], "title": meta["title"],
+                    "scene": _normalize_ad_scene(attrs.get("originalSceneName"), attrs.get("bizCode"), meta["title"]),
+                    "day_budget": _bq._round(budget, 2),
+                    **campaign_window, **measures,
+                    **{f"{mode}_{key}": value for mode in ("cum", "delta")
+                       for key, value in _bq._ad_ratios(measures, mode).items()},
+                })
             slot_camps.sort(key=lambda x: (x["delta_spend"] or 0, x["cum_spend"] or 0), reverse=True)
-            slot_budget_sum = _bq._round(sum(tot_budget_vals), 2) if tot_budget_vals else None
             if slot_camps:
-                item_hourly.append(
-                    {
-                        "hour": hour_label,
-                        "window": f"{prev_ts[11:16]} → {ts[11:16]}" if prev_ts else f"00:00 → {ts[11:16]}",
-                        "snapshot_at": ts,
-                        "span_hours": span_hours,
-                        "day_budget": slot_budget_sum,
-                        "cumulative": {
-                            "day_budget": slot_budget_sum,
-                            "spend": _bq._round(tot_c_sp, 2),
-                            "impressions": int(round(tot_c_imp)),
-                            "clicks": int(round(tot_c_clk)),
-                            "ctr": _bq._round(_bq._safe_div(tot_c_clk, tot_c_imp), 4) if tot_c_imp > 0 else None,
-                            "cpc": _bq._round(_bq._safe_div(tot_c_sp, tot_c_clk), 2) if tot_c_clk > 0 else None,
-                            "carts": int(round(tot_c_cart)),
-                            "collects": int(round(tot_c_col)),
-                            "dir_orders": int(round(tot_c_dir)),
-                            "attributed_amount": _bq._round(tot_c_attr, 2),
-                            "attributed_orders": int(round(tot_c_ord)),
-                            "roi": _bq._round(_bq._safe_div(tot_c_attr, tot_c_sp), 2) if tot_c_sp > 0 else None,
-                        },
-                        "delta": {
-                            "day_budget": slot_budget_sum,
-                            "spend": _bq._round(tot_d_sp, 2),
-                            "impressions": int(round(tot_d_imp)),
-                            "clicks": int(round(tot_d_clk)),
-                            "ctr": _bq._round(_bq._safe_div(tot_d_clk, tot_d_imp), 4) if tot_d_imp > 0 else None,
-                            "cpc": _bq._round(_bq._safe_div(tot_d_sp, tot_d_clk), 2) if tot_d_clk > 0 else None,
-                            "carts": int(round(tot_d_cart)),
-                            "collects": int(round(tot_d_col)),
-                            "dir_orders": int(round(tot_d_dir)),
-                            "attributed_amount": _bq._round(tot_d_attr, 2),
-                            "attributed_orders": int(round(tot_d_ord)),
-                            "roi": _bq._round(_bq._safe_div(tot_d_attr, tot_d_sp), 2) if tot_d_sp > 0 else None,
-                        },
-                        "campaigns": slot_camps,
-                    }
-                )
-            prev_ts = ts
-            prev_map = cur_map
+                budget_total = _bq._round(sum(budget_values), 2) if budget_values and not cum_unallocated else None
+                result = {"hour": hour_label, "day_budget": budget_total, **window,
+                          "unallocated": cum_unallocated or delta_unallocated, "campaigns": slot_camps}
+                for mode, name, unallocated in (
+                    ("cum", "cumulative", cum_unallocated), ("delta", "delta", delta_unallocated),
+                ):
+                    sums = (_bq._aggregate_measures(slot_camps, mode, hourly_fields, require_same_window=mode == "delta")
+                            if not unallocated else dict.fromkeys(hourly_fields))
+                    ratios = _bq._ad_ratios(sums)
+                    sums["attributed_amount"] = sums.pop("attributed")
+                    sums["attributed_orders"] = sums.pop("orders")
+                    result[name] = {"day_budget": budget_total, **sums, **ratios}
+                item_hourly.append(result)
+            prev_ts, prev_map, previous_membership = ts, cur_map, membership
 
         items_out.append(
             {
@@ -1626,6 +1481,8 @@ def get_watched_campaigns(
                 "added_at": w.get("added_at"),
                 "summary": {
                     "campaign_count": len(camp_rows),
+                    "historical_unallocated": hist_unallocated,
+                    "live_unallocated": live_unallocated,
                     "active_campaign_count": sum(1 for c in camp_rows if c["display_status"] == "start"),
                     "spend": _bq._round(h_spend, 2),
                     "impressions": h_imp,
@@ -1637,7 +1494,7 @@ def get_watched_campaigns(
                     "dir_orders": h_dir,
                     "attributed_amount": _bq._round(h_attr, 2),
                     "attributed_orders": h_ord,
-                    "roi": _bq._round(_bq._safe_div(h_attr, h_spend), 2),
+                    "roi": round_roi(h_attr, h_spend),
                     "live_spend": _bq._round(l_spend, 2),
                     "live_impressions": l_imp,
                     "live_clicks": l_clk,
@@ -1648,7 +1505,7 @@ def get_watched_campaigns(
                     "live_dir_orders": l_dir,
                     "live_attributed": _bq._round(l_attr, 2),
                     "live_orders": l_ord,
-                    "live_roi": _bq._round(_bq._safe_div(l_attr, l_spend), 2),
+                    "live_roi": round_roi(l_attr, l_spend),
                 },
                 "scenes": scene_summary,
                 "campaigns": camp_rows,
@@ -1660,13 +1517,14 @@ def get_watched_campaigns(
         "shop": active_shop,
         "period": {"start_date": s, "end_date": e},
         "latest_live_observed_at": latest_live_scope,
+        "ad_attribution_scope": _bq.DAILY_CAMPAIGN_SCOPE,
         "available_daily_dates": avail_daily_dates,
         "hourly_date": target_hourly_date,
         "available_hourly_dates": avail_hourly_dates,
         "watched_count": len(items_out),
         "items": items_out,
         "warnings": [
-            "商品与计划归属优先取自万相台推广单元映射（alimama.promo_units），全站推广在未同步单元时按计划名中商品 ID 前缀补充匹配。",
+            "商品与计划归属使用指标时点已生效的推广单元映射。共享计划明细为计划口径，商品合计留空。",
             "上方投放总览支持「盘中实时快照」与「历史区间汇总」切换；下方小时粒度明细按整点展示所属计划的当日累计或小时增量（缺失整点不填 0）。",
         ],
     }
