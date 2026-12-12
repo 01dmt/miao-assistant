@@ -1069,6 +1069,27 @@ def _roi(value: float | None) -> str:
     return f"{value:.2f}" if value is not None else "—"
 
 
+_PAID_CHANNEL_LABELS = {"ztc": "直通车", "crowd": "人群", "site": "全站"}
+
+
+def _channel_roi_suffix(metrics: dict[str, Any], *, hourly_row: dict[str, Any] | None = None) -> str:
+    row = hourly_row or {}
+    windows = row.get("ad_channel_windows") or {}
+    parts = []
+    for key, label in _PAID_CHANNEL_LABELS.items():
+        spend = metrics.get(f"{key}_spend")
+        attributed = metrics.get(f"{key}_gmv")
+        if metrics.get(f"{key}_active", spend is not None or attributed is not None) is False:
+            continue
+        text = f"{label}ROI {_roi(round_roi(attributed, spend))}"
+        if key in windows:
+            window = (windows[key] or {}).get("window") or "区间未知"
+            if window != row.get("ad_window"):
+                text += f"（{window}）"
+        parts.append(text)
+    return f" · {' / '.join(parts)}" if parts else ""
+
+
 def _hourly_window(row: dict[str, Any], source: str, *, use_span: bool = True) -> str:
     window = row.get(f"{source}_window")
     if window:
@@ -1188,7 +1209,10 @@ def build_hourly_report_message(
 
         d_paid = calculate_paid_metrics(d)
         c_paid = calculate_paid_metrics(c)
-        paid_line = f"花费{_money(d_paid['spend'])} · ROI {_roi(d_paid['roi'])}"
+        paid_line = (
+            f"花费{_money(d_paid['spend'])} · ROI {_roi(d_paid['roi'])}"
+            f"{_channel_roi_suffix(d, hourly_row=latest)}"
+        )
         buyers_line = f"实付{_fi(d.get('pay_buyers'))}人"
         ad_window = _hourly_window(latest, "ad", use_span=not latest.get("rank_window"))
         rank_window = _hourly_window(latest, "rank", use_span=not latest.get("ad_window"))
@@ -1202,6 +1226,7 @@ def build_hourly_report_message(
             f"「{label}」\n"
             f"{increment}\n"
             f"今日 ▸ GMV{_money(c.get('pay_amt'))} · ROI {_roi(c_paid['roi'])} · 费比{_fpct(c_paid['fee_ratio'])}"
+            f"{_channel_roi_suffix(c)}"
         )
 
     hr_label = " ".join(filter(None, (hourly.get("report_date"), latest_hour or now_hm)))
@@ -1246,9 +1271,17 @@ def _daily_summary(conn: sqlite3.Connection, shop: str, target_date: str) -> _Me
     plans = mq.query_watched_daily_ad_totals(conn, target_date, shop)
     spend, attributed = plans.get("spend"), plans.get("attributed_gmv")
     paid = calculate_paid_metrics({"pay_amt": pay_amt, "ztc_spend": spend, "ztc_gmv": attributed})
+    channel_metrics = {}
+    complete_plans = plans.get("coverage") in ("complete", "empty", "legacy") and not plans.get("unmapped_plan_count")
+    for key, channel in (plans.get("channels") or {}).items():
+        channel_metrics[f"{key}_active"] = True
+        if complete_plans:
+            channel_metrics[f"{key}_spend"] = channel.get("spend")
+            channel_metrics[f"{key}_gmv"] = channel.get("gmv")
     subtitle = (
         f"合计 {_money(pay_amt)} · {_fi(uv)}访 · {_fi(pay_buyers)}付 · 费{_money(spend)}"
         f" · 费比{_fpct(paid['fee_ratio'])} · ROI {_roi(round_roi(attributed, spend))}"
+        f"{_channel_roi_suffix(channel_metrics)}"
     )
 
     lines = []
@@ -1268,6 +1301,7 @@ def _daily_summary(conn: sqlite3.Connection, shop: str, target_date: str) -> _Me
             f"▸ {label}  {_money(metrics.get('pay_amt'))} · {_fi(visitors)}访 · {_fi(buyers)}付(转化{_fpct(cvr)})\n"
             f"  付费{_money(item_paid['spend'])}{channel_text}"
             f" · 费比{_fpct(item_paid['fee_ratio'])} · 综合ROI {_roi(item_paid['roi'])}"
+            f"{_channel_roi_suffix(metrics)}"
         )
     if len(details) > 5:
         lines.append(f"另有 {len(details) - 5} 款关注商品，已计入合计。")

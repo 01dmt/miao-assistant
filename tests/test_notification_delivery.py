@@ -258,6 +258,9 @@ class NotificationDeliveryTests(unittest.TestCase):
         self.assertIn(DAY, title)
         self.assertIn("合计 —", total)  # One watched item's settled data is missing for this date.
         self.assertIn("费¥80 · 费比— · ROI 3.13", total)
+        self.assertIn("直通车ROI 3.13", total)
+        self.assertIn("直通车ROI —", body)
+        self.assertNotIn("直通车ROI 3.13", body)
         self.assertEqual(body.count("▸"), 5)
         self.assertNotIn(f"商品-{items[0]}", body)
         self.assertIn(f"商品-{items[5]}", body)
@@ -278,6 +281,22 @@ class NotificationDeliveryTests(unittest.TestCase):
         _, total, body, _ = notify.build_daily_summary_message(self.db, DAY)
         self.assertIn("费¥-80 · 费比-8.0% · ROI 3.13", total)
         self.assertIn("付费¥-80", body)
+
+    def test_daily_channel_roi_keeps_known_plan_values_with_an_unknown_channel(self):
+        with sqlite3.connect(self.db) as conn:
+            self.settle(conn, DAY)
+            self.batch(conn, "alimama.campaigns", DAY, "15d", [
+                ("search", "直通车", {"bizCode": "onebpSearch"}, {"charge": 100, "alipayInshopAmt": 400}),
+                ("crowd", "人群", {"bizCode": "onebpDisplay"}, {"charge": 100}),
+            ])
+            mapped_at = f"{DAY}T08:00:00+08:00"
+            self.batch(conn, "alimama.promo_units", DAY, mapped_at, [
+                (key, "", {"campaign_id": key, "item_id": ITEM}, {}) for key in ("search", "crowd")
+            ], observed_at=mapped_at)
+        _, total, body, _ = notify.build_daily_summary_message(self.db, DAY)
+        self.assertIn("ROI — · 直通车ROI 4.00 / 人群ROI —", total)
+        self.assertIn("综合ROI — · 直通车ROI 4.00 / 人群ROI —", body)
+        self.assertNotIn("全站ROI", body)
 
     def hourly_data(self, alert=True):
         metrics = {"pay_amt": 1000, "ztc_spend": 80, "ztc_gmv": 250, "pay_buyers": 5}
@@ -305,6 +324,26 @@ class NotificationDeliveryTests(unittest.TestCase):
         self.assertTrue(any("推广 07:00 → 09:01" in body and "单品 08:00 → 09:03" in body and "ROI 3.13" in body
                             for body in bodies))
         self.assertTrue(any("来源 07:00 → 09:01" in body and "本小时" not in body for body in bodies))
+
+    def test_hourly_channels_use_their_own_window_and_keep_zero_distinct_from_unknown(self):
+        hourly = self.hourly_data(alert=False)
+        row = hourly["link_hourly_board"][0]["rows"][0]
+        row.update({
+            "ad_window": "07:00 → 09:01 / 08:00 → 09:01",
+            "ad_channel_windows": {
+                "ztc": {"window": "07:00 → 09:01"},
+                "crowd": {"window": "08:00 → 09:01"},
+            },
+            "delta": {"ztc_spend": 80, "ztc_gmv": 250, "crowd_spend": 100, "crowd_gmv": 0,
+                      "site_spend": 0, "site_gmv": 0},
+            "cumulative": {"ztc_spend": 100, "ztc_gmv": 400, "crowd_spend": 200,
+                           "site_active": None},
+        })
+        _, _, body, _ = notify.build_hourly_report_message(self.db, hourly=hourly)
+        _, increment, product, today = body.splitlines()
+        self.assertIn("直通车ROI 3.13（07:00 → 09:01） / 人群ROI 0.00（08:00 → 09:01） / 全站ROI —", increment)
+        self.assertIn("单品 08:00 → 09:03", product)
+        self.assertIn("ROI — · 费比— · 直通车ROI 4.00 / 人群ROI — / 全站ROI —", today)
 
     def test_hourly_no_alert_and_partial_failure_routes(self):
         self.configure(("dual", ["hourly_alert", "hourly_report", "sync_failure"]), ("alert", ["hourly_alert"]))
