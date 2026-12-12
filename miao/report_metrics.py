@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 
 
 _CHANNELS = ("ztc", "crowd", "site")
@@ -25,7 +26,11 @@ def round_roi(attributed_amount, spend) -> float | None:
     spend = _amount(spend)
     if attributed_amount is None or spend is None or spend == 0:
         return None
-    return float((attributed_amount / spend).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+    ratio = Fraction(attributed_amount) / Fraction(spend)
+    cents, remainder = divmod(abs(ratio.numerator) * 100, ratio.denominator)
+    if remainder * 2 >= ratio.denominator:
+        cents += 1
+    return (-cents if ratio < 0 else cents) / 100
 
 
 def calculate_paid_metrics(metrics) -> dict:
@@ -48,6 +53,8 @@ def calculate_paid_metrics(metrics) -> dict:
         ):
             channels.append((spend, gmv))
 
+    if all(metrics.get(f"{prefix}_active") is False for prefix in _CHANNELS):
+        channels.append((Decimal(0), Decimal(0)))
     spend_values, gmv_values = zip(*channels) if channels else ((), ())
     spend = sum(spend_values) if spend_values and None not in spend_values else None
     gmv = sum(gmv_values) if gmv_values and None not in gmv_values else None
