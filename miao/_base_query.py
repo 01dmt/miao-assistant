@@ -6,11 +6,14 @@ Uses only Python's standard library.
 """
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 import json
 from pathlib import Path
 import sqlite3
 from typing import Any
+
+from .config import CN
+from .report_metrics import round_roi
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DB = ROOT / "data" / "shop_data.sqlite3"
@@ -1224,9 +1227,9 @@ def get_data_health(conn: sqlite3.Connection, shop: str | None = None) -> dict[s
     }
 
 
-def _parse_iso_seconds(ts: str) -> float:
-    from datetime import datetime
-    return datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
+def _local_time(ts: str) -> datetime:
+    value = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    return value.astimezone(CN) if value.tzinfo else value.replace(tzinfo=CN)
 
 
 def _pick_hourly_slots(
@@ -1242,32 +1245,204 @@ def _pick_hourly_slots(
     - Full-granularity mode (all_snapshots=True): keep every distinct snapshot timestamp
       labeled at HH:MM (or HH:MM:SS if multiple snapshots share the same minute).
     """
-    unique_ts = sorted(set(timestamps))
+    times = sorted((_local_time(ts), ts) for ts in set(timestamps))
     if all_snapshots:
         hm_counts: dict[str, int] = {}
-        for ts in unique_ts:
-            hm = ts[11:16] if len(ts) >= 16 else ts
+        for dt, _ in times:
+            hm = dt.strftime("%H:%M")
             hm_counts[hm] = hm_counts.get(hm, 0) + 1
         out: list[tuple[str, str]] = []
-        for ts in unique_ts:
-            hm = ts[11:16] if len(ts) >= 16 else ts
-            label = ts[11:19] if (hm_counts.get(hm, 0) > 1 and len(ts) >= 19) else hm
+        used: set[str] = set()
+        for dt, ts in times:
+            hm = dt.strftime("%H:%M")
+            label = dt.strftime("%H:%M:%S") if hm_counts[hm] > 1 else hm
+            if label in used:
+                label = f"{label}.{dt.microsecond:06d}"
+                while label in used:
+                    label += "+"
+            used.add(label)
             out.append((label, ts))
         return out
 
     max_sec = max(0, int(max_delay_minutes)) * 60
     seen: dict[str, str] = {}
-    for ts in unique_ts:
-        # ts like '2026-11-26T02:00:14+08:00' -> hour key '02:00'
-        hh = ts[11:13] if len(ts) >= 13 else "00"
-        mm = int(ts[14:16]) if len(ts) >= 16 and ts[14:16].isdigit() else 0
-        ss = int(ts[17:19]) if len(ts) >= 19 and ts[17:19].isdigit() else 0
-        if mm * 60 + ss > max_sec:
+    for dt, ts in times:
+        if dt.minute * 60 + dt.second + dt.microsecond / 1_000_000 > max_sec:
             continue
-        bucket = f"{hh}:00"
-        if bucket not in seen:
-            seen[bucket] = ts
-    return sorted(seen.items(), key=lambda kv: kv[1])
+        seen.setdefault(dt.strftime("%H:00"), ts)
+    return list(seen.items())
+
+
+def _snapshot_window(
+    report_date: str, scope: str, observed_at: str, previous: str | None, previous_scope: str | None,
+) -> dict[str, Any]:
+    day_start = datetime.fromisoformat(report_date).replace(tzinfo=CN)
+    end = _local_time(observed_at)
+    start = _local_time(previous) if previous else day_start
+    seconds = (end - start).total_seconds()
+
+    def label(dt: datetime) -> str:
+        fmt = "%H:%M" if not dt.second else "%H:%M:%S"
+        return dt.strftime(fmt if dt.date() == day_start.date() else f"%m-%d {fmt}")
+
+    return {
+        "logical_slot": scope,
+        "prev_logical_slot": previous_scope,
+        "snapshot_at": observed_at,
+        "observed_at": observed_at,
+        "prev_snapshot_at": previous,
+        "window": f"{label(start)} → {label(end)}" if seconds >= 0 else None,
+        "span_hours": round(seconds / 3600, 2) if seconds >= 0 else None,
+        "starts_at_midnight": previous is None,
+    }
+
+
+def _snapshot_delta(current: float | None, previous: float | None, window: dict[str, Any]) -> float | None:
+    if current is None or window["span_hours"] is None:
+        return None
+    if window["starts_at_midnight"]:
+        return current
+    if _local_time(window["observed_at"]) == _local_time(window["prev_snapshot_at"]):
+        return None
+    return current - previous if previous is not None else None
+
+
+def _measurement(value: float | None, digits: int = 0) -> float | int | None:
+    if value is None:
+        return None
+    return round(value, digits) if digits else int(round(value))
+
+
+def _complete_sum(values) -> float | None:
+    total = 0.0
+    for value in values:
+        if value is None:
+            return None
+        total += value
+    return total
+
+
+def _warehouse_snapshots(
+    conn: sqlite3.Connection, shop: str, dataset: str, report_date: str, *, all_snapshots: bool,
+) -> dict[str, dict[str, Any]]:
+    day = date.fromisoformat(report_date)
+    # Legacy runs stored the capture time as scope. A late read still belongs to its explicit report date.
+    last_day = day + timedelta(days=1) if all_snapshots else day
+    return {
+        row["scope"]: dict(row)
+        for row in conn.execute(
+            """SELECT scope, observed_at, row_count, status, note LIKE '%[实时任务时槽]%' AS job_slot,
+                      note LIKE '%[全站实时缺失]' AS site_missing
+               FROM warehouse_batch
+               WHERE shop = ? AND dataset = ? AND report_date = ?
+                 AND status IN ('matched_count', 'returned', 'empty', 'partial')""",
+            (shop, dataset, report_date),
+        )
+        if day <= _local_time(row["scope"]).date() <= last_day
+    }
+
+
+def _batch_availability(batch, count):
+    if batch["status"] == "partial" or count != batch["row_count"]:
+        return "partial"
+    return "available" if count else "empty"
+
+
+def _read_live_entities(conn, shop, report_date, dataset, slots, fields):
+    if not slots:
+        return {}
+    scopes = [scope for _, scope in slots]
+    placeholders = ",".join("?" for _ in scopes)
+    metrics = {metric: key for key, (metric, _) in fields.items()}
+    pivot = ", ".join(f"MAX(CASE WHEN v.metric = ? THEN v.value END) AS {key}" for key in fields)
+    snapshots = {}
+    for row in conn.execute(
+        f"""SELECT e.scope, e.entity_id, e.title, e.attrs, {pivot}
+            FROM warehouse_entities e
+            LEFT JOIN warehouse_metric v USING (shop, dataset, report_date, scope, entity_id)
+            WHERE e.shop = ? AND e.report_date = ? AND e.dataset = ? AND e.scope IN ({placeholders})
+            GROUP BY e.scope, e.entity_id, e.title, e.attrs""",
+        [*metrics, shop, report_date, dataset, *scopes],
+    ):
+        attrs = json.loads(row["attrs"] or "{}")
+        snapshots.setdefault(row["scope"], {})[row["entity_id"]] = {
+            "title": row["title"] or row["entity_id"], "attrs": attrs,
+            "observed_at": attrs.get("observed_at"),
+            **{key: row[key] for key in fields},
+        }
+    return snapshots
+
+
+def _snapshot_measures(current, previous, window, fields):
+    current, previous = current or {}, previous or {}
+    return {
+        f"{mode}_{field}": _measurement(value, digits)
+        for field, (_, digits) in fields.items()
+        for mode, value in (
+            ("cum", current.get(field)),
+            ("delta", _snapshot_delta(current.get(field), previous.get(field), window)),
+        )
+    }
+
+
+def _aggregate_measures(records, mode, fields, *, require_same_window):
+    windows = {(r["prev_snapshot_at"], r["observed_at"]) for r in records}
+    return {
+        key: _measurement(_complete_sum(r[f"{mode}_{key}"] for r in records), digits)
+        if not require_same_window or len(windows) <= 1 else None
+        for key, (_, digits) in fields.items()
+    }
+
+
+def _ad_ratios(metrics, mode=None):
+    def get(key):
+        return metrics[f"{mode}_{key}" if mode else key]
+
+    return {
+        "ctr": _round(_safe_div(get("clicks"), get("impressions")), 4),
+        "cpc": _round(_safe_div(get("spend"), get("clicks")), 2),
+        "roi": round_roi(get("attributed"), get("spend")),
+    }
+
+
+def _align_hourly_sources(*streams: list[dict[str, Any]], all_snapshots: bool) -> dict[str, tuple]:
+    """Match one snapshot per source by logical slot, then nearest legacy observation."""
+    if not all_snapshots:
+        indexed = [{s["hour"]: s for s in stream} for stream in streams]
+        return {hour: tuple(index.get(hour) for index in indexed) for hour in sorted(set().union(*indexed))}
+
+    groups: dict[str, list] = {}
+    for index, stream in enumerate(streams):
+        scopes = {scope: key for key, group in groups.items() for slot in group if slot is not None
+                  for scope in slot.get("related_slots", [slot["logical_slot"]])}
+        unmatched = []
+        for slot in sorted(stream, key=lambda s: s["logical_slot"] not in groups):
+            scope = slot["logical_slot"]
+            key = scopes.get(scope)
+            if key is not None and groups[key][index] is None:
+                groups[key][index] = slot
+            else:
+                unmatched.append(slot)
+        candidates = []
+        for slot in unmatched:
+            observed = _local_time(slot["observed_at"])
+            for scope, group in groups.items():
+                if group[index] is not None:
+                    continue
+                if slot.get("job_slot") and any(s and s.get("job_slot") for s in group):
+                    continue
+                distance = min(abs((observed - _local_time(s["observed_at"])).total_seconds())
+                               for s in group if s is not None)
+                if distance <= 90:
+                    candidates.append((distance, scope, slot["logical_slot"]))
+        remaining = {slot["logical_slot"]: slot for slot in unmatched}
+        for _, scope, source_scope in sorted(candidates):
+            if groups[scope][index] is None and source_scope in remaining:
+                groups[scope][index] = remaining.pop(source_scope)
+        for scope, slot in remaining.items():
+            groups[scope] = [None] * len(streams)
+            groups[scope][index] = slot
+    return {hour: tuple(groups[scope]) for hour, scope in _pick_hourly_slots(list(groups), all_snapshots=True)}
 
 
 def list_watched_items(conn: sqlite3.Connection, shop: str | None = None) -> dict[str, Any]:
@@ -1322,17 +1497,14 @@ def get_hourly_live(
 
     dates_set: set[str] = set()
     for r in conn.execute(
-        "SELECT DISTINCT report_date FROM warehouse_batch WHERE shop = ? AND dataset = 'alimama.live_campaigns' AND status = 'matched_count'",
+        """SELECT DISTINCT report_date FROM warehouse_batch
+           WHERE shop = ? AND dataset IN ('alimama.live_campaigns', 'sycm.live_item_flow', 'sycm.live_item_overview')
+             AND status IN ('matched_count', 'returned', 'empty', 'partial')""",
         (active_shop,),
     ):
         dates_set.add(r["report_date"])
     for r in conn.execute(
         "SELECT DISTINCT report_date FROM live_item_batch WHERE shop_name = ?",
-        (active_shop,),
-    ):
-        dates_set.add(r["report_date"])
-    for r in conn.execute(
-        "SELECT DISTINCT report_date FROM warehouse_batch WHERE shop = ? AND dataset IN ('sycm.live_item_flow', 'sycm.live_item_overview')",
         (active_shop,),
     ):
         dates_set.add(r["report_date"])
@@ -1343,511 +1515,276 @@ def get_hourly_live(
         return {
             "shop": active_shop,
             "report_date": "",
+            "requested_report_date": report_date,
             "available_dates": [],
             "all_snapshots": bool(all_snapshots),
             "max_delay_minutes": max_delay_minutes,
             "ad_hourly": [],
             "item_hourly": [],
+            "flow_hourly": [],
+            "link_hourly_board": [],
+            "source_availability": {
+                name: {"first_hour": None, "last_hour": None, "first_observed_at": None, "last_observed_at": None,
+                       "missing_hours": [], "partial_hours": []}
+                for name in ("rank", "ad", "flow")
+            },
             "warnings": ["当前尚无盘中实时快照数据。"],
         }
 
-    # --- 1. Alimama live campaigns hourly deltas ---
-    ad_scopes = [
-        r["scope"]
-        for r in conn.execute(
-            """
-            SELECT scope FROM warehouse_batch
-            WHERE shop = ? AND dataset = 'alimama.live_campaigns'
-              AND report_date = ? AND status = 'matched_count'
-            ORDER BY scope
-            """,
-            (active_shop, target_date),
-        )
-    ]
-    ad_slots = _pick_hourly_slots(ad_scopes, all_snapshots=all_snapshots, max_delay_minutes=max_delay_minutes)
-    ad_snap_data: dict[str, dict[str, dict[str, Any]]] = {}
-    if ad_slots:
-        chosen = [ts for _, ts in ad_slots]
-        ph = ",".join("?" for _ in chosen)
-        for r in conn.execute(
-            f"""
-            SELECT e.scope, e.entity_id AS campaign_id, e.title,
-                   json_extract(e.attrs, '$.originalSceneName') AS scene,
-                   json_extract(e.attrs, '$.bizCode') AS biz_code,
-                   MAX(CASE WHEN v.metric = 'charge' THEN v.value END) AS spend,
-                   MAX(CASE WHEN v.metric = 'adPv' THEN v.value END) AS impressions,
-                   MAX(CASE WHEN v.metric = 'click' THEN v.value END) AS clicks,
-                   MAX(CASE WHEN v.metric = 'cartInshopNum' THEN v.value END) AS carts,
-                   MAX(CASE WHEN v.metric = 'itemColInshopNum' THEN v.value END) AS collects,
-                   MAX(CASE WHEN v.metric = 'alipayInshopAmt' THEN v.value END) AS attributed_amount,
-                   MAX(CASE WHEN v.metric = 'alipayInshopNum' THEN v.value END) AS attributed_orders,
-                   MAX(CASE WHEN v.metric = 'alipayDirNum' THEN v.value END) AS dir_orders
-            FROM warehouse_entities e
-            LEFT JOIN warehouse_metric v USING (shop, dataset, report_date, scope, entity_id)
-            WHERE e.shop = ? AND e.dataset = 'alimama.live_campaigns'
-              AND e.report_date = ? AND e.scope IN ({ph})
-            GROUP BY e.scope, e.entity_id, e.title, e.attrs
-            """,
-            [active_shop, target_date, *chosen],
-        ):
-            ad_snap_data.setdefault(r["scope"], {})[r["campaign_id"]] = {
-                "campaign_id": r["campaign_id"],
-                "title": r["title"] or r["campaign_id"],
-                "scene": r["scene"] or "",
-                "biz_code": r["biz_code"] or "",
-                "spend": float(r["spend"] or 0),
-                "impressions": float(r["impressions"] or 0),
-                "clicks": float(r["clicks"] or 0),
-                "carts": float(r["carts"] or 0),
-                "collects": float(r["collects"] or 0),
-                "attributed_amount": float(r["attributed_amount"] or 0),
-                "attributed_orders": float(r["attributed_orders"] or 0),
-                "dir_orders": float(r["dir_orders"] or 0),
-            }
-
+    # Ad snapshots share a logical collection slot with SYCM when written by the same job.
+    ad_scopes = _warehouse_snapshots(conn, active_shop, "alimama.live_campaigns", target_date, all_snapshots=all_snapshots)
+    ad_slots = _pick_hourly_slots(list(ad_scopes), all_snapshots=all_snapshots, max_delay_minutes=max_delay_minutes)
+    ad_fields = {
+        "spend": ("charge", 2),
+        "impressions": ("adPv", 0),
+        "clicks": ("click", 0),
+        "carts": ("cartInshopNum", 0),
+        "collects": ("itemColInshopNum", 0),
+        "attributed": ("alipayInshopAmt", 2),
+        "orders": ("alipayInshopNum", 0),
+        "dir_orders": ("alipayDirNum", 0),
+    }
+    ad_snap_data = _read_live_entities(conn, active_shop, target_date, "alimama.live_campaigns", ad_slots, ad_fields)
     ad_hourly = []
-    prev_ad_ts: str | None = None
-    prev_ad_map: dict[str, dict[str, Any]] = {}
-    for hour_label, ts in ad_slots:
-        cur_map = ad_snap_data.get(ts, {})
-        all_cids = set(cur_map.keys()) | set(prev_ad_map.keys())
-        span_hours = round((_parse_iso_seconds(ts) - _parse_iso_seconds(prev_ad_ts)) / 3600, 2) if prev_ad_ts else None
-
-        tot_d_spend = tot_d_imp = tot_d_clk = tot_d_attr = 0.0
-        tot_c_spend = tot_c_imp = tot_c_clk = tot_c_attr = 0.0
-        camp_deltas = []
-        for cid in all_cids:
+    prev_ad_ts = None
+    prev_ad_scope = None
+    prev_ad_map = {}
+    prev_ad_availability = None
+    prev_site_missing = False
+    for hour, scope in ad_slots:
+        observed_at = ad_scopes[scope]["observed_at"]
+        cur_map = ad_snap_data.get(scope, {})
+        availability = _batch_availability(ad_scopes[scope], len(cur_map))
+        site_missing = bool(ad_scopes[scope]["site_missing"])
+        window = _snapshot_window(target_date, scope, observed_at, prev_ad_ts, prev_ad_scope)
+        campaigns = []
+        for cid in cur_map.keys() | prev_ad_map.keys():
             cur = cur_map.get(cid)
             prv = prev_ad_map.get(cid)
-            c_spend = cur["spend"] if cur else 0.0
-            c_imp = cur["impressions"] if cur else 0.0
-            c_clk = cur["clicks"] if cur else 0.0
-            c_cart = cur["carts"] if cur else 0.0
-            c_col = cur["collects"] if cur else 0.0
-            c_attr = cur["attributed_amount"] if cur else 0.0
-            c_ord = cur["attributed_orders"] if cur else 0.0
-            c_dir = cur["dir_orders"] if cur else 0.0
-            p_spend = prv["spend"] if prv else 0.0
-            p_imp = prv["impressions"] if prv else 0.0
-            p_clk = prv["clicks"] if prv else 0.0
-            p_cart = prv["carts"] if prv else 0.0
-            p_col = prv["collects"] if prv else 0.0
-            p_attr = prv["attributed_amount"] if prv else 0.0
-            p_ord = prv["attributed_orders"] if prv else 0.0
-            p_dir = prv["dir_orders"] if prv else 0.0
-
-            d_spend = c_spend - p_spend
-            d_imp = c_imp - p_imp
-            d_clk = c_clk - p_clk
-            d_cart = c_cart - p_cart
-            d_col = c_col - p_col
-            d_attr = c_attr - p_attr
-            d_ord = c_ord - p_ord
-            d_dir = c_dir - p_dir
-
-            tot_d_spend += d_spend
-            tot_d_imp += d_imp
-            tot_d_clk += d_clk
-            tot_d_attr += d_attr
-            tot_c_spend += c_spend
-            tot_c_imp += c_imp
-            tot_c_clk += c_clk
-            tot_c_attr += c_attr
-
-            meta_src = cur or prv
-            camp_deltas.append(
-                {
-                    "campaign_id": cid,
-                    "title": meta_src["title"],
-                    "scene": meta_src["scene"],
-                    "biz_code": meta_src.get("biz_code", ""),
-                    "delta_spend": _round(d_spend, 2),
-                    "delta_impressions": int(round(d_imp)),
-                    "delta_clicks": int(round(d_clk)),
-                    "delta_carts": int(round(d_cart)),
-                    "delta_collects": int(round(d_col)),
-                    "delta_attributed": _round(d_attr, 2),
-                    "delta_orders": int(round(d_ord)),
-                    "delta_dir_orders": int(round(d_dir)),
-                    "delta_ctr": _round(_safe_div(d_clk, d_imp), 4) if d_imp > 0 else None,
-                    "delta_cpc": _round(_safe_div(d_spend, d_clk), 2) if d_clk > 0 else None,
-                    "delta_roi": _round(_safe_div(d_attr, d_spend), 2) if d_spend > 0 else None,
-                    "cum_spend": _round(c_spend, 2),
-                    "cum_impressions": int(round(c_imp)),
-                    "cum_clicks": int(round(c_clk)),
-                    "cum_carts": int(round(c_cart)),
-                    "cum_collects": int(round(c_col)),
-                    "cum_ctr": _round(_safe_div(c_clk, c_imp), 4) if c_imp > 0 else None,
-                    "cum_cpc": _round(_safe_div(c_spend, c_clk), 2) if c_clk > 0 else None,
-                    "cum_attributed": _round(c_attr, 2),
-                    "cum_orders": int(round(c_ord)),
-                    "cum_dir_orders": int(round(c_dir)),
-                    "cum_roi": _round(_safe_div(c_attr, c_spend), 2) if c_spend > 0 else None,
-                }
+            meta = cur or prv
+            campaign_window = _snapshot_window(
+                target_date, scope, (cur or {}).get("observed_at") or observed_at,
+                (prv or {}).get("observed_at") or prev_ad_ts, prev_ad_scope,
             )
-        camp_deltas.sort(key=lambda x: (x["delta_spend"] or 0, x["cum_spend"] or 0), reverse=True)
-        ad_hourly.append(
-            {
-                "hour": hour_label,
-                "window": f"{prev_ad_ts[11:16]} → {ts[11:16]}" if prev_ad_ts else f"00:00 → {ts[11:16]}",
-                "snapshot_at": ts,
-                "prev_snapshot_at": prev_ad_ts,
-                "span_hours": span_hours,
-                "delta": {
-                    "spend": _round(tot_d_spend, 2),
-                    "impressions": int(round(tot_d_imp)),
-                    "clicks": int(round(tot_d_clk)),
-                    "attributed_amount": _round(tot_d_attr, 2),
-                    "ctr": _round(_safe_div(tot_d_clk, tot_d_imp), 4) if tot_d_imp > 0 else None,
-                    "cpc": _round(_safe_div(tot_d_spend, tot_d_clk), 2) if tot_d_clk > 0 else None,
-                    "roi": _round(_safe_div(tot_d_attr, tot_d_spend), 2) if tot_d_spend > 0 else None,
-                },
-                "cumulative": {
-                    "spend": _round(tot_c_spend, 2),
-                    "impressions": int(round(tot_c_imp)),
-                    "clicks": int(round(tot_c_clk)),
-                    "attributed_amount": _round(tot_c_attr, 2),
-                    "ctr": _round(_safe_div(tot_c_clk, tot_c_imp), 4) if tot_c_imp > 0 else None,
-                    "cpc": _round(_safe_div(tot_c_spend, tot_c_clk), 2) if tot_c_clk > 0 else None,
-                    "roi": _round(_safe_div(tot_c_attr, tot_c_spend), 2) if tot_c_spend > 0 else None,
-                    "campaign_count": len(cur_map),
-                },
-                "campaigns": camp_deltas,
-            }
-        )
-        prev_ad_ts = ts
-        prev_ad_map = cur_map
+            measures = _snapshot_measures(cur, prv, campaign_window, ad_fields)
+            attrs = meta["attrs"]
+            campaigns.append({
+                "campaign_id": cid,
+                "title": meta["title"],
+                "scene": attrs.get("originalSceneName") or attrs.get("scene1Name") or "",
+                "biz_code": attrs.get("bizCode") or "",
+                "present": cur is not None,
+                **campaign_window,
+                **measures,
+                **{f"{mode}_{key}": value for mode in ("cum", "delta")
+                   for key, value in _ad_ratios(measures, mode).items()},
+            })
+        campaigns.sort(key=lambda c: (-(c["delta_spend"] or 0), -(c["cum_spend"] or 0), c["campaign_id"]))
 
-    # --- 2. SYCM live item rank + direct single-item overview hourly deltas ---
-    item_snaps = [
-        r["snapshot_at"]
-        for r in conn.execute(
-            "SELECT snapshot_at FROM live_item_batch WHERE shop_name = ? AND report_date = ? ORDER BY snapshot_at",
-            (active_shop, target_date),
-        )
-    ]
-    ov_scopes = [
-        r["scope"]
-        for r in conn.execute(
-            "SELECT scope FROM warehouse_batch WHERE shop = ? AND dataset = 'sycm.live_item_overview' AND report_date = ? ORDER BY scope",
-            (active_shop, target_date),
-        )
-    ]
-    item_slots = _pick_hourly_slots([*item_snaps, *ov_scopes], all_snapshots=all_snapshots, max_delay_minutes=max_delay_minutes)
-    item_snap_data: dict[str, dict[str, dict[str, Any]]] = {}
-    if item_slots:
-        chosen = [ts for _, ts in item_slots]
-        ph = ",".join("?" for _ in chosen)
-        for r in conn.execute(
-            f"""
-            SELECT snapshot_at, item_id, title,
-                   payAmt, payByrCnt, payItmCnt, payRate, payPct,
-                   itmPv, itmUv, itemCartCnt, itemCltByrCnt, taoSeUv, taoRecUv
-            FROM live_item_snapshot
-            WHERE shop_name = ? AND snapshot_at IN ({ph})
-            """,
-            [active_shop, *chosen],
-        ):
-            item_snap_data.setdefault(r["snapshot_at"], {})[r["item_id"]] = {
-                "item_id": r["item_id"],
-                "title": r["title"] or r["item_id"],
-                "payAmt": float(r["payAmt"] or 0),
-                "payByrCnt": float(r["payByrCnt"] or 0),
-                "payItmCnt": float(r["payItmCnt"] or 0),
-                "payRate": float(r["payRate"]) if r["payRate"] is not None else None,
-                "payPct": float(r["payPct"]) if r["payPct"] is not None else None,
-                "itmPv": float(r["itmPv"] or 0),
-                "itmUv": float(r["itmUv"] or 0),
-                "itemCartCnt": float(r["itemCartCnt"] or 0),
-                "itemCltByrCnt": float(r["itemCltByrCnt"] or 0),
-                "taoSeUv": float(r["taoSeUv"] or 0),
-                "taoRecUv": float(r["taoRecUv"] or 0),
-            }
-        # Merge direct API single-item overview snapshots (sycm.live_item_overview)
-        for r in conn.execute(
-            f"""
-            SELECT e.scope, e.entity_id AS item_id, e.title,
-                   MAX(CASE WHEN v.metric = 'payAmt' THEN v.value END) AS payAmt,
-                   MAX(CASE WHEN v.metric = 'payByrCnt' THEN v.value END) AS payByrCnt,
-                   MAX(CASE WHEN v.metric = 'payItmCnt' THEN v.value END) AS payItmCnt,
-                   MAX(CASE WHEN v.metric = 'payRate' THEN v.value END) AS payRate,
-                   MAX(CASE WHEN v.metric = 'itmPv' THEN v.value END) AS itmPv,
-                   MAX(CASE WHEN v.metric = 'itmUv' THEN v.value END) AS itmUv,
-                   MAX(CASE WHEN v.metric = 'itemCartCnt' THEN v.value END) AS itemCartCnt,
-                   MAX(CASE WHEN v.metric = 'itemCltByrCnt' THEN v.value END) AS itemCltByrCnt
-            FROM warehouse_entities e
-            LEFT JOIN warehouse_metric v USING (shop, dataset, report_date, scope, entity_id)
-            WHERE e.shop = ? AND e.dataset = 'sycm.live_item_overview'
-              AND e.report_date = ? AND e.scope IN ({ph})
-            GROUP BY e.scope, e.entity_id, e.title
-            """,
-            [active_shop, target_date, *chosen],
-        ):
-            item_snap_data.setdefault(r["scope"], {})[r["item_id"]] = {
-                "item_id": r["item_id"],
-                "title": r["title"] or r["item_id"],
-                "payAmt": float(r["payAmt"] or 0),
-                "payByrCnt": float(r["payByrCnt"] or 0),
-                "payItmCnt": float(r["payItmCnt"] or 0),
-                "payRate": float(r["payRate"]) if r["payRate"] is not None else None,
-                "payPct": _round(_safe_div(r["payAmt"], r["payByrCnt"]), 2) if (r["payAmt"] is not None and r["payByrCnt"]) else None,
-                "itmPv": float(r["itmPv"] or 0),
-                "itmUv": float(r["itmUv"] or 0),
-                "itemCartCnt": float(r["itemCartCnt"] or 0),
-                "itemCltByrCnt": float(r["itemCltByrCnt"] or 0),
-                "taoSeUv": 0.0,
-                "taoRecUv": 0.0,
+        def ad_total(mode: str) -> dict[str, Any]:
+            records = [] if mode == "cum" and availability == "empty" else campaigns
+            total = _aggregate_measures(records, mode, ad_fields, require_same_window=(mode == "delta"))
+            if availability == "partial" or site_missing or (
+                mode == "delta" and (prev_ad_availability == "partial" or prev_site_missing)
+            ):
+                total = dict.fromkeys(total)
+            ratios = _ad_ratios(total)
+            return {
+                "spend": total["spend"],
+                "impressions": total["impressions"],
+                "clicks": total["clicks"],
+                "attributed_amount": total["attributed"],
+                **ratios,
             }
 
+        ad_hourly.append({
+            "hour": hour, **window,
+            "job_slot": bool(ad_scopes[scope]["job_slot"]),
+            "availability": "partial" if site_missing else availability,
+            "batch_availability": availability,
+            "prev_availability": prev_ad_availability,
+            "site_missing": site_missing,
+            "prev_site_missing": prev_site_missing,
+            "delta": ad_total("delta"),
+            "cumulative": {**ad_total("cum"), "campaign_count": len(cur_map)},
+            "campaigns": campaigns,
+        })
+        prev_ad_ts, prev_ad_map, prev_ad_availability = observed_at, cur_map, availability
+        prev_ad_scope, prev_site_missing = scope, site_missing
+
+    # Keep a separate sequence for ranked and direct item observations before merging slots.
+    rank_scopes = {
+        r["snapshot_at"]: dict(r) for r in conn.execute(
+            """SELECT snapshot_at, snapshot_at AS observed_at, row_count,
+                      CASE WHEN row_count = declared_count THEN 'matched_count' ELSE 'partial' END AS status,
+                      0 AS job_slot
+               FROM live_item_batch WHERE shop_name = ? AND report_date = ?""",
+            (active_shop, target_date),
+        )
+        if _local_time(r["snapshot_at"]).date().isoformat() == target_date
+    }
+    overview_scopes = _warehouse_snapshots(conn, active_shop, "sycm.live_item_overview", target_date, all_snapshots=all_snapshots)
+    rank_slots = _pick_hourly_slots(list(rank_scopes), all_snapshots=all_snapshots, max_delay_minutes=max_delay_minutes)
+    overview_slots = _pick_hourly_slots(list(overview_scopes), all_snapshots=all_snapshots, max_delay_minutes=max_delay_minutes)
+    item_fields = {metric: (metric, 2 if metric == "payAmt" else 0) for metric in (
+        "payAmt", "payByrCnt", "payItmCnt", "itmPv", "itmUv", "itemCartCnt", "itemCltByrCnt", "taoSeUv", "taoRecUv",
+    )}
+    item_rates = {"payRate": ("payRate", 4), "payPct": ("payPct", 2)}
+    rank_data: dict[str, dict[str, Any]] = {}
+    if rank_slots:
+        selected = [scope for _, scope in rank_slots]
+        placeholders = ",".join("?" for _ in selected)
+        for row in conn.execute(
+            f"""SELECT * FROM live_item_snapshot WHERE shop_name = ? AND report_date = ?
+                AND snapshot_at IN ({placeholders}) ORDER BY shop_id""",
+            [active_shop, target_date, *selected],
+        ):
+            rank_data.setdefault(row["snapshot_at"], {})[row["item_id"]] = dict(row)
+    overview_data = _read_live_entities(
+        conn, active_shop, target_date, "sycm.live_item_overview", overview_slots, {**item_fields, **item_rates},
+    )
+
+    def item_stream(slots, scopes, data, source):
+        stream = []
+        previous: dict[str, Any] = {}
+        previous_at = None
+        previous_scope = None
+        previous_availability = None
+        for hour, scope in slots:
+            current = data.get(scope, {})
+            batch = scopes[scope]
+            observed = batch["observed_at"]
+            items = {}
+            for iid in current.keys() | previous.keys():
+                cur, prv = current.get(iid), previous.get(iid)
+                at = (cur or {}).get("observed_at") or observed
+                prev_at = (prv or {}).get("observed_at") or previous_at
+                window = _snapshot_window(target_date, scope, at, prev_at, previous_scope)
+                value = cur or {}
+                pay_pct = value.get("payPct")
+                if source == "overview" and pay_pct is None:
+                    pay_pct = _safe_div(value.get("payAmt"), value.get("payByrCnt"))
+                items[iid] = {
+                    "item_id": iid, "title": (cur or prv)["title"] or iid,
+                    "present": cur is not None, "source": source,
+                    **window, **_snapshot_measures(cur, prv, window, item_fields),
+                    "cum_payRate": _round(value.get("payRate"), 4),
+                    "cum_payPct": _round(pay_pct, 2),
+                }
+            availability = _batch_availability(batch, len(current))
+            stream.append({
+                "hour": hour, **_snapshot_window(target_date, scope, observed, previous_at, previous_scope), "items": items,
+                "availability": availability, "prev_availability": previous_availability,
+                "job_slot": bool(batch["job_slot"]),
+            })
+            previous_at, previous_scope, previous = observed, scope, current
+            previous_availability = availability
+        return stream
+
+    rank_stream = item_stream(rank_slots, rank_scopes, rank_data, "rank")
+    overview_stream = item_stream(overview_slots, overview_scopes, overview_data, "overview")
     item_hourly = []
-    prev_it_ts: str | None = None
-    prev_it_map: dict[str, dict[str, Any]] = {}
-    for hour_label, ts in item_slots:
-        cur_map = item_snap_data.get(ts, {})
-        all_iids = set(cur_map.keys()) | set(prev_it_map.keys())
-        span_hours = round((_parse_iso_seconds(ts) - _parse_iso_seconds(prev_it_ts)) / 3600, 2) if prev_it_ts else None
+    item_total_fields = {key: item_fields[key] for key in ("payAmt", "payItmCnt", "itmPv", "itemCartCnt", "itmUv")}
+    for hour, (rank, overview) in _align_hourly_sources(rank_stream, overview_stream, all_snapshots=all_snapshots).items():
+        primary = rank or overview
+        items = dict(rank["items"]) if rank else {}
+        for iid, item in (overview["items"].items() if overview else ()):
+            if item["present"] or iid not in items:
+                items[iid] = item
+        records = sorted(items.values(), key=lambda it: (-(it["delta_payAmt"] or 0), -(it["delta_itmPv"] or 0), it["item_id"]))
+        present = [it for it in records if it["present"]]
+        partial = any(s and s["availability"] == "partial" for s in (rank, overview))
+        prev_partial = any(s and s["prev_availability"] == "partial" for s in (rank, overview))
+        delta = (dict.fromkeys(item_total_fields) if partial or prev_partial else
+                 _aggregate_measures(records, "delta", item_total_fields, require_same_window=True))
+        cumulative = (dict.fromkeys(item_total_fields) if partial else
+                      _aggregate_measures(records if present else [], "cum", item_total_fields, require_same_window=False))
+        delta["itmUv_diff"] = delta.pop("itmUv")
+        cumulative["itmUv_sum"] = cumulative.pop("itmUv")
+        item_hourly.append({
+            **primary, "hour": hour, "items": records, "item_count": len(present),
+            "availability": "partial" if partial else ("available" if present else "empty"),
+            "delta": delta, "cumulative": cumulative,
+            "related_slots": [s["logical_slot"] for s in (rank, overview) if s is not None],
+            "job_slot": bool(overview and overview["job_slot"]),
+        })
 
-        tot_d_amt = tot_d_cnt = tot_d_pv = tot_d_cart = tot_d_uv = 0.0
-        tot_c_amt = tot_c_cnt = tot_c_pv = tot_c_cart = tot_c_uv = 0.0
-        item_deltas = []
-        for iid in all_iids:
-            cur = cur_map.get(iid)
-            prv = prev_it_map.get(iid)
-            c_amt = cur["payAmt"] if cur else 0.0
-            c_byr = cur["payByrCnt"] if cur else 0.0
-            c_cnt = cur["payItmCnt"] if cur else 0.0
-            c_pv = cur["itmPv"] if cur else 0.0
-            c_uv = cur["itmUv"] if cur else 0.0
-            c_cart = cur["itemCartCnt"] if cur else 0.0
-            c_clt = cur["itemCltByrCnt"] if cur else 0.0
-            c_se = cur["taoSeUv"] if cur else 0.0
-            c_rec = cur["taoRecUv"] if cur else 0.0
-            p_amt = prv["payAmt"] if prv else 0.0
-            p_byr = prv["payByrCnt"] if prv else 0.0
-            p_cnt = prv["payItmCnt"] if prv else 0.0
-            p_pv = prv["itmPv"] if prv else 0.0
-            p_uv = prv["itmUv"] if prv else 0.0
-            p_cart = prv["itemCartCnt"] if prv else 0.0
-            p_clt = prv["itemCltByrCnt"] if prv else 0.0
-            p_se = prv["taoSeUv"] if prv else 0.0
-            p_rec = prv["taoRecUv"] if prv else 0.0
-
-            d_amt = c_amt - p_amt
-            d_byr = c_byr - p_byr
-            d_cnt = c_cnt - p_cnt
-            d_pv = c_pv - p_pv
-            d_uv = c_uv - p_uv
-            d_cart = c_cart - p_cart
-            d_clt = c_clt - p_clt
-            d_se = c_se - p_se
-            d_rec = c_rec - p_rec
-
-            tot_d_amt += d_amt
-            tot_d_cnt += d_cnt
-            tot_d_pv += d_pv
-            tot_d_cart += d_cart
-            tot_d_uv += d_uv
-            tot_c_amt += c_amt
-            tot_c_cnt += c_cnt
-            tot_c_pv += c_pv
-            tot_c_cart += c_cart
-            tot_c_uv += c_uv
-
-            meta_src = cur or prv
-            item_deltas.append(
-                {
-                    "item_id": iid,
-                    "title": meta_src["title"],
-                    "present": cur is not None,
-                    "delta_payAmt": _round(d_amt, 2),
-                    "delta_payByrCnt": int(round(d_byr)),
-                    "delta_payItmCnt": int(round(d_cnt)),
-                    "delta_itmPv": int(round(d_pv)),
-                    "delta_itemCartCnt": int(round(d_cart)),
-                    "delta_itemCltByrCnt": int(round(d_clt)),
-                    "delta_itmUv": int(round(d_uv)),
-                    "delta_taoSeUv": int(round(d_se)),
-                    "delta_taoRecUv": int(round(d_rec)),
-                    "cum_payAmt": _round(c_amt, 2),
-                    "cum_payByrCnt": int(round(c_byr)),
-                    "cum_payItmCnt": int(round(c_cnt)),
-                    "cum_payRate": _round(cur["payRate"], 4) if (cur and cur["payRate"] is not None) else None,
-                    "cum_payPct": _round(cur["payPct"], 2) if (cur and cur["payPct"] is not None) else None,
-                    "cum_itmPv": int(round(c_pv)),
-                    "cum_itemCartCnt": int(round(c_cart)),
-                    "cum_itemCltByrCnt": int(round(c_clt)),
-                    "cum_itmUv": int(round(c_uv)),
-                    "cum_taoSeUv": int(round(c_se)),
-                    "cum_taoRecUv": int(round(c_rec)),
-                }
-            )
-        item_deltas.sort(key=lambda x: (x["delta_payAmt"] or 0, x["delta_itmPv"] or 0), reverse=True)
-        item_hourly.append(
-            {
-                "hour": hour_label,
-                "window": f"{prev_it_ts[11:16]} → {ts[11:16]}" if prev_it_ts else f"00:00 → {ts[11:16]}",
-                "snapshot_at": ts,
-                "prev_snapshot_at": prev_it_ts,
-                "span_hours": span_hours,
-                "item_count": len(cur_map),
-                "delta": {
-                    "payAmt": _round(tot_d_amt, 2),
-                    "payItmCnt": int(round(tot_d_cnt)),
-                    "itmPv": int(round(tot_d_pv)),
-                    "itemCartCnt": int(round(tot_d_cart)),
-                    "itmUv_diff": int(round(tot_d_uv)),
-                },
-                "cumulative": {
-                    "payAmt": _round(tot_c_amt, 2),
-                    "payItmCnt": int(round(tot_c_cnt)),
-                    "itmPv": int(round(tot_c_pv)),
-                    "itemCartCnt": int(round(tot_c_cart)),
-                    "itmUv_sum": int(round(tot_c_uv)),
-                },
-                "items": item_deltas,
-            }
-        )
-        prev_it_ts = ts
-        prev_it_map = cur_map
-
-    # --- 3. SYCM single-link live traffic source tree hourly deltas ---
-    flow_scopes = [
-        r["scope"]
-        for r in conn.execute(
-            """
-            SELECT scope FROM warehouse_batch
-            WHERE shop = ? AND dataset = 'sycm.live_item_flow'
-              AND report_date = ?
-            ORDER BY scope
-            """,
-            (active_shop, target_date),
-        )
-    ]
-    flow_slots = _pick_hourly_slots(flow_scopes, all_snapshots=all_snapshots, max_delay_minutes=max_delay_minutes)
-    # flow_snap_data[scope][item_id][page_id] = {...}
-    flow_snap_data: dict[str, dict[str, dict[str, dict[str, Any]]]] = {}
-    flow_item_titles: dict[str, str] = {}
-    if flow_slots:
-        chosen = [ts for _, ts in flow_slots]
-        ph = ",".join("?" for _ in chosen)
-        for r in conn.execute(
-            f"""
-            SELECT e.scope, e.entity_id, e.attrs,
-                   MAX(CASE WHEN v.metric = 'uv' THEN v.value END) AS uv,
-                   MAX(CASE WHEN v.metric = 'uvRatio' THEN v.value END) AS uv_ratio,
-                   MAX(CASE WHEN v.metric = 'payByrCnt' THEN v.value END) AS pay_byr,
-                   MAX(CASE WHEN v.metric = 'payAmt' THEN v.value END) AS pay_amt,
-                   MAX(CASE WHEN v.metric = 'payRate' THEN v.value END) AS pay_rate
-            FROM warehouse_entities e
-            LEFT JOIN warehouse_metric v USING (shop, dataset, report_date, scope, entity_id)
-            WHERE e.shop = ? AND e.dataset = 'sycm.live_item_flow'
-              AND e.report_date = ? AND e.scope IN ({ph})
-            GROUP BY e.scope, e.entity_id, e.attrs
-            """,
-            [active_shop, target_date, *chosen],
-        ):
-            try:
-                attrs = json.loads(r["attrs"]) if r["attrs"] else {}
-            except ValueError:
-                attrs = {}
-            iid = str(attrs.get("item_id") or r["entity_id"].split(":")[0])
-            pid = str(attrs.get("pageId") or r["entity_id"].split(":", 1)[-1])
-            ititle = str(attrs.get("item_title") or iid)
-            flow_item_titles[iid] = ititle
-            flow_snap_data.setdefault(r["scope"], {}).setdefault(iid, {})[pid] = {
-                "pageId": pid,
-                "pPageId": str(attrs.get("pPageId") or ""),
-                "pageLevel": attrs.get("pageLevel"),
-                "pageName": str(attrs.get("pageName") or pid),
-                "path": str(attrs.get("path") or attrs.get("pageName") or pid),
-                "uv": float(r["uv"] or 0),
-                "uvRatio": float(r["uv_ratio"]) if r["uv_ratio"] is not None else None,
-                "payByrCnt": float(r["pay_byr"] or 0),
-                "payAmt": float(r["pay_amt"] or 0),
-                "payRate": float(r["pay_rate"]) if r["pay_rate"] is not None else None,
-            }
-
+    # A confirmed empty flow response has a marker per item; a missing item/channel stays unknown.
+    flow_scopes = _warehouse_snapshots(conn, active_shop, "sycm.live_item_flow", target_date, all_snapshots=all_snapshots)
+    flow_slots = _pick_hourly_slots(list(flow_scopes), all_snapshots=all_snapshots, max_delay_minutes=max_delay_minutes)
+    flow_fields = {"uv": ("uv", 0), "payByrCnt": ("payByrCnt", 0), "payAmt": ("payAmt", 2)}
+    flow_rates = {"uvRatio": ("uvRatio", 4), "payRate": ("payRate", 4)}
+    flow_data = _read_live_entities(
+        conn, active_shop, target_date, "sycm.live_item_flow", flow_slots, {**flow_fields, **flow_rates},
+    )
+    flow_names = {
+        "search_all": "手淘搜索", "search_item": "手淘搜索-商品及其他",
+        "search_video": "手淘搜索-短视频", "keyword_ad": "关键词推广", "crowd_ad": "人群推广",
+        "recommend": "手淘推荐", "ad": "广告流量", "platform": "平台流量",
+    }
     flow_hourly = []
-    prev_fl_ts: str | None = None
-    prev_fl_map: dict[str, dict[str, dict[str, Any]]] = {}
-    for hour_label, ts in flow_slots:
-        cur_items = flow_snap_data.get(ts, {})
-        all_iids = set(cur_items.keys()) | set(prev_fl_map.keys())
-        span_hours = round((_parse_iso_seconds(ts) - _parse_iso_seconds(prev_fl_ts)) / 3600, 2) if prev_fl_ts else None
-        items_out: dict[str, Any] = {}
-        for iid in all_iids:
-            cur_ch = cur_items.get(iid, {})
-            prv_ch = prev_fl_map.get(iid, {})
-            all_pids = set(cur_ch.keys()) | set(prv_ch.keys())
-            ch_list = []
-            by_name: dict[str, dict[str, Any]] = {}
-            for pid in all_pids:
-                c = cur_ch.get(pid)
-                p = prv_ch.get(pid)
-                meta_src = c or p
-                c_uv = c["uv"] if c else 0.0
-                c_byr = c["payByrCnt"] if c else 0.0
-                c_amt = c["payAmt"] if c else 0.0
-                p_uv = p["uv"] if p else 0.0
-                p_byr = p["payByrCnt"] if p else 0.0
-                p_amt = p["payAmt"] if p else 0.0
-                rec = {
-                    "pageId": pid,
-                    "pPageId": meta_src["pPageId"],
-                    "pageLevel": meta_src["pageLevel"],
-                    "pageName": meta_src["pageName"],
-                    "path": meta_src["path"],
-                    "cum_uv": int(round(c_uv)),
-                    "cum_uvRatio": _round(c["uvRatio"], 4) if (c and c["uvRatio"] is not None) else None,
-                    "cum_payByrCnt": int(round(c_byr)),
-                    "cum_payAmt": _round(c_amt, 2),
-                    "cum_payRate": _round(c["payRate"], 4) if (c and c["payRate"] is not None) else None,
-                    "delta_uv": int(round(c_uv - p_uv)),
-                    "delta_payByrCnt": int(round(c_byr - p_byr)),
-                    "delta_payAmt": _round(c_amt - p_amt, 2),
+    prev_fl_at = None
+    prev_fl_scope = None
+    previous_flow = {}
+    for hour, scope in flow_slots:
+        observed = flow_scopes[scope]["observed_at"]
+        current_flow: dict[str, dict[str, Any]] = {}
+        for eid, row in flow_data.get(scope, {}).items():
+            attrs = row["attrs"]
+            iid = str(attrs.get("item_id") or eid.split(":")[0])
+            item = current_flow.setdefault(iid, {
+                "title": attrs.get("item_title") or iid, "observed_at": row.get("observed_at") or observed,
+                "channels": {},
+            })
+            if not attrs.get("empty_response"):
+                pid = str(attrs.get("pageId") or eid.split(":", 1)[-1])
+                item["channels"][pid] = row
+        items = {}
+        for iid in current_flow.keys() | previous_flow.keys():
+            cur, prv = current_flow.get(iid, {}), previous_flow.get(iid, {})
+            window = _snapshot_window(
+                target_date, scope, cur.get("observed_at", observed), prv.get("observed_at", prev_fl_at), prev_fl_scope,
+            )
+            cur_channels, prv_channels = cur.get("channels", {}), prv.get("channels", {})
+            channels = []
+            for pid in cur_channels.keys() | prv_channels.keys():
+                c, p = cur_channels.get(pid), prv_channels.get(pid)
+                attrs = (c or p)["attrs"]
+                name = str(attrs.get("pageName") or pid)
+                channels.append({
+                    "pageId": pid, "pPageId": str(attrs.get("pPageId") or ""), "pageLevel": attrs.get("pageLevel"),
+                    "pageName": name, "path": str(attrs.get("path") or name),
+                    **_snapshot_measures(c, p, window, flow_fields),
+                    "cum_uvRatio": _round((c or {}).get("uvRatio"), 4),
+                    "cum_payRate": _round((c or {}).get("payRate"), 4),
+                })
+            channels.sort(key=lambda c: (c["path"].split(" > ")[0], -(c["cum_uv"] or 0), c["pageLevel"] or 9, c["pageId"]))
+            by_name = {c["pageName"]: c for c in channels}
+            empty = bool(cur) and not cur_channels
+            empty_delta = empty and (window["starts_at_midnight"] or (prv and not prv_channels))
+            summary = {
+                key: {
+                    f"{mode}_{field}": 0 if known_empty else by_name.get(name, {}).get(f"{mode}_{field}")
+                    for mode, known_empty in (("cum", empty), ("delta", empty_delta))
+                    for field in ("uv", "payByrCnt")
                 }
-                ch_list.append(rec)
-                by_name[rec["pageName"]] = rec
-            ch_list.sort(key=lambda x: (x["path"].split(" > ")[0], -(x["cum_uv"] or 0), x["pageLevel"] or 9))
-
-            def _pick(name: str) -> dict[str, int]:
-                r = by_name.get(name)
-                if not r:
-                    return {"cum_uv": 0, "cum_payByrCnt": 0, "delta_uv": 0, "delta_payByrCnt": 0}
-                return {
-                    "cum_uv": r["cum_uv"],
-                    "cum_payByrCnt": r["cum_payByrCnt"],
-                    "delta_uv": r["delta_uv"],
-                    "delta_payByrCnt": r["delta_payByrCnt"],
-                }
-
-            items_out[iid] = {
-                "item_id": iid,
-                "title": flow_item_titles.get(iid, iid),
-                "summary": {
-                    "search_all": _pick("手淘搜索"),
-                    "search_item": _pick("手淘搜索-商品及其他"),
-                    "search_video": _pick("手淘搜索-短视频"),
-                    "keyword_ad": _pick("关键词推广"),
-                    "crowd_ad": _pick("人群推广"),
-                    "recommend": _pick("手淘推荐"),
-                    "ad": _pick("广告流量"),
-                    "platform": _pick("平台流量"),
-                },
-                "channels": ch_list,
+                for key, name in flow_names.items()
             }
-        flow_hourly.append(
-            {
-                "hour": hour_label,
-                "window": f"{prev_fl_ts[11:16]} → {ts[11:16]}" if prev_fl_ts else f"00:00 → {ts[11:16]}",
-                "snapshot_at": ts,
-                "prev_snapshot_at": prev_fl_ts,
-                "span_hours": span_hours,
-                "items": items_out,
+            items[iid] = {
+                "item_id": iid, "title": (cur or prv)["title"], **window,
+                "availability": "missing" if not cur else ("available" if cur_channels else "empty"),
+                "summary": summary, "channels": channels,
             }
-        )
-        prev_fl_ts = ts
-        prev_fl_map = cur_items
+        availability = _batch_availability(flow_scopes[scope], len(flow_data.get(scope, {})))
+        if availability == "available" and not any(it["channels"] for it in current_flow.values()):
+            availability = "empty"
+        flow_hourly.append({
+            "hour": hour, **_snapshot_window(target_date, scope, observed, prev_fl_at, prev_fl_scope),
+            "job_slot": bool(flow_scopes[scope]["job_slot"]),
+            "availability": availability,
+            "items": items,
+        })
+        prev_fl_at, prev_fl_scope, previous_flow = observed, scope, current_flow
 
     # --- 4. Unified per-link hourly operating board (combines rank + flow + keyword-ad campaigns) ---
     camp_to_items: dict[str, set[str]] = {}
@@ -1863,50 +1800,27 @@ def get_hourly_live(
         if r["cid"] and r["iid"]:
             camp_to_items.setdefault(str(r["cid"]), set()).add(str(r["iid"]))
 
-    # Index slots by hour/timestamp label; in all_snapshots mode, align ad/flow slots within ±90s of an item slot
-    item_by_hour = {s["hour"]: s for s in item_hourly}
-    flow_by_hour: dict[str, dict[str, Any]] = {}
-    ad_by_hour: dict[str, dict[str, Any]] = {}
-    if all_snapshots and item_hourly:
-        item_ts_pairs = [(s["hour"], _parse_iso_seconds(s["observed_at"])) for s in item_hourly if s.get("observed_at")]
-
-        def _align_slot(slot: dict[str, Any], target_map: dict[str, dict[str, Any]]) -> None:
-            hr = slot["hour"]
-            if hr in item_by_hour and hr not in target_map:
-                target_map[hr] = slot
-                return
-            ts_val = _parse_iso_seconds(slot["observed_at"]) if slot.get("observed_at") else None
-            if ts_val is not None:
-                best_hr, best_diff = None, 91.0
-                for ihr, its in item_ts_pairs:
-                    diff = abs(ts_val - its)
-                    if diff < best_diff and ihr not in target_map:
-                        best_hr, best_diff = ihr, diff
-                if best_hr is not None:
-                    target_map[best_hr] = slot
-                    return
-            target_map[hr] = slot
-
-        for s in flow_hourly:
-            _align_slot(s, flow_by_hour)
-        for s in ad_hourly:
-            _align_slot(s, ad_by_hour)
-    else:
-        ad_by_hour = {s["hour"]: s for s in ad_hourly}
-        flow_by_hour = {s["hour"]: s for s in flow_hourly}
-    all_hours = sorted(set(ad_by_hour.keys()) | set(item_by_hour.keys()) | set(flow_by_hour.keys()))
+    grouped = _align_hourly_sources(item_hourly, ad_hourly, flow_hourly, all_snapshots=all_snapshots)
+    all_hours = list(grouped)
     if not all_snapshots and all_hours:
-        from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+        now_cn = datetime.now(CN)
+        start_h = min(1, int(all_hours[0][:2]))
+        end_h = int(all_hours[-1][:2])
+        if target_date == now_cn.date().isoformat():
+            end_h = max(end_h, now_cn.hour)
+        all_hours = [f"{h:02d}:00" for h in range(start_h, end_h + 1)]
 
-        now_cn = _dt.now(_tz(_td(hours=8)))
-        today_cn = now_cn.strftime("%Y-%m-%d")
-        parsed_hrs = [int(h[:2]) for h in all_hours if len(h) >= 2 and h[:2].isdigit()]
-        if parsed_hrs:
-            start_h = min(1, min(parsed_hrs))
-            end_h = max(parsed_hrs)
-            if target_date == today_cn:
-                end_h = max(end_h, min(23, now_cn.hour))
-            all_hours = [f"{h:02d}:00" for h in range(start_h, end_h + 1)]
+    source_availability = {}
+    for index, name in enumerate(("rank", "ad", "flow")):
+        available = [h for h in all_hours if grouped.get(h, (None, None, None))[index] is not None]
+        source_availability[name] = {
+            "first_hour": available[0] if available else None,
+            "last_hour": available[-1] if available else None,
+            "first_observed_at": grouped[available[0]][index]["observed_at"] if available else None,
+            "last_observed_at": grouped[available[-1]][index]["observed_at"] if available else None,
+            "missing_hours": [h for h in all_hours if h not in available],
+            "partial_hours": [h for h in available if grouped[h][index]["availability"] == "partial"],
+        }
 
     # Collect all known links & titles
     link_titles: dict[str, str] = {}
@@ -1953,190 +1867,136 @@ def get_hourly_live(
         key=lambda iid: (0 if iid in watched_order else 1, watched_order.get(iid, 999999), -link_rank_score[iid], iid),
     )
     link_hourly_board: list[dict[str, Any]] = []
+    prefixes: dict[str, set[str]] = {}
+    for iid in ordered_links:
+        if len(iid) >= 9:
+            prefixes.setdefault(iid[:9], set()).add(iid)
+
+    ad_by_hour_item = {}
+    for hour, (_, ad_slot, _) in grouped.items():
+        by_item = {}
+        for campaign in ad_slot["campaigns"] if ad_slot else ():
+            cid, scene, biz = campaign["campaign_id"], campaign["scene"], campaign["biz_code"]
+            is_site = "全站" in scene or biz == "onebpSite" or "全站" in campaign["title"]
+            if scene == "关键词推广" or biz == "onebpSearch":
+                channel = "ztc"
+            elif "人群" in scene or biz == "onebpDisplay":
+                channel = "crowd"
+            elif is_site:
+                channel = "site"
+            else:
+                continue
+            mapped = set(camp_to_items.get(cid, ()))
+            if is_site and not mapped:
+                for prefix, ids in prefixes.items():
+                    if prefix in campaign["title"]:
+                        mapped.update(ids)
+            for iid in mapped:
+                by_item.setdefault(iid, {}).setdefault(channel, []).append(
+                    {**campaign, "shared_campaign": len(mapped) > 1},
+                )
+        ad_by_hour_item[hour] = by_item
+
+    item_keys = {
+        "pay_amt": "payAmt", "uv": "itmUv", "pay_units": "payItmCnt", "pay_buyers": "payByrCnt",
+        "cart_cnt": "itemCartCnt", "collect_cnt": "itemCltByrCnt",
+    }
+    flow_keys = {
+        "search": "search_all", "search_item": "search_item", "search_video": "search_video",
+        "ztc_flow": "keyword_ad", "crowd_flow": "crowd_ad",
+    }
+    ad_keys = {"attributed": "gmv", "orders": "ad_orders"}
     for iid in ordered_links:
         rows_out = []
         for hr in all_hours:
-            it_slot = item_by_hour.get(hr)
-            it_rec = next((x for x in it_slot["items"] if x["item_id"] == iid), None) if it_slot else None
-            fl_slot = flow_by_hour.get(hr)
+            it_slot, ad_slot, fl_slot = grouped.get(hr, (None, None, None))
+            it_rec = next((it for it in it_slot["items"] if it["item_id"] == iid), None) if it_slot else None
             fl_rec = fl_slot["items"].get(iid) if fl_slot else None
-            ad_slot = ad_by_hour.get(hr)
-            # Match campaigns mapped to this link across 3 ad scenes: 关键词推广(直通车), 精准人群推广(人群), 全站推广(全站)
-            ztc_camps = []
-            crowd_camps = []
-            site_camps = []
-            if ad_slot:
-                for c in ad_slot["campaigns"]:
-                    mapped = iid in camp_to_items.get(c["campaign_id"], ())
-                    scene = c.get("scene") or ""
-                    biz = c.get("biz_code") or ""
-                    is_site = ("全站" in scene) or (biz == "onebpSite") or ("全站" in (c.get("title") or ""))
-                    # For wholesite campaigns, also allow prefix match on item_id if promo_units wasn't synced yet
-                    if not mapped and is_site and len(iid) >= 9 and iid[:9] in (c.get("title") or ""):
-                        mapped = True
-                    if not mapped:
-                        continue
-                    if scene == "关键词推广" or biz == "onebpSearch":
-                        ztc_camps.append(c)
-                    elif "人群" in scene or biz == "onebpDisplay":
-                        crowd_camps.append(c)
-                    elif is_site:
-                        site_camps.append(c)
-
-            if not it_rec and not fl_rec and not ztc_camps and not crowd_camps and not site_camps:
-                if not all_snapshots and iid in watched_order:
-                    rows_out.append(
-                        {
-                            "hour": hr,
-                            "missing": True,
-                            "rank_window": None,
-                            "ad_window": None,
-                            "flow_window": None,
-                            "span_hours": None,
-                            "cumulative": {},
-                            "delta": {},
-                        }
-                    )
+            ad_channels = ad_by_hour_item.get(hr, {}).get(iid, {})
+            if not (it_rec or fl_rec or ad_channels) and (all_snapshots or iid not in watched_order):
                 continue
 
-            fl_sum = fl_rec["summary"] if fl_rec else None
-
-            def _agg_camps(camps: list[dict[str, Any]], mode_prefix: str) -> dict[str, Any]:
-                if not camps:
-                    return {"spend": None, "gmv": None, "roi": None, "impressions": None, "clicks": None, "orders": None, "dir_orders": None, "carts": None, "collects": None}
-                spend = sum(c[f"{mode_prefix}_spend"] or 0 for c in camps)
-                gmv = sum(c[f"{mode_prefix}_attributed"] or 0 for c in camps)
-                return {
-                    "spend": _round(spend, 2),
-                    "gmv": _round(gmv, 2),
-                    "roi": _round(_safe_div(gmv, spend), 2) if spend > 0 else None,
-                    "impressions": sum(c[f"{mode_prefix}_impressions"] or 0 for c in camps),
-                    "clicks": sum(c[f"{mode_prefix}_clicks"] or 0 for c in camps),
-                    "orders": sum(c[f"{mode_prefix}_orders"] or 0 for c in camps),
-                    "dir_orders": sum(c[f"{mode_prefix}_dir_orders"] or 0 for c in camps),
-                    "carts": sum(c[f"{mode_prefix}_carts"] or 0 for c in camps),
-                    "collects": sum(c[f"{mode_prefix}_collects"] or 0 for c in camps),
-                }
-
-            ztc_c, ztc_d = _agg_camps(ztc_camps, "cum"), _agg_camps(ztc_camps, "delta")
-            crw_c, crw_d = _agg_camps(crowd_camps, "cum"), _agg_camps(crowd_camps, "delta")
-            sit_c, sit_d = _agg_camps(site_camps, "cum"), _agg_camps(site_camps, "delta")
-
-            rows_out.append(
-                {
-                    "hour": hr,
-                    "rank_window": it_slot["window"] if it_slot else None,
-                    "ad_window": ad_slot["window"] if ad_slot else None,
-                    "flow_window": fl_slot["window"] if fl_slot else None,
-                    "span_hours": (it_slot["span_hours"] if it_slot else (ad_slot["span_hours"] if ad_slot else None)),
-                    "cumulative": {
-                        "pay_amt": it_rec["cum_payAmt"] if it_rec else None,
-                        "uv": it_rec["cum_itmUv"] if it_rec else None,
-                        "pay_units": it_rec["cum_payItmCnt"] if it_rec else None,
-                        "pay_buyers": it_rec["cum_payByrCnt"] if it_rec else None,
-                        "cart_cnt": it_rec["cum_itemCartCnt"] if it_rec else None,
-                        "collect_cnt": it_rec["cum_itemCltByrCnt"] if it_rec else None,
-                        "search_uv": fl_sum["search_all"]["cum_uv"] if fl_sum else None,
-                        "search_item_uv": fl_sum["search_item"]["cum_uv"] if fl_sum else None,
-                        "search_video_uv": fl_sum["search_video"]["cum_uv"] if fl_sum else None,
-                        "search_pay_buyers": fl_sum["search_all"]["cum_payByrCnt"] if fl_sum else None,
-                        "search_item_pay_buyers": fl_sum["search_item"]["cum_payByrCnt"] if fl_sum else None,
-                        "search_video_pay_buyers": fl_sum["search_video"]["cum_payByrCnt"] if fl_sum else None,
-                        "ztc_flow_uv": fl_sum["keyword_ad"]["cum_uv"] if fl_sum else None,
-                        "ztc_impressions": ztc_c["impressions"],
-                        "ztc_clicks": ztc_c["clicks"],
-                        "ztc_spend": ztc_c["spend"],
-                        "ztc_gmv": ztc_c["gmv"],
-                        "ztc_roi": ztc_c["roi"],
-                        "ztc_flow_pay_buyers": fl_sum["keyword_ad"]["cum_payByrCnt"] if fl_sum else None,
-                        "ztc_ad_orders": ztc_c["orders"],
-                        "ztc_dir_orders": ztc_c["dir_orders"],
-                        "ztc_carts": ztc_c["carts"],
-                        "ztc_collects": ztc_c["collects"],
-                        "crowd_flow_uv": fl_sum["crowd_ad"]["cum_uv"] if fl_sum else None,
-                        "crowd_impressions": crw_c["impressions"],
-                        "crowd_clicks": crw_c["clicks"],
-                        "crowd_spend": crw_c["spend"],
-                        "crowd_gmv": crw_c["gmv"],
-                        "crowd_roi": crw_c["roi"],
-                        "crowd_flow_pay_buyers": fl_sum["crowd_ad"]["cum_payByrCnt"] if fl_sum else None,
-                        "crowd_ad_orders": crw_c["orders"],
-                        "crowd_dir_orders": crw_c["dir_orders"],
-                        "crowd_carts": crw_c["carts"],
-                        "crowd_collects": crw_c["collects"],
-                        "site_impressions": sit_c["impressions"],
-                        "site_clicks": sit_c["clicks"],
-                        "site_spend": sit_c["spend"],
-                        "site_gmv": sit_c["gmv"],
-                        "site_roi": sit_c["roi"],
-                        "site_ad_orders": sit_c["orders"],
-                        "site_dir_orders": sit_c["dir_orders"],
-                        "site_carts": sit_c["carts"],
-                        "site_collects": sit_c["collects"],
-                    },
-                    "delta": {
-                        "pay_amt": it_rec["delta_payAmt"] if it_rec else None,
-                        "uv": it_rec["delta_itmUv"] if it_rec else None,
-                        "pay_units": it_rec["delta_payItmCnt"] if it_rec else None,
-                        "pay_buyers": it_rec["delta_payByrCnt"] if it_rec else None,
-                        "cart_cnt": it_rec["delta_itemCartCnt"] if it_rec else None,
-                        "collect_cnt": it_rec["delta_itemCltByrCnt"] if it_rec else None,
-                        "search_uv": fl_sum["search_all"]["delta_uv"] if fl_sum else None,
-                        "search_item_uv": fl_sum["search_item"]["delta_uv"] if fl_sum else None,
-                        "search_video_uv": fl_sum["search_video"]["delta_uv"] if fl_sum else None,
-                        "search_pay_buyers": fl_sum["search_all"]["delta_payByrCnt"] if fl_sum else None,
-                        "search_item_pay_buyers": fl_sum["search_item"]["delta_payByrCnt"] if fl_sum else None,
-                        "search_video_pay_buyers": fl_sum["search_video"]["delta_payByrCnt"] if fl_sum else None,
-                        "ztc_flow_uv": fl_sum["keyword_ad"]["delta_uv"] if fl_sum else None,
-                        "ztc_impressions": ztc_d["impressions"],
-                        "ztc_clicks": ztc_d["clicks"],
-                        "ztc_spend": ztc_d["spend"],
-                        "ztc_gmv": ztc_d["gmv"],
-                        "ztc_roi": ztc_d["roi"],
-                        "ztc_flow_pay_buyers": fl_sum["keyword_ad"]["delta_payByrCnt"] if fl_sum else None,
-                        "ztc_ad_orders": ztc_d["orders"],
-                        "ztc_dir_orders": ztc_d["dir_orders"],
-                        "ztc_carts": ztc_d["carts"],
-                        "ztc_collects": ztc_d["collects"],
-                        "crowd_flow_uv": fl_sum["crowd_ad"]["delta_uv"] if fl_sum else None,
-                        "crowd_impressions": crw_d["impressions"],
-                        "crowd_clicks": crw_d["clicks"],
-                        "crowd_spend": crw_d["spend"],
-                        "crowd_gmv": crw_d["gmv"],
-                        "crowd_roi": crw_d["roi"],
-                        "crowd_flow_pay_buyers": fl_sum["crowd_ad"]["delta_payByrCnt"] if fl_sum else None,
-                        "crowd_ad_orders": crw_d["orders"],
-                        "crowd_dir_orders": crw_d["dir_orders"],
-                        "crowd_carts": crw_d["carts"],
-                        "crowd_collects": crw_d["collects"],
-                        "site_impressions": sit_d["impressions"],
-                        "site_clicks": sit_d["clicks"],
-                        "site_spend": sit_d["spend"],
-                        "site_gmv": sit_d["gmv"],
-                        "site_roi": sit_d["roi"],
-                        "site_ad_orders": sit_d["orders"],
-                        "site_dir_orders": sit_d["dir_orders"],
-                        "site_carts": sit_d["carts"],
-                        "site_collects": sit_d["collects"],
-                    },
-                }
-            )
+            rank_timing = it_rec or it_slot
+            flow_timing = fl_rec or fl_slot
+            timings = {
+                "rank": rank_timing, "ad": ad_slot, "flow": flow_timing,
+            }
+            present_rank = it_rec and it_rec["present"]
+            present_flow = fl_rec and fl_rec["availability"] != "missing"
+            missing = not (present_rank or present_flow or any(
+                c["present"] for camps in ad_channels.values() for c in camps
+            ))
+            coverage = {
+                "rank": "available" if present_rank else "missing",
+                "flow": fl_rec["availability"] if fl_rec else "missing",
+                "ad": ad_slot["availability"] if ad_slot else "missing",
+            }
+            ad_channel_windows = {}
+            for channel, camps in ad_channels.items():
+                windows = {(c["prev_snapshot_at"], c["observed_at"]): c for c in camps}
+                ad_channel_windows[channel] = (
+                    {field: next(iter(windows.values()))[field]
+                     for field in ("window", "span_hours", "observed_at", "prev_snapshot_at", "logical_slot",
+                                   "prev_logical_slot")}
+                    if len(windows) == 1 else None
+                )
+            row = {
+                "hour": hr, "missing": missing,
+                **{f"{name}_window": timing["window"] if timing else None for name, timing in timings.items()},
+                **{f"{name}_span_hours": timing["span_hours"] if timing else None for name, timing in timings.items()},
+                "span_hours": max((t["span_hours"] for t in timings.values()
+                                   if t and t["span_hours"] is not None), default=None),
+                "source_availability": coverage,
+                "source_observations": {
+                    name: {field: timing[field] for field in ("logical_slot", "prev_logical_slot", "observed_at", "prev_snapshot_at")}
+                    if timing else None for name, timing in timings.items()
+                },
+                "ad_channel_windows": ad_channel_windows,
+            }
+            if ad_channel_windows and all(window is not None for window in ad_channel_windows.values()):
+                windows = list(ad_channel_windows.values())
+                row["ad_window"] = " / ".join(dict.fromkeys(window["window"] for window in windows if window["window"])) or None
+                row["ad_span_hours"] = max((w["span_hours"] for w in windows if w["span_hours"] is not None), default=None)
+                row["span_hours"] = max((row[f"{name}_span_hours"] for name in timings
+                                         if row[f"{name}_span_hours"] is not None), default=None)
+            for mode, name in (("cum", "cumulative"), ("delta", "delta")):
+                metrics = {key: (it_rec or {}).get(f"{mode}_{field}") for key, field in item_keys.items()}
+                summary = fl_rec["summary"] if fl_rec else {}
+                for key, field in flow_keys.items():
+                    values = summary.get(field, {})
+                    metrics[f"{key}_uv"] = values.get(f"{mode}_uv")
+                    metrics[f"{key}_pay_buyers"] = values.get(f"{mode}_payByrCnt")
+                for channel in ("ztc", "crowd", "site"):
+                    # A disappeared row still identifies the participating channel, but cannot be valued.
+                    camps = ad_channels.get(channel, [])
+                    site_missing = channel == "site" and ad_slot and (
+                        ad_slot["site_missing"] or (mode == "delta" and ad_slot["prev_site_missing"])
+                    )
+                    complete = ad_slot and not site_missing and ad_slot["batch_availability"] != "partial" and (
+                        mode == "cum" or ad_slot["prev_availability"] != "partial"
+                    )
+                    metrics[f"{channel}_active"] = True if camps else (False if complete else None)
+                    resolved = complete and camps and not any(c["shared_campaign"] for c in camps)
+                    sums = _aggregate_measures(camps, mode, ad_fields, require_same_window=(mode == "delta")) if resolved else {}
+                    metrics.update({f"{channel}_{ad_keys.get(key, key)}": sums.get(key) for key in ad_fields})
+                    metrics[f"{channel}_roi"] = round_roi(sums.get("attributed"), sums.get("spend"))
+                row[name] = metrics
+            rows_out.append(row)
         if rows_out or iid in watched_order:
-            link_hourly_board.append(
-                {
-                    "item_id": iid,
-                    "title": link_titles.get(iid, iid),
-                    "alias": watched_alias.get(iid, ""),
-                    "pict_url": watched_pict.get(iid, ""),
-                    "watched": iid in watched_order,
-                    "ztc_campaign_count": len([c for c, iids in camp_to_items.items() if iid in iids]),
-                    "rows": rows_out,
-                }
-            )
+            link_hourly_board.append({
+                "item_id": iid,
+                "title": link_titles.get(iid, iid),
+                "alias": watched_alias.get(iid, ""),
+                "pict_url": watched_pict.get(iid, ""),
+                "watched": iid in watched_order,
+                "ztc_campaign_count": len([c for c, iids in camp_to_items.items() if iid in iids]),
+                "rows": rows_out,
+            })
 
     return {
         "shop": active_shop,
         "report_date": target_date,
+        "requested_report_date": report_date,
         "available_dates": available_dates,
         "all_snapshots": bool(all_snapshots),
         "max_delay_minutes": max_delay_minutes,
@@ -2144,8 +2004,10 @@ def get_hourly_live(
         "ad_hourly": ad_hourly,
         "item_hourly": item_hourly,
         "flow_hourly": flow_hourly,
+        "source_availability": source_availability,
         "warnings": [
-            "小时增量 = 本整点当日累计 − 上一整点当日累计；当日首个整点表示 00:00 至该时刻累计。缺失整点显示 —，不填 0。",
+            "各来源增量按实际观测区间减去上一个有效快照；当日首个快照覆盖 00:00 至该快照。缺整点、丢行或缺字段可导致空值。",
+            "已知负修订保留原符号。共享广告计划在缺少商品级分摊依据时保留计划级数据，商品级对应渠道指标留空。",
             "口径对照：访客/支付人数/加购/收藏来自生意参谋实时商品榜；搜索访客/搜索成交来自生意参谋单品实时流量来源（手淘搜索=商品及其他+短视频）；直通车花费/直通车加购/点击/成交笔数来自万相台「关键词推广」关联计划实时报表，直通车访客/直通车支付人数优先取生意参谋「关键词推广」来源 UV 与支付买家数。",
         ],
     }

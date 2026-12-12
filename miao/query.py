@@ -67,11 +67,24 @@ def compute_hourly_alerts(
         d = latest.get("delta") or {}
         hr = latest.get("hour", "")
 
+        def hourly_window(row, source, channel=None):
+            if channel and channel in (row.get("ad_channel_windows") or {}):
+                window = row["ad_channel_windows"][channel] or {}
+                span = window.get("span_hours")
+                return span is not None and 0 < span <= 1.35
+            key = f"{source}_span_hours"
+            if key not in row:
+                return True  # Stored or synthetic payloads predating per-source windows.
+            span = row[key]
+            return span is not None and 0 < span <= 1.35
+
         # 1. 高花费零直接成交（直通车 / 人群 / 全站）
         for ch_key, ch_name in (("ztc", "直通车"), ("crowd", "人群推广"), ("site", "全站推广")):
+            if not hourly_window(latest, "ad", ch_key):
+                continue
             spend = d.get(f"{ch_key}_spend")
             orders = d.get(f"{ch_key}_dir_orders")
-            if spend is not None and spend >= cfg["high_spend_zero_dir_orders"] and (orders is None or orders == 0):
+            if spend is not None and spend >= cfg["high_spend_zero_dir_orders"] and orders == 0:
                 alerts.append({
                     "level": "danger",
                     "code": "high_spend_zero_dir_orders",
@@ -83,7 +96,7 @@ def compute_hourly_alerts(
                 })
 
             # 2. 花费突增
-            if prev and spend is not None and spend >= cfg["spend_spike_min_spend"]:
+            if prev and hourly_window(prev, "ad", ch_key) and spend is not None and spend >= cfg["spend_spike_min_spend"]:
                 p_spend = (prev.get("delta") or {}).get(f"{ch_key}_spend")
                 if p_spend is not None and p_spend > 0:
                     ratio = (spend - p_spend) / p_spend
@@ -101,7 +114,9 @@ def compute_hourly_alerts(
         # 3. 手淘搜索-商品及其他 拉升 / 出单
         s_uv = d.get("search_item_uv")
         s_pay = d.get("search_item_pay_buyers")
-        if (s_pay is not None and s_pay > 0) or (s_uv is not None and s_uv >= cfg["search_uv_spike"]):
+        if hourly_window(latest, "flow") and ((s_pay is not None and s_pay > 0) or (s_uv is not None and s_uv >= cfg["search_uv_spike"])):
+            search_uv = f"+{int(s_uv)}" if s_uv is not None else "未知"
+            search_pay = f"+{int(s_pay)} 人" if s_pay is not None else "未知"
             alerts.append({
                 "level": "good",
                 "code": "search_positive",
@@ -109,13 +124,14 @@ def compute_hourly_alerts(
                 "label": label,
                 "hour": hr,
                 "title": f"{label} · {hr} 手淘搜索-商品及其他起量",
-                "detail": f"本小时搜索访客 +{int(s_uv or 0)}，搜索成交 +{int(s_pay or 0)} 人",
+                "detail": f"本小时搜索访客 {search_uv}，搜索成交 {search_pay}",
             })
 
         # 4. 高访客零支付转化预警
         uv = d.get("uv")
         pay_byr = d.get("pay_buyers")
-        if uv is not None and uv >= cfg["low_cvr_min_uv"] and (pay_byr is None or pay_byr == 0):
+        if hourly_window(latest, "rank") and uv is not None and uv >= cfg["low_cvr_min_uv"] and pay_byr == 0:
+            cart = d.get("cart_cnt")
             alerts.append({
                 "level": "warn",
                 "code": "low_cvr",
@@ -123,7 +139,7 @@ def compute_hourly_alerts(
                 "label": label,
                 "hour": hr,
                 "title": f"{label} · {hr} 进店访客偏高但零支付",
-                "detail": f"本小时单品访客 +{int(uv)}，支付人数 0（加购 +{int(d.get('cart_cnt') or 0)}）",
+                "detail": f"本小时单品访客 +{int(uv)}，支付人数 0" + (f"（加购 +{int(cart)}）" if cart is not None else ""),
             })
 
     rank = {"danger": 0, "warn": 1, "good": 2, "info": 3}
@@ -334,6 +350,7 @@ def get_watched_daily(
 
         # 2c. sycm.daily_item_flow -> exact 无线端「手淘搜索-商品及其他」settled daily UV & payByrCnt
         flow_fetched: set[tuple[str, str]] = set()
+        flow_empty: set[tuple[str, str]] = set()
         flow_search_item: dict[tuple[str, str], dict[str, float]] = {}
         try:
             for r in conn.execute(
@@ -344,10 +361,13 @@ def get_watched_daily(
                 """,
                 (active_shop, *settled_dates),
             ):
-                if (r["row_count"] or 0) > 0 or str(r["status"] or "") in ("returned", "empty"):
+                if r["status"] in ("matched_count", "returned", "empty"):
                     parts = str(r["scope"] or "").split(":")
                     if len(parts) >= 3 and parts[0] == "day":
-                        flow_fetched.add((parts[2], str(r["report_date"])))
+                        key = (parts[2], str(r["report_date"]))
+                        flow_fetched.add(key)
+                        if r["status"] == "empty" and r["row_count"] == 0:
+                            flow_empty.add(key)
             for r in conn.execute(
                 f"""
                 SELECT r.report_date,
@@ -355,14 +375,16 @@ def get_watched_daily(
                        m.metric,
                        m.value
                 FROM warehouse_row r
-                JOIN warehouse_metric m
+                JOIN warehouse_batch b USING (shop, dataset, report_date, scope)
+                LEFT JOIN warehouse_metric m
                   ON m.shop = r.shop AND m.dataset = r.dataset
                  AND m.report_date = r.report_date AND m.scope = r.scope
                  AND m.entity_id = r.entity_id
+                 AND m.metric IN ('uv', 'payByrCnt')
                 WHERE r.shop = ? AND r.dataset = 'sycm.daily_item_flow'
                   AND r.report_date IN ({placeholders})
                   AND json_extract(r.attrs, '$.pageName') = '手淘搜索-商品及其他'
-                  AND m.metric IN ('uv', 'payByrCnt')
+                  AND b.status IN ('matched_count', 'returned', 'empty')
                 """,
                 (active_shop, *settled_dates),
             ):
@@ -371,7 +393,9 @@ def get_watched_daily(
                     continue
                 if watched_order and iid not in watched_order:
                     continue
-                flow_search_item.setdefault((iid, str(r["report_date"])), {})[str(r["metric"])] = float(r["value"])
+                flow = flow_search_item.setdefault((iid, str(r["report_date"])), {})
+                if r["metric"] is not None:
+                    flow[str(r["metric"])] = float(r["value"])
         except sqlite3.OperationalError:
             pass
 
@@ -388,8 +412,9 @@ def get_watched_daily(
                 ztc = am.get("ztc")
                 crw = am.get("crowd")
                 sit = am.get("site")
-                search_uv = (fm.get("uv", 0.0) if fm else 0.0) if has_flow_day else None
-                search_pay = (fm.get("payByrCnt", 0.0) if fm else 0.0) if has_flow_day else None
+                confirmed_empty = (iid, dt) in flow_empty and fm is None
+                search_uv = 0.0 if confirmed_empty else (fm or {}).get("uv")
+                search_pay = 0.0 if confirmed_empty else (fm or {}).get("payByrCnt")
                 per_item_days.setdefault(iid, {})[dt] = {
                     "date": dt,
                     "source": "daily",
@@ -467,7 +492,7 @@ def get_watched_daily(
                 settled_sycm.add(str(r["report_date"]))
             elif ds == "alimama.campaigns" and (r["row_count"] or 0) > 0:
                 settled_ad.add(str(r["report_date"]))
-            elif ds == "sycm.daily_item_flow" and ((r["row_count"] or 0) > 0 or str(r["status"] or "") in ("returned", "empty")):
+            elif ds == "sycm.daily_item_flow" and r["status"] in ("matched_count", "returned", "empty"):
                 parts = str(r["scope"] or "").split(":")
                 if len(parts) >= 3 and parts[0] == "day":
                     settled_flow.add((parts[2], str(r["report_date"])))

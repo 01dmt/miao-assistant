@@ -887,9 +887,12 @@ def run_sync_job(
 ) -> dict[str, Any]:
     """Execute a configured sync job and persist run log into sync_runs."""
     active_shop = _infer_shop(db_path, shop)
-    day = datetime.now(CN).date().isoformat()
-    run_id = f"run_{datetime.now(CN).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:4]}"
-    started_at = datetime.now(CN).isoformat(timespec="seconds")
+    started = datetime.now(CN)
+    day = started.date().isoformat()
+    run_id = f"run_{started.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:4]}"
+    started_at = started.isoformat(timespec="seconds")
+    live_scope = started.isoformat(timespec="microseconds")
+    live_note = f"喵助理任务 {job_id} [实时任务时槽]"
     logs: list[str] = []
     prog = {"job_name": job_id, "step_done": 0, "step_total": 0, "current_step": "正在准备采集..."}
 
@@ -978,7 +981,9 @@ def run_sync_job(
                         dobj = payload.get("data") or {}
                         if not isinstance(dobj, dict):
                             raise CollectionError("sycm", "response", "/cc/live/item/sale/overview.json", "data 字段格式异常")
-                        ov_rows.append((iid, title, {"item_id": iid, "updateTime": dobj.get("updateTime", "")}, dobj.get("data") or {}))
+                        observed_at = datetime.now(CN).isoformat(timespec="seconds")
+                        attrs = {"item_id": iid, "updateTime": dobj.get("updateTime", ""), "observed_at": observed_at}
+                        ov_rows.append((iid, title, attrs, dobj.get("data") or {}))
                         emit(done_delta=1)
                         log(f"[单品实时总览] {iid} 成功")
                     except Exception as exc:
@@ -987,7 +992,8 @@ def run_sync_job(
                         _record_collection_failure(log, failures, "sycm", f"[单品实时总览] {iid}", exc)
                     time.sleep(delay)
                 if ov_rows:
-                    _save_wh_batch(conn, active_shop, "sycm.live_item_overview", day, stamp, stamp, ov_rows, note=f"喵助理任务 {job_id}")
+                    _save_wh_batch(conn, active_shop, "sycm.live_item_overview", day, live_scope,
+                                   ov_rows[-1][2]["observed_at"], ov_rows, note=live_note)
                     ok_parts.append(f"单品总览 {len(ov_rows)}条")
 
             # 2. sycm.item_flow
@@ -1008,7 +1014,19 @@ def run_sync_job(
                             on_retry=make_retry_cb(f"[实时流量来源] {iid}"),
                             db_path=db_path,
                         )
-                        fl_rows.extend(_flatten_flow_rows(iid, title, payload))
+                        observed_at = datetime.now(CN).isoformat(timespec="seconds")
+                        data_obj = payload.get("data")
+                        nodes = data_obj.get("data") if isinstance(data_obj, dict) else data_obj
+                        if not isinstance(nodes, list):
+                            raise CollectionError("sycm", "response", "item_flow", "data 字段格式异常")
+                        item_rows = _flatten_flow_rows(iid, title, payload)
+                        if not nodes:
+                            item_rows.append((f"empty:{iid}", title, {
+                                "item_id": iid, "item_title": title, "empty_response": True,
+                            }, {}))
+                        for _, _, attrs, _ in item_rows:
+                            attrs["observed_at"] = observed_at
+                        fl_rows.extend(item_rows)
                         emit(done_delta=1)
                         log(f"[实时流量来源] {iid} 成功")
                     except Exception as exc:
@@ -1017,7 +1035,8 @@ def run_sync_job(
                         _record_collection_failure(log, failures, "sycm", f"[实时流量来源] {iid}", exc)
                     time.sleep(delay)
                 if fl_rows:
-                    _save_wh_batch(conn, active_shop, "sycm.live_item_flow", day, stamp, stamp, fl_rows, note=f"喵助理任务 {job_id}")
+                    _save_wh_batch(conn, active_shop, "sycm.live_item_flow", day, live_scope,
+                                   fl_rows[-1][2]["observed_at"], fl_rows, note=live_note)
                     ok_parts.append(f"流量来源 {len(fl_rows)}行")
 
             # 3. sycm.item_trend
@@ -1095,12 +1114,18 @@ def run_sync_job(
                         on_retry=make_retry_cb("[万相台计划实时]"),
                         db_path=db_path,
                     )
-                    data = payload.get("data") if isinstance(payload, dict) else {}
-                    entries = list(data.get("list") or [])
+                    ad_observed_at = datetime.now(CN).isoformat(timespec="seconds")
+                    data = payload.get("data") if isinstance(payload, dict) else None
+                    if not isinstance(data, dict) or not isinstance(data.get("list"), list):
+                        raise CollectionError("alimama", "response", "report-realtime", "data.list 字段格式异常")
+                    entries = list(data["list"])
                     seen_cids = {str(r.get("campaignId")) for r in entries if isinstance(r, dict) and r.get("campaignId") is not None}
 
                     # 万相台 universalBP 实时报表不含货品全站推广 (onebpSite)，需单独补查一次 onebpSite 实时接口
                     site_added = 0
+                    site_available = False
+                    site_observed_at = ad_observed_at
+                    site_cids: set[str] = set()
                     metric_keys = (
                         "charge", "adPv", "click", "ctr", "ecpc", "cartInshopNum", "cartDirNum", "cartIndirNum",
                         "itemColInshopNum", "shopColDirNum", "colCartNum", "alipayInshopAmt", "alipayInshopNum",
@@ -1143,7 +1168,12 @@ def run_sync_job(
                             on_retry=make_retry_cb("[万相台全站实时]"),
                             db_path=db_path,
                         )
-                        site_list = ((site_payload.get("data") if isinstance(site_payload, dict) else {}) or {}).get("list") or []
+                        site_data = site_payload.get("data") if isinstance(site_payload, dict) else None
+                        if not isinstance(site_data, dict) or not isinstance(site_data.get("list"), list):
+                            raise CollectionError("alimama", "response", "onebpSite", "data.list 字段格式异常")
+                        site_list = site_data["list"]
+                        site_available = True
+                        site_observed_at = datetime.now(CN).isoformat(timespec="seconds")
                         for sr in site_list:
                             if not isinstance(sr, dict) or sr.get("campaignId") is None:
                                 continue
@@ -1151,12 +1181,12 @@ def run_sync_job(
                             if scid not in seen_cids:
                                 entries.append(sr)
                                 seen_cids.add(scid)
+                                site_cids.add(scid)
                                 site_added += 1
                     except Exception as site_exc:
                         err_parts.append("alimama.live_campaigns.onesite")
                         _record_collection_failure(log, failures, "alimama", "[万相台全站实时]", site_exc)
 
-                    ad_stamp = datetime.now(CN).isoformat(timespec="seconds")
                     ad_rows = []
                     attr_keys = ("sceneId", "bizCode", "originalSceneId", "originalSceneName", "scene1Name", "displayStatus", "onlineStatus", "gmtModified", "dayBudget", "totalBudget")
                     for r in entries:
@@ -1164,9 +1194,11 @@ def run_sync_job(
                             continue
                         cid = str(r["campaignId"])
                         attrs = {k: r[k] for k in attr_keys if k in r and r[k] is not None}
+                        attrs["observed_at"] = site_observed_at if cid in site_cids else ad_observed_at
                         metrics = {k: r[k] for k in metric_keys if k in r}
                         ad_rows.append((cid, str(r.get("campaignName") or cid), attrs, metrics))
-                    _save_wh_batch(conn, active_shop, "alimama.live_campaigns", day, ad_stamp, ad_stamp, ad_rows, note=f"喵助理任务 {job_id}")
+                    _save_wh_batch(conn, active_shop, "alimama.live_campaigns", day, live_scope,
+                                   ad_observed_at, ad_rows, note=live_note if site_available else f"{live_note} [全站实时缺失]")
                     seen_cids_this_run.update(cid for cid, _, _, _ in ad_rows)
                     ok_parts.append(f"万相台计划 {len(ad_rows)}条")
                     emit(done_delta=1)
