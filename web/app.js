@@ -140,14 +140,18 @@
     return `<span class="${diff >= 0 ? "delta-up" : "delta-down"}">${diff >= 0 ? "+" : ""}${(diff * 100).toFixed(1)}%</span>`;
   };
   const calcFeeAndRoi = (m) => {
-    if (!m) return { feeRatio: null, roi: null };
+    if (!m) return { feeRatio: null, roi: null, attributedAmount: null };
     const totalSpend = (isNum(m.ztc_spend) ? Math.max(0, Number(m.ztc_spend)) : 0)
       + (isNum(m.crowd_spend) ? Math.max(0, Number(m.crowd_spend)) : 0)
       + (isNum(m.site_spend) ? Math.max(0, Number(m.site_spend)) : 0);
     const payAmt = isNum(m.pay_amt) ? Number(m.pay_amt) : null;
     const feeRatio = (payAmt !== null && payAmt > 0 && totalSpend > 0) ? totalSpend / payAmt : null;
-    const roi = (payAmt !== null && totalSpend > 0) ? payAmt / totalSpend : null;
-    return { feeRatio, roi };
+    const attributedValues = [m.ztc_gmv, m.crowd_gmv, m.site_gmv].filter(isNum);
+    const attributedAmount = attributedValues.length
+      ? attributedValues.reduce((sum, value) => sum + Number(value), 0)
+      : null;
+    const roi = (attributedAmount !== null && totalSpend > 0) ? attributedAmount / totalSpend : null;
+    return { feeRatio, roi, attributedAmount };
   };
 
   async function api(path, params = {}) {
@@ -1970,8 +1974,7 @@
     const sitSp = Math.max(0, Number(pm.site_spend) || 0);
     const totalPaidSpend = ztcSp + crwSp + sitSp;
     const linkPayAmt = isNum(pm.pay_amt) ? Number(pm.pay_amt) : null;
-    const totalFeeRatio = (linkPayAmt !== null && linkPayAmt > 0 && totalPaidSpend > 0) ? totalPaidSpend / linkPayAmt : null;
-    const totalRoi = (linkPayAmt !== null && totalPaidSpend > 0) ? linkPayAmt / totalPaidSpend : null;
+    const { feeRatio: totalFeeRatio, roi: totalRoi, attributedAmount } = calcFeeAndRoi(pm);
     const paidSlices = [
       { label: "直通车", value: ztcSp, color: "#2563eb" },
       { label: "人群推广", value: crwSp, color: "#f97316" },
@@ -2075,7 +2078,7 @@
             <div>
               <div class="card-title">付费统计 · ${esc(paidRow?.date || "—")} <span class="badge blue">正式日结</span></div>
               <div class="card-sub" style="margin-top:3px;">直通车 · 人群推广 · 全站推广（万相台口径 · 直接成交笔数 · 点击下方任意日期行切换）</div>
-              <div class="card-sub" style="margin-top:2px;">付费合计 <strong>${fmtCny(totalPaidSpend, 2)}</strong> ｜ 单品成交 <strong>${fmtCny(linkPayAmt, 2)}</strong></div>
+              <div class="card-sub" style="margin-top:2px;">付费合计 <strong>${fmtCny(totalPaidSpend, 2)}</strong> ｜ 归因成交 <strong>${fmtCny(attributedAmount, 2)}</strong> ｜ 单品成交 <strong>${fmtCny(linkPayAmt, 2)}</strong></div>
             </div>
             <div class="paid-header-metrics">
               <div class="mini-kpi">
@@ -2259,8 +2262,7 @@
     const sitSp = Math.max(0, Number(pm.site_spend) || 0);
     const totalPaidSpend = ztcSp + crwSp + sitSp;
     const linkPayAmt = isNum(pm.pay_amt) ? Number(pm.pay_amt) : null;
-    const totalFeeRatio = (linkPayAmt !== null && linkPayAmt > 0 && totalPaidSpend > 0) ? totalPaidSpend / linkPayAmt : null;
-    const totalRoi = (linkPayAmt !== null && totalPaidSpend > 0) ? linkPayAmt / totalPaidSpend : null;
+    const { feeRatio: totalFeeRatio, roi: totalRoi, attributedAmount } = calcFeeAndRoi(pm);
     const paidSlices = [
       { label: "直通车", value: ztcSp, color: "#2563eb" },
       { label: "人群推广", value: crwSp, color: "#f97316" },
@@ -2402,7 +2404,7 @@
             <div>
               <div class="card-title">付费统计 · ${esc(paidRow?.hour || "—")} <span class="badge ${isDelta ? "amber" : "blue"}">${modeLabel}</span></div>
               <div class="card-sub" style="margin-top:3px;">直通车 · 人群推广 · 全站推广（万相台口径 · 直接成交笔数 · 点击下方任意整点行切换时段）</div>
-              <div class="card-sub" style="margin-top:2px;">付费合计 <strong>${fmtCny(totalPaidSpend, 2)}</strong> ｜ 单品成交 <strong>${fmtCny(linkPayAmt, 2)}</strong></div>
+              <div class="card-sub" style="margin-top:2px;">付费合计 <strong>${fmtCny(totalPaidSpend, 2)}</strong> ｜ 归因成交 <strong>${fmtCny(attributedAmount, 2)}</strong> ｜ 单品成交 <strong>${fmtCny(linkPayAmt, 2)}</strong></div>
             </div>
             <div class="paid-header-metrics">
               <div class="mini-kpi">

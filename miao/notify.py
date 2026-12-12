@@ -888,6 +888,19 @@ def _fpct(v: Any) -> str:
         return "—"
 
 
+def _paid_attributed_amount(metrics: dict[str, Any]) -> float | None:
+    values = [metrics[key] for key in ("ztc_gmv", "crowd_gmv", "site_gmv") if metrics.get(key) is not None]
+    return sum(values) if values else None
+
+
+def _hourly_paid_metrics(metrics: dict[str, Any]) -> tuple[float | None, str]:
+    spends = [metrics[key] for key in ("ztc_spend", "crowd_spend", "site_spend") if metrics.get(key) is not None]
+    attributed = _paid_attributed_amount(metrics)
+    roi_spend = sum(max(0.0, spend) for spend in spends)
+    roi = f"{attributed / roi_spend:.2f}" if attributed is not None and roi_spend > 0 else "—"
+    return (sum(spends) if spends else None), roi
+
+
 def _extract_failure_reasons(sync_result: dict[str, Any]) -> list[str]:
     groups: dict[tuple[str, str], list[dict[str, str]]] = {}
     for failure in sync_result.get("failures") or []:
@@ -919,8 +932,6 @@ def _extract_failure_reasons(sync_result: dict[str, Any]) -> list[str]:
 def build_hourly_report_message(
     db_path: Path,
     sync_result: dict[str, Any] | None = None,
-    *,
-    include_alerts: bool = True,
 ) -> tuple[str, str, str, str | None]:
     """Build mobile-friendly (title, subtitle, body, bark_level_override) for hourly sync."""
     now_hm = datetime.now(CN).strftime("%H:%M")
@@ -953,21 +964,9 @@ def build_hourly_report_message(
             hourly = mq.get_hourly_live(conn, all_snapshots=True)
 
     board = [b for b in (hourly.get("link_hourly_board") or []) if b.get("watched")]
-    alerts = hourly.get("alerts") or []
     latest_hour = ""
 
-    # Totals across watched items for the compact subtitle
-    tot_d_gmv = 0.0
-    tot_d_uv = 0
-    tot_d_pay = 0
-    tot_d_paid = 0.0
-    has_d_gmv = False
-    has_d_uv = False
-    has_d_pay = False
-    has_d_paid = False
-
-    compact_lines: list[str] = []
-    detail_blocks: list[str] = []
+    body_sections: list[str] = []
 
     for item in board:
         rows = [r for r in (item.get("rows") or []) if not r.get("missing")]
@@ -983,84 +982,25 @@ def build_hourly_report_message(
         d = latest.get("delta") or {}
         c = latest.get("cumulative") or {}
 
-        d_gmv = d.get("pay_amt")
-        d_uv = d.get("uv")
-        d_pay = d.get("pay_buyers")
-        d_ztc, d_crowd, d_site = d.get("ztc_spend"), d.get("crowd_spend"), d.get("site_spend")
-        d_paid_vals = [x for x in (d_ztc, d_crowd, d_site) if x is not None]
-        d_paid = sum(d_paid_vals) if d_paid_vals else None
-
-        if d_gmv is not None:
-            tot_d_gmv += float(d_gmv)
-            has_d_gmv = True
-        if d_uv is not None:
-            tot_d_uv += int(round(float(d_uv)))
-            has_d_uv = True
-        if d_pay is not None:
-            tot_d_pay += int(round(float(d_pay)))
-            has_d_pay = True
-        if d_paid is not None:
-            tot_d_paid += float(d_paid)
-            has_d_paid = True
-
-        c_ztc, c_crowd, c_site = c.get("ztc_spend"), c.get("crowd_spend"), c.get("site_spend")
-        c_paid_vals = [x for x in (c_ztc, c_crowd, c_site) if x is not None]
-        c_paid = sum(c_paid_vals) if c_paid_vals else None
+        d_paid, d_roi = _hourly_paid_metrics(d)
+        c_paid, c_roi = _hourly_paid_metrics(c)
         c_gmv = c.get("pay_amt")
         c_fee_ratio = (c_paid / c_gmv) if (c_paid is not None and c_gmv and c_gmv > 0) else None
-        c_roi = (c_gmv / c_paid) if (c_gmv is not None and c_paid and c_paid > 0) else None
-
-        # Tier 1: Ultra-compact 2 lines per item (fits iOS lockscreen banner cleanly)
-        compact_lines.append(
-            f"▸ {label}  {_fm(d_gmv)} · {_fi(d_uv)}访 · {_fi(d_pay)}付 · 费{_fm(d_paid)}"
-        )
-        fee_str = f"{c_fee_ratio * 100:.0f}%" if c_fee_ratio is not None else "—"
-        roi_str = f"{c_roi:.1f}" if c_roi is not None else "—"
-        compact_lines.append(
-            f"  日累{_fm(c_gmv)} · 费比{fee_str} · ROI {roi_str}"
-        )
-
-        # Tier 2: Expanded details shown on long-press
-        ch_parts = []
-        if d_ztc is not None:
-            ch_parts.append(f"直{_fm(d_ztc)}")
-        if d_crowd is not None:
-            ch_parts.append(f"人{_fm(d_crowd)}")
-        if d_site is not None:
-            ch_parts.append(f"全{_fm(d_site)}")
-        ch_text = " · ".join(ch_parts) if ch_parts else "无付费"
-        detail_blocks.append(
-            "\n".join([
-                f"📌 {label} 明细",
-                f"本时：支付{_fi(d.get('pay_units'))}件 · 加购{_fi(d.get('cart_cnt'))} · 搜访{_fi(d.get('search_item_uv'))}",
-                f"付费：{ch_text}（日累{_fm(c_paid)}）",
-                f"日累：{_fi(c.get('uv'))}访 · {_fi(c.get('pay_buyers'))}人({_fi(c.get('pay_units'))}件)",
-            ])
+        body_sections.append(
+            f"「{label}」\n"
+            f"本时 ▸ 花费{_fm(d_paid)} · ROI {d_roi} · 实付{_fi(d.get('pay_buyers'))}人\n"
+            f"今日 ▸ GMV{_fm(c_gmv)} · ROI {c_roi} · 费比{_fpct(c_fee_ratio)}"
         )
 
     hr_label = latest_hour or now_hm
-    alert_tag = f" · 🚨{len(alerts)}异动" if (include_alerts and alerts) else ""
     if status == "partial":
         reason_suffix = f" · {failure_label}" if failure_label else ""
-        title = f"⚠️ {hr_label} 小时报(部分失败){reason_suffix}{alert_tag}"
+        title = f"⚠️ {hr_label} 小时报(部分失败){reason_suffix}"
     else:
-        title = f"🐱 {hr_label} 小时报{alert_tag}"
+        title = f"🐱 {hr_label} 小时报"
 
-    sub_parts = []
-    if has_d_gmv:
-        sub_parts.append(f"本时 {_fm(tot_d_gmv)}")
-    if has_d_uv:
-        sub_parts.append(f"{tot_d_uv:,}访")
-    if has_d_pay:
-        sub_parts.append(f"{tot_d_pay:,}付")
-    if has_d_paid:
-        sub_parts.append(f"费{_fm(tot_d_paid)}")
-    subtitle = " · ".join(sub_parts) if sub_parts else (summary[:36] or "关注商品实时简报")
-
-    body_sections: list[str] = []
-    if compact_lines:
-        body_sections.append("\n".join(compact_lines))
-    else:
+    subtitle = "" if body_sections else (summary[:36] or "关注商品实时简报")
+    if not body_sections:
         body_sections.append(f"采集完成：{summary or '暂无关注商品小时数据'}")
 
     if status == "partial":
@@ -1073,15 +1013,6 @@ def build_hourly_report_message(
         if "login" in categories:
             warn_lines.append("请在取数用的浏览器中重新登录受影响的平台。")
         body_sections.append("\n".join(warn_lines))
-
-    if detail_blocks:
-        body_sections.append("──────────\n" + "\n\n".join(detail_blocks))
-
-    if include_alerts and alerts:
-        al_lines = [f"🚨 异动提醒 ({len(alerts)})"]
-        for a in alerts[:3]:
-            al_lines.append(f"• {a.get('title')}")
-        body_sections.append("\n".join(al_lines))
 
     level_override = "timeSensitive" if status == "partial" else None
     return title, subtitle, "\n\n".join(body_sections), level_override
@@ -1115,6 +1046,7 @@ def build_daily_summary_message(db_path: Path, report_date: str | None = None) -
         )
 
     tot_gmv = tot_uv = tot_pay = tot_paid = 0.0
+    attributed_amounts: list[float] = []
     lines: list[str] = []
     for link in board[:5]:
         row = next((r for r in (link.get("rows") or []) if r.get("date") == target_date), None)
@@ -1129,9 +1061,12 @@ def build_daily_summary_message(db_path: Path, report_date: str | None = None) -
         crw = max(0.0, float(m.get("crowd_spend") or 0))
         sit = max(0.0, float(m.get("site_spend") or 0))
         paid = ztc + crw + sit
+        attributed = _paid_attributed_amount(m)
+        if attributed is not None:
+            attributed_amounts.append(attributed)
         tot_gmv += gmv; tot_uv += uv; tot_pay += pay; tot_paid += paid
         fee_str = _fpct(paid / gmv) if (gmv > 0 and paid > 0) else "—"
-        roi_str = f"{gmv / paid:.2f}" if (paid > 0 and gmv > 0) else "—"
+        roi_str = f"{attributed / paid:.2f}" if attributed is not None and paid > 0 else "—"
         cvr_str = _fpct(pay / uv) if uv > 0 else "—"
         ch_parts = []
         if ztc > 0: ch_parts.append(f"直{_fm(ztc)}")
@@ -1143,7 +1078,7 @@ def build_daily_summary_message(db_path: Path, report_date: str | None = None) -
         )
 
     tot_fee = _fpct(tot_paid / tot_gmv) if (tot_gmv > 0 and tot_paid > 0) else "—"
-    tot_roi = f"{tot_gmv / tot_paid:.2f}" if (tot_paid > 0 and tot_gmv > 0) else "—"
+    tot_roi = f"{sum(attributed_amounts) / tot_paid:.2f}" if attributed_amounts and tot_paid > 0 else "—"
     title = f"📅 {target_date} 日报总结"
     subtitle = f"合计 {_fm(tot_gmv)} · {_fi(tot_uv)}访 · {_fi(tot_pay)}付 · 费{_fm(tot_paid)} · 费比{tot_fee} · ROI {tot_roi}"
     body = "\n\n".join(lines) if lines else f"{target_date} 暂无关注商品日结明细。"
@@ -1193,7 +1128,7 @@ def build_sync_failure_preview(db_path: Path) -> tuple[str, str, str, str | None
             "summary": last_fail.get("summary") or "采集任务异常",
             "logs": (last_fail.get("log_text") or "").splitlines(),
         }
-        return build_hourly_report_message(db_path, sync_result=fake_res, include_alerts=False)
+        return build_hourly_report_message(db_path, sync_result=fake_res)
 
     return (
         "🚨 喵助理 · 采集失败 / 掉登录告警（示例）",
@@ -1213,7 +1148,7 @@ def build_scene_preview(db_path: Path, scene: str) -> dict[str, Any]:
         title, subtitle, body, level = build_sync_failure_preview(db_path)
     else:
         scene = "hourly_report"
-        title, subtitle, body, level = build_hourly_report_message(db_path, sync_result=None, include_alerts=True)
+        title, subtitle, body, level = build_hourly_report_message(db_path)
 
     meta = next((s for s in NOTIFY_SCENES if s["id"] == scene), NOTIFY_SCENES[0])
     cfg = get_notify_config(db_path)
@@ -1252,11 +1187,7 @@ def notify_hourly_sync_result(
 
     status = sync_result.get("status", "ok")
     if status in ("error", "partial"):
-        title, subtitle, body, level_override = build_hourly_report_message(
-            db_path,
-            sync_result,
-            include_alerts=True,
-        )
+        title, subtitle, body, level_override = build_hourly_report_message(db_path, sync_result)
         return dispatch_notification(
             db_path,
             title,
@@ -1268,11 +1199,7 @@ def notify_hourly_sync_result(
         )
 
     # status == "ok": send hourly_report to channels subscribed to hourly_report
-    title, subtitle, body, level_override = build_hourly_report_message(
-        db_path,
-        sync_result,
-        include_alerts=True,
-    )
+    title, subtitle, body, level_override = build_hourly_report_message(db_path, sync_result)
     res_main = dispatch_notification(
         db_path,
         title,

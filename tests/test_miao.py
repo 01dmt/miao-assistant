@@ -259,6 +259,36 @@ class MiaoAssistantTests(unittest.TestCase):
             self.assertIn("小时报", sent[-1]["title"])
             self.assertIsNone(sent[-1]["level"])
 
+    def test_daily_and_hourly_notifications_use_paid_attribution_for_roi(self):
+        metrics = {
+            "pay_amt": 1000,
+            "ztc_spend": 50, "ztc_gmv": 200,
+            "site_spend": 150, "site_gmv": 300,
+        }
+        no_attribution = {"pay_amt": 800, "crowd_spend": 50, "crowd_gmv": 0}
+        date = "2026-11-26"
+        daily_board = [
+            {"alias": "A", "watched": True, "rows": [{"date": date, "metrics": metrics}]},
+            {"alias": "B", "watched": True, "rows": [{"date": date, "metrics": no_attribution}]},
+        ]
+        with mock.patch.object(mq, "get_watched_daily", return_value={"link_daily_board": daily_board}):
+            _, subtitle, body, _ = notify.build_daily_summary_message(self.db_path, date)
+        self.assertIn("费比20.0% · 综合ROI 2.50", body)
+        self.assertIn("综合ROI 0.00", body)
+        self.assertIn("ROI 2.00", subtitle)
+
+        hourly_board = [{
+            "alias": "A", "watched": True, "rows": [{
+                "hour": "15:00", "cumulative": metrics,
+                "delta": {"pay_amt": 400, "pay_buyers": 3, "ztc_spend": 25, "ztc_gmv": 100},
+            }],
+        }]
+        hourly = {"link_hourly_board": hourly_board, "alerts": [{"title": "付费费比偏高"}]}
+        with mock.patch.object(mq, "get_hourly_live", return_value=hourly):
+            _, subtitle, body, _ = notify.build_hourly_report_message(self.db_path)
+        self.assertEqual(subtitle, "")
+        self.assertEqual(body, "「A」\n本时 ▸ 花费¥25 · ROI 4.00 · 实付3人\n今日 ▸ GMV¥1,000 · ROI 2.50 · 费比20.0%")
+
     def test_hourly_5min_delay_filter_and_all_snapshots_mode(self):
         from miao import _base_query as bq
 
