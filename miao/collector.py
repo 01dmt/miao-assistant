@@ -90,6 +90,7 @@ class _CollectionSession:
     require_shop_title: bool = False
     invalid: str = ""
     run_id: str | None = None
+    remote_rechecked: bool = False
 
     def reject(self, detail: str) -> None:
         self.invalid = detail
@@ -154,24 +155,32 @@ class _CollectionSession:
         self.env = env
         return env
 
-    def verify(self, payload=None) -> None:
+    def verify(self, payload=None, *, check_remote: bool = False) -> None:
         if self.invalid:
             self.reject(self.invalid)
         if self.env is None:
             return
         if self.local_evidence() != self.settings:
             self.reject("采集期间账号配置、浏览器实例或 profile 已变化")
-        profile = auth._fetch_shop_profile(self.env)
-        if any(profile.get(key) != value for key, value in self.profile.items()):
-            self.reject("采集期间生意参谋账号或店铺已变化")
-        if self.bridge_identity:
-            listed = auth._live_list(self.env)
-            current = listed.get("current") or {}
-            identity = auth._account_identity(current)
-            if not current.get("loggedIn") or any(identity[key] != value for key, value in self.bridge_identity.items()):
-                self.reject("采集期间取数桥登录账号已变化")
-            if listed.get("browser_binding") and str(listed["browser_binding"]) != self.env.get("TB_BROWSER"):
-                self.reject("采集期间取数桥实例已变化")
+        if check_remote and not self.remote_rechecked:
+            profile = auth._fetch_shop_profile(self.env)
+            if not profile and self.profile:
+                time.sleep(1.0)
+                profile = auth._fetch_shop_profile(self.env)
+            if profile and any(
+                profile.get(key) and profile.get(key) != value
+                for key, value in self.profile.items()
+            ):
+                self.reject("采集期间生意参谋账号或店铺已变化")
+            if self.bridge_identity:
+                listed = auth._live_list(self.env)
+                current = listed.get("current") or {}
+                identity = auth._account_identity(current)
+                if not current.get("loggedIn") or any(identity[key] != value for key, value in self.bridge_identity.items()):
+                    self.reject("采集期间取数桥登录账号已变化")
+                if listed.get("browser_binding") and str(listed["browser_binding"]) != self.env.get("TB_BROWSER"):
+                    self.reject("采集期间取数桥实例已变化")
+            self.remote_rechecked = True
         uid = self.profile.get("main_user_id") or self.bridge_identity.get("uid")
         title = self.profile.get("shop_title")
         for obj in (payload, payload.get("data") if isinstance(payload, dict) else None):
@@ -426,7 +435,7 @@ def _save_wh_batch(
         if shop != session.shop:
             session.reject("写入店铺与本次采集不符")
         if rows or status not in ("error", "missing"):
-            session.verify()
+            session.verify(check_remote=True)
     # Deduplicate by entity_id (keep latest entry) so repeated platform rows never trigger UNIQUE error
     dedup: dict[str, tuple[str, str, dict, dict[str, Any]]] = {}
     for item in rows:
@@ -870,7 +879,7 @@ def watch_add(
     elif not title:
         raise ValueError(f"本地商品主档中未找到商品 ID：{iid}")
 
-    _collection.session.verify()
+    _collection.session.verify(check_remote=True)
     with write_connection(db_path) as conn:
         ensure_miao_schema(conn)
         with conn:
