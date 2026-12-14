@@ -941,7 +941,7 @@
 
   function downloadDailyTable(rows, itemId, filename) {
     const columns = [
-      "日期", "成交金额", "访客", "支付件数", "支付人数", "支付率",
+      "日期", "成交金额", "成功退款金额", "当日成交退款额", "总退款率", "访客", "支付件数", "支付人数", "支付率",
       "加购", "加购率", "收藏", "收藏率",
       "搜索访客", "搜索成交", "搜索转化率", "费比", "ROI",
       "直通车花费", "直通车ROI", "直通车PPC", "直通车点击", "直通车成交", "直通车转化率", "直通车加购", "直通车加购率", "直通车收藏", "直通车收藏率",
@@ -964,6 +964,9 @@
         return [
           r.date || "",
           amount(m.pay_amt),
+          amount(m.refund_amt),
+          amount(m.pay_refund_amt),
+          rate(m.refund_amt, m.pay_amt),
           integer(m.uv),
           integer(m.pay_units),
           integer(m.pay_buyers),
@@ -2350,6 +2353,9 @@
             <thead><tr>
               <th>日期</th>
               <th class="num col-group-start">成交金额</th>
+              <th class="num">成功退款金额</th>
+              <th class="num">当日成交退款额</th>
+              <th class="num col-rate">总退款率</th>
               <th class="num">访客</th>
               <th class="num col-group-start">支付件数</th>
               <th class="num">支付人数</th><th class="num col-rate">支付率</th>
@@ -2365,8 +2371,11 @@
                 const m = r.metrics || {};
                 const { feeRatio, roi } = r.paid;
                 return `<tr>
-                  <td><strong>${esc(r.date)}</strong><span class="sub-code">${esc(r.sourceLabel)}</span></td>
+                  <td title="${esc(r.sourceLabel)}"><strong>${esc(r.date)}</strong></td>
                   <td class="num col-group-start"><strong>${fmtCny(m.pay_amt, 2)}</strong></td>
+                  <td class="num">${fmtCny(m.refund_amt, 2)}</td>
+                  <td class="num">${fmtCny(m.pay_refund_amt, 2)}</td>
+                  <td class="num col-rate">${fmtRate(m.refund_amt, m.pay_amt)}</td>
                   <td class="num"><strong>${fmtInt(m.uv)}</strong></td>
                   <td class="num col-group-start"><strong>${fmtInt(m.pay_units)}</strong></td>
                   <td class="num"><strong>${fmtInt(m.pay_buyers)}</strong></td>
@@ -2381,7 +2390,7 @@
                   <td class="num col-group-start"><strong>${fmtPct(feeRatio, 1)}</strong></td>
                   <td class="num"><strong>${isNum(roi) ? fmtNum(roi, 2) + "x" : "—"}</strong></td>
                 </tr>`;
-              }).join("") || `<tr><td colspan="15" class="empty-state">该商品暂无往日数据</td></tr>`}
+              }).join("") || `<tr><td colspan="18" class="empty-state">该商品暂无往日数据</td></tr>`}
             </tbody>
           </table>
         </div>

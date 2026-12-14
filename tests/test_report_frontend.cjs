@@ -186,7 +186,7 @@ test("daily page and downloaded CSV share one product and calendar range", async
       { date: "2026-11-19", metrics: { pay_amt: 9999 } },
       { date: "2026-11-24", metrics: { ...normal, ztc_gmv: null, crowd_active: true } },
       { date: "2026-11-25", metrics: { pay_amt: 1000, ztc_spend: 0, ztc_gmv: 0 } },
-      { date: "2026-11-26", metrics: { ...normal, ztc_roi: 99 } },
+      { date: "2026-11-26", metrics: { ...normal, refund_amt: 150, pay_refund_amt: 50, ztc_roi: 99 } },
     ]),
     link("100000000002", [
       { date: "2026-11-26", metrics: { pay_amt: 1000, ztc_spend: 80, ztc_gmv: 250, ztc_roi: 3.12 } },
@@ -199,15 +199,17 @@ test("daily page and downloaded CSV share one product and calendar range", async
   assert.match(ui.html(), /2\.50x/);
   assert.match(ui.html(), />4\.00<\/strong>/);
   assert.match(ui.html(), />1\.00<\/strong>/);
-  assert.match(ui.html(), /推广 字段缺失/);
+  assert.match(ui.html(), /¥150\.00<\/td>\s*<td class="num">¥50\.00<\/td>\s*<td class="num col-rate">15\.0%/);
+  assert.doesNotMatch(ui.html(), /<span class="sub-code">商品 日结/);
+  assert.match(ui.html(), /title="[^"]*推广 字段缺失/);
   assert.doesNotMatch(ui.html(), /99\.00|2026-11-19/);
   const csv = await ui.dailyCsv();
   assert.equal(csv.name, "日报_100000000001_近7天_2026-11-20_2026-11-26.csv");
   assert.equal(csv.rows.length, 7);
   const [normalRow, zeroRow, missingField, missingDay] = csv.rows;
   assert.deepEqual(
-    ["商品 ID", "付费合计", "归因成交", "费比", "ROI", "直通车ROI", "人群ROI", "全站ROI"].map((key) => normalRow[key]),
-    ["100000000001", "200.00", "500.00", "20.0%", "2.50", "4.00", "1.00", ""],
+    ["商品 ID", "成功退款金额", "当日成交退款额", "总退款率", "付费合计", "归因成交", "费比", "ROI", "直通车ROI", "人群ROI", "全站ROI"].map((key) => normalRow[key]),
+    ["100000000001", "150.00", "50.00", "15.0%", "200.00", "500.00", "20.0%", "2.50", "4.00", "1.00", ""],
   );
   assert.deepEqual([zeroRow["费比"], zeroRow.ROI, zeroRow["直通车花费"]], ["", "", "0.00"]);
   assert.deepEqual([missingField["费比"], missingField.ROI, missingField["归因成交"]], ["20.0%", "", ""]);
@@ -284,7 +286,7 @@ test("decimal halfway rounding and negative revisions show dash in page and blan
   assert.match(ui.html(), /3\.13x/);
   assert.match(ui.html(), /¥-30\.00/);
   assert.match(ui.html(), /推广含负值/);
-  const revisedRow = ui.html().match(/<tr>\s*<td><strong>2026-11-21<\/strong>[\s\S]+?<\/tr>/)?.[0];
+  const revisedRow = ui.html().match(/<tr>\s*<td[^>]*><strong>2026-11-21<\/strong>[\s\S]+?<\/tr>/)?.[0];
   assert.match(revisedRow, /推广含负值/);
   assert.match(revisedRow, /<strong>—<\/strong><\/td>\s*<td class="num"><strong>—<\/strong><\/td>\s*<\/tr>/);
   const { rows: [tail, bothNeg, missing, negGmv, zeroSpend, revised] } = await ui.dailyCsv();

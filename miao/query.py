@@ -367,7 +367,7 @@ def get_watched_daily(
                 SELECT report_date, entity_id, metric, value
                 FROM warehouse_metric
                 WHERE shop = ? AND dataset = 'sycm.daily_items' AND scope = 'rank' AND report_date IN ({placeholders})
-                  AND metric IN ('payAmt', 'itmUv', 'payItmCnt', 'payByrCnt', 'itemCartCnt', 'itemCltByrCnt', 'seGuideUv', 'seGuidePayByrCnt')
+                  AND metric IN ('payAmt', 'sucRefundAmt', 'rfdSucGoodsAmt', 'itmUv', 'payItmCnt', 'payByrCnt', 'itemCartCnt', 'itemCltByrCnt', 'seGuideUv', 'seGuidePayByrCnt')
                 """,
                 (active_shop, *settled_dates),
             ):
@@ -484,6 +484,8 @@ def get_watched_daily(
                     "ad_attribution_scope": _bq.DAILY_CAMPAIGN_SCOPE,
                     "metrics": {
                         "pay_amt": im.get("payAmt"),
+                        "refund_amt": im.get("sucRefundAmt"),
+                        "pay_refund_amt": im.get("rfdSucGoodsAmt"),
                         "uv": im.get("itmUv"),
                         "pay_units": im.get("payItmCnt"),
                         "pay_buyers": im.get("payByrCnt"),
