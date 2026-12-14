@@ -263,7 +263,7 @@ class ReviewTests(unittest.TestCase):
             lock.assert_called_once()
         self.assertEqual(self.events(), [])
 
-    def test_row_negative_status_with_append_is_ambiguous_and_only_recognized_fields_are_saved(self):
+    def test_new_negative_row_with_append_falls_back_to_main_and_preserves_private_fields(self):
         self.bridge.load([[row("main", append=append("append", media=[
             {"thumbnail": "//example.invalid/thumb", "mp4Url": "https://example.invalid/video"},
             {"thumbnail": "javascript:alert(1)"},
@@ -279,13 +279,22 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(by_type["append"]["media"], [{
             "type": "video", "thumbnail_url": "https://example.invalid/thumb", "url": "https://example.invalid/video",
         }])
+        self.assertEqual(by_type["main"]["emotion"], "negative")
+        self.assertIsNone(by_type["append"]["emotion"])
         for item in by_type.values():
-            for name in ("emotion", "buyer_masked", "occurred_at", "seller_replied", "reply_content", "reply_at"):
+            for name in ("buyer_masked", "occurred_at", "seller_replied", "reply_content", "reply_at"):
                 self.assertIsNone(item[name])
             self.assertEqual(item["labels"], [])
         self.assertEqual(self.sql("SELECT rate_type,emotion_code FROM watched_reviews ORDER BY rate_type"),
                          [("append", None), ("main", "13")])
-        self.assertEqual(self.events(), [])
+        self.assertEqual(self.events(), [
+            ("main", "main", "monitoring_disabled", reviews.get_config(self.path, "shop-a")["last_run_id"]),
+        ])
+
+    def test_qianniu_millisecond_date_is_normalized_without_guessing_other_units(self):
+        self.assertEqual(reviews._source_time(1730000000123), "2024-10-27T11:33:20.123000+08:00")
+        for raw in (None, True, 1730000000, 1730000000123000, 1730000000123.0, "1730000000123"):
+            self.assertIsNone(reviews._source_time(raw))
 
     def test_verified_negative_status_maps_main_only_when_append_is_explicitly_absent(self):
         self.enable()

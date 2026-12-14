@@ -396,8 +396,8 @@ class ReviewNotifyTests(unittest.TestCase):
         reviews.bind_shop(self.db, shop=SHOP, tenant_id="tenant-a", instance_id="chrome-a")
 
         # 首次建基线：只落基线，不产生可投递事件
-        bridge.load([[source_row("base-1", at=self.time())]],
-                    facts={("base-1", "main"): reviews.ReviewFacts("negative")})
+        baseline = source_row("base-1", at=int(self.now.timestamp() * 1000))
+        bridge.load([[baseline]])
         service.start(SHOP)
         self.wait_idle()
         self.assertEqual(
@@ -408,14 +408,68 @@ class ReviewNotifyTests(unittest.TestCase):
 
         # 第二次采集出现新差评：立刻推送
         self.now += timedelta(minutes=5)
-        bridge.load([[source_row("new-1", at=self.time(), content="新差评：掉色严重"), source_row("base-1", at=self.time())]],
-                    facts={("new-1", "main"): reviews.ReviewFacts("negative"),
-                           ("base-1", "main"): reviews.ReviewFacts("negative")})
+        bridge.load([[source_row("new-1", at=int(self.now.timestamp() * 1000), content="新差评：掉色严重"), baseline]])
         service.start(SHOP)
         self.wait_idle()
         self.assertEqual(len(self.deliveries), 1)
         self.assertIn("新差评：掉色严重", self.deliveries[0][2])
+        self.assertIn("时间：12-14 15:37", self.deliveries[0][2])
+        self.assertEqual(self.sql("SELECT occurred_at FROM watched_reviews WHERE feed_id='new-1'"), [(self.time(),)])
         self.assertEqual([(row[3], row[5]) for row in self.ledger()], [(self.last_run(), "sent")])
+
+    def test_row_level_negative_alerts_once_for_each_mixed_review(self):
+        self.configure(("bark-a", ["negative_review"]))
+        bridge = MockTransport()
+        service = reviews.ReviewService(
+            self.db, transport_factory=bridge.open, clock=lambda: self.now,
+            on_run_complete=server._notify_review_run_complete,
+        )
+        reviews.bind_shop(self.db, shop=SHOP, tenant_id="tenant-a", instance_id="chrome-a")
+        old_time = self.now - timedelta(hours=72)
+        original = source_row("known-main", at=int(old_time.timestamp() * 1000), content="较早主评")
+        original["emotionType"]["status"] = "11"
+        recent_time = self.now - timedelta(hours=2)
+        recent = source_row("known-mixed", at=int(recent_time.timestamp() * 1000), content="短期转负主评")
+        recent["emotionType"]["status"] = "11"
+        recent["rateContent"]["appendRate"] = {"feedId": "known-append", "content": "较早追评"}
+        bridge.load([[original, recent]], facts={("known-mixed", "main"): reviews.ReviewFacts("positive")})
+        service.start(SHOP)
+        self.wait_idle()
+        self.assertEqual(self.deliveries, [])
+
+        self.now += timedelta(minutes=5)
+        changed = source_row("known-main", at=int(old_time.timestamp() * 1000), content="较早主评")
+        changed["rateContent"]["appendRate"] = {"feedId": "new-append", "days": 3, "content": "新追评原文"}
+        fresh = source_row("new-main", at=int(self.now.timestamp() * 1000), content="新主评原文")
+        fresh["rateContent"]["appendRate"] = {"feedId": "unattributed-append", "content": "归因未知的追评"}
+        undated = source_row("no-date", content="缺失时间的评价")
+        undated["rateContent"]["appendRate"] = {"feedId": "no-date-append"}
+        recent["emotionType"]["status"] = "13"
+        batch = [fresh, undated, changed, recent]
+        bridge.load([batch])
+        service.start(SHOP)
+        self.wait_idle()
+        self.assertEqual(len(self.deliveries), 1)
+        title, body = self.deliveries[0][1:3]
+        self.assertIn("本批 3 条", title)
+        self.assertIn("新追评原文", body)
+        self.assertIn("新主评原文", body)
+        self.assertIn("短期转负主评", body)
+        for excluded in ("较早主评", "较早追评", "归因未知的追评", "缺失时间的评价", PRIVATE_ORDER, PRIVATE_NICK):
+            self.assertNotIn(excluded, body)
+        self.assertEqual(self.sql(
+            "SELECT feed_id, rate_type, silent_reason FROM review_alert_events ORDER BY feed_id"), [
+                ("known-mixed", "main", None), ("new-append", "append", None), ("new-main", "main", None),
+                ("no-date", "main", "historical_or_unproven"),
+            ])
+
+        self.now += timedelta(minutes=5)
+        changed["rateContent"]["appendRate"] = None
+        bridge.load([batch])
+        service.start(SHOP)
+        self.wait_idle()
+        self.assertEqual(len(self.deliveries), 1)
+        self.assertEqual(self.sql("SELECT COUNT(*) FROM review_alert_events"), [(4,)])
 
     def test_duplicate_collection_of_same_batch_delivers_once(self):
         self.configure(("bark-a", ["negative_review"]))

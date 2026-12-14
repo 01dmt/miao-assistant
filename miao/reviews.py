@@ -18,7 +18,7 @@ import base64
 import binascii
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import logging
@@ -122,6 +122,9 @@ def _stamp(value: datetime) -> str:
 
 
 def _source_time(value: object) -> str | None:
+    # Qianniu mainRate.date uses an integer Unix timestamp in milliseconds.
+    if type(value) is int and 10**12 <= value < 10**13:
+        return _stamp(datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(milliseconds=value))
     if not isinstance(value, str) or not re.fullmatch(
         r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?(?:Z|[+-]\d{2}:\d{2})?", value,
     ):
@@ -256,6 +259,7 @@ def _read_binding(conn: sqlite3.Connection, shop: str) -> ShopBinding | None:
 class Review:
     source: dict
     append_absent: bool = False
+    row_negative: bool = False
 
 
 @dataclass
@@ -367,12 +371,10 @@ def _decode_row(value: object, facts: Mapping) -> tuple[tuple[str, str] | None, 
     primary = _rate(common, main, "main", main_id, facts, raw_status=raw_status)
     append_raw = rates.get("appendRate")
     primary.append_absent = "appendRate" in rates and append_raw is None
-    # The live 13_all filter confirmed the string status "13" at row level.
-    # Only a row explicitly without an append can attribute it to the main rate.
-    if raw_status == "13" and primary.append_absent and primary.source["emotion"] is None:
-        primary.source["emotion"] = "negative"
     append = _mapping(append_raw)
     append_id = _source_id(append.get("feedId"))
+    # Attribute the verified row-level status against the previously saved row.
+    primary.row_negative = raw_status == "13" and (primary.append_absent or append_id is not None)
     anchor = (item_id, main_id)
     if append_id is None:
         return anchor, [primary], append_raw is None or append_raw == {}
@@ -467,6 +469,11 @@ def _review_row(conn: sqlite3.Connection, shop: str, feed_id: str, rate_type: st
     ).fetchone()
 
 
+def _recent_append_absence(parent: sqlite3.Row | None, baseline: str | None, cutoff: str, now: str) -> bool:
+    absent_at = parent["append_absent_at"] if parent else None
+    return bool(absent_at and baseline and max(baseline, cutoff) <= absent_at <= now)
+
+
 def _silent_reason(state: sqlite3.Row, scan: Scan, record: dict, previous: sqlite3.Row | None,
                    append_new_at: str | None, now: str, cutoff: str, watched_since: str | None) -> str | None:
     if not state["enabled"]:
@@ -488,6 +495,12 @@ def _silent_reason(state: sqlite3.Row, scan: Scan, record: dict, previous: sqlit
 
     if occurred_at and earliest_new <= occurred_at <= now:
         return None
+    # A confirmed change from nonnegative to "13" is new even when the review
+    # itself predates the baseline, provided both observations are recent.
+    if (occurred_at and previous and record["emotion_code"] == "13"
+            and previous["emotion_code"] != "13" and previous["emotion"] != "negative"
+            and earliest_new <= previous["last_seen_at"] <= now):
+        return None
     if (previous and previous["emotion"] in (None, "pending")
             and previous["first_seen_at"] >= max(cutoff, watched_since or "")
             and previous["last_seen_at"] >= baseline):
@@ -504,9 +517,15 @@ def _persist_reviews(conn: sqlite3.Connection, state: sqlite3.Row, scan: Scan, r
             "SELECT item_id, added_at FROM watched_items WHERE shop=? AND enabled=1", (shop,),
         )
     }
+    baseline = state["baseline_at"]
+    appends = {
+        review.source["parent_feed_id"]: review.source for review in scan.reviews
+        if review.source["rate_type"] == "append"
+    }
     parents = {}
+    inferred_appends = set()
     for review in scan.reviews:
-        record = review.source
+        record = dict(review.source)
         if record["item_id"] not in watched:
             continue
 
@@ -519,14 +538,27 @@ def _persist_reviews(conn: sqlite3.Connection, state: sqlite3.Row, scan: Scan, r
         append_new_at = None
         if rate_type == "main":
             parents[feed_id] = previous
+            linked_append = appends.get(feed_id)
+            if (review.row_negative and record["emotion"] != "negative"
+                    and (previous is None or (previous["emotion_code"] != "13" and previous["emotion"] != "negative"))):
+                prior_append = _review_row(conn, shop, linked_append["feed_id"], "append") if linked_append else None
+                append_negative = (
+                    (linked_append and linked_append["emotion"] == "negative")
+                    or (prior_append and prior_append["emotion"] == "negative")
+                )
+                if (linked_append and linked_append["emotion"] is None and prior_append is None
+                        and _recent_append_absence(previous, baseline, cutoff, now)):
+                    inferred_appends.add(linked_append["feed_id"])
+                elif record["emotion"] is None and not append_negative:
+                    record["emotion"] = "negative"
         else:
             parent = parents.get(record["parent_feed_id"])
-            absent_at = parent["append_absent_at"] if parent else None
-            baseline = state["baseline_at"]
             if previous:
                 append_new_at = previous["append_new_at"]
-            elif absent_at and baseline and max(baseline, cutoff) <= absent_at <= now:
+            elif _recent_append_absence(parent, baseline, cutoff, now):
                 append_new_at = now
+            if feed_id in inferred_appends:
+                record["emotion"] = "negative"
 
         negative = record["emotion"] == "negative"
         conn.execute(_UPSERT_REVIEW, {
