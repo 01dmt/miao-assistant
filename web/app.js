@@ -124,6 +124,103 @@
   const fmtPct = (v, d = 1) => isNum(v) ? (Number(v) * 100).toFixed(d) + "%" : "—";
   const fmtRate = (num, den, d = 1) => (isNum(num) && isNum(den) && Number(den) > 0 && Number(num) >= 0) ? ((Number(num) / Number(den)) * 100).toFixed(d) + "%" : "—";
   const calcPpc = (spend, clicks) => (isNum(spend) && isNum(clicks) && Number(clicks) > 0 && Number(spend) >= 0) ? Number(spend) / Number(clicks) : null;
+  const validRoi = (roi, spend, attributed) => {
+    if (!isNum(roi)) return null;
+    if (isNum(spend) && Number(spend) <= 0) return null;
+    if (isNum(attributed) && Number(attributed) < 0) return null;
+    return Number(roi);
+  };
+  const shiftIsoDate = (isoDateStr, deltaDays = 0) => {
+    const match = String(isoDateStr || "").trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (!match) return "";
+    const d = new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]) + Number(deltaDays)));
+    return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}-${String(d.getUTCDate()).padStart(2, "0")}`;
+  };
+  const COLLECTION_BUSY_MSG = "当前正在采集中，请等待采集结束后再切换账号或操作";
+  const isCollectionBusyError = (err) => Boolean(
+    err && (err.code === "collection_busy" || (err.status === 409 && (!err.code || err.code === "collection_busy")))
+  );
+  const formatApiError = (err, fallback = "操作失败") => (
+    isCollectionBusyError(err) ? COLLECTION_BUSY_MSG : (err?.message || fallback)
+  );
+
+  let _toastTimer = null;
+  function hideToast() {
+    if (_toastTimer) {
+      clearTimeout(_toastTimer);
+      _toastTimer = null;
+    }
+    const container = $("miaoToastContainer");
+    if (container) container.innerHTML = "";
+  }
+  function showToast(message, type = "info", duration = 3400) {
+    const text = String(message || "").trim();
+    if (!text) return;
+    if (typeof document === "undefined" || !document.body || typeof document.createElement !== "function") return;
+    let container = $("miaoToastContainer");
+    if (!container) {
+      container = document.createElement("div");
+      container.id = "miaoToastContainer";
+      container.className = "miao-toast-container";
+      container.setAttribute?.("aria-live", "polite");
+      document.body.append(container);
+    }
+    if (_toastTimer) {
+      clearTimeout(_toastTimer);
+      _toastTimer = null;
+    }
+    const tone = ["info", "success", "error"].includes(type) ? type : "info";
+    const toast = document.createElement("div");
+    toast.className = `miao-toast is-${tone}`;
+    toast.setAttribute?.("role", tone === "error" ? "alert" : "status");
+    toast.innerHTML = `<span class="miao-toast-dot" aria-hidden="true"></span><span class="miao-toast-msg">${esc(text)}</span><button type="button" class="miao-toast-close" aria-label="关闭提示">×</button>`;
+    toast.querySelector?.(".miao-toast-close")?.addEventListener?.("click", hideToast);
+    container.innerHTML = "";
+    container.append?.(toast);
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => toast.classList?.add("is-visible"));
+    } else {
+      toast.classList?.add?.("is-visible");
+    }
+    if (duration > 0) {
+      _toastTimer = setTimeout(() => {
+        toast.classList?.remove?.("is-visible");
+        setTimeout(() => {
+          if (toast.parentNode === container) toast.remove?.();
+        }, 200);
+        _toastTimer = null;
+      }, duration);
+    }
+  }
+
+  function bindImeSearchInput(inputEl, { onSearch, delay = 180 } = {}) {
+    if (!inputEl || typeof onSearch !== "function") return;
+    let composing = false;
+    let timer = null;
+    const flush = (val) => {
+      if (timer) { clearTimeout(timer); timer = null; }
+      onSearch(val);
+    };
+    const schedule = (val) => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = null;
+        onSearch(val);
+      }, delay);
+    };
+    inputEl.addEventListener("compositionstart", () => {
+      composing = true;
+      if (timer) { clearTimeout(timer); timer = null; }
+    });
+    inputEl.addEventListener("compositionend", (e) => {
+      composing = false;
+      flush(e.target?.value ?? inputEl.value ?? "");
+    });
+    inputEl.addEventListener("input", (e) => {
+      if (composing || e.isComposing) return;
+      schedule(e.target?.value ?? inputEl.value ?? "");
+    });
+  }
   const fmtCntRate = (num, den) => isNum(num) ? `<strong>${fmtInt(num)}</strong><span class="sub-code">${fmtRate(num, den, 1)}</span>` : "—";
   const shortTs = (ts) => ts ? String(ts).replace("T", " ").replace("+08:00", "") : "—";
   const fmtCell = (v, fmt) => {
@@ -193,7 +290,9 @@
         participates,
         spend: participates ? reportAmountNumber(spend) : null,
         attributed: participates ? reportAmountNumber(attributed) : null,
-        roi: participates ? divideReportAmounts(attributed, spend, 2) : null,
+        roi: participates && spend?.units > 0n && attributed?.units >= 0n
+          ? divideReportAmounts(attributed, spend, 2)
+          : null,
       };
       if (participates) {
         spendAmounts.push(spend);
@@ -211,9 +310,13 @@
       channels,
       spend: reportAmountNumber(spend),
       attributedAmount: reportAmountNumber(attributed),
-      roi: divideReportAmounts(attributed, spend, 2),
+      roi: spend?.units > 0n && attributed?.units >= 0n
+        ? divideReportAmounts(attributed, spend, 2)
+        : null,
       // The report displays the fee ratio to one decimal place as a percentage.
-      feeRatio: comparablePayWindow && pay?.units > 0n ? divideReportAmounts(spend, pay, 3) : null,
+      feeRatio: comparablePayWindow && pay?.units > 0n && spend?.units > 0n
+        ? divideReportAmounts(spend, pay, 3)
+        : null,
     };
   }
 
@@ -264,13 +367,25 @@
     ].filter(Boolean).join(" · ");
   }
 
+  async function parseApiResponse(res) {
+    let data = {};
+    try { data = await res.json(); } catch { data = {}; }
+    if (!res.ok) {
+      const isBusy = res.status === 409 && (!data.code || data.code === "collection_busy");
+      const err = new Error(isBusy ? COLLECTION_BUSY_MSG : (data.error || `HTTP ${res.status}`));
+      err.status = res.status;
+      err.code = data.code || (isBusy ? "collection_busy" : "");
+      err.data = data;
+      throw err;
+    }
+    return data;
+  }
+
   async function api(path, params = {}) {
     const usp = new URLSearchParams();
     Object.entries(params).forEach(([k, v]) => { if (v !== undefined && v !== null && v !== "") usp.set(k, v); });
     const res = await fetch(usp.toString() ? `${path}?${usp}` : path);
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-    return data;
+    return parseApiResponse(res);
   }
 
   async function postJson(path, body) {
@@ -279,9 +394,7 @@
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-    return data;
+    return parseApiResponse(res);
   }
 
   function renderDonutChart(slices, total) {
@@ -316,7 +429,7 @@
       </div>`;
   }
 
-  function renderSimpleBarChart(rows, xKey, yKey, label, color = "var(--chart-2)") {
+  function renderSimpleBarChart(rows, xKey, yKey, label, color = "var(--chart-2)", xSuffix = "") {
     if (!rows.length) return `<div class="empty-state">暂无数据</div>`;
     const W = Math.max(460, rows.length * 36), H = 175, padL = 42, padR = 12, padT = 16, padB = 28;
     const innerW = W - padL - padR, innerH = H - padT - padB;
@@ -333,7 +446,7 @@
       const x = padL + i * step + (step - barW) / 2;
       const y = v >= 0 ? zeroY - h : zeroY;
       return `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${barW.toFixed(1)}" height="${h.toFixed(1)}" rx="3" fill="${color}"><title>${esc(r.title || r[xKey])} ${label}: ${v}</title></rect>
-              <text x="${(x + barW / 2).toFixed(1)}" y="${H - 8}" text-anchor="middle" font-size="10" fill="var(--muted)">${esc(r[xKey])}时</text>`;
+              <text x="${(x + barW / 2).toFixed(1)}" y="${H - 8}" text-anchor="middle" font-size="10" fill="var(--muted)">${esc(r[xKey])}${esc(xSuffix)}</text>`;
     }).join("");
     return `<div class="chart-box"><svg viewBox="0 0 ${W} ${H}" style="width:100%;height:175px;">${bars}</svg></div>`;
   }
@@ -379,13 +492,15 @@
       });
       startSyncPolling();
     } catch (err) {
-      alert("触发采集失败：" + err.message);
+      showToast("触发采集失败：" + formatApiError(err), "error");
     }
   }
 
   async function triggerDailyBackfillDates(dates) {
     try {
-      const res = await postJson("/api/sync/backfill_daily", { dates });
+      const payload = { dates };
+      if (state.shop) payload.shop = state.shop;
+      const res = await postJson("/api/sync/backfill_daily", payload);
       updateSyncPill(true, res.message || "补全单日日结中...");
       renderSyncPanel({
         running: true,
@@ -396,7 +511,7 @@
       });
       startSyncPolling();
     } catch (err) {
-      alert("启动单日补全失败：" + err.message);
+      showToast("启动单日补全失败：" + formatApiError(err), "error");
     }
   }
 
@@ -608,6 +723,10 @@
         }, 60);
       });
     }
+  }
+
+  function gotoWatchedCards() {
+    switchToTab("sync", "watchedCards");
   }
 
   function renderSafeMarkdown(mdText) {
@@ -988,10 +1107,38 @@
     const rankPeriod = ["day", "recent7", "recent30"].includes(state.marketRankPeriod) ? state.marketRankPeriod : "day";
     const activeRankWin = rankWindows[rankPeriod] || {};
     const activeRankRows = activeRankWin.rows || [];
-    const rankQuery = (state.marketRankSearch || "").trim().toLowerCase();
-    const filteredRankRows = rankQuery
-      ? activeRankRows.filter((r) => String(r.keyword || "").toLowerCase().includes(rankQuery))
-      : activeRankRows;
+    const getFilteredRankRows = () => {
+      const rankQuery = (state.marketRankSearch || "").trim().toLowerCase();
+      return rankQuery
+        ? activeRankRows.filter((r) => String(r.keyword || "").toLowerCase().includes(rankQuery))
+        : activeRankRows;
+    };
+    const buildMarketRankTableHtml = () => {
+      const rows = getFilteredRankRows();
+      return `
+        <div class="table-wrap" style="max-height:640px;">
+          <table>
+            <thead><tr>
+              <th class="num" style="width:72px;">排名</th>
+              <th>搜索词</th>
+              <th class="num">搜索人气</th>
+              <th class="num">点击率</th>
+              <th class="num">支付转化率</th>
+            </tr></thead>
+            <tbody>
+              ${rows.map((r) => `<tr>
+                <td class="num"><strong>${isNum(r.rank) ? fmtInt(r.rank) : "—"}</strong></td>
+                <td><strong>${esc(r.keyword)}</strong></td>
+                <td class="num">${esc(r.popularity || "—")}</td>
+                <td class="num">${isNum(r.click_rate) ? fmtPct(r.click_rate, 0) : "—"}</td>
+                <td class="num">${esc(r.pay_rate || "—")}</td>
+              </tr>`).join("") || `<tr><td colspan="5" class="empty-state">${activeRankRows.length ? "暂无匹配的搜索词" : "当前周期暂无排行数据"}</td></tr>`}
+            </tbody>
+          </table>
+        </div>
+        <div class="card-sub" style="margin-top:8px;">当前展示 ${fmtInt(rows.length)} / ${fmtInt(activeRankRows.length)} 条</div>`;
+    };
+    const filteredRankRows = getFilteredRankRows();
     const rankDayCount = (rankWindows.day?.rows || []).length;
     const rank7Count = (rankWindows.recent7?.rows || []).length;
     const rank30Count = (rankWindows.recent30?.rows || []).length;
@@ -1026,18 +1173,23 @@
     }).join("");
 
     const activeTab = state.titleTab || "root_analysis";
-    const q = (state.titleSearch || "").trim().toLowerCase();
-    const sk = state.titleSortKey || "uv";
-    const sd = state.titleSortDir || "desc";
-    const sortArrow = (k) => (sk === k ? (sd === "asc" ? " ↑" : " ↓") : "");
+    const sortArrow = (k) => {
+      const sk = state.titleSortKey || "uv";
+      const sd = state.titleSortDir || "desc";
+      return sk === k ? (sd === "asc" ? " ↑" : " ↓") : "";
+    };
 
-    const sortList = (arr) => [...arr].sort((a, b) => {
-      const av = a[sk], bv = b[sk];
-      if (av === null || av === undefined) return 1;
-      if (bv === null || bv === undefined) return -1;
-      const cmp = isNum(av) && isNum(bv) ? Number(av) - Number(bv) : String(av).localeCompare(String(bv), "zh-CN");
-      return sd === "asc" ? cmp : -cmp;
-    });
+    const sortList = (arr) => {
+      const sk = state.titleSortKey || "uv";
+      const sd = state.titleSortDir || "desc";
+      return [...arr].sort((a, b) => {
+        const av = a[sk], bv = b[sk];
+        if (av === null || av === undefined) return 1;
+        if (bv === null || bv === undefined) return -1;
+        const cmp = isNum(av) && isNum(bv) ? Number(av) - Number(bv) : String(av).localeCompare(String(bv), "zh-CN");
+        return sd === "asc" ? cmp : -cmp;
+      });
+    };
 
     // Conditional formatting color scale for conversion rate (Excel-style green -> yellow -> red)
     const rateHeatStyle = (rate, maxRate) => {
@@ -1053,140 +1205,145 @@
 
     const csvUrl = `/api/title.csv?shop=${encodeURIComponent(state.shop || "")}&item_id=${encodeURIComponent(state.hourlyFocusItemId || "")}&start=${encodeURIComponent(win.start)}&end=${encodeURIComponent(win.end)}&tab=${encodeURIComponent(activeTab)}`;
     const needsSearchExport = !data.has_search_export && ["root_analysis", "se_keyword"].includes(activeTab);
-    const sortedRootRows = activeTab === "root_analysis"
-      ? sortList(q ? rootRows.filter((row) => String(row.root || "").toLowerCase().includes(q)) : rootRows)
-      : [];
+    let sortedRootRows = [];
 
-    let tableHtml = "";
-    if (needsSearchExport) {
-      tableHtml = `<div class="empty-state">请重新拉取标题数据，获取生意参谋官方搜索词导出。</div>`;
-    } else if (activeTab === "root_analysis") {
-      const maxRate = Math.max(...rootRows.map((r) => (isNum(r.pay_rate) ? Number(r.pay_rate) : 0)), 0.2);
-      const bodyRows = sortedRootRows.map((r) => {
-        const expanded = state.titleExpandedRoot === r.root;
-        const mainRow = `<tr class="clickable" data-root-expand="${esc(r.root)}">
-          <td>
-            <strong>${esc(r.root)}</strong>
-            ${r.in_title ? "" : `<span class="badge blue" style="margin-left:4px;">自定义</span>`}
-            <span class="sub-code">${expanded ? "▾ 收起" : "▸ 查看"}命中的 ${fmtInt(r.matched_count)} 条搜索词</span>
-          </td>
-          <td class="num"><strong>${fmtInt(r.uv)}</strong></td>
-          <td class="num"><strong>${fmtInt(r.pay_buyers)}</strong></td>
-          <td class="num root-rate-cell" style="${rateHeatStyle(r.pay_rate, maxRate)}">${isNum(r.pay_rate) ? fmtPct(r.pay_rate, 2) : ""}</td>
-          <td class="num">${fmtInt(r.collect_buyers)}</td>
-          <td class="num">${fmtInt(r.cart_cnt)}</td>
-          <td class="num" style="color:var(--muted);">${r.uv > 0 ? fmtRate(r.cart_cnt, r.uv) : "—"}</td>
-        </tr>`;
-        if (!expanded) return mainRow;
-        const mlist = r.matched_keywords || [];
-        const detailHtml = mlist.length
-          ? `<div class="root-detail-tags">${mlist.map((mk) => `<span class="root-detail-tag"><strong>${esc(mk.keyword)}</strong><span>访客 ${fmtInt(mk.uv)}</span><span>成交 ${fmtInt(mk.pay_buyers)}</span><span>${fmtPct(mk.pay_rate, 1)}</span></span>`).join("")}</div>`
-          : `<span class="card-sub">当前入店搜索词中暂无包含「${esc(r.root)}」的搜索词</span>`;
-        return mainRow + `<tr class="root-detail-row"><td colspan="7">${detailHtml}</td></tr>`;
-      }).join("");
+    const buildTitleTableHtml = () => {
+      const q = (state.titleSearch || "").trim().toLowerCase();
+      sortedRootRows = activeTab === "root_analysis"
+        ? sortList(q ? rootRows.filter((row) => String(row.root || "").toLowerCase().includes(q)) : rootRows)
+        : [];
+      if (needsSearchExport) {
+        return `<div class="empty-state">请重新拉取标题数据，获取生意参谋官方搜索词导出。</div>`;
+      }
+      if (activeTab === "root_analysis") {
+        const maxRate = Math.max(...rootRows.map((r) => (isNum(r.pay_rate) ? Number(r.pay_rate) : 0)), 0.2);
+        const bodyRows = sortedRootRows.map((r) => {
+          const expanded = state.titleExpandedRoot === r.root;
+          const mainRow = `<tr class="clickable" data-root-expand="${esc(r.root)}">
+            <td>
+              <strong>${esc(r.root)}</strong>
+              ${r.in_title ? "" : `<span class="badge blue" style="margin-left:4px;">自定义</span>`}
+              <span class="sub-code">${expanded ? "▾ 收起" : "▸ 查看"}命中的 ${fmtInt(r.matched_count)} 条搜索词</span>
+            </td>
+            <td class="num"><strong>${fmtInt(r.uv)}</strong></td>
+            <td class="num"><strong>${fmtInt(r.pay_buyers)}</strong></td>
+            <td class="num root-rate-cell" style="${rateHeatStyle(r.pay_rate, maxRate)}">${isNum(r.pay_rate) ? fmtPct(r.pay_rate, 2) : ""}</td>
+            <td class="num">${fmtInt(r.collect_buyers)}</td>
+            <td class="num">${fmtInt(r.cart_cnt)}</td>
+            <td class="num" style="color:var(--muted);">${r.uv > 0 ? fmtRate(r.cart_cnt, r.uv) : "—"}</td>
+          </tr>`;
+          if (!expanded) return mainRow;
+          const mlist = r.matched_keywords || [];
+          const detailHtml = mlist.length
+            ? `<div class="root-detail-tags">${mlist.map((mk) => `<span class="root-detail-tag"><strong>${esc(mk.keyword)}</strong><span>访客 ${fmtInt(mk.uv)}</span><span>成交 ${fmtInt(mk.pay_buyers)}</span><span>${fmtPct(mk.pay_rate, 1)}</span></span>`).join("")}</div>`
+            : `<span class="card-sub">当前入店搜索词中暂无包含「${esc(r.root)}」的搜索词</span>`;
+          return mainRow + `<tr class="root-detail-row"><td colspan="7">${detailHtml}</td></tr>`;
+        }).join("");
 
-      const totRow = rootTotals.search_term_count ? `
-        <tr class="root-total-row">
-          <td>总计 <span class="sub-code">生意参谋导出 ${fmtInt(rootTotals.search_term_count)} 条搜索词</span></td>
-          <td class="num">${fmtInt(rootTotals.uv)}</td>
-          <td class="num">${fmtInt(rootTotals.pay_buyers)}</td>
-          <td class="num root-rate-cell" style="${rateHeatStyle(rootTotals.pay_rate, maxRate)}">${fmtPct(rootTotals.pay_rate, 2)}</td>
-          <td class="num">${fmtInt(rootTotals.collect_buyers)}</td>
-          <td class="num">${fmtInt(rootTotals.cart_cnt)}</td>
-          <td class="num">${rootTotals.uv > 0 ? fmtRate(rootTotals.cart_cnt, rootTotals.uv) : "—"}</td>
-        </tr>` : "";
+        const totRow = rootTotals.search_term_count ? `
+          <tr class="root-total-row">
+            <td>总计 <span class="sub-code">生意参谋导出 ${fmtInt(rootTotals.search_term_count)} 条搜索词</span></td>
+            <td class="num">${fmtInt(rootTotals.uv)}</td>
+            <td class="num">${fmtInt(rootTotals.pay_buyers)}</td>
+            <td class="num root-rate-cell" style="${rateHeatStyle(rootTotals.pay_rate, maxRate)}">${fmtPct(rootTotals.pay_rate, 2)}</td>
+            <td class="num">${fmtInt(rootTotals.collect_buyers)}</td>
+            <td class="num">${fmtInt(rootTotals.cart_cnt)}</td>
+            <td class="num">${rootTotals.uv > 0 ? fmtRate(rootTotals.cart_cnt, rootTotals.uv) : "—"}</td>
+          </tr>` : "";
 
-      tableHtml = `
-        <div class="toolbar" style="margin-bottom:10px;">
-          <label class="card-sub" for="analysisRootsInput"><strong>分析词根管理</strong></label>
-          <input class="input" id="analysisRootsInput" placeholder="输入词根，用逗号或空格分隔" style="width:220px;" />
-          <button type="button" class="btn" id="addAnalysisRootsBtn">添加词根</button>
-          ${hasCustomRoots ? `<button type="button" class="btn btn-ghost" id="resetAnalysisRootsBtn">恢复默认分词</button>` : ""}
-          ${analysisRoots.length ? `<button type="button" class="btn btn-ghost" id="clearAnalysisRootsBtn">清空词根</button>` : ""}
-          <span class="card-sub">共 ${analysisRoots.length} 个词根 · 仅作用于当前商品</span>
-        </div>
-        <div class="title-chips root-manage-chips" role="group" aria-label="分析词根管理">
-          ${analysisRoots.length ? analysisRoots.map((root) => {
-            const isTitleWord = titleWordSet.has(String(root || "").toLowerCase());
-            return `
-              <span class="title-chip root-manage-chip ${isTitleWord ? "is-title" : "is-custom"}" title="${esc(isTitleWord ? "标题拆出词根（悬停可删除）" : "自定义添加词根（悬停可删除）")}">
-                ${esc(root)}
-                <button type="button" class="root-manage-remove" data-remove-root="${esc(root)}" aria-label="删除词根 ${esc(root)}">×</button>
-              </span>`;
-          }).join("") : `<span class="card-sub">暂无分析词根，可在上方输入添加，或点击「恢复默认分词」</span>`}
-        </div>
-        <div class="table-wrap title-table-wrap">
-          <table>
-            <thead><tr>
-              <th>关键词（词根）</th>
-              <th class="num sortable" data-title-sort="uv">求和项:访客${sortArrow("uv")}</th>
-              <th class="num sortable" data-title-sort="pay_buyers">求和项:成交${sortArrow("pay_buyers")}</th>
-              <th class="num sortable" data-title-sort="pay_rate">转化${sortArrow("pay_rate")}</th>
-              <th class="num sortable" data-title-sort="collect_buyers">求和项:收藏${sortArrow("collect_buyers")}</th>
-              <th class="num sortable" data-title-sort="cart_cnt">求和项:加购${sortArrow("cart_cnt")}</th>
-              <th class="num">加购率</th>
-            </tr></thead>
-            <tbody>
-              ${bodyRows || `<tr><td colspan="7" class="empty-state">${analysisRoots.length ? "暂无匹配的词根分析数据" : "暂无分析词根，请先添加词根或恢复默认分词"}</td></tr>`}
-              ${totRow}
-            </tbody>
-          </table>
-        </div>`;
-    } else if (activeTab === "se_keyword" || activeTab === "core_keyword" || activeTab === "prop_keyword") {
-      const src = activeTab === "se_keyword" ? seList : activeTab === "core_keyword" ? coreList : propList;
-      const filtered = q ? src.filter((r) => String(r.keyword || "").toLowerCase().includes(q)) : src;
-      const sorted = sortList(filtered);
-      tableHtml = `
-        <div class="table-wrap title-table-wrap">
-          <table>
-            <thead><tr>
-              <th>关键词</th>
-              <th class="num sortable" data-title-sort="uv">访客数${sortArrow("uv")}</th>
-              <th class="num sortable" data-title-sort="pay_buyers">支付买家数${sortArrow("pay_buyers")}</th>
-              <th class="num sortable" data-title-sort="pay_rate">支付转化率${sortArrow("pay_rate")}</th>
-              <th class="num sortable" data-title-sort="collect_buyers">商品收藏人数${sortArrow("collect_buyers")}</th>
-              <th class="num sortable" data-title-sort="cart_cnt">加购人数${sortArrow("cart_cnt")}</th>
-            </tr></thead>
-            <tbody>
-              ${sorted.map((r) => `<tr>
-                <td><strong>${esc(r.keyword)}</strong>${r.is_title ? ` <span class="badge blue" style="margin-left:4px;">标题</span>` : ""}</td>
-                <td class="num"><strong>${fmtInt(r.uv)}</strong></td>
-                <td class="num"><strong>${fmtInt(r.pay_buyers)}</strong></td>
-                <td class="num">${fmtPct(r.pay_rate, 2)}</td>
-                <td class="num">${fmtInt(r.collect_buyers)}</td>
-                <td class="num">${fmtInt(r.cart_cnt)}</td>
-              </tr>`).join("") || `<tr><td colspan="6" class="empty-state">暂无匹配的关键词数据</td></tr>`}
-            </tbody>
-          </table>
-        </div>`;
-    } else if (activeTab === "words") {
-      const filtered = q ? words.filter((w) => String(w.word || "").toLowerCase().includes(q)) : words;
-      const sorted = sortList(filtered);
-      tableHtml = `
-        <div class="table-wrap title-table-wrap">
-          <table>
-            <thead><tr>
-              <th>标题分词</th>
-              <th class="num sortable" data-title-sort="uv">搜索引导访客${sortArrow("uv")}</th>
-              <th class="num sortable" data-title-sort="pay_rate">支付转化率${sortArrow("pay_rate")}</th>
-              <th>诊断建议</th>
-            </tr></thead>
-            <tbody>
-              ${sorted.map((w) => {
-                const dead = !isNum(w.uv) || Number(w.uv) === 0;
-                return `<tr>
-                  <td><strong>${esc(w.word)}</strong></td>
-                  <td class="num"><strong>${fmtInt(w.uv)}</strong></td>
-                  <td class="num">${fmtPct(w.pay_rate, 2)}</td>
-                  <td>${dead ? `<span class="badge amber">零引流 · 可考虑替换</span>` : `<span class="badge green">有效引流</span>`}</td>
-                </tr>`;
-              }).join("") || `<tr><td colspan="4" class="empty-state">暂无分词数据</td></tr>`}
-            </tbody>
-          </table>
-        </div>`;
-    } else {
+        return `
+          <div class="toolbar" style="margin-bottom:10px;">
+            <label class="card-sub" for="analysisRootsInput"><strong>分析词根管理</strong></label>
+            <input class="input" id="analysisRootsInput" placeholder="输入词根，用逗号或空格分隔" style="width:220px;" />
+            <button type="button" class="btn" id="addAnalysisRootsBtn">添加词根</button>
+            ${hasCustomRoots ? `<button type="button" class="btn btn-ghost" id="resetAnalysisRootsBtn">恢复默认分词</button>` : ""}
+            ${analysisRoots.length ? `<button type="button" class="btn btn-ghost" id="clearAnalysisRootsBtn">清空词根</button>` : ""}
+            <span class="card-sub">共 ${analysisRoots.length} 个词根 · 仅作用于当前商品</span>
+          </div>
+          <div class="title-chips root-manage-chips" role="group" aria-label="分析词根管理">
+            ${analysisRoots.length ? analysisRoots.map((root) => {
+              const isTitleWord = titleWordSet.has(String(root || "").toLowerCase());
+              return `
+                <span class="title-chip root-manage-chip ${isTitleWord ? "is-title" : "is-custom"}" title="${esc(isTitleWord ? "标题拆出词根（悬停可删除）" : "自定义添加词根（悬停可删除）")}">
+                  ${esc(root)}
+                  <button type="button" class="root-manage-remove" data-remove-root="${esc(root)}" aria-label="删除词根 ${esc(root)}">×</button>
+                </span>`;
+            }).join("") : `<span class="card-sub">暂无分析词根，可在上方输入添加，或点击「恢复默认分词」</span>`}
+          </div>
+          <div class="table-wrap title-table-wrap">
+            <table>
+              <thead><tr>
+                <th>关键词（词根）</th>
+                <th class="num sortable" data-title-sort="uv">求和项:访客${sortArrow("uv")}</th>
+                <th class="num sortable" data-title-sort="pay_buyers">求和项:成交${sortArrow("pay_buyers")}</th>
+                <th class="num sortable" data-title-sort="pay_rate">转化${sortArrow("pay_rate")}</th>
+                <th class="num sortable" data-title-sort="collect_buyers">求和项:收藏${sortArrow("collect_buyers")}</th>
+                <th class="num sortable" data-title-sort="cart_cnt">求和项:加购${sortArrow("cart_cnt")}</th>
+                <th class="num">加购率</th>
+              </tr></thead>
+              <tbody>
+                ${bodyRows || `<tr><td colspan="7" class="empty-state">${analysisRoots.length ? "暂无匹配的词根分析数据" : "暂无分析词根，请先添加词根或恢复默认分词"}</td></tr>`}
+                ${totRow}
+              </tbody>
+            </table>
+          </div>`;
+      }
+      if (activeTab === "se_keyword" || activeTab === "core_keyword" || activeTab === "prop_keyword") {
+        const src = activeTab === "se_keyword" ? seList : activeTab === "core_keyword" ? coreList : propList;
+        const filtered = q ? src.filter((r) => String(r.keyword || "").toLowerCase().includes(q)) : src;
+        const sorted = sortList(filtered);
+        return `
+          <div class="table-wrap title-table-wrap">
+            <table>
+              <thead><tr>
+                <th>关键词</th>
+                <th class="num sortable" data-title-sort="uv">访客数${sortArrow("uv")}</th>
+                <th class="num sortable" data-title-sort="pay_buyers">支付买家数${sortArrow("pay_buyers")}</th>
+                <th class="num sortable" data-title-sort="pay_rate">支付转化率${sortArrow("pay_rate")}</th>
+                <th class="num sortable" data-title-sort="collect_buyers">商品收藏人数${sortArrow("collect_buyers")}</th>
+                <th class="num sortable" data-title-sort="cart_cnt">加购人数${sortArrow("cart_cnt")}</th>
+              </tr></thead>
+              <tbody>
+                ${sorted.map((r) => `<tr>
+                  <td><strong>${esc(r.keyword)}</strong>${r.is_title ? ` <span class="badge blue" style="margin-left:4px;">标题</span>` : ""}</td>
+                  <td class="num"><strong>${fmtInt(r.uv)}</strong></td>
+                  <td class="num"><strong>${fmtInt(r.pay_buyers)}</strong></td>
+                  <td class="num">${fmtPct(r.pay_rate, 2)}</td>
+                  <td class="num">${fmtInt(r.collect_buyers)}</td>
+                  <td class="num">${fmtInt(r.cart_cnt)}</td>
+                </tr>`).join("") || `<tr><td colspan="6" class="empty-state">暂无匹配的关键词数据</td></tr>`}
+              </tbody>
+            </table>
+          </div>`;
+      }
+      if (activeTab === "words") {
+        const filtered = q ? words.filter((w) => String(w.word || "").toLowerCase().includes(q)) : words;
+        const sorted = sortList(filtered);
+        return `
+          <div class="table-wrap title-table-wrap">
+            <table>
+              <thead><tr>
+                <th>标题分词</th>
+                <th class="num sortable" data-title-sort="uv">搜索引导访客${sortArrow("uv")}</th>
+                <th class="num sortable" data-title-sort="pay_rate">支付转化率${sortArrow("pay_rate")}</th>
+                <th>诊断建议</th>
+              </tr></thead>
+              <tbody>
+                ${sorted.map((w) => {
+                  const dead = !isNum(w.uv) || Number(w.uv) === 0;
+                  return `<tr>
+                    <td><strong>${esc(w.word)}</strong></td>
+                    <td class="num"><strong>${fmtInt(w.uv)}</strong></td>
+                    <td class="num">${fmtPct(w.pay_rate, 2)}</td>
+                    <td>${dead ? `<span class="badge amber">零引流 · 可考虑替换</span>` : `<span class="badge green">有效引流</span>`}</td>
+                  </tr>`;
+                }).join("") || `<tr><td colspan="4" class="empty-state">暂无分词数据</td></tr>`}
+              </tbody>
+            </table>
+          </div>`;
+      }
       const filtered = q ? recFlat.filter((r) => String(r.word || "").toLowerCase().includes(q) || String(r.group || "").includes(q)) : recFlat;
-      tableHtml = `
+      return `
         <div class="table-wrap title-table-wrap">
           <table>
             <thead><tr>
@@ -1212,7 +1369,8 @@
             </tbody>
           </table>
         </div>`;
-    }
+    };
+    const tableHtml = buildTitleTableHtml();
 
     const titleSwitcherHtml = renderProductSwitcherCard({
       title: `选择关注商品（共 ${watchedList.length} 款）`,
@@ -1316,7 +1474,7 @@
             </div>
           </div>
 
-          ${tableHtml}
+          <div id="titleTableContainer">${tableHtml}</div>
         ` : `
           <div class="empty-state">
             <div style="margin-bottom:10px;">本地尚未缓存「${esc(win.label)}」的标题与搜索词数据</div>
@@ -1464,32 +1622,12 @@
               <button class="pill ${rankPeriod === "recent30" ? "active" : ""}" data-rank-period="recent30">近 30 天 (${rank30Count})</button>
             </div>
             <input class="input" id="marketRankSearchInput" placeholder="搜索排行词..." value="${esc(state.marketRankSearch || "")}" style="width:170px;" />
-            ${filteredRankRows.length ? `<button type="button" class="btn" id="exportMarketRankBtn">导出当前表格</button>` : ""}
+            <button type="button" class="btn${filteredRankRows.length ? "" : " hidden"}" id="exportMarketRankBtn">导出当前表格</button>
             <button type="button" class="btn" id="fetchMarketRankBtn" ${!activeItem || state.marketRankSyncing ? "disabled" : ""}>${state.marketRankSyncing ? "同步中..." : (marketRank.has_data ? "重新拉取排行" : "立即拉取排行")}</button>
           </div>
         </div>
         ${marketRank.has_data ? `
-          <div class="table-wrap" style="max-height:640px;">
-            <table>
-              <thead><tr>
-                <th class="num" style="width:72px;">排名</th>
-                <th>搜索词</th>
-                <th class="num">搜索人气</th>
-                <th class="num">点击率</th>
-                <th class="num">支付转化率</th>
-              </tr></thead>
-              <tbody>
-                ${filteredRankRows.map((r) => `<tr>
-                  <td class="num"><strong>${isNum(r.rank) ? fmtInt(r.rank) : "—"}</strong></td>
-                  <td><strong>${esc(r.keyword)}</strong></td>
-                  <td class="num">${esc(r.popularity || "—")}</td>
-                  <td class="num">${isNum(r.click_rate) ? fmtPct(r.click_rate, 0) : "—"}</td>
-                  <td class="num">${esc(r.pay_rate || "—")}</td>
-                </tr>`).join("") || `<tr><td colspan="5" class="empty-state">${activeRankRows.length ? "暂无匹配的搜索词" : "当前周期暂无排行数据"}</td></tr>`}
-              </tbody>
-            </table>
-          </div>
-          <div class="card-sub" style="margin-top:8px;">当前展示 ${fmtInt(filteredRankRows.length)} / ${fmtInt(activeRankRows.length)} 条</div>
+          <div id="marketRankTableContainer">${buildMarketRankTableHtml()}</div>
         ` : `
           <div class="empty-state">
             ${state.marketRankSyncing
@@ -1509,7 +1647,7 @@
       if (state.titlePreset === "history") state.titlePreset = "7";
       renderWatchedTitle();
     }));
-    $("titleGotoWatchBtn")?.addEventListener("click", () => switchToTab("sync"));
+    $("titleGotoWatchBtn")?.addEventListener("click", gotoWatchedCards);
     $("titlePresetToggle")?.querySelectorAll(".pill").forEach((btn) => btn.addEventListener("click", () => {
       state.titlePreset = btn.dataset.preset;
       renderWatchedTitle();
@@ -1580,25 +1718,6 @@
     $("exportRootTableBtn")?.addEventListener("click", () => {
       downloadRootTable(sortedRootRows, rootTotals, `词根分析_${data.item_id}_${win.start}_${win.end}.csv`);
     });
-    $("titleSearchInput")?.addEventListener("input", (e) => {
-      state.titleSearch = e.target.value;
-      const pos = e.target.selectionStart;
-      renderWatchedTitle().then(() => {
-        const el = $("titleSearchInput");
-        if (el) { el.focus(); el.setSelectionRange(pos, pos); }
-      });
-    });
-    document.querySelectorAll("th[data-title-sort]").forEach((th) => th.addEventListener("click", () => {
-      const k = th.dataset.titleSort;
-      if (state.titleSortKey === k) state.titleSortDir = state.titleSortDir === "desc" ? "asc" : "desc";
-      else { state.titleSortKey = k; state.titleSortDir = "desc"; }
-      renderWatchedTitle();
-    }));
-    document.querySelectorAll("tr[data-root-expand]").forEach((tr) => tr.addEventListener("click", () => {
-      const rw = tr.dataset.rootExpand;
-      state.titleExpandedRoot = state.titleExpandedRoot === rw ? "" : rw;
-      renderWatchedTitle();
-    }));
     const saveAnalysisRoots = async (nextRoots, { reset = false, keepDraft = null, focusInput = false } = {}) => {
       if (!activeItem) return;
       try {
@@ -1643,20 +1762,51 @@
       }
       await saveAnalysisRoots(nextRoots, { keepDraft: "", focusInput: true });
     };
-    $("addAnalysisRootsBtn")?.addEventListener("click", addAnalysisRoots);
-    $("analysisRootsInput")?.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" && !e.isComposing) addAnalysisRoots();
-    });
-    document.querySelectorAll(".root-manage-remove").forEach((btn) => btn.addEventListener("click", async () => {
+    const updateTitleTableLocal = () => {
+      const box = $("titleTableContainer");
+      if (!box) return;
       const draft = $("analysisRootsInput")?.value || "";
-      const nextRoots = analysisRoots.filter((root) => root !== btn.dataset.removeRoot);
-      await saveAnalysisRoots(nextRoots, { keepDraft: draft });
-    }));
-    $("clearAnalysisRootsBtn")?.addEventListener("click", () => {
-      saveAnalysisRoots([], { keepDraft: "", focusInput: true });
-    });
-    $("resetAnalysisRootsBtn")?.addEventListener("click", () => {
-      saveAnalysisRoots(null, { reset: true });
+      box.innerHTML = buildTitleTableHtml();
+      const restored = $("analysisRootsInput");
+      if (restored && draft) restored.value = draft;
+      bindTitleTableEvents();
+    };
+    const bindTitleTableEvents = () => {
+      const box = $("titleTableContainer");
+      if (!box) return;
+      box.querySelectorAll("th[data-title-sort]").forEach((th) => th.addEventListener("click", () => {
+        const k = th.dataset.titleSort;
+        if (state.titleSortKey === k) state.titleSortDir = state.titleSortDir === "desc" ? "asc" : "desc";
+        else { state.titleSortKey = k; state.titleSortDir = "desc"; }
+        updateTitleTableLocal();
+      }));
+      box.querySelectorAll("tr[data-root-expand]").forEach((tr) => tr.addEventListener("click", () => {
+        const rw = tr.dataset.rootExpand;
+        state.titleExpandedRoot = state.titleExpandedRoot === rw ? "" : rw;
+        updateTitleTableLocal();
+      }));
+      $("addAnalysisRootsBtn")?.addEventListener("click", addAnalysisRoots);
+      $("analysisRootsInput")?.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && !e.isComposing) addAnalysisRoots();
+      });
+      box.querySelectorAll(".root-manage-remove").forEach((btn) => btn.addEventListener("click", async () => {
+        const draft = $("analysisRootsInput")?.value || "";
+        const nextRoots = analysisRoots.filter((root) => root !== btn.dataset.removeRoot);
+        await saveAnalysisRoots(nextRoots, { keepDraft: draft });
+      }));
+      $("clearAnalysisRootsBtn")?.addEventListener("click", () => {
+        saveAnalysisRoots([], { keepDraft: "", focusInput: true });
+      });
+      $("resetAnalysisRootsBtn")?.addEventListener("click", () => {
+        saveAnalysisRoots(null, { reset: true });
+      });
+    };
+    bindTitleTableEvents();
+    bindImeSearchInput($("titleSearchInput"), {
+      onSearch: (val) => {
+        state.titleSearch = val;
+        updateTitleTableLocal();
+      },
     });
 
     const doFetch = async (btnEl) => {
@@ -1789,19 +1939,22 @@
       state.marketRankPeriod = btn.dataset.rankPeriod;
       renderWatchedTitle();
     }));
-    $("marketRankSearchInput")?.addEventListener("input", (e) => {
-      state.marketRankSearch = e.target.value;
-      const pos = e.target.selectionStart;
-      renderWatchedTitle().then(() => {
-        const el = $("marketRankSearchInput");
-        if (el) { el.focus(); el.setSelectionRange(pos, pos); }
-      });
+    bindImeSearchInput($("marketRankSearchInput"), {
+      onSearch: (val) => {
+        state.marketRankSearch = val;
+        const box = $("marketRankTableContainer");
+        if (box) box.innerHTML = buildMarketRankTableHtml();
+        const exportBtn = $("exportMarketRankBtn");
+        if (exportBtn) exportBtn.classList.toggle("hidden", getFilteredRankRows().length === 0);
+      },
     });
     $("exportMarketRankBtn")?.addEventListener("click", () => {
+      const rows = getFilteredRankRows();
+      if (!rows.length) return;
       const pName = rankPeriod === "day" ? "日" : rankPeriod === "recent7" ? "近7天" : "近30天";
       const safeCate = String(rankCateLabel || marketRank.cate_id || "类目").replace(/[\\/:*?"<>|\s>]+/g, "_");
       const safeDate = String(rankDateLabel || "").replace(/\s*~\s*/g, "_");
-      downloadMarketRankTable(filteredRankRows, rankDateLabel, `搜索排行_${safeCate}_${pName}_${safeDate}.csv`);
+      downloadMarketRankTable(rows, rankDateLabel, `搜索排行_${safeCate}_${pName}_${safeDate}.csv`);
     });
     $("fetchMarketRankBtn")?.addEventListener("click", () => triggerMarketRankFetch(true));
     $("emptyFetchMarketRankBtn")?.addEventListener("click", () => triggerMarketRankFetch(true));
@@ -2023,7 +2176,7 @@
       state.watchedAdsItemId = iid;
       renderWatchedSku();
     }));
-    $("skuGotoWatchBtn")?.addEventListener("click", () => switchToTab("sync"));
+    $("skuGotoWatchBtn")?.addEventListener("click", gotoWatchedCards);
     $("skuPresetToggle")?.querySelectorAll(".pill").forEach((btn) => btn.addEventListener("click", () => {
       state.skuPreset = btn.dataset.preset;
       renderWatchedSku();
@@ -2278,11 +2431,11 @@
       <div class="grid-2">
         <div class="card">
           <div class="card-header"><div class="card-title">单品每日访客趋势</div></div>
-          ${renderSimpleBarChart(uvChartRows, "day", "val", "单品访客", "var(--chart-1)")}
+          ${renderSimpleBarChart(uvChartRows, "day", "val", "单品访客", "var(--chart-1)", "")}
         </div>
         <div class="card">
           <div class="card-header"><div class="card-title">单品每日直通车花费趋势</div></div>
-          ${renderSimpleBarChart(spendChartRows, "day", "val", "直通车花费", "var(--chart-2)")}
+          ${renderSimpleBarChart(spendChartRows, "day", "val", "直通车花费", "var(--chart-2)", "")}
         </div>
       </div>`;
 
@@ -2299,11 +2452,7 @@
       state.dailyPaidDate = "";
       renderWatchedDaily();
     }));
-    $("dailyGotoWatchBtn")?.addEventListener("click", () => {
-      state.tab = "sync";
-      $("mainNav").querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.tab === "sync"));
-      renderActiveTab();
-    });
+    $("dailyGotoWatchBtn")?.addEventListener("click", gotoWatchedCards);
     $("dailyEditAliasBtn")?.addEventListener("click", async () => {
       if (!activeLink) return;
       const next = prompt(`修改商品 ${activeLink.item_id} 的备注简称（留空则清除备注）：`, activeLink.alias || "");
@@ -2326,7 +2475,9 @@
     });
     $("backfillDailyBtn")?.addEventListener("click", async () => {
       try {
-        const res = await postJson("/api/sync/backfill_daily", { lookback_days: 30 });
+        const payload = { lookback_days: 30 };
+        if (state.shop) payload.shop = state.shop;
+        const res = await postJson("/api/sync/backfill_daily", payload);
         updateSyncPill(true, res.message || "补全往日日结中...");
         renderSyncPanel({
           running: true,
@@ -2337,7 +2488,7 @@
         });
         startSyncPolling();
       } catch (err) {
-        alert("启动日结补全失败：" + err.message);
+        showToast("启动日结补全失败：" + formatApiError(err), "error");
       }
     });
     document.querySelectorAll("tr[data-daily-paid-date]").forEach((tr) => tr.addEventListener("click", () => {
@@ -2617,11 +2768,11 @@
         <div class="grid-2" style="margin-top:14px;">
           <div>
             <div class="card-sub" style="margin-bottom:6px;">每整点${modeLabel}访客</div>
-            ${renderSimpleBarChart(uvChartRows, "hour", "val", `${modeLabel}访客`, "var(--chart-1)")}
+            ${renderSimpleBarChart(uvChartRows, "hour", "val", `${modeLabel}访客`, "var(--chart-1)", "时")}
           </div>
           <div>
             <div class="card-sub" style="margin-bottom:6px;">每整点${modeLabel}直通车花费</div>
-            ${renderSimpleBarChart(spendChartRows, "hour", "val", `${modeLabel}直通车花费`, "var(--chart-2)")}
+            ${renderSimpleBarChart(spendChartRows, "hour", "val", `${modeLabel}直通车花费`, "var(--chart-2)", "时")}
           </div>
         </div>
       </div>
@@ -2686,11 +2837,7 @@
         renderWatched();
       } catch (err) { alert(err.message); }
     });
-    $("gotoSyncWatchBtn")?.addEventListener("click", () => {
-      state.tab = "sync";
-      $("mainNav").querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.tab === "sync"));
-      renderActiveTab();
-    });
+    $("gotoSyncWatchBtn")?.addEventListener("click", gotoWatchedCards);
     $("toggleThBtn")?.addEventListener("click", () => { state.showThresholdEditor = !state.showThresholdEditor; renderWatched(); });
     $("closeThBtn")?.addEventListener("click", () => { state.showThresholdEditor = false; renderWatched(); });
     $("saveThBtn")?.addEventListener("click", async () => {
@@ -2705,18 +2852,334 @@
     });
   }
 
+  function watchedCardsMarkup() {
+    return `
+      <section class="card watched-cards" id="watchedCards" aria-labelledby="watchedCardsTitle">
+        <div class="card-header">
+          <div>
+            <div class="auth-heading">
+              <h2 class="card-title" id="watchedCardsTitle"></h2>
+              <span class="badge blue">拖拽调整顺序 · 全局看板与通知同步生效</span>
+            </div>
+            <div class="card-sub">拖动卡片或点击前移/后移即可排序，小时报、日报、SKU、标题、投流及 Bark、飞书、钉钉通知会同步更新。</div>
+          </div>
+          <button class="btn btn-primary" type="button" data-watch-action="add">+ 添加关注商品</button>
+        </div>
+        <div class="watched-card-grid"></div>
+        <p class="watched-status" role="status"></p>
+      </section>
+
+      <dialog class="watch-dialog watch-add-dialog" id="watchAddDialog" aria-labelledby="watchAddTitle">
+        <div class="watch-dialog-header">
+          <h2 class="card-title" id="watchAddTitle">添加关注商品</h2>
+          <form method="dialog"><button class="btn" aria-label="关闭添加关注商品">关闭</button></form>
+        </div>
+        <form class="watch-dialog-body watch-add-form" id="watchAddForm">
+          <label>从本店主档选择
+            <select class="select" id="watchCandidateSel"></select>
+          </label>
+          <label>商品 ID
+            <input class="input" id="watchItemIdInput" inputmode="numeric" pattern="[0-9]+" required placeholder="可直接输入数字商品 ID" />
+          </label>
+          <label>备注（可选）
+            <input class="input" id="watchAliasInput" placeholder="如 188 主推" />
+          </label>
+          <div class="toolbar">
+            <button class="btn btn-primary" type="submit">添加关注商品</button>
+            <span class="watch-form-error" role="alert"></span>
+          </div>
+        </form>
+      </dialog>`;
+  }
+
+  function bindWatchedCards(initialData, shop, renderSummary) {
+    const section = $("watchedCards");
+    const title = $("watchedCardsTitle");
+    const grid = section?.querySelector(".watched-card-grid");
+    const status = section?.querySelector(".watched-status");
+    const dialog = $("watchAddDialog");
+    const form = $("watchAddForm");
+    const select = $("watchCandidateSel");
+    const idInput = $("watchItemIdInput");
+    const aliasInput = $("watchAliasInput");
+    const formError = form?.querySelector(".watch-form-error");
+    if (!section || !title || !grid) return null;
+
+    let data = initialData || {};
+    let items = data.items || [];
+    let busy = false;
+    let editing = null;
+    let dragSource = null;
+    let dragTarget = null;
+    const resolveShop = () => (shop || data.shop || undefined);
+
+    function renderCards(focusId, focusAction) {
+      title.textContent = `关注商品卡（${items.length} 款）`;
+      renderSummary(items);
+      const cannotAdd = busy || editing !== null;
+      const addHeaderBtn = section.querySelector('[data-watch-action="add"]');
+      if (addHeaderBtn) addHeaderBtn.disabled = cannotAdd;
+      grid.innerHTML = items.map((item, index) => {
+        const id = esc(item.item_id);
+        const fullTitle = esc(item.title || item.item_id);
+        const isEditing = editing === item.item_id;
+        const disabled = busy || editing !== null ? "disabled" : "";
+        return `
+          <article class="watched-product-card" data-watch-id="${id}" draggable="${!busy && editing === null}">
+            <div class="watched-product-top">
+              <span class="badge watched-rank${index === 0 ? " watched-rank-first" : ""}">#${index + 1}</span>
+              <span class="watched-drag-handle" title="拖动排序" aria-hidden="true">⋮⋮</span>
+              <span class="badge ${item.qn_state === "出售中" ? "green" : ""}">${esc(item.qn_state || "主档无状态")}</span>
+            </div>
+            <div class="watched-product-main">
+              <div class="watched-product-thumb" aria-hidden="true">
+                <span>无图</span>
+                ${item.pict_url ? `<img src="${esc(item.pict_url)}" alt="" referrerpolicy="no-referrer" draggable="false" />` : ""}
+              </div>
+              <div class="watched-product-meta">
+                ${isEditing ? `
+                  <form class="watched-alias-form">
+                    <input class="input" aria-label="商品备注" value="${esc(item.alias || "")}" placeholder="填写备注" ${busy ? "disabled" : ""} />
+                    <button class="btn" type="submit" ${busy ? "disabled" : ""}>保存</button>
+                    <button class="btn btn-ghost" type="button" data-watch-action="cancel" ${busy ? "disabled" : ""}>取消</button>
+                  </form>` : `
+                  <div class="watched-alias-line">
+                    <strong title="${esc(item.alias || item.title || item.item_id)}">${esc(item.alias || item.title || item.item_id)}</strong>
+                    <button class="btn btn-ghost" type="button" data-watch-action="edit" ${disabled}>编辑</button>
+                  </div>`}
+                <div class="watched-product-title" title="${fullTitle}">${fullTitle}</div>
+                <div class="watched-product-id">ID: ${id}</div>
+              </div>
+            </div>
+            <div class="watched-product-actions">
+              <button class="btn" type="button" data-watch-action="previous" ${index === 0 ? "disabled" : disabled}>← 前移</button>
+              <button class="btn" type="button" data-watch-action="next" ${index === items.length - 1 ? "disabled" : disabled}>后移 →</button>
+              <button class="btn btn-ghost watched-remove" type="button" data-watch-action="remove" ${disabled}>移除</button>
+            </div>
+          </article>`;
+      }).join("") + `<button class="watched-add-card" type="button" data-watch-action="add" ${cannotAdd ? "disabled" : ""}>+ 添加关注商品</button>`;
+
+      if (focusId) {
+        const card = [...(grid.querySelectorAll("[data-watch-id]") || [])].find((node) => node.dataset.watchId === focusId);
+        const control = focusAction === "input" ? card?.querySelector("input") : card?.querySelector(`[data-watch-action="${focusAction}"]:enabled`);
+        (control || card?.querySelector("[data-watch-action=edit]"))?.focus?.();
+      }
+    }
+
+    grid.addEventListener("error", (event) => {
+      if (typeof HTMLImageElement !== "undefined" && event.target instanceof HTMLImageElement) event.target.hidden = true;
+    }, true);
+
+    function updateData(result) {
+      data = result || {};
+      items = data.items || [];
+    }
+
+    async function reorder(from, to, focusId, focusAction) {
+      if (busy || editing !== null || from === to || from < 0 || to < 0 || to >= items.length) return;
+      const previous = items;
+      items = [...previous];
+      items.splice(to, 0, ...items.splice(from, 1));
+      busy = true;
+      if (status) status.textContent = "正在保存排序…";
+      renderCards();
+      try {
+        const res = await postJson("/api/watched", {
+          action: "reorder",
+          shop: resolveShop(),
+          item_ids: items.map((w) => w.item_id),
+        });
+        updateData(res);
+        if (status) status.textContent = "✓ 排序已保存 · 全局看板与通知已同步";
+        showToast("排序已保存 · 全局看板与通知已同步", "success");
+      } catch (err) {
+        items = previous;
+        if (status) status.textContent = "";
+        showToast("排序保存失败：" + formatApiError(err), "error");
+      } finally {
+        busy = false;
+        renderCards(focusId, focusAction);
+      }
+    }
+
+    section.addEventListener("click", async (event) => {
+      const button = event.target?.closest?.("[data-watch-action]");
+      if (!button || busy) return;
+      const action = button.dataset.watchAction;
+      if (action === "add") {
+        form?.reset?.();
+        if (formError) formError.textContent = "";
+        const existing = new Set(items.map((item) => item.item_id));
+        if (select) {
+          select.innerHTML = `<option value="">选择商品或输入 ID</option>` + (data.candidates || [])
+            .filter((item) => !existing.has(item.item_id))
+            .map((item) => `<option value="${esc(item.item_id)}">${esc(item.state ? `[${item.state}] ` : "")}${esc(item.title || item.item_id)} (${esc(item.item_id)})</option>`)
+            .join("");
+        }
+        dialog?.showModal?.();
+        return;
+      }
+      const card = button.closest("[data-watch-id]");
+      const iid = card?.dataset?.watchId;
+      const index = items.findIndex((item) => item.item_id === iid);
+      if (index < 0) return;
+      if (action === "edit" || action === "cancel") {
+        editing = action === "edit" ? iid : null;
+        renderCards(iid, editing ? "input" : "edit");
+      } else if (action === "previous" || action === "next") {
+        await reorder(index, index + (action === "previous" ? -1 : 1), iid, action);
+      } else if (action === "remove") {
+        const label = items[index].alias || items[index].title || iid;
+        if (!confirm(`确定移除关注商品「${label}」？`)) return;
+        busy = true;
+        renderCards();
+        try {
+          updateData(await postJson("/api/watched", { action: "remove", shop: resolveShop(), item_id: iid }));
+          if (status) status.textContent = "已移除关注商品";
+          showToast(`已移除关注商品「${label}」`, "info");
+        } catch (err) {
+          showToast("移除失败：" + formatApiError(err), "error");
+        } finally {
+          busy = false;
+          renderCards();
+        }
+      }
+    });
+
+    grid.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (busy || editing === null) return;
+      const input = event.target.querySelector("input");
+      const button = event.target.querySelector("button[type=submit]");
+      const iid = editing;
+      busy = true;
+      if (input) input.readOnly = true;
+      if (button) button.disabled = true;
+      try {
+        updateData(await postJson("/api/watched", { action: "update_alias", shop: resolveShop(), item_id: iid, alias: (input?.value || "").trim() }));
+        editing = null;
+        if (status) status.textContent = "备注已保存";
+        showToast("备注已保存", "success");
+        busy = false;
+        renderCards(iid, "edit");
+      } catch (err) {
+        showToast("保存备注失败：" + formatApiError(err), "error");
+        if (input) input.readOnly = false;
+        if (button) button.disabled = false;
+      } finally {
+        busy = false;
+      }
+    });
+
+    select?.addEventListener("change", () => {
+      if (select.value && idInput) idInput.value = select.value;
+    });
+    idInput?.addEventListener("input", () => {
+      if (select && select.value !== idInput.value) select.value = "";
+    });
+    dialog?.addEventListener("cancel", (event) => {
+      if (busy) event.preventDefault();
+    });
+    form?.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (busy) return;
+      const iid = (idInput?.value || "").trim();
+      if (!/^[0-9]+$/.test(iid) || items.some((item) => item.item_id === iid)) {
+        if (formError) formError.textContent = /^[0-9]+$/.test(iid) ? "该商品已在关注列表中" : "请输入纯数字商品 ID";
+        return;
+      }
+      const controls = [...(dialog?.querySelectorAll("input, select, button") || [])];
+      busy = true;
+      controls.forEach((node) => { node.disabled = true; });
+      if (formError) formError.textContent = "正在校验商品…";
+      try {
+        const res = await postJson("/api/watched", {
+          action: "add",
+          shop: resolveShop(),
+          item_id: iid,
+          alias: (aliasInput?.value || "").trim(),
+        });
+        if (!state.shop && res?.added?.shop) state.shop = res.added.shop;
+        updateData(res);
+        if (section.isConnected !== false) state.hourlyFocusItemId = iid;
+        dialog?.close?.();
+        if (status) status.textContent = "已添加关注商品";
+        showToast("已添加关注商品", "success");
+      } catch (err) {
+        if (formError) formError.textContent = formatApiError(err);
+      } finally {
+        busy = false;
+        controls.forEach((node) => { node.disabled = false; });
+        if (!dialog?.open) renderCards(iid, "edit");
+      }
+    });
+
+    function clearDrag() {
+      dragSource?.classList?.remove("is-drag-source");
+      dragTarget?.classList?.remove("is-drop-target");
+      dragSource = dragTarget = null;
+    }
+
+    grid.addEventListener("dragstart", (event) => {
+      const card = event.target?.closest?.("[data-watch-id]");
+      if (!card || busy || editing !== null || event.target?.closest?.("input, button")) {
+        event.preventDefault();
+        return;
+      }
+      dragSource = card;
+      if (event.dataTransfer) {
+        event.dataTransfer.effectAllowed = "move";
+        event.dataTransfer.setData("text/plain", card.dataset.watchId);
+      }
+      card.classList.add("is-drag-source");
+    });
+    grid.addEventListener("dragover", (event) => {
+      const target = event.target?.closest?.("[data-watch-id]");
+      if (!dragSource) return;
+      if (target !== dragTarget) {
+        dragTarget?.classList?.remove("is-drop-target");
+        dragTarget = target !== dragSource ? target : null;
+        dragTarget?.classList?.add("is-drop-target");
+      }
+      if (dragTarget) {
+        event.preventDefault();
+        if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+      }
+    });
+    grid.addEventListener("dragleave", (event) => {
+      if (dragTarget?.contains?.(event.target) && !dragTarget.contains(event.relatedTarget)) {
+        dragTarget.classList.remove("is-drop-target");
+        dragTarget = null;
+      }
+    });
+    grid.addEventListener("drop", (event) => {
+      const target = event.target?.closest?.("[data-watch-id]");
+      if (!dragSource || !target || target === dragSource) return;
+      event.preventDefault();
+      const from = items.findIndex((item) => item.item_id === dragSource.dataset.watchId);
+      const to = items.findIndex((item) => item.item_id === target.dataset.watchId);
+      clearDrag();
+      void reorder(from, to);
+    });
+    grid.addEventListener("dragend", clearDrag);
+    renderCards();
+    return { reorder, getItems: () => items };
+  }
+
   async function renderSyncCenter() {
+    const shop = state.shop;
+    const startTab = state.tab;
     const [jobsData, statusData, watchData] = await Promise.all([
       api("/api/jobs"),
       api("/api/sync/status"),
-      api("/api/watched", { shop: state.shop }),
+      api("/api/watched", { shop }),
     ]);
+    if (state.tab !== startTab || state.shop !== shop) return;
     const jobs = jobsData.jobs || [];
     const caps = jobsData.capabilities || [];
     const scheduler = jobsData.scheduler || {};
     const runs = statusData.runs || [];
-    const watchedList = watchData.items || [];
-    const candidates = watchData.candidates || [];
+    const watchedCount = (watchData.items || []).length;
 
     const capById = Object.fromEntries(caps.map((c) => [c.id, c]));
     const displayJobName = (job) => (
@@ -2758,9 +3221,9 @@
       cli: "命令行",
     }[t] || t || "—");
 
-    const estimateSecondsPerLink = (job) => {
+    const estimateSecondsPerLink = (job, count) => {
       const itemCnt = job.target_mode === "watched"
-        ? Math.max(1, watchedList.length)
+        ? Math.max(1, count)
         : (job.target_mode === "custom" ? Math.max(1, (job.custom_items || "").split(",").filter((x) => x.trim()).length) : 1);
       let totalSec = 0;
       for (const cid of (job.capabilities || [])) {
@@ -2771,19 +3234,19 @@
       return Math.max(1, Math.round(totalSec / itemCnt));
     };
 
-    const targetLabel = (job) => {
-      if (job.target_mode === "watched") return `全部关注商品（${watchedList.length} 款）`;
+    const targetLabel = (job, count) => {
+      if (job.target_mode === "watched") return `全部关注商品（${count} 款）`;
       if (job.target_mode === "custom") {
         const ids = (job.custom_items || "").split(",").map((x) => x.trim()).filter(Boolean);
         return `指定商品（${ids.length} 款）`;
       }
       return "全店";
     };
+    const targetSummary = (job, count) => `${targetLabel(job, count)} · 约 ${estimateSecondsPerLink(job, count)} 秒/链接`;
 
     const renderJobCard = (job) => {
       const isHourly = !!job.schedule_hourly;
       const last = lastRunByJob[job.job_id];
-      const estPerLink = estimateSecondsPerLink(job);
       const shownName = displayJobName(job);
       const shownDesc = displayJobDesc(job);
       const capRows = (job.capabilities || []).map((cid) => {
@@ -2807,7 +3270,7 @@
         : "仅手动执行";
 
       return `
-        <div class="sync-task-card ${isHourly ? "auto-hourly" : "manual"}">
+        <div class="sync-task-card ${isHourly ? "auto-hourly" : "manual"}" data-job-id="${esc(job.job_id)}">
           <div class="sync-task-head">
             <div>
               <div class="sync-task-name">${esc(shownName)}</div>
@@ -2824,7 +3287,7 @@
             </div>
             <div class="sync-meta-item">
               <span class="sync-meta-label">范围与耗时</span>
-              <span class="sync-meta-val">${esc(targetLabel(job))} · 约 ${estPerLink} 秒/链接</span>
+              <span class="sync-meta-val" ${job.target_mode === "watched" ? `data-watched-job-target="${esc(job.job_id)}"` : ""}>${esc(targetSummary(job, watchedCount))}</span>
             </div>
           </div>
           <div class="sync-cap-list">
@@ -2849,13 +3312,14 @@
     const dailyLast = lastRunByJob.daily_backfill;
     const dailyTimesStr = (scheduler.daily_times || ["09:05", "12:05"]).join(" / ");
     const hourlyJobs = jobs.filter((j) => j.schedule_hourly);
+    const manualJobs = jobs.filter((j) => !j.schedule_hourly);
 
     $("viewRoot").innerHTML = `
       <div class="card">
         <div class="card-header">
           <div>
-            <div class="card-title">关注商品 · 自动定时采集任务</div>
-            <div class="card-sub">仅展示按时间自动运行的任务；SKU、标题词根等按需数据请在对应页面点击按钮拉取</div>
+            <div class="card-title">关注商品 · 采集任务</div>
+            <div class="card-sub">区分自动整点调度任务与仅手动触发任务；SKU、标题词根等按需数据也可在对应页面点击按钮拉取</div>
           </div>
           <div class="toolbar">
             ${scheduler.hourly_builtin_enabled
@@ -2863,79 +3327,92 @@
               : scheduler.hourly_scheduler_source === "launchd"
                 ? `<span class="badge green">系统 launchd 整点调度已启用</span>`
                 : `<span class="badge">整点调度已手动关闭</span>`}
-            <button class="btn" id="openNewJobBtn">+ 新建定时任务</button>
+            <button class="btn" id="openNewJobBtn">+ 新建采集任务</button>
             <button class="btn btn-primary" id="syncWatchedNowBtn">立即采集关注商品</button>
           </div>
         </div>
 
-        <div class="sync-watch-chips">
-          <span class="muted">当前关注商品（${watchedList.length} 款）：</span>
-          ${watchedList.length
-            ? watchedList.map((w) => `
-                <span class="sync-watch-chip" title="${esc(w.title)}">
-                  <span>${esc(w.alias || (w.title || w.item_id).slice(0, 14))}</span>
-                  <span class="sync-watch-chip-id">${esc(w.item_id)}</span>
-                </span>`).join("")
-            : `<span class="muted">暂未添加关注商品，请在下方添加</span>`}
-        </div>
+        <div class="sync-watch-chips" id="syncWatchChips"></div>
 
-        <div class="sync-plan-grid">
-          ${hourlyJobs.map(renderJobCard).join("")}
+        <div class="sync-group-block" id="syncAutoJobsGroup">
+          <div class="sync-group-head">
+            <div class="sync-group-title">
+              <span>自动整点调度任务</span>
+              <span class="badge green">${hourlyJobs.length + 1} 项</span>
+            </div>
+            <span class="card-sub">按整点与每日定时自动执行</span>
+          </div>
+          <div class="sync-plan-grid">
+            ${hourlyJobs.map(renderJobCard).join("")}
 
-          <div class="sync-task-card auto-daily">
-            <div class="sync-task-head">
-              <div>
-                <div class="sync-task-name">关注商品-日报</div>
-                <div class="sync-task-desc">自动抓取昨日及近 ${scheduler.daily_lookback_days || 7} 天已结算日结数据，供「关注商品 · 日报」查看</div>
+            <div class="sync-task-card auto-daily">
+              <div class="sync-task-head">
+                <div>
+                  <div class="sync-task-name">关注商品-日报</div>
+                  <div class="sync-task-desc">自动抓取昨日及近 ${scheduler.daily_lookback_days || 7} 天已结算日结数据，供「关注商品 · 日报」查看</div>
+                </div>
+                <span class="badge blue">每天 ${esc(dailyTimesStr)}</span>
               </div>
-              <span class="badge blue">每天 ${esc(dailyTimesStr)}</span>
-            </div>
-            <div class="sync-task-meta">
-              <div class="sync-meta-item">
-                <span class="sync-meta-label">运行时间</span>
-                <span class="sync-meta-val">每天 09:05（缺失 12:05 补抓）</span>
-              </div>
-              <div class="sync-meta-item">
-                <span class="sync-meta-label">抓取范围</span>
-                <span class="sync-meta-val">全店日结单品与推广计划</span>
-              </div>
-            </div>
-            <div class="sync-cap-list">
-              <div class="sync-cap-list-title">会执行的数据抓取（3 项）</div>
-              <div class="sync-cap-row">
-                <span class="badge blue">生意参谋</span>
-                <div class="sync-cap-row-main">
-                  <div class="sync-cap-row-title">商品日结核心指标</div>
-                  <div class="sync-cap-row-fields">已结算访客、支付金额、支付人数、加购、收藏、转化率、客单价</div>
+              <div class="sync-task-meta">
+                <div class="sync-meta-item">
+                  <span class="sync-meta-label">运行时间</span>
+                  <span class="sync-meta-val">每天 09:05（缺失 12:05 补抓）</span>
+                </div>
+                <div class="sync-meta-item">
+                  <span class="sync-meta-label">抓取范围</span>
+                  <span class="sync-meta-val">全店日结单品与推广计划</span>
                 </div>
               </div>
-              <div class="sync-cap-row">
-                <span class="badge blue">生意参谋</span>
-                <div class="sync-cap-row-main">
-                  <div class="sync-cap-row-title">单品日结流量来源（手淘搜索-商品及其他）</div>
-                  <div class="sync-cap-row-fields">无线端「手淘搜索-商品及其他」已结算访客与支付人数，与小时报完全同口径</div>
+              <div class="sync-cap-list">
+                <div class="sync-cap-list-title">会执行的数据抓取（3 项）</div>
+                <div class="sync-cap-row">
+                  <span class="badge blue">生意参谋</span>
+                  <div class="sync-cap-row-main">
+                    <div class="sync-cap-row-title">商品日结核心指标</div>
+                    <div class="sync-cap-row-fields">已结算访客、支付金额、支付人数、加购、收藏、转化率、客单价</div>
+                  </div>
+                </div>
+                <div class="sync-cap-row">
+                  <span class="badge blue">生意参谋</span>
+                  <div class="sync-cap-row-main">
+                    <div class="sync-cap-row-title">单品日结流量来源（手淘搜索-商品及其他）</div>
+                    <div class="sync-cap-row-fields">无线端「手淘搜索-商品及其他」已结算访客与支付人数，与小时报完全同口径</div>
+                  </div>
+                </div>
+                <div class="sync-cap-row">
+                  <span class="badge amber">万相台</span>
+                  <div class="sync-cap-row-main">
+                    <div class="sync-cap-row-title">推广计划日结汇总</div>
+                    <div class="sync-cap-row-fields">直通车 / 人群 / 全站推广的已结算花费、点击、成交额、费比、ROI</div>
+                  </div>
                 </div>
               </div>
-              <div class="sync-cap-row">
-                <span class="badge amber">万相台</span>
-                <div class="sync-cap-row-main">
-                  <div class="sync-cap-row-title">推广计划日结汇总</div>
-                  <div class="sync-cap-row-fields">直通车 / 人群 / 全站推广的已结算花费、点击、成交额、费比、ROI</div>
+              <div class="sync-task-foot">
+                <div class="sync-task-last">
+                  ${dailyLast
+                    ? `最近运行：${esc(shortTs(dailyLast.started_at))} ${statusBadge(dailyLast.status)}`
+                    : `最近运行：暂无记录`}
                 </div>
-              </div>
-            </div>
-            <div class="sync-task-foot">
-              <div class="sync-task-last">
-                ${dailyLast
-                  ? `最近运行：${esc(shortTs(dailyLast.started_at))} ${statusBadge(dailyLast.status)}`
-                  : `最近运行：暂无记录`}
-              </div>
-              <div class="sync-task-actions">
-                <button class="btn btn-primary" id="syncBackfillDailyBtn">补全近 30 天日结</button>
-                <button class="btn" data-jump-tab="watched_daily">查看日报</button>
+                <div class="sync-task-actions">
+                  <button class="btn btn-primary" id="syncBackfillDailyBtn">补全近 30 天日结</button>
+                  <button class="btn" data-jump-tab="watched_daily">查看日报</button>
+                </div>
               </div>
             </div>
           </div>
+        </div>
+
+        <div class="sync-group-block" id="syncManualJobsGroup">
+          <div class="sync-group-head">
+            <div class="sync-group-title">
+              <span>仅手动触发任务</span>
+              <span class="badge">${manualJobs.length} 项</span>
+            </div>
+            <span class="card-sub">不参与整点自动调度，随时可点「立即执行」按需抓取或编辑调整</span>
+          </div>
+          ${manualJobs.length
+            ? `<div class="sync-plan-grid">${manualJobs.map(renderJobCard).join("")}</div>`
+            : `<div class="sync-group-empty">暂无仅手动触发的任务，点击上方「+ 新建采集任务」并取消勾选「参与整点自动调度」即可创建。</div>`}
         </div>
       </div>
 
@@ -2943,7 +3420,7 @@
         <div class="card-header">
           <div>
             <div class="card-title" id="jobFormTitle">新建自定义采集任务</div>
-            <div class="card-sub">自由组合下方只读 API 采集能力；勾选「参与整点自动调度」后会随每小时整点自动执行</div>
+            <div class="card-sub">自由组合下方只读 API 采集能力；勾选「参与整点自动调度」后会随每小时整点自动执行，不勾选则归入「仅手动触发任务」</div>
           </div>
           <button class="btn btn-ghost" id="closeJobEditorBtn">收起</button>
         </div>
@@ -2971,44 +3448,7 @@
         </div>
       </div>
 
-      <div class="card">
-        <div class="card-header">
-          <div>
-            <div class="card-title">关注商品配置（当前 ${watchedList.length} 款）</div>
-            <div class="card-sub">在这里增删关注商品或修改备注，上方所有「关注商品」采集任务会自动同步生效</div>
-          </div>
-        </div>
-        <div class="toolbar" style="margin-bottom:12px;">
-          <select class="select" id="watchCandidateSel" style="max-width:280px;">
-            <option value="">从本店商品快速选择...</option>
-            ${candidates.map((c) => `<option value="${esc(c.item_id)}">[${esc(c.state || "")}] ${esc((c.title || c.item_id).slice(0, 24))} (${esc(c.item_id)})</option>`).join("")}
-          </select>
-          <input class="input" id="watchItemIdInput" placeholder="或手动输入商品 ID" style="width:170px;" />
-          <input class="input" id="watchAliasInput" placeholder="备注（可选，如 188主推）" style="width:170px;" />
-          <button class="btn btn-primary" id="watchAddBtn">添加关注商品</button>
-        </div>
-        <div class="table-wrap" style="max-height:240px;">
-          <table>
-            <thead><tr><th>主图</th><th>商品 ID</th><th>备注</th><th>商品标题</th><th>主档状态</th><th>添加时间</th><th class="num">操作</th></tr></thead>
-            <tbody>
-              ${watchedList.map((w) => `<tr>
-                <td>${w.pict_url ? `<img class="item-thumb" src="${esc(w.pict_url)}" referrerpolicy="no-referrer" alt="" />` : `<span class="badge">无图</span>`}</td>
-                <td><strong>${esc(w.item_id)}</strong></td>
-                <td>
-                  <div style="display:flex;align-items:center;gap:6px;">
-                    <input class="input" data-alias-input="${esc(w.item_id)}" value="${esc(w.alias || "")}" placeholder="填写备注" style="width:130px;padding:4px 8px;" />
-                    <button class="btn" data-save-alias="${esc(w.item_id)}" style="padding:4px 8px;">保存</button>
-                  </div>
-                </td>
-                <td><span class="cell-title" title="${esc(w.title)}">${esc(w.title)}</span></td>
-                <td><span class="badge ${w.qn_state === "出售中" ? "green" : ""}">${esc(w.qn_state || "—")}</span></td>
-                <td>${esc(shortTs(w.added_at))}</td>
-                <td class="num"><button class="btn" data-remove-watch="${esc(w.item_id)}">移除</button></td>
-              </tr>`).join("") || `<tr><td colspan="7" class="empty-state">暂无关注商品，请在上方添加</td></tr>`}
-            </tbody>
-          </table>
-        </div>
-      </div>
+      ${watchedCardsMarkup()}
 
       <div class="card">
         <div class="card-header">
@@ -3032,6 +3472,27 @@
         ${runs.length && runs[0].log_text ? `<div style="margin-top:10px;"><div class="card-sub" style="margin-bottom:4px;">最近一次详细日志（${esc(runs[0].run_id)}）：</div><div class="code-block">${esc(runs[0].log_text)}</div></div>` : ""}
       </div>`;
 
+    const chips = $("syncWatchChips");
+    const watchedTargets = [...($("viewRoot").querySelectorAll("[data-watched-job-target]") || [])]
+      .map((node) => ({ node, job: jobs.find((job) => job.job_id === node.dataset.watchedJobTarget) }))
+      .filter((entry) => entry.job);
+    const renderWatchSummary = (items) => {
+      if (chips) {
+        chips.innerHTML = `
+          <span class="muted">当前关注商品（${items.length} 款）：</span>
+          ${items.length ? items.map((w) => `
+            <span class="sync-watch-chip" title="${esc(w.title)}">
+              <span>${esc(w.alias || (w.title || w.item_id).slice(0, 14))}</span>
+              <span class="sync-watch-chip-id">${esc(w.item_id)}</span>
+            </span>`).join("") : `<span class="muted">暂未添加关注商品</span>`}`;
+      }
+      for (const { node, job } of watchedTargets) {
+        node.textContent = targetSummary(job, items.length);
+      }
+    };
+    const watchedCardsApi = bindWatchedCards(watchData, shop, renderWatchSummary);
+    if (!watchedCardsApi) renderWatchSummary(watchData.items || []);
+
     const openEditor = (job = null) => {
       const card = $("jobEditorCard");
       if (!card) return;
@@ -3047,7 +3508,7 @@
           cb.checked = (job.capabilities || []).includes(cb.value);
         });
       } else {
-        $("jobFormTitle").textContent = "新建定时采集任务";
+        $("jobFormTitle").textContent = "新建自定义采集任务";
         $("jobIdInput").value = "";
         $("jobNameInput").value = "";
         $("jobTargetMode").value = "watched";
@@ -3063,7 +3524,9 @@
     $("syncWatchedNowBtn")?.addEventListener("click", () => triggerSync("watched_hourly"));
     $("syncBackfillDailyBtn")?.addEventListener("click", async () => {
       try {
-        const res = await postJson("/api/sync/backfill_daily", { lookback_days: 30 });
+        const payload = { lookback_days: 30 };
+        if (state.shop) payload.shop = state.shop;
+        const res = await postJson("/api/sync/backfill_daily", payload);
         updateSyncPill(true, res.message || "补全往日日结中...");
         renderSyncPanel({
           running: true,
@@ -3074,7 +3537,7 @@
         });
         startSyncPolling();
       } catch (err) {
-        alert("触发补全失败：" + err.message);
+        showToast("触发补全失败：" + formatApiError(err), "error");
       }
     });
     document.querySelectorAll("button[data-jump-tab]").forEach((btn) => btn.addEventListener("click", () => {
@@ -3084,62 +3547,23 @@
       }
     }));
 
-    $("watchCandidateSel")?.addEventListener("change", (e) => { if (e.target.value && $("watchItemIdInput")) $("watchItemIdInput").value = e.target.value; });
-    $("watchAddBtn")?.addEventListener("click", async () => {
-      const btn = $("watchAddBtn");
-      const iid = ($("watchItemIdInput")?.value || "").trim();
-      const alias = ($("watchAliasInput")?.value || "").trim();
-      if (!iid) return alert("请输入或选择商品 ID");
-      btn.disabled = true;
-      btn.textContent = "校验商品ID中...";
-      try {
-        const res = await postJson("/api/watched", { action: "add", shop: state.shop, item_id: iid, alias });
-        if (!state.shop && res?.added?.shop) state.shop = res.added.shop;
-        state.hourlyFocusItemId = iid;
-        await renderSyncCenter();
-      } catch (err) {
-        alert(err.message);
-        btn.disabled = false;
-        btn.textContent = "添加关注商品";
-      }
-    });
-    document.querySelectorAll("button[data-save-alias]").forEach((btn) => btn.addEventListener("click", async () => {
-      const iid = btn.dataset.saveAlias;
-      const input = document.querySelector(`input[data-alias-input="${iid}"]`);
-      const alias = (input?.value || "").trim();
-      btn.disabled = true;
-      btn.textContent = "保存中...";
-      try {
-        await postJson("/api/watched", { action: "update_alias", shop: state.shop, item_id: iid, alias });
-        renderSyncCenter();
-      } catch (err) {
-        alert(err.message);
-        btn.disabled = false;
-        btn.textContent = "保存";
-      }
-    }));
-    document.querySelectorAll("input[data-alias-input]").forEach((inp) => inp.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") {
-        document.querySelector(`button[data-save-alias="${inp.dataset.aliasInput}"]`)?.click();
-      }
-    }));
-    document.querySelectorAll("button[data-remove-watch]").forEach((btn) => btn.addEventListener("click", async () => {
-      await postJson("/api/watched", { action: "remove", shop: state.shop, item_id: btn.dataset.removeWatch });
-      renderSyncCenter();
-    }));
-
     document.querySelectorAll("button[data-run-job]").forEach((btn) => btn.addEventListener("click", () => triggerSync(btn.dataset.runJob)));
     document.querySelectorAll("button[data-del-job]").forEach((btn) => btn.addEventListener("click", async () => {
       if (!confirm("确认删除该采集任务？")) return;
-      await postJson("/api/jobs", { action: "delete", job_id: btn.dataset.delJob });
-      renderSyncCenter();
+      try {
+        await postJson("/api/jobs", { action: "delete", job_id: btn.dataset.delJob });
+        showToast("采集任务已删除", "info");
+        renderSyncCenter();
+      } catch (err) {
+        showToast("删除任务失败：" + formatApiError(err), "error");
+      }
     }));
     document.querySelectorAll("button[data-edit-job]").forEach((btn) => btn.addEventListener("click", () => {
       const j = jobs.find((x) => x.job_id === btn.dataset.editJob);
       if (j) openEditor(j);
     }));
-    $("saveJobBtn").addEventListener("click", async () => {
-      const selectedCaps = [...$("capCheckboxGrid").querySelectorAll("input[type=checkbox]:checked")].map((cb) => cb.value);
+    $("saveJobBtn")?.addEventListener("click", async () => {
+      const selectedCaps = [...($("capCheckboxGrid")?.querySelectorAll("input[type=checkbox]:checked") || [])].map((cb) => cb.value);
       try {
         await postJson("/api/jobs", {
           job_id: $("jobIdInput").value.trim() || undefined,
@@ -3149,10 +3573,14 @@
           schedule_hourly: $("jobSchedCheck").checked,
           capabilities: selectedCaps,
         });
+        showToast("采集任务已保存", "success");
         renderSyncCenter();
-      } catch (err) { alert(err.message); }
+      } catch (err) {
+        showToast("保存任务失败：" + formatApiError(err), "error");
+      }
     });
-    $("reloadRunsBtn").addEventListener("click", renderSyncCenter);
+    $("reloadRunsBtn")?.addEventListener("click", renderSyncCenter);
+    return watchedCardsApi;
   }
 
   async function renderOverview() {
@@ -3162,8 +3590,8 @@
     $("viewRoot").innerHTML = `
       <div class="kpi-grid">
         <div class="kpi-card"><div class="kpi-label"><span>全店支付额</span>${fmtDelta(s.revenue, p.revenue)}</div><div class="kpi-value">${fmtCny(s.revenue, 0)}</div><div class="kpi-sub">${s.days || 0} 天</div></div>
-        <div class="kpi-card"><div class="kpi-label"><span>万相台总花费</span>${fmtDelta(s.ad_spend, p.ad_spend)}</div><div class="kpi-value">${fmtCny(s.ad_spend, 0)}</div><div class="kpi-sub">费比 ${fmtPct(s.ad_ratio, 1)}</div></div>
-        <div class="kpi-card"><div class="kpi-label"><span>综合 ROAS</span>${fmtDelta(s.roas, p.roas)}</div><div class="kpi-value">${isNum(s.roas) ? fmtNum(s.roas, 2) + "x" : "—"}</div><div class="kpi-sub">全店支付 ÷ 总花费</div></div>
+        <div class="kpi-card"><div class="kpi-label"><span>万相台总花费</span>${fmtDelta(s.ad_spend, p.ad_spend)}</div><div class="kpi-value">${fmtCny(s.ad_spend, 0)}</div><div class="kpi-sub">费比 ${isNum(s.ad_spend) && Number(s.ad_spend) > 0 ? fmtPct(s.ad_ratio, 1) : "—"}</div></div>
+        <div class="kpi-card"><div class="kpi-label"><span>综合 ROAS</span>${fmtDelta(s.roas, p.roas)}</div><div class="kpi-value">${isNum(s.roas) && (!isNum(s.ad_spend) || Number(s.ad_spend) > 0) ? fmtNum(s.roas, 2) + "x" : "—"}</div><div class="kpi-sub">全店支付 ÷ 总花费</div></div>
         <div class="kpi-card"><div class="kpi-label"><span>成交订单 / 件数</span>${fmtDelta(s.orders, p.orders)}</div><div class="kpi-value">${fmtInt(s.orders)} / ${fmtInt(s.units)}</div><div class="kpi-sub">客单 ${fmtCny(s.avg_order_value, 1)}</div></div>
         <div class="kpi-card"><div class="kpi-label"><span>成功退款额</span>${fmtDelta(s.refund_amt, p.refund_amt)}</div><div class="kpi-value">${fmtCny(s.refund_amt, 0)}</div><div class="kpi-sub">退款占比 ${fmtPct(s.refund_ratio, 1)}</div></div>
       </div>
@@ -3197,7 +3625,7 @@
                 <td class="num">${fmtInt(r.units)}</td>
                 <td class="num">${fmtCny(r.ad_spend, 2)}</td>
                 <td class="num">${fmtCny(r.ad_revenue, 2)}</td>
-                <td class="num">${isNum(r.ad_roi) ? fmtNum(r.ad_roi, 2) : "—"}</td>
+                <td class="num">${isNum(validRoi(r.ad_roi, r.ad_spend, r.ad_revenue)) ? fmtNum(validRoi(r.ad_roi, r.ad_spend, r.ad_revenue), 2) : "—"}</td>
                 <td class="num">${fmtCny(r.refund_amt, 2)}</td>
               </tr>`).join("")}</tbody>
             </table>
@@ -3226,7 +3654,7 @@
                 <td class="num">${fmtInt(r.clicks)}</td>
                 <td class="num">${fmtCny(r.cpc, 2)}</td>
                 <td class="num">${fmtCny(r.attributed_amount, 2)}</td>
-                <td class="num">${isNum(r.roi) ? fmtNum(r.roi, 2) : "—"}</td>
+                <td class="num">${isNum(validRoi(r.roi, r.spend, r.attributed_amount)) ? fmtNum(validRoi(r.roi, r.spend, r.attributed_amount), 2) : "—"}</td>
                 <td class="num">${fmtCny(r.live_spend, 2)}</td>
               </tr>`).join("")}</tbody>
             </table>
@@ -3384,7 +3812,9 @@
     const feedback = content.querySelector("[data-auth-feedback]");
     if (feedback) feedback.textContent = "正在处理…";
     return work().catch((error) => {
-      if (feedback) feedback.textContent = error.message;
+      const msg = formatApiError(error);
+      if (feedback) feedback.textContent = msg;
+      if (isCollectionBusyError(error)) showToast(msg, "error");
     }).finally(() => buttons.forEach((button) => { button.disabled = false; }));
   }
 
@@ -3786,8 +4216,10 @@
       const alias = field("给这个账号起个名字（选填）", "name", relogin?.name || "", "留空自动使用淘宝昵称");
       const busy = (message) => { content.innerHTML = `<div class="auth-note" role="status">${message}</div>`; };
       const error = (reason, retry) => {
+        const msg = formatApiError(reason);
+        if (isCollectionBusyError(reason)) showToast(msg, "error");
         if (!dialog.open) return;
-        content.innerHTML = `<div class="auth-note is-error">${esc(reason.message)}</div>
+        content.innerHTML = `<div class="auth-note is-error">${esc(msg)}</div>
           <p class="card-sub">请在取数用的浏览器开启取数桥。首次配置时，在扩展管理页开启开发人员模式并加载插件目录。</p>
           <div class="auth-dialog-actions">${copyPlugin}<button type="button" data-retry class="btn btn-primary">重试</button></div>`;
         bindCopyPlugin(content);
@@ -3931,7 +4363,9 @@
         try {
           await handlers[action](btn, rows[index]);
         } catch (error) {
-          if (feedback) feedback.textContent = error.message;
+          const msg = formatApiError(error);
+          if (feedback) feedback.textContent = msg;
+          if (isCollectionBusyError(error)) showToast(msg, "error");
         } finally {
           if (pending) view.querySelectorAll("[data-auth-busy]").forEach((item) => {
             item.disabled = false;
@@ -3952,7 +4386,9 @@
         } catch (error) {
           if (key === "enabled") input.checked = Boolean(mbCfg.enabled);
           else input.value = mbCfg.idle_release ? "idle" : "resident";
-          $("authFeedback").textContent = error.message;
+          const msg = formatApiError(error);
+          if ($("authFeedback")) $("authFeedback").textContent = msg;
+          if (isCollectionBusyError(error)) showToast(msg, "error");
         } finally {
           input.disabled = false;
         }
@@ -3966,10 +4402,10 @@
         btn.textContent = "正在启用...";
         try {
           const res = await postJson("/api/system/keep_awake", { mode });
-          showUpdateBanner({ variant: "success", badge: "系统保活", badgeClass: "green", message: res.message || "已启用保活", showApply: false, dismissText: "知道了" });
+          showToast(res.message || "已启用系统保活", "success");
           await renderAuth();
         } catch (err) {
-          alert("启用保活失败：" + err.message);
+          showToast("启用保活失败：" + formatApiError(err), "error");
           await renderAuth();
         }
       });
@@ -3978,10 +4414,10 @@
       e.target.disabled = true;
       try {
         const res = await postJson("/api/system/keep_awake", { mode: "off" });
-        showUpdateBanner({ variant: "info", badge: "系统保活", badgeClass: "blue", message: res.message || "已关闭保活", showApply: false, dismissText: "知道了" });
+        showToast(res.message || "已关闭系统保活", "info");
         await renderAuth();
       } catch (err) {
-        alert("关闭保活失败：" + err.message);
+        showToast("关闭保活失败：" + formatApiError(err), "error");
         await renderAuth();
       }
     });
@@ -5283,10 +5719,10 @@
       e.target.textContent = "正在生成...";
       try {
         const res = await postJson("/api/system/desktop_shortcut", { enabled: true });
-        showUpdateBanner({ variant: "success", badge: "桌面图标", badgeClass: "green", message: res.message || "已生成桌面图标", showApply: false, dismissText: "知道了" });
+        showToast(res.message || "已生成桌面图标", "success");
         await renderSettings();
       } catch (err) {
-        alert("生成桌面图标失败：" + err.message);
+        showToast("生成桌面图标失败：" + formatApiError(err), "error");
         await renderSettings();
       }
     });
@@ -5295,10 +5731,10 @@
       e.target.disabled = true;
       try {
         const res = await postJson("/api/system/desktop_shortcut", { enabled: false });
-        showUpdateBanner({ variant: "info", badge: "桌面图标", badgeClass: "blue", message: res.message || "已移除桌面图标", showApply: false, dismissText: "知道了" });
+        showToast(res.message || "已移除桌面图标", "info");
         await renderSettings();
       } catch (err) {
-        alert("移除桌面图标失败：" + err.message);
+        showToast("移除桌面图标失败：" + formatApiError(err), "error");
         await renderSettings();
       }
     });
@@ -5307,10 +5743,10 @@
       e.target.disabled = true;
       try {
         const res = await postJson("/api/system/autostart", { enabled: true });
-        showUpdateBanner({ variant: "success", badge: "开机自启", badgeClass: "green", message: res.message || "已开启开机自启", showApply: false, dismissText: "知道了" });
+        showToast(res.message || "已开启开机自启", "success");
         await renderSettings();
       } catch (err) {
-        alert("开启开机自启失败：" + err.message);
+        showToast("开启开机自启失败：" + formatApiError(err), "error");
         e.target.disabled = false;
       }
     });
@@ -5319,10 +5755,10 @@
       e.target.disabled = true;
       try {
         const res = await postJson("/api/system/autostart", { enabled: false });
-        showUpdateBanner({ variant: "info", badge: "开机自启", badgeClass: "blue", message: res.message || "已关闭开机自启", showApply: false, dismissText: "知道了" });
+        showToast(res.message || "已关闭开机自启", "info");
         await renderSettings();
       } catch (err) {
-        alert("关闭开机自启失败：" + err.message);
+        showToast("关闭开机自启失败：" + formatApiError(err), "error");
         e.target.disabled = false;
       }
     });
@@ -5352,7 +5788,7 @@
             <p style="margin:0">你可以直接关闭此浏览器标签页。如需再次使用，请重新运行 <code>scripts\\miao.cmd</code>（Mac 运行 <code>./scripts/miao.sh start --open</code>）。</p>
           </div>
         </div>`;
-      hideUpdateBanner();
+      hideToast();
     });
   }
 
@@ -5395,11 +5831,10 @@
         date: state.watchedAdsHourlyDate,
       });
     } else if (isHist && (!state.watchedAdsStart || !state.watchedAdsEnd) && latestDaily) {
-      const endObj = new Date(latestDaily + "T00:00:00");
       const daysN = state.watchedAdsRangePreset === "all" ? dailyDates.length : Number(state.watchedAdsRangePreset || 7);
-      const startObj = new Date(endObj);
-      startObj.setDate(endObj.getDate() - Math.max(0, daysN - 1));
-      const isoStart = startObj.toISOString().slice(0, 10);
+      const isoStart = state.watchedAdsRangePreset === "all"
+        ? (oldestDaily || latestDaily)
+        : shiftIsoDate(latestDaily, -Math.max(0, daysN - 1));
       state.watchedAdsStart = oldestDaily && isoStart < oldestDaily ? oldestDaily : isoStart;
       state.watchedAdsEnd = latestDaily;
       data = await api("/api/watched_campaigns", {
@@ -5471,11 +5906,7 @@
       $("viewRoot").innerHTML = `
         <div class="notice">${(data.warnings || []).map((w) => `<div>• ${esc(w)}</div>`).join("")}</div>
         ${switcherHtml}`;
-      $("waGotoWatchBtn")?.addEventListener("click", () => {
-        state.tab = "sync";
-        $("mainNav").querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.tab === "sync"));
-        renderActiveTab();
-      });
+      $("waGotoWatchBtn")?.addEventListener("click", gotoWatchedCards);
       return;
     }
 
@@ -5488,18 +5919,21 @@
       if (isDay) return (isNum(c.spend) && Number(c.spend) > 0) || c.display_status === "start";
       return (isNum(c.spend) && Number(c.spend) > 0) || (isNum(c.live_spend) && Number(c.live_spend) > 0) || c.display_status === "start";
     };
-    const q = (state.watchedAdsSearch || "").toLowerCase();
-    const filteredCamps = sortCampaignRows(
-      allCamps.filter((c) => {
-        if (!showAll && !isActiveOrTodaySpend(c)) return false;
-        if (state.watchedAdsScene !== "all" && c.scene !== state.watchedAdsScene) return false;
-        if (state.watchedAdsStatus !== "all" && (c.display_status || "unknown") !== state.watchedAdsStatus) return false;
-        if (q && !(`${c.title} ${c.campaign_id} ${c.scene}`).toLowerCase().includes(q)) return false;
-        return true;
-      }),
-      sortState.key,
-      sortState.dir,
-    );
+    const getFilteredWaCamps = () => {
+      const q = (state.watchedAdsSearch || "").toLowerCase();
+      const curSort = state.sort.watched_ads || { key: isLive ? "live_spend" : "spend", dir: "desc" };
+      return sortCampaignRows(
+        allCamps.filter((c) => {
+          if (!showAll && !isActiveOrTodaySpend(c)) return false;
+          if (state.watchedAdsScene !== "all" && c.scene !== state.watchedAdsScene) return false;
+          if (state.watchedAdsStatus !== "all" && (c.display_status || "unknown") !== state.watchedAdsStatus) return false;
+          if (q && !(`${c.title} ${c.campaign_id} ${c.scene}`).toLowerCase().includes(q)) return false;
+          return true;
+        }),
+        curSort.key,
+        curSort.dir,
+      );
+    };
 
     const cols = isLive
       ? [
@@ -5548,8 +5982,10 @@
 
     const renderOverviewRow = (c) => {
       const spendVal = isLive ? c.live_spend : c.spend;
-      const roiVal = isLive ? c.live_roi : c.roi;
-      const lowRoi = isNum(spendVal) && Number(spendVal) >= (isHist ? 500 : 100) && (!isNum(roiVal) || Number(roiVal) < 1.5);
+      const attrVal = isLive ? c.live_attributed : c.attributed_amount;
+      const roiVal = validRoi(isLive ? c.live_roi : c.roi, spendVal, attrVal);
+      const negAttr = isNum(attrVal) && Number(attrVal) < 0;
+      const lowRoi = !negAttr && isNum(spendVal) && Number(spendVal) >= (isHist ? 500 : 100) && (!isNum(roiVal) || Number(roiVal) < 1.5);
       const roiHtml = lowRoi
         ? `<span class="badge red">${isNum(roiVal) ? fmtNum(roiVal, 2) : "0.00"}</span>`
         : (isNum(roiVal) ? fmtNum(roiVal, 2) : "—");
@@ -5598,13 +6034,28 @@
     const sumCpc = isLive ? s.live_cpc : s.cpc;
     const sumCarts = isLive ? s.live_carts : s.carts;
     const sumAttr = isLive ? s.live_attributed : s.attributed_amount;
-    const sumRoi = isLive ? s.live_roi : s.roi;
+    const sumRoi = validRoi(isLive ? s.live_roi : s.roi, sumSpend, sumAttr);
 
     const sceneBadges = (activeItem.scenes || []).map((sc) => {
       const scSpend = isLive ? sc.live_spend : sc.spend;
-      const scRoi = isLive ? sc.live_roi : sc.roi;
+      const scAttr = isLive ? sc.live_attributed : sc.attributed_amount;
+      const scRoi = validRoi(isLive ? sc.live_roi : sc.roi, scSpend, scAttr);
       return `<span class="badge ${sceneBadgeCls(sc.scene)}">${esc(sc.scene)} (${sc.campaign_count}条) · ${fmtCny(scSpend, 2)} · ROI ${isNum(scRoi) ? fmtNum(scRoi, 2) : "—"}</span>`;
     }).join(" ");
+
+    const buildWaTableHtml = () => {
+      const curSort = state.sort.watched_ads || { key: isLive ? "live_spend" : "spend", dir: "desc" };
+      const rows = getFilteredWaCamps();
+      return `
+        <table>
+          <thead><tr>
+            ${cols.map((c) => `<th class="sortable ${c.num ? "num" : ""}" data-wa-sort="${c.key}">${esc(c.label)}${curSort.key === c.key ? (curSort.dir === "asc" ? " ▲" : " ▼") : ""}</th>`).join("")}
+          </tr></thead>
+          <tbody>
+            ${rows.map(renderOverviewRow).join("") || `<tr><td colspan="${cols.length}" class="empty-state">${allCamps.length ? "当前筛选条件下无匹配计划" : "该关注商品暂无关联万相台计划记录"}</td></tr>`}
+          </tbody>
+        </table>`;
+    };
 
     const overviewHtml = `
       <div class="card">
@@ -5669,15 +6120,8 @@
 
         ${sceneBadges ? `<div class="toolbar" style="margin-bottom:10px;">${sceneBadges}</div>` : ""}
 
-        <div class="table-wrap" style="max-height:380px;">
-          <table>
-            <thead><tr>
-              ${cols.map((c) => `<th class="sortable ${c.num ? "num" : ""}" data-wa-sort="${c.key}">${esc(c.label)}${sortState.key === c.key ? (sortState.dir === "asc" ? " ▲" : " ▼") : ""}</th>`).join("")}
-            </tr></thead>
-            <tbody>
-              ${filteredCamps.map(renderOverviewRow).join("") || `<tr><td colspan="${cols.length}" class="empty-state">${allCamps.length ? "当前筛选条件下无匹配计划" : "该关注商品暂无关联万相台计划记录"}</td></tr>`}
-            </tbody>
-          </table>
+        <div class="table-wrap" id="waCampaignTableWrap" style="max-height:380px;">
+          ${buildWaTableHtml()}
         </div>
       </div>`;
 
@@ -5742,8 +6186,9 @@
         let budgetDiffHtml = "";
         if (isNum(curB) && isNum(prevB) && Number(curB) !== Number(prevB)) {
           const diff = Number(curB) - Number(prevB);
-          budgetDiffHtml = `<span class="sub-code" style="color:${diff > 0 ? "var(--green)" : "var(--red)"};">${diff > 0 ? `↑+${fmtInt(diff)}` : `↓${fmtInt(diff)}`}</span>`;
+          budgetDiffHtml = `<span class="sub-code ${diff > 0 ? "delta-up" : "delta-down"}">${diff > 0 ? `↑+${fmtInt(diff)}` : `↓${fmtInt(diff)}`}</span>`;
         }
+        const rowRoi = m ? validRoi(m.roi, m.spend, m.attributed_amount) : null;
         return `<tr>
           <td><strong>${esc(sl.hour)}</strong>${isDelta && sl.span_hours && sl.span_hours > 1.35 ? `<span class="sub-code">${sl.span_hours.toFixed(1)}h跨度</span>` : ""}</td>
           <td>${esc(isDelta ? sl.window : shortTs(sl.snapshot_at).slice(11))}</td>
@@ -5757,7 +6202,7 @@
           <td class="num">${m ? fmtInt(m.collects) : "—"}</td>
           <td class="num">${m ? fmtInt(m.dir_orders) : "—"}</td>
           <td class="num">${m ? fmtCny(m.attributed_amount, 2) : "—"}</td>
-          <td class="num">${m && isNum(m.roi) ? fmtNum(m.roi, 2) : "—"}</td>
+          <td class="num">${isNum(rowRoi) ? fmtNum(rowRoi, 2) : "—"}</td>
         </tr>`;
       }).join("");
       hourlyTableHtml = `
@@ -5798,7 +6243,7 @@
         <td class="num">${fmtInt(c[`${p}collects`])}</td>
         <td class="num">${fmtInt(c[`${p}dir_orders`])}</td>
         <td class="num">${fmtCny(c[`${p}attributed`], 2)}</td>
-        <td class="num">${isNum(c[`${p}roi`]) ? fmtNum(c[`${p}roi`], 2) : "—"}</td>
+        <td class="num">${isNum(validRoi(c[`${p}roi`], c[`${p}spend`], c[`${p}attributed`])) ? fmtNum(validRoi(c[`${p}roi`], c[`${p}spend`], c[`${p}attributed`]), 2) : "—"}</td>
       </tr>`).join("");
       hourlyTableHtml = `
         <div class="card-sub" style="margin-bottom:8px;">当前整点：<strong>${esc(activeSlot.hour)}</strong>（${esc(isDelta ? activeSlot.window : shortTs(activeSlot.snapshot_at))}） · 该商品合计 ${fmtCny((isDelta ? activeSlot.delta : activeSlot.cumulative).spend, 2)}${isNum(activeSlot.day_budget) ? ` · 当时总日预算 ${fmtCny(activeSlot.day_budget, 0)}` : ""}</div>
@@ -5912,10 +6357,7 @@
             state.watchedAdsStart = oldestDaily || latestDaily;
             state.watchedAdsEnd = latestDaily;
           } else {
-            const endObj = new Date(latestDaily + "T00:00:00");
-            const startObj = new Date(endObj);
-            startObj.setDate(endObj.getDate() - (Number(rp) - 1));
-            const iso = startObj.toISOString().slice(0, 10);
+            const iso = shiftIsoDate(latestDaily, -(Number(rp) - 1));
             state.watchedAdsStart = oldestDaily && iso < oldestDaily ? oldestDaily : iso;
             state.watchedAdsEnd = latestDaily;
           }
@@ -5940,37 +6382,42 @@
       });
     });
     $("waStatusSelect")?.addEventListener("change", (e) => { state.watchedAdsStatus = e.target.value; renderWatchedAds(); });
-    $("waSearchInput")?.addEventListener("input", (e) => {
-      state.watchedAdsSearch = e.target.value;
-      const pos = e.target.selectionStart;
-      renderWatchedAds().then(() => {
-        const el = $("waSearchInput");
-        if (el) { el.focus(); el.setSelectionRange(pos, pos); }
-      });
-    });
-    document.querySelectorAll("th[data-wa-sort]").forEach((th) => {
-      th.addEventListener("click", () => {
-        const k = th.dataset.waSort;
-        const cur = state.sort.watched_ads || { key: isLive ? "live_spend" : "spend", dir: "desc" };
-        state.sort.watched_ads = { key: k, dir: cur.key === k && cur.dir === "desc" ? "asc" : "desc" };
-        renderWatchedAds();
-      });
-    });
-    document.querySelectorAll("tr[data-wa-pick-plan]").forEach((tr) => {
-      tr.addEventListener("click", () => {
-        state.watchedAdsHourlyView = "by_plan";
-        state.watchedAdsHourlyPlanId = tr.dataset.waPickPlan;
-        renderWatchedAds().then(() => {
-          $("waHourlyCard")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    const updateWaTableLocal = () => {
+      const box = $("waCampaignTableWrap");
+      if (!box) return;
+      box.innerHTML = buildWaTableHtml();
+      bindWaTableEvents();
+    };
+    const bindWaTableEvents = () => {
+      const box = $("waCampaignTableWrap");
+      if (!box) return;
+      box.querySelectorAll("th[data-wa-sort]").forEach((th) => {
+        th.addEventListener("click", () => {
+          const k = th.dataset.waSort;
+          const cur = state.sort.watched_ads || { key: isLive ? "live_spend" : "spend", dir: "desc" };
+          state.sort.watched_ads = { key: k, dir: cur.key === k && cur.dir === "desc" ? "asc" : "desc" };
+          updateWaTableLocal();
         });
       });
+      box.querySelectorAll("tr[data-wa-pick-plan]").forEach((tr) => {
+        tr.addEventListener("click", () => {
+          state.watchedAdsHourlyView = "by_plan";
+          state.watchedAdsHourlyPlanId = tr.dataset.waPickPlan;
+          renderWatchedAds().then(() => {
+            $("waHourlyCard")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+          });
+        });
+      });
+    };
+    bindWaTableEvents();
+    bindImeSearchInput($("waSearchInput"), {
+      onSearch: (val) => {
+        state.watchedAdsSearch = val;
+        updateWaTableLocal();
+      },
     });
     $("waDrawerBtn")?.addEventListener("click", () => openProductDrawer(activeItem.item_id, activeItem.title));
-    $("waGotoWatchBtn")?.addEventListener("click", () => {
-      state.tab = "sync";
-      $("mainNav").querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.tab === "sync"));
-      renderActiveTab();
-    });
+    $("waGotoWatchBtn")?.addEventListener("click", gotoWatchedCards);
 
     // Bind hourly controls
     $("waHourlyViewToggle")?.querySelectorAll("button[data-view]").forEach((btn) => {
@@ -6129,12 +6576,7 @@
     const datePart = clean.slice(0, 10);
     const hrPart = clean.slice(11, 13) || "00";
     if (isEnd && hrPart === "00") {
-      const d = new Date(datePart + "T00:00:00");
-      d.setDate(d.getDate() - 1);
-      const y = d.getFullYear();
-      const m = String(d.getMonth() + 1).padStart(2, "0");
-      const day = String(d.getDate()).padStart(2, "0");
-      return { date: `${y}-${m}-${day}`, hour: "24" };
+      return { date: shiftIsoDate(datePart, -1) || datePart, hour: "24" };
     }
     return { date: datePart, hour: hrPart };
   }
@@ -6990,7 +7432,7 @@
         renderAbTest();
       });
     });
-    $("abGotoWatchBtn")?.addEventListener("click", () => switchToTab("sync"));
+    $("abGotoWatchBtn")?.addEventListener("click", gotoWatchedCards);
 
     const openNewForm = (presetDate = "") => {
       state.abTestEditingId = "";
@@ -7312,13 +7754,11 @@
     if (!maxD || !minD) return;
     if (days === "all") { state.start = minD; state.end = maxD; }
     else {
-      const end = new Date(maxD + "T00:00:00");
-      const start = new Date(end);
-      start.setDate(end.getDate() - (Number(days) - 1));
-      const iso = start.toISOString().slice(0, 10);
+      const iso = shiftIsoDate(maxD, -(Number(days) - 1));
       state.start = iso < minD ? minD : iso; state.end = maxD;
     }
-    $("startDate").value = state.start; $("endDate").value = state.end;
+    if ($("startDate")) $("startDate").value = state.start;
+    if ($("endDate")) $("endDate").value = state.end;
   }
 
   async function loadMeta(resetDates) {
@@ -7594,7 +8034,8 @@
       } else if (button.dataset.guideGo) {
         closeGuideModal();
         if (button.dataset.guideGo === "auth") authPlatform = guidePlatform || authPlatform;
-        switchToTab(button.dataset.guideGo);
+        if (button.dataset.guideGo === "sync") gotoWatchedCards();
+        else switchToTab(button.dataset.guideGo);
         $("mainNav").querySelector(".nav-item.active")?.focus({ preventScroll: true });
       }
     });
