@@ -96,6 +96,7 @@ function snapshot(mode) {
   return {
     item: root.querySelector(".item-head .card-sub")?.innerText || "",
     text: root.innerText,
+    rowSource: current?.cells?.[0]?.title || "",
     headers, headerCells: headerCells.map(c => c.innerText), cells: values,
     kpis: Object.fromEntries(Array.from(root.querySelectorAll(".paid-header-metrics .mini-kpi"), elem => [
       elem.querySelector(".mini-kpi-label")?.innerText,

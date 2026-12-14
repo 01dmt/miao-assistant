@@ -564,7 +564,7 @@ def assess_reports(out, backend, browser, check):
                   not any(re.search(fake_zero, text) for text in messages))
     for name in ("gap", "cross_source"):
         b, _, hour, rows, page, _ = evidence(name)
-        delta = page.get("delta", {}).get("text", "")
+        delta = page.get("delta", {})
         text = " ".join(str(p) for p in b["hourly_message"][:3])
         interval = r"08:00(?::00)?\s*(?:→|至|到|[-—–~～])\s*10:00(?::00)?"
         missing = [r["hour"] for r in rows if r.get("missing")]
@@ -574,8 +574,9 @@ def assess_reports(out, backend, browser, check):
               f"08:00 → 10:00 promotion; {rank_window} item; 09:00 missing promotion",
               bool(re.search(interval, hour.get("ad_window") or "")) and hour.get("rank_window") == rank_window
               and "09:00" in ad_missing and (name != "gap" or "09:00" in missing))
-        check("R-" + name + "-presentation", [delta, text], "页面标出缺口区间，紧凑小时报保留花费与当日费比",
-              bool(re.search(interval, delta)) and "本时 ▸ 花费¥80 · ROI 3.13" in text
+        source_label = delta.get("rowSource", "")
+        check("R-" + name + "-presentation", [source_label, text], "页面时间提示标出缺口区间，紧凑小时报保留花费与当日费比",
+              bool(re.search(interval, source_label)) and "本时 ▸ 花费¥80 · ROI 3.13" in text
               and "今日 ▸ GMV¥1,000 · ROI 2.50 · 费比20.0%" in text)
         dv = hour.get("delta", {})
         roi_cells = page.get("delta", {}).get("headers", {})
@@ -633,6 +634,7 @@ def assess_reports(out, backend, browser, check):
         if view == "delta":
             # The hourly notification shows fee ratio in the cumulative section only.
             message_blank = "本时 ▸ 花费¥0 · ROI — · 实付0人" in message
+            negative_marked = "含负值" in sample.get("text", "") and "推广含负值" in sample.get("rowSource", "")
             csv_ok = True
         else:
             message_blank = bool(re.search(r"费¥0 · 费比— · ROI — · 直通车ROI —", message)) and bool(
@@ -644,10 +646,11 @@ def assess_reports(out, backend, browser, check):
                 == ("-30.00", "0.00", "40.00", "2.00")
                 and "推广含负值" in record.get("数据来源", "")
             )
-        check("R-policy-" + name, {"raw": raw, "page": headers, "message": message, "csv": record},
+            negative_marked = "推广含负值" in sample.get("text", "")
+        check("R-policy-" + name, {"raw": raw, "page": headers, "source": sample.get("rowSource", ""),
+                                    "message": message, "csv": record},
               "signed source data retained; invalid ROI and fee ratio shown as dashes; daily CSV blanks",
-              raw == expected_raw and displayed_blank and message_blank and csv_ok
-              and "推广含负值" in sample.get("text", ""))
+              raw == expected_raw and displayed_blank and message_blank and csv_ok and negative_marked)
     b, _, _, _, page, _ = evidence("seven")
     for kind in ("daily", "hourly"):
         message = " ".join(str(p) for p in b[kind + "_message"][:3])
