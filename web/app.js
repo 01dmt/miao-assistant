@@ -4825,7 +4825,9 @@
           </div>
         </div>`;
       try {
-        const prev = await api("/api/notify/preview", { scene: sceneId });
+        const reviewShop = sceneId === "negative_review" ? resolveReviewsShop() : "";
+        const sceneScope = reviewShop ? { scene: sceneId, shop: reviewShop } : { scene: sceneId };
+        const prev = await api("/api/notify/preview", sceneScope);
         const fallbackMeta = scenesMeta.find((s) => s.id === sceneId) || FALLBACK_NOTIFY_SCENES[sceneId] || {};
         const meta = { ...fallbackMeta, ...(prev.meta || {}) };
         const subs = prev.subscribers || [];
@@ -4868,7 +4870,7 @@
           const btn = $("mSceneSendBtn");
           btn.disabled = true; btn.textContent = "推送中...";
           try {
-            const r = await postJson("/api/notify/test", { scene: sceneId });
+            const r = await postJson("/api/notify/test", sceneScope);
             const okNames = (r.results || []).filter((x) => x.ok).map((x) => x.channel_name || x.channel).join("、");
             if (r.ok) alert(`「${meta.name}」试推成功（${okNames}）！`);
             else if (r.partial) alert(`部分成功（${okNames}），详情请看下方回执。`);
@@ -8025,7 +8027,7 @@
     if (emotion === "pending") return `<span class="badge amber">情感识别中</span>`;
     if (emotion === "positive") return `<span class="badge green">正面</span>`;
     if (emotion === "neutral") return `<span class="badge">中性</span>`;
-    return `<span class="badge">${esc(emotion || "中性")}</span>`;
+    return `<span class="badge">未识别</span>`;
   }
 
   function buildReviewQueryParams(cursor = "", shopOverride = "") {
@@ -8360,9 +8362,10 @@
       }
 
       const anyNegative = row.emotion === "negative" || appends.some((a) => a.emotion === "negative");
+      const anyPending = row.emotion === "pending" || appends.some((a) => a.emotion === "pending");
       const effectiveEmotion = anyNegative
         ? "negative"
-        : (row.emotion === "pending" || appends.some((a) => a.emotion === "pending") ? "pending" : (row.emotion || "neutral"));
+        : (anyPending ? "pending" : row.emotion);
       const isHandled = Boolean(primaryRow.handled);
 
       const displayTime = formatReviewTime(

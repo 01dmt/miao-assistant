@@ -1113,6 +1113,7 @@ test("notify page dynamically reads scenes_meta, falls back for negative_review,
 
   let savedPayload = null;
   let testPayload = null;
+  const reviewShop = "测试第二店";
   const ui = app({
     interactiveDom: true,
     notifyConfig: baseConfig,
@@ -1148,9 +1149,11 @@ test("notify page dynamically reads scenes_meta, falls back for negative_review,
     },
   });
 
+  ui.state.shop = reviewShop;
   await ui.renderNotify();
   const notifyHtml = ui.html();
   assert.match(notifyHtml, /关注商品新差评/);
+  assert.match(notifyHtml, /<span class="notify-scene-icon red">💬<\/span>/);
   assert.match(notifyHtml, /data-preview-scene="negative_review"/);
 
   // Open channel edit modal for Bark and verify negative_review checkbox is rendered and saveable
@@ -1182,12 +1185,16 @@ test("notify page dynamically reads scenes_meta, falls back for negative_review,
   const previewBtn = ui.node("viewRoot").querySelectorAll("button[data-preview-scene]").find((b) => b.dataset.previewScene === "negative_review");
   assert.ok(previewBtn);
   await previewBtn.handlers.click();
-  assert.ok(ui.requests.some((r) => r.url === "/api/notify/preview?scene=negative_review"));
+  assert.ok(ui.requests.some((r) => {
+    if (r.endpoint !== "/api/notify/preview") return false;
+    const params = new URLSearchParams(r.url.split("?")[1]);
+    return params.get("scene") === "negative_review" && params.get("shop") === reviewShop;
+  }));
   assert.match(modalRoot.innerHTML, /关注商品新差评 · 实时推送预览/);
   assert.match(modalRoot.innerHTML, /衣服收到有点色差/);
 
   await ui.node("mSceneSendBtn").handlers.click();
-  assert.deepEqual(testPayload, { scene: "negative_review" });
+  assert.deepEqual(testPayload, { scene: "negative_review", shop: reviewShop });
 
   // Verify backend-provided negative_review metadata is preserved without duplication
   const normalized = ui.normalizeNotifyScenesMeta([
@@ -1206,6 +1213,7 @@ test("watched reviews renders neutral/positive badges and standalone non-negativ
       items: [
         { feed_id: "p1", rate_type: "main", item_id: "1001", emotion: "positive", content: "质量很好非常满意", occurred_at: "2026-12-14 09:00", handled: false },
         { feed_id: "n1", rate_type: "main", item_id: "1001", emotion: "neutral", content: "一般般吧", occurred_at: "2026-12-14 08:00", handled: false },
+        { feed_id: "u1", rate_type: "main", item_id: "1001", emotion: null, content: "待确认情感", occurred_at: "2026-12-14 07:00", handled: false },
         { feed_id: "ap_pos", rate_type: "append", parent_feed_id: "missing_main", item_id: "1001", emotion: "positive", append_days: 5, content: "洗后不褪色好评", occurred_at: "2026-12-14 10:00", handled: false },
       ],
       next_cursor: null,
@@ -1218,6 +1226,7 @@ test("watched reviews renders neutral/positive badges and standalone non-negativ
   const html = ui.html();
   assert.match(html, />正面<\/span>/);
   assert.match(html, />中性<\/span>/);
+  assert.match(html, />未识别<\/span>/);
   assert.match(html, />追评 · 收货 5 天后<\/span>/);
   assert.doesNotMatch(html, /负面追评/);
 });
