@@ -2,8 +2,9 @@
 
 Each token and list result must include the bound instance and operator UID.
 Tenant bindings require independent active tenant_id evidence both before and
-after the request. An explicitly dedicated single-shop UID binding can use
-0.10.0's protocol, which omits whoAfter when its two UID reads agree.
+after the request. For an explicitly dedicated single-shop UID binding, the
+extension omits whoAfter when its two UID reads agree. Version 0.10.1 or newer
+is required for gateway-scoped token reads and single-attempt POSTs.
 
 MIAO_REVIEW_TOKEN_LAUNCH=myseller moves only the signing-token read to the
 existing myseller launch page. The list POST always uses the qn-only whitelist.
@@ -28,7 +29,7 @@ from .reviews import (
     _valid_key, _verify_identity,
 )
 
-_MIN_VERSION = (0, 10, 0)
+_MIN_VERSION = (0, 10, 1)
 _PORTS = range(47831, 47841)
 _EXTENSION_IDS = {"gifdenhgccikkfbodclkdbohicghfhco", "ecahndljpkaakkjofejgcjnikikcemni"}
 _QN = "https://qn.taobao.com/robots.txt"
@@ -37,7 +38,7 @@ _API = "mtop.rm.sellercenter.list.data.pc"
 _URL = f"https://h5api.m.taobao.com/h5/{_API}/1.0/"
 _APP_KEY = "12574478"
 _TOKEN = "_m_h5_tk"
-_LOGIN_CODES = LOGIN_CODES | {"FAIL_SYS_TOKEN_EMPTY", "FAIL_SYS_TOKEN_EXPIRED", "FAIL_SYS_TOKEN_EXOIRED"}
+_TOKEN_CODES = {"FAIL_SYS_TOKEN_EMPTY", "FAIL_SYS_TOKEN_EXPIRED", "FAIL_SYS_TOKEN_EXOIRED"}
 _RISK_CODES = RISK_CODES | {"FAIL_SYS_ILLEGAL_ACCESS", "FAIL_SYS_USER_VALIDATE2"}
 _REQUEST_TIMEOUT = 60
 _MAX_RESULT_BYTES = 8 * 1024 * 1024
@@ -62,7 +63,7 @@ def _list_job(current: int, token: str, timestamp: str) -> dict:
     signature = hashlib.md5(source, usedforsecurity=False).hexdigest()
     query = urlencode({"jsv": "2.7.2", "appKey": _APP_KEY, "t": timestamp, "sign": signature,
                        "api": _API, "v": "1.0", "type": "originaljson", "dataType": "json"})
-    return {"launch": _QN, "url": f"{_URL}?{query}", "method": "POST", "form": True,
+    return {"launch": _QN, "url": f"{_URL}?{query}", "method": "POST", "form": True, "noRetry": True,
             "body": urlencode({"data": data})}
 
 
@@ -83,8 +84,7 @@ def _check_platform(reply: dict) -> None:
         raise ReviewFailure("login")
 
 
-def _parse_envelope(reply: dict) -> dict:
-    _check_platform(reply)
+def _parse_envelope(reply: dict, *, bootstrap: bool = False) -> dict:
     try:
         payload = json.loads(reply.get("text"))
         ret = payload["ret"]
@@ -95,9 +95,13 @@ def _parse_envelope(reply: dict) -> dict:
     codes = {code.split("::", 1)[0] for code in ret}
     if codes & _RISK_CODES:
         raise ReviewFailure("risk")
-    if codes & _LOGIN_CODES:
+    if codes & LOGIN_CODES or (not bootstrap and codes & _TOKEN_CODES):
         raise ReviewFailure("login")
-    if reply.get("status") != 200 or codes != {"SUCCESS"} or not isinstance(payload.get("data"), dict):
+    if reply.get("status") != 200 or reply.get("error"):
+        raise ReviewFailure("fetch_failed")
+    if bootstrap and codes <= _TOKEN_CODES:
+        return payload
+    if bootstrap or codes != {"SUCCESS"} or not isinstance(payload.get("data"), dict):
         raise ReviewFailure("fetch_failed")
     return payload
 
@@ -273,6 +277,7 @@ class _Transport:
         self._binding = binding
         self._token_launch = token_launch
         self._account: Identity | None = None
+        self._bootstrap_attempted = False
 
     def _identities(self, reply: dict) -> tuple[Identity, Identity]:
         if reply.get("instance") != self._binding.instance_id:
@@ -301,8 +306,10 @@ class _Transport:
         _check_platform(reply)
         identity, _ = self._identities(reply)
         cookie = reply.get("value")
+        if reply.get("error"):
+            raise ReviewFailure("fetch_failed")
         if cookie == "":
-            raise ReviewFailure("login")
+            return "", identity
         if not isinstance(cookie, str) or not re.fullmatch(r"[A-Za-z0-9]+_[0-9]+", cookie):
             raise ReviewFailure("fetch_failed")
         return cookie.split("_", 1)[0], identity
@@ -310,13 +317,24 @@ class _Transport:
     def identity(self) -> Identity:
         return self._token_and_identity()[1]
 
-    def page(self, current: int) -> PageReply:
-        token, _ = self._token_and_identity()
+    def _request_page(self, current: int, token: str) -> PageReply:
         job = _list_job(current, token, str(time.time_ns() // 1_000_000))
         reply = self._bridge.submit(job)
         _check_platform(reply)
         before, after = self._identities(reply)
-        return PageReply(_parse_envelope(reply), before, after)
+        return PageReply(_parse_envelope(reply, bootstrap=not token), before, after)
+
+    def page(self, current: int) -> PageReply:
+        token, _ = self._token_and_identity()
+        if not token:
+            if self._bootstrap_attempted:
+                raise ReviewFailure("login")
+            self._bootstrap_attempted = True
+            self._request_page(current, "")
+            token, _ = self._token_and_identity()
+            if not token:
+                raise ReviewFailure("login")
+        return self._request_page(current, token)
 
 
 def _lock_path() -> Path:

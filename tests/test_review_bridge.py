@@ -17,6 +17,7 @@ EXTENSION = "gifdenhgccikkfbodclkdbohicghfhco"
 BINDING = reviews.ShopBinding("shop-id", "chrome-instance")
 WHO = {"tenant_id": BINDING.tenant_id, "uid": "operator-id"}
 TOKEN = {"instance": BINDING.instance_id, "who": WHO, "whoAfter": WHO, "value": "sampleToken_1730000000000"}
+EMPTY_TOKEN = {**TOKEN, "value": ""}
 EMPTY_PAGE = {"ret": ["SUCCESS::成功"], "data": {"data": {
     "pagination": {"current": 1, "pageSize": 20, "total": 0}, "dataSource": [],
 }}}
@@ -50,8 +51,8 @@ class ReviewTransportTests(unittest.TestCase):
         self.assertEqual(json.loads(form["data"][0]), {
             "jsonBody": '{"pageType":"rateWait4PC","pagination":{"current":2,"pageSize":20}}',
         })
-        self.assertEqual({k: job[k] for k in ("launch", "method", "form")},
-                         {"launch": review_bridge._QN, "method": "POST", "form": True})
+        self.assertEqual({k: job[k] for k in ("launch", "method", "form", "noRetry")},
+                         {"launch": review_bridge._QN, "method": "POST", "form": True, "noRetry": True})
         for invalid in (0, 4, True, "1"):
             with self.assertRaises(ValueError):
                 review_bridge._list_job(invalid, "sampleToken", "1730000000000")
@@ -157,12 +158,57 @@ class ReviewTransportTests(unittest.TestCase):
                 self.assertEqual(bridge.submit.call_count, 2)
 
     def test_empty_login_stops_before_platform_post(self):
-        for token in ({**TOKEN, "value": ""}, {"instance": BINDING.instance_id, "who": {"uid": ""}},
+        for token in ({"instance": BINDING.instance_id, "who": {"uid": ""}},
                       {"instance": BINDING.instance_id, "notLanded": True}):
             bridge, transport = self.transport(token)
             with self.assertRaisesRegex(reviews.ReviewFailure, "^login$"):
                 transport.page(1)
             bridge.submit.assert_called_once()
+
+    def test_empty_token_bootstraps_once_and_resigns_after_reread(self):
+        for code in ("FAIL_SYS_TOKEN_EMPTY", "FAIL_SYS_TOKEN_EXPIRED", "FAIL_SYS_TOKEN_EXOIRED"):
+            with self.subTest(code=code):
+                bootstrap = result(text=json.dumps({"ret": [f"{code}::fixture"]}))
+                bridge, transport = self.transport(EMPTY_TOKEN, EMPTY_TOKEN, bootstrap, TOKEN, result(), TOKEN)
+                with patch.object(review_bridge.time, "time_ns", side_effect=[1730000000000000000, 1730000000001000000]):
+                    self.assertEqual(reviews._scan(transport, BINDING, set(), False).coverage, "complete")
+                cookie = {"launch": review_bridge._QN, "cookie": "_m_h5_tk"}
+                self.assertEqual([call.args[0] for call in bridge.submit.call_args_list], [
+                    cookie, cookie, review_bridge._list_job(1, "", "1730000000000"),
+                    cookie, review_bridge._list_job(1, "sampleToken", "1730000000001"), cookie,
+                ])
+
+    def test_empty_token_after_bootstrap_stops_without_a_second_post(self):
+        bootstrap = result(text='{"ret":["FAIL_SYS_TOKEN_EMPTY::fixture"]}')
+        bridge, transport = self.transport(EMPTY_TOKEN, bootstrap, EMPTY_TOKEN)
+        with self.assertRaisesRegex(reviews.ReviewFailure, "^login$"):
+            transport.page(1)
+        self.assertEqual([call.args[0].get("method") for call in bridge.submit.call_args_list], [None, "POST", None])
+
+    def test_bootstrap_rejects_login_risk_or_account_changes_without_rereading(self):
+        for outcome, code in (
+            (result(landed="https://login.taobao.com/"), "login"),
+            (result(whoAfter={**WHO, "uid": "other"}, text='{"ret":["FAIL_SYS_TOKEN_EMPTY"]}'), "identity_unverified"),
+            (result(text='{"ret":["FAIL_SYS_TOKEN_EMPTY","FAIL_SYS_RGV587"]}'), "risk"),
+            (result(text='{"ret":["FAIL_SYS_TOKEN_EMPTY","FAIL_SYS_SESSION_EXPIRED"]}'), "login"),
+            (result(text='{"ret":["FAIL_SYS_TOKEN_EMPTY","FAIL_SYS_UNKNOWN"]}'), "fetch_failed"),
+            (result(status=500, text='{"ret":["FAIL_SYS_TOKEN_EMPTY"]}'), "fetch_failed"),
+            (result(), "fetch_failed"),
+        ):
+            with self.subTest(code=code):
+                bridge, transport = self.transport(EMPTY_TOKEN, outcome)
+                with self.assertRaisesRegex(reviews.ReviewFailure, f"^{code}$"):
+                    transport.page(1)
+                self.assertEqual(bridge.submit.call_count, 2)
+
+    def test_token_failure_after_a_successful_bootstrap_does_not_prime_again(self):
+        bootstrap = result(text='{"ret":["FAIL_SYS_TOKEN_EMPTY::fixture"]}')
+        bridge, transport = self.transport(EMPTY_TOKEN, bootstrap, TOKEN, result(), EMPTY_TOKEN)
+        transport.page(1)
+        with self.assertRaisesRegex(reviews.ReviewFailure, "^login$"):
+            transport.page(2)
+        self.assertEqual([call.args[0].get("method") for call in bridge.submit.call_args_list],
+                         [None, "POST", None, "POST", None])
 
     def test_bridge_uses_cli_machine_lock_without_binding_a_port_when_busy(self):
         with tempfile.TemporaryDirectory() as temp, patch.dict("os.environ", {"TB_MACHINE_ROOT": temp}):
@@ -199,18 +245,20 @@ class LocalBridgeProtocolTests(unittest.TestCase):
             conn.close()
 
     def test_old_extension_is_rejected_and_never_claims_a_job(self):
-        query = f"?i={BINDING.instance_id}&v=0.9.99&wait=0"
         with ThreadPoolExecutor() as executor:
             queued = executor.submit(self.bridge.submit, {"cookie": "_m_h5_tk"}, 2)
-            self.assertEqual(self.request("/hello" + query), (426, None))
-            self.assertEqual(self.request("/next" + query), (426, None))
+            for version in ("0.9.99", "0.10.0"):
+                with self.subTest(version=version):
+                    query = f"?i={BINDING.instance_id}&v={version}&wait=0"
+                    self.assertEqual(self.request("/hello" + query), (426, None))
+                    self.assertEqual(self.request("/next" + query), (426, None))
             with self.assertRaisesRegex(reviews.ReviewFailure, "^bridge_upgrade_required$"):
                 queued.result()
 
     def test_targeted_handshake_claim_and_result_with_no_requeue(self):
-        query = f"?i={BINDING.instance_id}&v=0.10.0"
+        query = f"?i={BINDING.instance_id}&v=0.10.1"
         self.assertEqual(self.request("/hello" + query, origin="https://example.invalid"), (403, None))
-        self.assertEqual(self.request("/hello?i=other-browser&v=0.10.0"), (404, None))
+        self.assertEqual(self.request("/hello?i=other-browser&v=0.10.1"), (404, None))
         self.assertEqual(self.request("/hello" + query), (200, {"app": "qianniu-cli", "version": 1}))
         with ThreadPoolExecutor() as executor:
             queued = executor.submit(self.bridge.submit, {"cookie": "_m_h5_tk", "launch": review_bridge._QN}, 2)
