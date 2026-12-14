@@ -347,13 +347,19 @@ test("daily page and downloaded CSV share one product and calendar range", async
 
 test("hourly page shows actual source windows and omits cross-window fee ratios", async () => {
   const aligned = { rank_window: "08:03 → 10:04", ad_window: "08:03 → 10:04", flow_window: null };
-  const disjoint = { rank_window: "08:03 → 10:04", ad_window: "09:01 → 10:02", flow_window: "08:02 → 10:01" };
+  const sequential = {
+    rank_window: "12:00:31 → 13:00:32",
+    ad_window: "12:03:23 → 13:03:23 / 12:03:45 → 13:03:45",
+    flow_window: "12:01:56 → 13:01:55",
+  };
+  const disjoint = { rank_window: "08:03 → 10:04", ad_window: "09:01 → 10:20", flow_window: "08:02 → 10:01" };
   const sample = { pay_amt: 1000, ztc_spend: 80, ztc_gmv: 250, ztc_roi: 3.12 };
   const ui = app({
     hourly: [link("100000000001", [
       { hour: "10:04", ...aligned, cumulative: normal, delta: sample },
       { hour: "11:00", missing: true, cumulative: {}, delta: {} },
       { hour: "12:00", ...disjoint, cumulative: normal, delta: sample },
+      { hour: "13:00", ...sequential, cumulative: normal, delta: sample },
     ])],
     sources: {
       item_hourly: [{
@@ -364,15 +370,17 @@ test("hourly page shows actual source windows and omits cross-window fee ratios"
   });
 
   await ui.renderWatched();
-  assert.match(ui.html(), /商品 截至 10:04 · 推广 截至 10:02 · 搜索 截至 10:01/);
+  assert.match(ui.html(), /商品 截至 13:00:32 · 推广 截至 13:03:45 · 搜索 截至 13:01:55/);
+  assert.match(ui.html(), /商品 截至 10:04 · 推广 截至 10:20 · 搜索 截至 10:01/);
   assert.match(ui.html(), /商品与推广窗口不同，费比留空/);
   assert.match(ui.html(), /2\.50x/);
   assert.match(ui.html(), /20\.0%/);
   assert.doesNotMatch(ui.html(), /导出当前表格|下载 CSV/);
 
   ui.state.hourlyMode = "delta";
-  ui.state.hourlyPaidHour = "10:04";
+  ui.state.hourlyPaidHour = "13:00";
   await ui.renderWatched();
+  assert.match(ui.html(), /商品 12:00:31 → 13:00:32 · 推广 12:03:23 → 13:03:45 · 搜索 12:01:56 → 13:01:55/);
   assert.match(ui.html(), /商品 08:03:27 → 10:04:37（跨整点） · 推广 08:03 → 10:04（跨整点） · 搜索 缺数据/);
   assert.match(ui.html(), /商品 缺数据 · 推广 缺数据 · 搜索 缺数据/);
   assert.match(ui.html(), /8\.0%/);

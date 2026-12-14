@@ -287,12 +287,13 @@ class MiaoAssistantTests(unittest.TestCase):
         }]
         hourly = {"link_hourly_board": hourly_board, "alerts": [{"title": "付费费比偏高"}]}
         with mock.patch.object(mq, "get_hourly_live", return_value=hourly):
-            _, subtitle, body, _ = notify.build_hourly_report_message(self.db_path)
+            title, subtitle, body, _ = notify.build_hourly_report_message(self.db_path)
+        self.assertEqual(title, "🐱 15:00 小时报")
         self.assertEqual(subtitle, "")
         self.assertEqual(
             body,
-            "「A」\n本时 ▸ 花费¥25 · ROI 4.00 · 直通车ROI 4.00 · 实付3人\n"
-            "今日 ▸ GMV¥1,000 · ROI 2.50 · 费比20.0% · 直通车ROI 4.00 / 全站ROI 2.00",
+            "「A」\n本时 ▸ 花费¥25 · ROI 4.00 · 实付3人\n"
+            "今日 ▸ GMV¥1,000 · ROI 2.50 · 费比20.0%",
         )
 
     def test_hourly_5min_delay_filter_and_all_snapshots_mode(self):
