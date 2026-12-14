@@ -19,6 +19,7 @@ import uuid
 from .db import write_connection
 from . import _base_query as _bq
 from .config import CN
+from .report_metrics import calculate_paid_metrics, round_roi
 from .schema import ensure_miao_schema
 
 CHANGE_TYPES = ("主图", "标题", "详情页", "价格/促销", "投流策略", "SKU/活动", "其他")
@@ -437,6 +438,11 @@ def _empty_metrics_dict() -> dict[str, float | None]:
 
 def _finalize_derived_metrics(m: dict[str, float | None]) -> dict[str, float | None]:
     """Compute aggregate ad totals and all ratio metrics from summed numerators/denominators."""
+    paid = calculate_paid_metrics(m)
+    m["ad_roi"] = paid["roi"]
+    for ch in _AD_CHANNELS:
+        m[f"{ch}_roi"] = round_roi(m.get(f"{ch}_gmv"), m.get(f"{ch}_spend"))
+
     # Aggregate ad channels (ztc + crowd + site)
     for suf in _CHANNEL_ADDITIVE_SUFFIXES:
         vals = [m.get(f"{ch}_{suf}") for ch in _AD_CHANNELS if m.get(f"{ch}_{suf}") is not None]
@@ -465,13 +471,11 @@ def _finalize_derived_metrics(m: dict[str, float | None]) -> dict[str, float | N
 
     m["ad_ctr"] = _round(_safe_div(m["ad_clicks"], m["ad_impressions"]), 4)
     m["ad_cpc"] = _round(_safe_div(m["ad_spend"], m["ad_clicks"]), 2)
-    m["ad_roi"] = _round(_safe_div(m["ad_gmv"], m["ad_spend"]), 2)
     m["ad_cart_rate"] = _round(_safe_div(m["ad_carts"], m["ad_clicks"]), 4)
 
     for ch in _AD_CHANNELS:
         m[f"{ch}_ctr"] = _round(_safe_div(m[f"{ch}_clicks"], m[f"{ch}_impressions"]), 4)
         m[f"{ch}_cpc"] = _round(_safe_div(m[f"{ch}_spend"], m[f"{ch}_clicks"]), 2)
-        m[f"{ch}_roi"] = _round(_safe_div(m[f"{ch}_gmv"], m[f"{ch}_spend"]), 2)
     return m
 
 
@@ -633,12 +637,11 @@ def _extract_slot_metrics(
     if hr_int > 1 and (span is None or float(span) > 1.6):
         return {}
     d = row.get("delta") or {}
-    ad_spend = ad_imp = ad_clk = ad_gmv = ad_dir = None
+    ad_spend = ad_imp = ad_clk = ad_dir = None
     for ch in _AD_CHANNELS:
         sp = d.get(f"{ch}_spend")
         im = d.get(f"{ch}_impressions")
         cl = d.get(f"{ch}_clicks")
-        gm = d.get(f"{ch}_gmv")
         dr = d.get(f"{ch}_dir_orders")
         if sp is not None:
             ad_spend = (ad_spend or 0.0) + float(sp)
@@ -646,8 +649,6 @@ def _extract_slot_metrics(
             ad_imp = (ad_imp or 0.0) + float(im)
         if cl is not None:
             ad_clk = (ad_clk or 0.0) + float(cl)
-        if gm is not None:
-            ad_gmv = (ad_gmv or 0.0) + float(gm)
         if dr is not None:
             ad_dir = (ad_dir or 0.0) + float(dr)
     uv = d.get("uv")
@@ -668,7 +669,7 @@ def _extract_slot_metrics(
         "ad_impressions": int(round(ad_imp)) if ad_imp is not None else None,
         "ad_ctr": _round(_safe_div(ad_clk, ad_imp), 4),
         "ad_dir_orders": int(round(ad_dir)) if ad_dir is not None else None,
-        "ad_roi": _round(_safe_div(ad_gmv, ad_spend), 2),
+        "ad_roi": calculate_paid_metrics(d)["roi"],
     }
 
 
@@ -977,12 +978,11 @@ def _daily_row_to_point(r: dict[str, Any]) -> dict[str, float | None]:
     uv = rm.get("uv")
     pay_byr = rm.get("pay_buyers")
     cart_cnt = rm.get("cart_cnt")
-    ad_spend = ad_imp = ad_clk = ad_gmv = ad_dir = None
+    ad_spend = ad_imp = ad_clk = ad_dir = None
     for ch in _AD_CHANNELS:
         sp = rm.get(f"{ch}_spend")
         im = rm.get(f"{ch}_impressions")
         cl = rm.get(f"{ch}_clicks")
-        gm = rm.get(f"{ch}_gmv")
         dr = rm.get(f"{ch}_dir_orders")
         if sp is not None:
             ad_spend = (ad_spend or 0.0) + float(sp)
@@ -990,8 +990,6 @@ def _daily_row_to_point(r: dict[str, Any]) -> dict[str, float | None]:
             ad_imp = (ad_imp or 0.0) + float(im)
         if cl is not None:
             ad_clk = (ad_clk or 0.0) + float(cl)
-        if gm is not None:
-            ad_gmv = (ad_gmv or 0.0) + float(gm)
         if dr is not None:
             ad_dir = (ad_dir or 0.0) + float(dr)
     return {
@@ -1009,7 +1007,7 @@ def _daily_row_to_point(r: dict[str, Any]) -> dict[str, float | None]:
         "ad_clicks": int(round(ad_clk)) if ad_clk is not None else None,
         "ad_ctr": _round(_safe_div(ad_clk, ad_imp), 4),
         "ad_dir_orders": int(round(ad_dir)) if ad_dir is not None else None,
-        "ad_roi": _round(_safe_div(ad_gmv, ad_spend), 2),
+        "ad_roi": calculate_paid_metrics(rm)["roi"],
     }
 
 

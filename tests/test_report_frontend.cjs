@@ -261,6 +261,7 @@ test("hourly page shows actual source windows and omits cross-window fee ratios"
 
 test("decimal halfway rounding and negative revisions show dash in page and blank in CSV", async () => {
   const ui = app({ daily: [link("100000000001", [
+    { date: "2026-11-21", metrics: { pay_amt: 1000, ztc_spend: -30, ztc_gmv: -20, crowd_spend: 30, crowd_gmv: 60 } },
     { date: "2026-11-22", metrics: { pay_amt: 1000, ztc_spend: 0, ztc_gmv: 20 } },
     { date: "2026-11-23", metrics: { pay_amt: 1000, ztc_spend: 50, ztc_gmv: -20 } },
     { date: "2026-11-24", metrics: { pay_amt: 1000, ztc_active: true, crowd_spend: 100, crowd_gmv: 100 } },
@@ -274,7 +275,14 @@ test("decimal halfway rounding and negative revisions show dash in page and blan
   assert.match(ui.html(), /3\.13x/);
   assert.match(ui.html(), /¥-30\.00/);
   assert.match(ui.html(), /推广含负值/);
-  const { rows: [tail, bothNeg, missing, negGmv, zeroSpend] } = await ui.dailyCsv();
+  const revisedRow = ui.html().match(/<tr>\s*<td><strong>2026-11-21<\/strong>[\s\S]+?<\/tr>/)?.[0];
+  assert.match(revisedRow, /推广含负值/);
+  assert.match(revisedRow, /<strong>—<\/strong><\/td>\s*<td class="num"><strong>—<\/strong><\/td>\s*<\/tr>/);
+  const { rows: [tail, bothNeg, missing, negGmv, zeroSpend, revised] } = await ui.dailyCsv();
+  assert.deepEqual(
+    [revised.ROI, revised["直通车ROI"], revised["费比"], revised["直通车花费"], revised["付费合计"], revised["归因成交"], revised["人群ROI"]],
+    ["", "", "", "-30.00", "0.00", "40.00", "2.00"],
+  );
   assert.deepEqual([tail.ROI, tail["付费合计"], tail["费比"]], ["3.13", "0.30", "30.0%"]);
   assert.deepEqual(
     [bothNeg.ROI, bothNeg["直通车ROI"], bothNeg["付费合计"], bothNeg["归因成交"], bothNeg["费比"]],
@@ -291,6 +299,17 @@ test("decimal halfway rounding and negative revisions show dash in page and blan
     [zeroSpend.ROI, zeroSpend["直通车ROI"], zeroSpend["付费合计"], zeroSpend["归因成交"], zeroSpend["费比"]],
     ["", "", "0.00", "20.00", ""],
   );
+});
+
+test("hourly negative revision renders blank ratios and keeps its signed amount", async () => {
+  const delta = { pay_amt: 100, ztc_spend: -30, ztc_gmv: -20, crowd_spend: 30, crowd_gmv: 60 };
+  const ui = app({ hourly: [link("100000000001", [{ hour: "10:00", delta, cumulative: normal }])] });
+  ui.state.hourlyMode = "delta";
+  await ui.renderWatched();
+  const row = ui.html().match(/<tr>\s*<td><strong>10:00<\/strong>[\s\S]+?<\/tr>/)?.[0];
+  assert.match(row, /推广含负值/);
+  assert.match(row, /<strong>—<\/strong><\/td>\s*<td class="num"><strong>—<\/strong><\/td>\s*<\/tr>/);
+  assert.match(ui.html(), /data-paid-hour="10:00"[^>]*>[\s\S]*?¥-30\.00<\/strong><\/td>\s*<td class="num"><strong>—/);
 });
 
 test("shiftIsoDate and applyDatePreset preserve exact closed intervals in Asia/Shanghai", () => {
@@ -332,6 +351,7 @@ test("daily bar chart omits 时 suffix while hourly bar chart keeps 时 suffix",
 
 test("sync center renders scheduled + manual jobs, watched reorder cards, and passes shop on backfill", async () => {
   let failReorder = false;
+  let rejectBackfill = false;
   const initialWatched = [
     { item_id: "100001", title: "主推款A", alias: "A款", qn_state: "出售中", sort_order: 0 },
     { item_id: "200002", title: "主推款B", alias: "B款", qn_state: "出售中", sort_order: 1 },
@@ -355,7 +375,9 @@ test("sync center renders scheduled + manual jobs, watched reorder cards, and pa
         return { ok: true, status: 200, json: async () => ({ shop: body.shop || "测试店铺", items: reordered, candidates: [] }) };
       }
       if (endpoint === "/api/sync/backfill_daily" && method === "POST") {
-        return { ok: true, status: 200, json: async () => ({ message: "started" }) };
+        return { ok: true, status: 200, json: async () => rejectBackfill
+          ? { accepted: false, running: true, code: "collection_busy", message: "busy" }
+          : { accepted: true, running: true, message: "started" } };
       }
       return null;
     },
@@ -413,6 +435,10 @@ test("sync center renders scheduled + manual jobs, watched reorder cards, and pa
   await ui.node("syncBackfillDailyBtn").handlers.click();
   const bfReq = ui.requests.find((r) => r.endpoint === "/api/sync/backfill_daily");
   assert.deepEqual(bfReq.body, { lookback_days: 30, shop: "测试店铺" });
+
+  rejectBackfill = true;
+  await ui.node("syncBackfillDailyBtn").handlers.click();
+  assert.ok(ui.toasts.some((t) => t.className.includes("is-error") && t.html.includes("当前正在采集中")));
 });
 
 test("HTTP 409 collection_busy produces friendly message and IME search defers during composition", async () => {

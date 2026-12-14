@@ -284,7 +284,9 @@ class AttributionCoverageTest(unittest.TestCase):
         self.save("sycm.daily_items", "rank", [("a", "a", {}, {"payAmt": 1_000})])
         for spend, attributed, roi, fee_ratio in (
             (80, 250, 3.13, 0.08),
-            (0, 0, None, 0),
+            (0, 0, None, None),
+            (-30, -20, None, None),
+            (50, -20, None, 0.05),
             (80, None, None, 0.08),
         ):
             with self.subTest(spend=spend, attributed=attributed):
@@ -296,6 +298,18 @@ class AttributionCoverageTest(unittest.TestCase):
                 self.assertEqual(totals["roi"], roi)
                 self.assertEqual(totals["attributed_gmv"], attributed)
                 self.assertEqual(totals["fee_ratio"], fee_ratio)
+
+    def test_product_ad_roi_and_operating_roas_use_their_own_rounding(self):
+        self.save("sycm.daily_items", "rank", [("a", "a", {}, {"payAmt": 250})])
+        for attributed, expected in ((250, 3.13), (-250, None), (0, 0), (None, None)):
+            with self.subTest(attributed=attributed):
+                ad = {"charge": 80}
+                if attributed is not None:
+                    ad["alipayInshopAmt"] = attributed
+                self.save("alimama.daily_items", "15d", [("a", "a", {}, ad)])
+                product = next(row for row in query.get_products(self.conn, SHOP)["rows"] if row["item_id"] == "a")
+                self.assertEqual(product["ad_roi"], expected)
+                self.assertEqual(product["total_roas"], 3.12)
 
     def test_same_time_live_mapping_and_unique_shop_totals(self):
         self.watch("a", "b")

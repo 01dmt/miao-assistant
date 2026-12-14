@@ -1,6 +1,6 @@
 import json
 import sqlite3
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta
 from http.server import HTTPServer
 from pathlib import Path
@@ -187,7 +187,7 @@ class NotificationDeliveryTests(unittest.TestCase):
         self.assertEqual([(when.hour, when.minute, title) for when, _, title, _ in self.deliveries],
                          [(9, 5, f"📅 {DAY} 日报总结")])
         self.assertEqual(self.ledger(), [(SHOP, DAY, "daily_summary", "daily", "daily", "sent", 1)])
-        self.assertIn("费¥0 · 费比0.0% · ROI —", notify.get_last_notify_result(self.db)["subtitle"])
+        self.assertIn("费¥0 · 费比— · ROI —", notify.get_last_notify_result(self.db)["subtitle"])
 
     def test_complete_at_0905_and_duplicate_external_daily_entry(self):
         self.configure(("daily", ["daily_summary"]))
@@ -270,7 +270,7 @@ class NotificationDeliveryTests(unittest.TestCase):
         _, total, _, _ = notify.build_daily_summary_message(self.db, DAY)
         self.assertIn("合计 ¥7,000 · 700访 · 35付 · 费¥80 · 费比1.1% · ROI 3.13", total)
 
-    def test_signed_daily_correction_uses_displayed_spend_as_denominator(self):
+    def test_signed_daily_correction_preserves_amount_and_hides_ratios(self):
         with sqlite3.connect(self.db) as conn:
             self.settle(conn, DAY, spend=-80, attribution=-250)
             mapped_at = f"{DAY}T08:00:00+08:00"
@@ -278,8 +278,9 @@ class NotificationDeliveryTests(unittest.TestCase):
                 ("unit", "", {"campaign_id": "plan1", "item_id": ITEM, "bizCode": "onebpSearch"}, {})
             ], observed_at=mapped_at)
         _, total, body, _ = notify.build_daily_summary_message(self.db, DAY)
-        self.assertIn("费¥-80 · 费比-8.0% · ROI 3.13", total)
+        self.assertIn("费¥-80 · 费比— · ROI — · 直通车ROI —", total)
         self.assertIn("付费¥-80", body)
+        self.assertIn("费比— · 综合ROI — · 直通车ROI —", body)
 
     def test_daily_channel_roi_keeps_known_plan_values_with_an_unknown_channel(self):
         with sqlite3.connect(self.db) as conn:
@@ -364,6 +365,104 @@ class NotificationDeliveryTests(unittest.TestCase):
         self.assertTrue(result["skipped"])
         self.assertEqual(result["results"], [])
         self.assertEqual(self.deliveries, [])
+
+    def test_hourly_cutoff_all_scenes_and_crosses_midnight(self):
+        scenes = ("hourly_report", "hourly_alert", "sync_failure")
+        self.configure(*((scene, [scene]) for scene in scenes))
+        cfg = notify.get_notify_config(self.db)
+        day = "2026-11-27"
+        messages = {scene: (scene, "", "synthetic", None) for scene in scenes}
+        self.now = datetime(2026, 11, 28, 0, 29, 59, tzinfo=CN)
+        self.assertTrue(notify._dispatch_automatic(self.db, cfg, SHOP, day, "23:00", messages, set(scenes))["ok"])
+        self.assertCountEqual([instance for _, instance, _, _ in self.deliveries], scenes)
+
+        self.configure(*((f"new-{scene}", [scene]) for scene in scenes))
+        cfg = notify.get_notify_config(self.db)
+        self.now = self.now.replace(minute=30, second=0)
+        expired = notify._dispatch_automatic(self.db, cfg, SHOP, day, "23:00", messages, set(scenes))
+        self.assertTrue(expired["skipped"])
+        self.assertEqual(expired["reason"], notify._HOURLY_EXPIRED_REASON)
+        self.assertEqual(len(self.ledger()), 3)
+        self.assertEqual(len(self.deliveries), 3)
+
+    def test_recovery_retries_fresh_channel_and_preserves_expired_rows(self):
+        self.configure(("recover", ["sync_failure"]))
+        cfg = notify.get_notify_config(self.db)
+        scene = "sync_failure"
+        old = {scene: ("old failure", "", "original message", None)}
+        fresh = {scene: ("new failure", "", "new message", None)}
+        day = self.now.date().isoformat()
+        self.sender.side_effect = lambda *args, **kwargs: {"ok": False, "error": "offline"}
+        for key in ("08:00", "09:00"):
+            notify._dispatch_automatic(self.db, cfg, SHOP, day, key, old, {scene})
+        with sqlite3.connect(self.db) as conn:
+            # A second recipient from the same interval had never been claimed.
+            conn.execute("""
+                INSERT INTO notification_delivery
+                    (shop, business_date, scene, event_key, instance_id, payload_json, state, updated_at)
+                SELECT shop, business_date, scene, event_key, 'pending', payload_json, 'pending', updated_at
+                FROM notification_delivery WHERE event_key = '08:00'
+            """)
+            before = conn.execute("SELECT * FROM notification_delivery WHERE event_key = '08:00' ORDER BY instance_id").fetchall()
+        self.configure(("recover", [scene]), ("pending", [scene]))
+        cfg = notify.get_notify_config(self.db)
+        self.now = self.now.replace(hour=10, minute=0)
+        self.sender.side_effect = self.send
+        outcome = notify._dispatch_automatic(self.db, cfg, SHOP, day, "10:00", fresh, {scene})
+        self.assertTrue(outcome["ok"])
+        self.assertCountEqual([(cid, title, body) for _, cid, title, body in self.deliveries], [
+            ("recover", "old failure", "original message"),
+            ("recover", "new failure", "new message"), ("pending", "new failure", "new message"),
+        ])
+        with sqlite3.connect(self.db) as conn:
+            after = conn.execute("SELECT * FROM notification_delivery WHERE event_key = '08:00' ORDER BY instance_id").fetchall()
+        self.assertEqual(after, before)
+
+    def test_claim_checks_clock_after_writer_lock_and_keeps_pending_payload(self):
+        self.configure(("hourly", ["hourly_report"]))
+        cfg = notify.get_notify_config(self.db)
+        self.now = self.now.replace(hour=10, minute=29, second=59)
+        scene = "hourly_report"
+        message = ("old report", "", "original body", None)
+        transaction = notify.immediate_transaction
+        acquisitions = 0
+
+        @contextmanager
+        def advance_on_claim(conn):
+            nonlocal acquisitions
+            with transaction(conn):
+                acquisitions += 1
+                if acquisitions == 2:
+                    self.now += timedelta(seconds=1)
+                yield
+
+        day = self.now.date().isoformat()
+        with patch.object(notify, "immediate_transaction", advance_on_claim):
+            outcome = notify._dispatch_automatic(self.db, cfg, SHOP, day, "09:00", {scene: message}, {scene})
+        self.assertEqual(acquisitions, 2)
+        self.assertEqual(outcome["results"][0]["skip_reason"], notify._HOURLY_EXPIRED_REASON)
+        self.sender.assert_not_called()
+        with sqlite3.connect(self.db) as conn:
+            state, attempts, payload = conn.execute(
+                "SELECT state, attempts, payload_json FROM notification_delivery"
+            ).fetchone()
+        self.assertEqual((state, attempts, json.loads(payload)), ("pending", 0, list(message)))
+
+    def test_claimed_send_records_completion_after_cutoff(self):
+        self.configure(("hourly", ["hourly_report"]))
+        cfg = notify.get_notify_config(self.db)
+        self.now = self.now.replace(hour=10, minute=29, second=59)
+        scene = "hourly_report"
+
+        def finish_later(*args, **kwargs):
+            self.now += timedelta(seconds=2)
+            return self.send(*args, **kwargs)
+
+        self.sender.side_effect = finish_later
+        outcome = notify._dispatch_automatic(self.db, cfg, SHOP, self.now.date().isoformat(), "09:00",
+                                             {scene: ("report", "", "", None)}, {scene})
+        self.assertTrue(outcome["ok"])
+        self.assertEqual(self.ledger()[0][-2:], ("sent", 1))
 
     def test_failure_retries_only_failed_instance_with_original_payload(self):
         self.configure(("a", ["daily_summary"]), ("b", ["daily_summary"]))

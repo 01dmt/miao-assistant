@@ -125,9 +125,8 @@
   const fmtRate = (num, den, d = 1) => (isNum(num) && isNum(den) && Number(den) > 0 && Number(num) >= 0) ? ((Number(num) / Number(den)) * 100).toFixed(d) + "%" : "—";
   const calcPpc = (spend, clicks) => (isNum(spend) && isNum(clicks) && Number(clicks) > 0 && Number(spend) >= 0) ? Number(spend) / Number(clicks) : null;
   const validRoi = (roi, spend, attributed) => {
-    if (!isNum(roi)) return null;
-    if (isNum(spend) && Number(spend) <= 0) return null;
-    if (isNum(attributed) && Number(attributed) < 0) return null;
+    if (!isNum(roi) || !isNum(spend) || Number(spend) <= 0
+      || !isNum(attributed) || Number(attributed) < 0) return null;
     return Number(roi);
   };
   const shiftIsoDate = (isoDateStr, deltaDays = 0) => {
@@ -370,9 +369,9 @@
   async function parseApiResponse(res) {
     let data = {};
     try { data = await res.json(); } catch { data = {}; }
-    if (!res.ok) {
-      const isBusy = res.status === 409 && (!data.code || data.code === "collection_busy");
-      const err = new Error(isBusy ? COLLECTION_BUSY_MSG : (data.error || `HTTP ${res.status}`));
+    if (!res.ok || data?.accepted === false) {
+      const isBusy = data.code === "collection_busy" || (res.status === 409 && !data.code);
+      const err = new Error(isBusy ? COLLECTION_BUSY_MSG : (data.error || data.message || `HTTP ${res.status}`));
       err.status = res.status;
       err.code = data.code || (isBusy ? "collection_busy" : "");
       err.data = data;
@@ -5984,10 +5983,9 @@
       const spendVal = isLive ? c.live_spend : c.spend;
       const attrVal = isLive ? c.live_attributed : c.attributed_amount;
       const roiVal = validRoi(isLive ? c.live_roi : c.roi, spendVal, attrVal);
-      const negAttr = isNum(attrVal) && Number(attrVal) < 0;
-      const lowRoi = !negAttr && isNum(spendVal) && Number(spendVal) >= (isHist ? 500 : 100) && (!isNum(roiVal) || Number(roiVal) < 1.5);
+      const lowRoi = isNum(roiVal) && Number(spendVal) >= (isHist ? 500 : 100) && roiVal < 1.5;
       const roiHtml = lowRoi
-        ? `<span class="badge red">${isNum(roiVal) ? fmtNum(roiVal, 2) : "0.00"}</span>`
+        ? `<span class="badge red">${fmtNum(roiVal, 2)}</span>`
         : (isNum(roiVal) ? fmtNum(roiVal, 2) : "—");
       const selected = state.watchedAdsHourlyView === "by_plan" && state.watchedAdsHourlyPlanId === c.campaign_id;
       if (isLive) {

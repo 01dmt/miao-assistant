@@ -656,7 +656,7 @@ def get_live_overview(conn: sqlite3.Connection, shop: str | None = None) -> dict
             d[field] = status.get(field)
         d["ctr"] = _round(_safe_div(d["clicks"], d["impressions"]), 4)
         d["cpc"] = _round(_safe_div(d["spend"], d["clicks"]), 2)
-        d["roi"] = _round(_safe_div(d["attributed_amount"], d["spend"]), 2)
+        d["roi"] = round_roi(d["attributed_amount"], d["spend"])
         live_campaigns.append(d)
 
     # 5. Latest live_item_snapshot
@@ -747,6 +747,7 @@ def get_products(
                  MAX(title) AS title,
                  SUM(CASE WHEN metric = 'charge' THEN value ELSE 0 END) AS ad_spend,
                  SUM(CASE WHEN metric = 'alipayInshopAmt' THEN value ELSE 0 END) AS ad_revenue,
+                 MAX(CASE WHEN metric = 'alipayInshopAmt' AND value IS NOT NULL THEN 1 END) AS has_ad_revenue,
                  SUM(CASE WHEN metric = 'click' THEN value ELSE 0 END) AS ad_clicks,
                  SUM(CASE WHEN metric = 'adPv' THEN value ELSE 0 END) AS ad_impressions
           FROM warehouse_values
@@ -777,7 +778,7 @@ def get_products(
                COALESCE(c.state, '未在主档') AS state,
                c.price, c.stock, c.sales_30d,
                s.active_days, s.revenue, s.units, s.uv, s.buyers, s.cart_cnt,
-               ad.ad_spend, ad.ad_revenue, ad.ad_clicks, ad.ad_impressions,
+               ad.ad_spend, ad.ad_revenue, ad.has_ad_revenue, ad.ad_clicks, ad.ad_impressions,
                r.refund_amt, r.refund_cnt,
                l.live_uv, l.live_revenue, l.live_units, l.snapshot_at AS live_snapshot_at
         FROM all_ids a
@@ -795,10 +796,10 @@ def get_products(
     for r in rows:
         d = dict(r)
         d["revenue"] = _round(d["revenue"], 2)
+        d["ad_roi"] = round_roi(d["ad_revenue"] if d.pop("has_ad_revenue") else None, d["ad_spend"])
         d["ad_spend"] = _round(d["ad_spend"], 2)
         d["ad_revenue"] = _round(d["ad_revenue"], 2)
         d["refund_amt"] = _round(d["refund_amt"], 2)
-        d["ad_roi"] = _round(_safe_div(d["ad_revenue"], d["ad_spend"]), 2)
         d["total_roas"] = _round(_safe_div(d["revenue"], d["ad_spend"]), 2)
         d["refund_share"] = _round(_safe_div(d["refund_amt"], d["revenue"]), 4)
         d["cvr_est"] = _round(_safe_div(d["buyers"], d["uv"]), 4)
@@ -947,13 +948,13 @@ def get_campaigns(
         for field in ("spend", "impressions", "clicks", "carts", "attributed_amount", "attributed_orders"):
             values = [row[field] for row in hist]
             d[field] = sum(values) if values and None not in values else None
+        d["roi"] = round_roi(d["attributed_amount"], d["spend"])
         d["spend"] = _round(d["spend"], 2)
         d["attributed_amount"] = _round(d["attributed_amount"], 2)
         d["live_spend"] = _round(d["live_spend"], 2)
         d["ctr"] = _round(_safe_div(d["clicks"], d["impressions"]), 4)
         d["cpc"] = _round(_safe_div(d["spend"], d["clicks"]), 2)
         d["cvr"] = _round(_safe_div(d["attributed_orders"], d["clicks"]), 4)
-        d["roi"] = _round(_safe_div(d["attributed_amount"], d["spend"]), 2)
         campaigns.append(d)
 
     campaigns.sort(key=lambda row: (-(row["spend"] or 0), -(row["live_spend"] or 0), row["campaign_id"]))
@@ -963,8 +964,8 @@ def get_campaigns(
         """
         SELECT scope AS scene,
                COUNT(DISTINCT report_date) AS days,
-               ROUND(SUM(CASE WHEN metric = 'charge' THEN value ELSE 0 END), 2) AS spend,
-               ROUND(SUM(CASE WHEN metric = 'alipayInshopAmt' THEN value ELSE 0 END), 2) AS attributed_amount,
+               SUM(CASE WHEN metric = 'charge' THEN value END) AS spend,
+               SUM(CASE WHEN metric = 'alipayInshopAmt' THEN value END) AS attributed_amount,
                SUM(CASE WHEN metric = 'click' THEN value ELSE 0 END) AS clicks,
                SUM(CASE WHEN metric = 'adPv' THEN value ELSE 0 END) AS impressions
         FROM warehouse_values
@@ -977,7 +978,9 @@ def get_campaigns(
     scenes = []
     for r in scene_rows:
         d = dict(r)
-        d["roi"] = _round(_safe_div(d["attributed_amount"], d["spend"]), 2)
+        d["roi"] = round_roi(d["attributed_amount"], d["spend"])
+        d["spend"] = _round(d["spend"], 2)
+        d["attributed_amount"] = _round(d["attributed_amount"], 2)
         scenes.append(d)
 
     return {

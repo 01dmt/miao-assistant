@@ -16,7 +16,7 @@ from urllib.parse import quote_plus, urlparse
 from urllib.request import Request, urlopen
 import uuid
 
-from .db import read_connection, write_connection
+from .db import immediate_transaction, read_connection, write_connection
 from . import query as mq
 from .collector import FAILURE_LABELS, PLATFORM_LABELS, _infer_shop, daily_batch_coverage
 from .config import CN, DEFAULT_DB
@@ -889,7 +889,19 @@ def dispatch_notification(
 
 _DELIVERY_LEASE_SECONDS = 120
 _HOURLY_SCENES = {"hourly_report", "hourly_alert", "sync_failure"}
+_HOURLY_DELIVERY_AGE = timedelta(minutes=90)
+_HOURLY_EXPIRED_REASON = "小时通知已超过推送时限"
 _Message = tuple[str, str, str, Optional[str]]
+
+
+def _delivery_window_open(scene: str, day: str, key: str) -> bool:
+    if scene not in _HOURLY_SCENES:
+        return True
+    try:
+        start = datetime.fromisoformat(f"{day}T{key}").replace(tzinfo=CN)
+    except ValueError:
+        return False
+    return datetime.now(CN) < start + _HOURLY_DELIVERY_AGE
 
 
 def _dispatch_automatic(
@@ -917,16 +929,18 @@ def _dispatch_automatic(
     now = datetime.now(CN)
     with write_connection(db_path, background=True) as conn:
         ensure_miao_schema(conn)
-        with conn:
+        conn.create_function("delivery_window_open", 3, _delivery_window_open)
+        with immediate_transaction(conn):
             conn.executemany(
                 """
                 INSERT OR IGNORE INTO notification_delivery
                     (shop, business_date, scene, event_key, instance_id, payload_json, state, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)
+                SELECT ?, ?, ?, ?, ?, ?, 'pending', ?
+                WHERE delivery_window_open(?, ?, ?)
                 """,
                 [
                     (shop, business_date, scene, event_key, instance_id, json.dumps(messages[scene], ensure_ascii=False),
-                     now.isoformat(timespec="seconds"))
+                     now.isoformat(timespec="seconds"), scene, business_date, event_key)
                     for scene, instance_id in subscribers if scene in messages
                 ],
             )
@@ -938,7 +952,8 @@ def _dispatch_automatic(
             FROM notification_delivery
             WHERE shop = ? AND scene IN ({scene_params})
               AND ((business_date = ? AND event_key = ?)
-                   OR state IN ('pending', 'failed', 'sending'))
+                   OR state = 'sending'
+                   OR (state IN ('pending', 'failed') AND delivery_window_open(scene, business_date, event_key)))
             ORDER BY business_date, event_key, scene DESC, instance_id
             """,
             (shop, *sorted(scenes), business_date, event_key),
@@ -954,16 +969,23 @@ def _dispatch_automatic(
                 "channel_id": instance_id, "channel_name": inst["name"], "channel": inst["type"],
                 "scene": scene, "business_date": day, "event_key": key,
             }
-            with conn:
-                claimed = conn.execute(
-                    """
-                    UPDATE notification_delivery
-                    SET state = 'sending', attempts = attempts + 1, lease_until = ?, updated_at = ?
-                    WHERE (shop, business_date, scene, event_key, instance_id) = (?, ?, ?, ?, ?)
-                      AND attempts = ? AND state IN ('pending', 'failed')
-                    """,
-                    (current.timestamp() + _DELIVERY_LEASE_SECONDS, stamp, *identity, attempts),
-                ).rowcount if state in ("pending", "failed") else 0
+            claimed = False
+            if state in ("pending", "failed") and _delivery_window_open(scene, day, key):
+                # A writer can wait for SQLite's lock until after the cutoff.
+                # Read the clock after taking the lock and recheck inside the UPDATE.
+                with immediate_transaction(conn):
+                    claim_time = datetime.now(CN)
+                    claimed = conn.execute(
+                        """
+                        UPDATE notification_delivery
+                        SET state = 'sending', attempts = attempts + 1, lease_until = ?, updated_at = ?
+                        WHERE (shop, business_date, scene, event_key, instance_id) = (?, ?, ?, ?, ?)
+                          AND attempts = ? AND state IN ('pending', 'failed')
+                          AND delivery_window_open(scene, business_date, event_key)
+                        """,
+                        (claim_time.timestamp() + _DELIVERY_LEASE_SECONDS,
+                         claim_time.isoformat(timespec="seconds"), *identity, attempts),
+                    ).rowcount
             if claimed:
                 title, subtitle, body, level = json.loads(payload)
                 try:
@@ -1008,9 +1030,13 @@ def _dispatch_automatic(
             result = json.loads(saved) if saved and state in ("sent", "failed", "uncertain") else {}
             if state == "sending":
                 result["error"] = "渠道正在发送"
+            if state in ("pending", "failed") and not _delivery_window_open(scene, day, key):
+                result["skip_reason"] = _HOURLY_EXPIRED_REASON
             results.append({**result, **attributes, "state": state, "ok": state == "sent", "reused": True})
 
     if not results:
+        if messages and all(not _delivery_window_open(scene, business_date, event_key) for scene in messages):
+            skip_reason = _HOURLY_EXPIRED_REASON
         return {"ok": False, "skipped": True, "reason": skip_reason, "results": []}
     all_sent = all(row["ok"] for row in results)
     primary_scene = next(iter(messages), results[0]["scene"])
@@ -1280,7 +1306,7 @@ def _daily_summary(conn: sqlite3.Connection, shop: str, target_date: str) -> _Me
             channel_metrics[f"{key}_gmv"] = channel.get("gmv")
     subtitle = (
         f"合计 {_money(pay_amt)} · {_fi(uv)}访 · {_fi(pay_buyers)}付 · 费{_money(spend)}"
-        f" · 费比{_fpct(paid['fee_ratio'])} · ROI {_roi(round_roi(attributed, spend))}"
+        f" · 费比{_fpct(paid['fee_ratio'])} · ROI {_roi(paid['roi'])}"
         f"{_channel_roi_suffix(channel_metrics)}"
     )
 

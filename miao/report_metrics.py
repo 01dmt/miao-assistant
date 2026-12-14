@@ -21,16 +21,16 @@ def _amount(value):
 
 
 def round_roi(attributed_amount, spend) -> float | None:
-    """Divide signed amounts and round to two decimal places, half up."""
+    """Round valid attributed revenue per unit of spend, half up."""
     attributed_amount = _amount(attributed_amount)
     spend = _amount(spend)
-    if attributed_amount is None or spend is None or spend == 0:
+    if attributed_amount is None or attributed_amount < 0 or spend is None or spend <= 0:
         return None
     ratio = Fraction(attributed_amount) / Fraction(spend)
-    cents, remainder = divmod(abs(ratio.numerator) * 100, ratio.denominator)
+    cents, remainder = divmod(ratio.numerator * 100, ratio.denominator)
     if remainder * 2 >= ratio.denominator:
         cents += 1
-    return (-cents if ratio < 0 else cents) / 100
+    return cents / 100
 
 
 def calculate_paid_metrics(metrics) -> dict:
@@ -63,5 +63,5 @@ def calculate_paid_metrics(metrics) -> dict:
         "spend": float(spend) if spend is not None else None,
         "attributed_gmv": float(gmv) if gmv is not None else None,
         "roi": round_roi(gmv, spend),
-        "fee_ratio": float(spend / pay) if spend is not None and pay is not None and pay > 0 else None,
+        "fee_ratio": float(spend / pay) if spend is not None and spend > 0 and pay is not None and pay > 0 else None,
     }

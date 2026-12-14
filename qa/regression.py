@@ -583,7 +583,7 @@ def assess_reports(out, backend, browser, check):
     normal_day, normal_hour, _ = latest(backend["normal"])
     check("R-duplicate-plan-map", [normal_day.get("ztc_gmv"), normal_hour.get("cumulative", {}).get("ztc_gmv")],
           [400, 400], [normal_day.get("ztc_gmv"), normal_hour.get("cumulative", {}).get("ztc_gmv")] == [400, 400])
-    for name in ("duplicate", "shared_plan", "negative", "negative_daily"):
+    for name in ("duplicate", "shared_plan"):
         b, day, hour, _, page, record = evidence(name)
         check("R-policy-" + name, {"daily": day, "hour": hour, "csv": record,
                                    "page": {k: page.get(k, {}).get("kpis", {})
@@ -603,10 +603,33 @@ def assess_reports(out, backend, browser, check):
                                             "cells": page.get("cumulative", {}).get("headers", {})},
           "mapping observed after data cannot make earlier item spend/attribution zero",
           all(v is None for v in raw.values()) and bool(hour))
-    b, _, hour, _, _, _ = evidence("negative")
-    raw_delta = {k: hour.get("delta", {}).get(k) for k in ("ztc_spend", "ztc_gmv", "crowd_spend", "crowd_gmv")}
-    check("R-negative-raw", raw_delta, "preserve signed snapshot difference in raw evidence",
-          tuple(raw_delta.values()) == (-30, -20, 30, 60))
+    for name, view in (("negative", "delta"), ("negative_daily", "daily")):
+        b, day, hour, _, page, record = evidence(name)
+        metrics = hour.get("delta", {}) if view == "delta" else day
+        sample = page.get(view, {})
+        headers = sample.get("headers", {})
+        message = " ".join(str(part) for part in b["hourly_message" if view == "delta" else "daily_message"][:3])
+        raw = tuple(metrics.get(k) for k in ("ztc_spend", "ztc_gmv", "crowd_spend", "crowd_gmv", "ztc_roi"))
+        expected_raw = (-30, -20, 30, 60, None)
+        displayed_blank = all(headers.get(k) == "—" for k in ("ROI", "直通车ROI", "费比"))
+        if view == "delta":
+            # The hourly notification shows fee ratio in the cumulative section only.
+            message_blank = bool(re.search(r"花费¥0 · ROI — · 直通车ROI —", message))
+            csv_ok = True
+        else:
+            message_blank = bool(re.search(r"费¥0 · 费比— · ROI — · 直通车ROI —", message)) and bool(
+                re.search(r"付费¥0.*?费比— · 综合ROI — · 直通车ROI —", message)
+            )
+            csv_ok = (
+                all(record.get(k) == "" for k in ("ROI", "直通车ROI", "费比"))
+                and tuple(record.get(k) for k in ("直通车花费", "付费合计", "归因成交", "人群ROI"))
+                == ("-30.00", "0.00", "40.00", "2.00")
+                and "推广含负值" in record.get("数据来源", "")
+            )
+        check("R-policy-" + name, {"raw": raw, "page": headers, "message": message, "csv": record},
+              "signed source data retained; invalid ROI and fee ratio shown as dashes; daily CSV blanks",
+              raw == expected_raw and displayed_blank and message_blank and csv_ok
+              and "推广含负值" in sample.get("text", ""))
     b, _, _, _, page, _ = evidence("seven")
     for kind in ("daily", "hourly"):
         message = " ".join(str(p) for p in b[kind + "_message"][:3])

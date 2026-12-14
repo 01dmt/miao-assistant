@@ -175,11 +175,18 @@ class ReportingWindowTests(unittest.TestCase):
             self.batch(AD, hm, [plan(charge=spend, alipayInshopAmt=value), plan("shared", charge=20, alipayInshopAmt=40)])
         data = self.hourly()
         campaign = next(c for c in data["ad_hourly"][-1]["campaigns"] if c["campaign_id"] == "plan")
-        self.assertEqual((campaign["delta_spend"], campaign["delta_attributed"], campaign["delta_roi"]), (-30, -20, 0.67))
+        self.assertEqual((campaign["delta_spend"], campaign["delta_attributed"], campaign["delta_roi"]), (-30, -20, None))
         for iid in (ITEM, OTHER):
             row = self.row_at(data, "09:00", iid)
             self.assertTrue(row["delta"]["ztc_active"])
             self.assertIsNone(row["delta"]["ztc_spend"])
+
+    def test_item_delta_keeps_negative_attribution_and_valid_positive_spend(self):
+        self.map_plan("plan", ITEM)
+        for hm, spend, value in (("08:00", 100, 400), ("09:00", 150, 380)):
+            self.batch(AD, hm, [plan(charge=spend, alipayInshopAmt=value)])
+        delta = self.row_at(self.hourly(), "09:00")["delta"]
+        self.assertEqual((delta["ztc_spend"], delta["ztc_gmv"], delta["ztc_roi"]), (50, -20, None))
 
     def test_date_fallback_is_explicit_and_midnight_resets_deltas(self):
         prev_day = "2026-11-26"
