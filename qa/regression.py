@@ -646,7 +646,8 @@ def assess_reports(out, backend, browser, check):
                 == ("-30.00", "0.00", "40.00", "2.00")
                 and "推广含负值" in record.get("数据来源", "")
             )
-            negative_marked = "推广含负值" in sample.get("text", "")
+            # Daily source details are shown in the date cell's tooltip.
+            negative_marked = "推广含负值" in sample.get("rowSource", "")
         check("R-policy-" + name, {"raw": raw, "page": headers, "source": sample.get("rowSource", ""),
                                     "message": message, "csv": record},
               "signed source data retained; invalid ROI and fee ratio shown as dashes; daily CSV blanks",
