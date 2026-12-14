@@ -87,9 +87,9 @@ class Identity:
 class ReviewFacts:
     """Optional source-verified facts for exactly one (feed_id, rate_type).
 
-    The observed render enum 13 is insufficient to attest per-rate classification.
-    The provider may supply emotion once it has verified which source field applies
-    to this specific main or append. Append days alone cannot attest occurred_at.
+    A row-level negative status does not distinguish a main rate from its append.
+    Providers may supply independently verified per-rate emotion or timing.
+    Append days alone cannot attest occurred_at.
     """
 
     emotion: str | None = None
@@ -363,9 +363,14 @@ def _decode_row(value: object, facts: Mapping) -> tuple[tuple[str, str] | None, 
         "main_order_id": _source_id(order.get("mainOrderId")),
         "buyer_masked": _masked_buyer(_mapping(row.get("userInfo")).get("userName")),
     }
-    primary = _rate(common, main, "main", main_id, facts, raw_status=_mapping(row.get("emotionType")).get("status"))
+    raw_status = _mapping(row.get("emotionType")).get("status")
+    primary = _rate(common, main, "main", main_id, facts, raw_status=raw_status)
     append_raw = rates.get("appendRate")
     primary.append_absent = "appendRate" in rates and append_raw is None
+    # The live 13_all filter confirmed the string status "13" at row level.
+    # Only a row explicitly without an append can attribute it to the main rate.
+    if raw_status == "13" and primary.append_absent and primary.source["emotion"] is None:
+        primary.source["emotion"] = "negative"
     append = _mapping(append_raw)
     append_id = _source_id(append.get("feedId"))
     anchor = (item_id, main_id)

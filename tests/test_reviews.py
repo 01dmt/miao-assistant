@@ -263,7 +263,7 @@ class ReviewTests(unittest.TestCase):
             lock.assert_called_once()
         self.assertEqual(self.events(), [])
 
-    def test_unknown_enum_is_nullable_and_only_recognized_fields_are_saved(self):
+    def test_row_negative_status_with_append_is_ambiguous_and_only_recognized_fields_are_saved(self):
         self.bridge.load([[row("main", append=append("append", media=[
             {"thumbnail": "//example.invalid/thumb", "mp4Url": "https://example.invalid/video"},
             {"thumbnail": "javascript:alert(1)"},
@@ -286,6 +286,29 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(self.sql("SELECT rate_type,emotion_code FROM watched_reviews ORDER BY rate_type"),
                          [("append", None), ("main", "13")])
         self.assertEqual(self.events(), [])
+
+    def test_verified_negative_status_maps_main_only_when_append_is_explicitly_absent(self):
+        self.enable()
+        unknown_append = row("unknown-append", status="13")
+        unknown_append["rateContent"].pop("appendRate")
+        self.bridge.load([[row("verified", status="13"), row("numeric", status=13),
+                           row("unmapped", status="11"), unknown_append]])
+        base_run, sync = self.run_fetch()
+        self.assertIsNotNone(sync["baseline_at"])
+        self.assertEqual(self.sql("SELECT feed_id, emotion, emotion_code FROM watched_reviews ORDER BY feed_id"),
+                         [("numeric", None, "13"), ("unknown-append", None, "13"),
+                          ("unmapped", None, "11"), ("verified", "negative", "13")])
+        self.assertEqual(self.events(), [("verified", "main", "baseline", base_run)])
+
+        self.now += timedelta(hours=1)
+        self.bridge.load([[row("verified", status="13"), row("new-unverified-date", status="13"),
+                           row("late-negative", status="13", at=self.time(minutes=-10))]])
+        live_run, _ = self.run_fetch()
+        self.assertEqual(self.events(), [
+            ("late-negative", "main", None, live_run),
+            ("new-unverified-date", "main", "historical_or_unproven", live_run),
+            ("verified", "main", "baseline", base_run),
+        ])
 
     def test_one_page_precedence_and_shop_wide_overlap(self):
         self.enable()
