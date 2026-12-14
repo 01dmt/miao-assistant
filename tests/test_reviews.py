@@ -699,17 +699,21 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(self.bridge.opens, [])
 
     def test_scheduler_opt_in_offset_slot_recovery_and_other_shop_due(self):
-        self.assertFalse(reviews.review_scheduler_enabled({}))
-        self.assertFalse(reviews.review_scheduler_enabled({"MIAO_ENABLE_HOURLY_SCHEDULER": "1"}))
-        self.assertFalse(reviews.review_scheduler_enabled({
-            "MIAO_ENABLE_REVIEW_SCHEDULER": "1", "MIAO_ENABLE_HOURLY_SCHEDULER": "0",
-        }))
-        self.assertTrue(reviews.review_scheduler_enabled({"MIAO_ENABLE_REVIEW_SCHEDULER": "yes"}))
-        with patch.dict("os.environ", {"MIAO_ENABLE_REVIEW_SCHEDULER": "0"}), patch.object(
-            reviews.threading, "Thread",
-        ) as thread:
-            reviews.start_review_scheduler(self.service, threading.Event())
-            thread.assert_not_called()
+        with patch.object(reviews.sys, "platform", "linux"):
+            self.assertFalse(reviews.review_scheduler_enabled({}))
+            self.assertFalse(reviews.review_scheduler_enabled({"MIAO_ENABLE_HOURLY_SCHEDULER": "1"}))
+            self.assertFalse(reviews.review_scheduler_enabled({
+                "MIAO_ENABLE_REVIEW_SCHEDULER": "1", "MIAO_ENABLE_HOURLY_SCHEDULER": "0",
+            }))
+            self.assertTrue(reviews.review_scheduler_enabled({"MIAO_ENABLE_REVIEW_SCHEDULER": "yes"}))
+            self.assertTrue(reviews.review_scheduler_enabled({
+                "MIAO_ENABLE_REVIEW_SCHEDULER": "1", "MIAO_ENABLE_HOURLY_SCHEDULER": "1",
+            }))
+            with patch.dict("os.environ", {"MIAO_ENABLE_REVIEW_SCHEDULER": "0"}), patch.object(
+                reviews.threading, "Thread",
+            ) as thread:
+                reviews.start_review_scheduler(self.service, threading.Event())
+                thread.assert_not_called()
 
         self.enable()
         self.bridge.load([[]])
@@ -745,6 +749,23 @@ class ReviewTests(unittest.TestCase):
         self.wait_idle()
         self.assertEqual(other.calls, [1])
         self.assertEqual(self.sql("SELECT status FROM sync_runs ORDER BY status"), [("error",), ("ok",)])
+
+    def test_macos_blocks_review_scheduler_with_both_switches_on_but_allows_manual_http(self):
+        env = {"MIAO_ENABLE_REVIEW_SCHEDULER": "1", "MIAO_ENABLE_HOURLY_SCHEDULER": "1"}
+        self.enable()
+        self.bridge.load([[]])
+        with patch.object(reviews.sys, "platform", "darwin"), patch.dict("os.environ", env):
+            self.assertFalse(reviews.review_scheduler_enabled())
+            with patch.object(reviews.threading, "Thread") as thread:
+                reviews.start_review_scheduler(self.service, threading.Event())
+                thread.assert_not_called()
+            http = self.start_http()
+            status, payload = http("/api/reviews/fetch", {"shop": "shop-a"})
+            self.assertEqual(status, 202)
+            self.assertTrue(payload["accepted"])
+            self.wait_idle()
+        self.assertEqual(self.bridge.calls, [1])
+        self.assertEqual(self.sql("SELECT trigger,status FROM sync_runs"), [("manual", "ok")])
 
 
 if __name__ == "__main__":

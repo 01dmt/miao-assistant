@@ -26,6 +26,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import sys
 import threading
 from typing import Callable, Mapping, Protocol
 from urllib.parse import urlsplit
@@ -728,6 +729,9 @@ class ReviewService:
 
 
 def review_scheduler_enabled(env: Mapping[str, str] = os.environ) -> bool:
+    # macOS development hosts must never start automatic review collection.
+    if sys.platform == "darwin":
+        return False
     off = {"0", "no", "off", "false"}
     return (env.get("MIAO_ENABLE_REVIEW_SCHEDULER", "").strip().lower() in {"1", "yes", "on", "true"}
             and env.get("MIAO_ENABLE_HOURLY_SCHEDULER", "").strip().lower() not in off)
