@@ -366,6 +366,43 @@ class AttributionCoverageTest(unittest.TestCase):
         self.assertEqual(a_daily["ad_channel_status"]["ztc"], "available")
         self.assertEqual(a_daily["metrics"]["ztc_spend"], 80)
 
+    def test_historical_daily_falls_back_to_earliest_mapping_and_official_promotion_backfill(self):
+        self.watch("934622231301")
+        # Day before first promo_units snapshot: falls back to earliest future snapshot.
+        self.mapping([("keyword", "9", "934622231301")], day=NEXT_DAY, at=f"{NEXT_DAY}T09:00:00+08:00")
+        self.save("sycm.daily_items", "rank", [("934622231301", "188", {}, {"payAmt": 1_000})], day=DAY)
+        self.plans(DAY, "15d", [
+            self.campaign("9", "onebpSearch", 80, 240),
+            self.campaign("85471262692", "onebpSearch", 50, 150),
+        ])
+        # Plan 85471262692 is still unmapped before official campaign x promotion backfill.
+        before = query.get_watched_daily(self.conn, SHOP, DAY, DAY)["link_daily_board"][0]["rows"][0]
+        self.assertEqual(before["ad_channel_status"]["ztc"], "mapping_unknown")
+
+        fake_report = {
+            "data": {
+                "count": 1,
+                "list": [{
+                    "campaignId": 85471262692,
+                    "campaignName": "已删计划",
+                    "originalBizCode": "onebpSearch",
+                    "originalSceneName": "关键词推广",
+                    "promotions": [{
+                        "promotionId": 934622231301,
+                        "promotionName": "188主推",
+                        "subPromotionTypeStr": "ITEM",
+                        "linkUrl": "http://detail.tmall.com/item.htm?id=934622231301",
+                    }],
+                }],
+            },
+        }
+        with patch.object(collector, "_call_json_cli", return_value=fake_report):
+            res = collector.backfill_historical_promo_units(self.db, DAY, NEXT_DAY, shop=SHOP, delay=0)
+        self.assertEqual(res["row_count"], 1)
+        after = query.get_watched_daily(self.conn, SHOP, DAY, DAY)["link_daily_board"][0]["rows"][0]
+        self.assertEqual(after["ad_channel_status"]["ztc"], "available")
+        self.assertEqual(after["metrics"]["ztc_spend"], 130)
+
 
 if __name__ == "__main__":
     unittest.main()

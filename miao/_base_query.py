@@ -93,13 +93,22 @@ def _latest_campaign_live(conn: sqlite3.Connection, shop: str) -> dict:
     return {_campaign_key(row): dict(row) for row in rows}
 
 
-def _promo_item_map(conn: sqlite3.Connection, shop: str, day: str, at: str | None = None) -> dict:
-    """Resolve each campaign's latest effective item mapping up to (day, at).
+def _promo_item_map(
+    conn: sqlite3.Connection,
+    shop: str,
+    day: str,
+    at: str | None = None,
+    *,
+    allow_future_fallback: bool = False,
+) -> dict:
+    """Resolve each campaign's effective item mapping for (day, at).
 
-    Paused/offline campaigns drop out of active `alimama.promo_units` snapshots while
-    still appearing in campaign spend reports, so per-campaign fallback to the most
-    recent snapshot that included that campaign preserves attribution without letting
-    stale mappings override campaigns present in newer snapshots.
+    1. Prefer each campaign's most recent `alimama.promo_units` snapshot on or before
+       (day, at), so paused/offline campaigns keep their last known item_id mapping
+       without overriding campaigns updated in newer snapshots.
+    2. When `allow_future_fallback=True` (used for historical settled daily reports),
+       campaigns that have no snapshot on or before (day, at) fall back to their
+       earliest recorded snapshot after (day, at).
     """
     rows = conn.execute(
         """
@@ -128,6 +137,33 @@ def _promo_item_map(conn: sqlite3.Connection, shop: str, day: str, at: str | Non
             elif first_snap != snap:
                 continue
             mapping.setdefault(key, Counter())[str(attrs["item_id"])] += 1
+
+    if allow_future_fallback:
+        future_rows = conn.execute(
+            """
+            SELECT b.report_date, b.scope, r.attrs
+            FROM warehouse_batch b
+            JOIN warehouse_row r
+              ON r.shop = b.shop AND r.dataset = b.dataset
+             AND r.report_date = b.report_date AND r.scope = b.scope
+            WHERE b.shop = ? AND b.dataset = 'alimama.promo_units'
+              AND b.status IN ('matched_count', 'returned', 'empty')
+              AND (b.report_date > ? OR (? IS NOT NULL AND julianday(b.observed_at) > julianday(?)))
+            ORDER BY b.report_date ASC, julianday(b.observed_at) ASC, b.scope ASC
+            """,
+            (shop, day, at, at),
+        )
+        for report_date, scope, raw_attrs in future_rows:
+            attrs = json.loads(raw_attrs)
+            if attrs.get("item_id") and attrs.get("campaign_id"):
+                key = (_campaign_channel(attrs), str(attrs["campaign_id"]))
+                snap = (str(report_date), str(scope))
+                first_snap = resolved_snapshot.get(key)
+                if first_snap is None:
+                    resolved_snapshot[key] = snap
+                elif first_snap != snap:
+                    continue
+                mapping.setdefault(key, Counter())[str(attrs["item_id"])] += 1
     return mapping
 
 

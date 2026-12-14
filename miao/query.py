@@ -211,7 +211,9 @@ def _daily_campaign_plans(conn: sqlite3.Connection, shop: str, day: str) -> tupl
         if metric is not None and entity == plan["entity_id"]:
             plan["metrics"][metric] = float(value)
 
-    mapping = _bq._promo_item_map(conn, shop, day, f"{day}T23:59:59.999999+08:00")
+    mapping = _bq._promo_item_map(
+        conn, shop, day, f"{day}T23:59:59.999999+08:00", allow_future_fallback=True,
+    )
     ambiguous = _bq._ambiguous_campaign_ids(plans)
     for key, plan in plans.items():
         plan["item_ids"] = sorted(_bq._mapped_campaign_items(mapping, key, ambiguous))
