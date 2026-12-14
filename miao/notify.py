@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import json
 from pathlib import Path
+import re
 import sqlite3
 import socket
 import time
@@ -79,10 +80,11 @@ NOTIFY_SCENES: list[dict[str, Any]] = [
     },
     {
         "id": "negative_review",
-        "name": "关注商品新差评",
-        "short": "新差评原文即时提醒",
-        "description": "关注商品出现新差评或新负面追评时，直接把买家原文推给你（超过 120 字截断），"
-                       "同一次采集的多条合成一条；不补发历史旧差评，也不带昵称、订单号与图片链接。",
+        "name": "评价待审提醒",
+        "short": "带图待审 / 非正面即时提醒",
+        "description": "关注商品出现带图或带视频、需要人工审图，或被判为非正面的评价（含追评）时，"
+                       "直接把买家原文推给你（超过 120 字截断，正文里的手机号与长订单号自动遮盖），"
+                       "同一次采集的多条合成一条；不补发切换前的历史旧批次，也不带昵称、订单号与图片链接。",
         "tone": "red",
     },
 ]
@@ -900,13 +902,26 @@ _DELIVERY_LEASE_SECONDS = 120
 _HOURLY_SCENES = {"hourly_report", "hourly_alert", "sync_failure"}
 _HOURLY_DELIVERY_AGE = timedelta(minutes=90)
 _HOURLY_EXPIRED_REASON = "小时通知已超过推送时限"
-# 差评通知：独立按「该批次的首次检测时间」计 90 分钟，和小时报的整点窗口互不影响
+# 评价待审提醒：独立按「该批次的首次检测时间」计 90 分钟，和小时报的整点窗口互不影响
 _REVIEW_SCENE = "negative_review"
 _REVIEW_DELIVERY_AGE = timedelta(minutes=90)
-_REVIEW_EXPIRED_REASON = "差评通知已超过 90 分钟推送时限"
+_REVIEW_EXPIRED_REASON = "评价待审提醒已超过 90 分钟推送时限"
 _REVIEW_TEXT_LIMIT = 120
 _REVIEW_SAMPLE_LIMIT = 5
 _REVIEW_EMPTY_TEXT = "（买家未填写文字评价）"
+# V1.1：触发原因由后端 alert_reason 给出，通知侧只负责按原因渲染标签（三种新规则取值）
+_REVIEW_REASONS = {
+    "media": "带图/视频 · 需人工审图",
+    "non_positive": "非正面",
+    "media_and_non_positive": "带图/视频 + 非正面",
+}
+_REVIEW_LABEL_FALLBACK = "待人工审阅"
+_REVIEW_LEGACY_REASON = "本批次属于切换前的旧规则，已停止补发"
+_REVIEW_RISK_TEXT = "（正文含敏感信息，请打开看板查看）"
+# 正文隐私兜底：手机号遮盖中间四位、16~20 位纯数字按订单号整体隐藏，仍残留长数字串就整段不出
+_REVIEW_MOBILE_RE = re.compile(r"(?<!\d)(1[3-9]\d)\d{4}(\d{4})(?!\d)")
+_REVIEW_ORDER_RE = re.compile(r"(?<!\d)\d{16,20}(?!\d)")
+_REVIEW_RESIDUAL_RE = re.compile(r"(?<!\d)\d{11,}(?!\d)")
 BOARD_URL = "http://127.0.0.1:4320/"
 _Message = tuple[str, str, str, Optional[str]]
 
@@ -939,8 +954,57 @@ def _delivery_window_open(scene: str, day: str, key: str, *, review: dict[str, s
     return datetime.now(CN) < start + _HOURLY_DELIVERY_AGE
 
 
-def _review_window_map(db_path: Path, shop: str, event_key: str) -> dict[str, str]:
-    """各差评批次的首次检测时间：本次批次 + 账本里还没投递完的批次，供 SQL 里的窗口函数查表。"""
+def _review_event_reasons(db_path: Path, shop: str, batch_keys: list[str]) -> dict[str, dict[tuple[str, str], str]] | None:
+    """各批次里每条评价的 alert_reason：{batch_key: {(feed_id, rate_type): reason}}。
+
+    库还没有 alert_reason 这一列（V1.1 后端迁移前）时返回 None：那种库分不出新规则与遗留行，
+    按切换前的旧规则照常投递，避免整个场景失效；迁移后新写入的行一律带三种原因之一。
+    """
+    keys = [key for key in dict.fromkeys(batch_keys) if key]
+    if not keys:
+        return {}
+    marks = ", ".join("?" for _ in keys)
+    try:
+        with read_connection(db_path) as conn:
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(review_alert_events)")}
+            if "alert_reason" not in columns:
+                return None
+            rows = conn.execute(
+                f"SELECT batch_key, feed_id, rate_type, alert_reason FROM review_alert_events "
+                f"WHERE shop=? AND batch_key IN ({marks})",
+                (shop, *keys),
+            ).fetchall()
+    except sqlite3.OperationalError:
+        return None
+    out: dict[str, dict[tuple[str, str], str]] = {key: {} for key in keys}
+    for key, feed_id, rate_type, reason in rows:
+        out.setdefault(str(key), {})[(str(feed_id), str(rate_type))] = str(reason or "").strip()
+    return out
+
+
+def _review_batch_deliverable(reasons: dict[str, dict[tuple[str, str], str]] | None, batch_key: str) -> bool:
+    """批次里至少有一条按新规则该提醒的评价；整批都是遗留行时这个批次不再补发。"""
+    if reasons is None:
+        return True                      # 旧库未迁移：分不出来，按旧规则投递
+    return any(value in _REVIEW_REASONS for value in reasons.get(batch_key, {}).values())
+
+
+def _review_row_reason(row: Any, batch_reasons: dict[tuple[str, str], str]) -> str:
+    """事件行自带 alert_reason（后端把它选出来时）优先，否则用按批次查到的值。"""
+    try:
+        keys = row.keys()
+    except AttributeError:
+        keys = ()
+    if "alert_reason" in keys:
+        return str(row["alert_reason"] or "").strip()
+    return str(batch_reasons.get((str(row["feed_id"]), str(row["rate_type"])), "")).strip()
+
+
+def _review_window_map(db_path: Path, shop: str, event_key: str) -> dict[str, str | None]:
+    """各差评批次的首次检测时间：本次批次 + 账本里还没投递完的批次，供 SQL 里的窗口函数查表。
+
+    整批都是切换前旧规则的批次记 None（= 窗口关闭），重领投递时自然被挡掉，不会再补发。
+    """
     keys = [event_key]
     try:
         with read_connection(db_path) as conn:
@@ -962,7 +1026,9 @@ def _review_window_map(db_path: Path, shop: str, event_key: str) -> dict[str, st
             ).fetchall()
     except sqlite3.OperationalError:
         return {}
-    return {row[0]: row[1] for row in rows if row[0]}
+    detected = {row[0]: row[1] for row in rows if row[0]}
+    reasons = _review_event_reasons(db_path, shop, keys)
+    return {key: detected.get(key) if _review_batch_deliverable(reasons, key) else None for key in keys}
 
 
 def _dispatch_automatic(
@@ -1528,10 +1594,18 @@ def build_sync_failure_preview(db_path: Path) -> tuple[str, str, str, str | None
 
 
 def _review_excerpt(content: object) -> str:
-    """买家原文直出：压平空白，超过 120 字截断加省略号，空正文用温和占位。"""
+    """买家原文直出：压平空白 → 正文内手机号/长订单号遮盖 → 超过 120 字截断加省略号。
+
+    遮盖在截断之前做，避免把号码切成两段反而更难识别；遮盖后仍残留 11 位以上数字串（无法安全处理）
+    就整段换成提示，请用户打开看板看全文。
+    """
     text = " ".join(str(content or "").split())
     if not text:
         return _REVIEW_EMPTY_TEXT
+    text = _REVIEW_MOBILE_RE.sub(r"\1****\2", text)
+    text = _REVIEW_ORDER_RE.sub("（订单号已隐藏）", text)
+    if _REVIEW_RESIDUAL_RE.search(text):
+        return _REVIEW_RISK_TEXT
     if len(text) <= _REVIEW_TEXT_LIMIT:
         return text
     return text[:_REVIEW_TEXT_LIMIT] + "…"
@@ -1555,8 +1629,31 @@ def _review_media_label(media_json: object) -> str:
     return "含 " + "、".join(parts) if parts else ""
 
 
+def _review_reason_label(row: Any, reasons: dict[tuple[str, str], str] | None = None) -> str:
+    """按 alert_reason 渲染触发标签；旧行 / 缺字段时给中性兜底，不假装是某一类。"""
+    return _REVIEW_REASONS.get(_review_row_reason(row, reasons or {}), _REVIEW_LABEL_FALLBACK)
+
+
+def _review_reason_summary(rows: list[Any], reasons: dict[tuple[str, str], str] | None) -> str:
+    """同批多条：把三类原因各自计数，如「含 2 条带图待审、1 条非正面」。"""
+    counts = {reason: 0 for reason in _REVIEW_REASONS}
+    for row in rows:
+        reason = _review_row_reason(row, reasons or {})
+        if reason in counts:
+            counts[reason] += 1
+    parts = []
+    if counts["media"]:
+        parts.append(f"{counts['media']} 条带图待审")
+    if counts["non_positive"]:
+        parts.append(f"{counts['non_positive']} 条非正面")
+    if counts["media_and_non_positive"]:
+        parts.append(f"{counts['media_and_non_positive']} 条带图且非正面")
+    return "含 " + "、".join(parts) if parts else ""
+
+
 def _review_type_label(row: Any) -> str:
-    return "新负面追评" if str(row["rate_type"]) == "append" else "新负面评价"
+    # V1.1 起带图的好评也会提醒，所以这里只说主评 / 追评，不再预设一定是负面
+    return "新追评" if str(row["rate_type"]) == "append" else "新评价"
 
 
 def _review_time(row: Any) -> str:
@@ -1583,14 +1680,16 @@ def _review_order(row: Any) -> str:
 
 
 def build_review_message(events: Any, *, aliases: dict[str, str] | None = None,
+                         reasons: dict[tuple[str, str], str] | None = None,
                          board_url: str = BOARD_URL) -> _Message:
-    """把一次采集里的新差评合成一条消息：单条给全文，多条按商品分组给最多 5 条摘要。
+    """把一次采集里该提醒的评价合成一条消息：单条给全文，多条按商品分组给最多 5 条摘要。
 
-    只输出商品名、类型、时间、媒体数量与买家原文；昵称、订单号、图片地址一概不出现。
+    每条都按 alert_reason 标出触发原因（带图待审 / 非正面 / 两者都有）；
+    只输出商品名、类型、触发原因、时间、媒体数量与买家原文；昵称、订单号、图片地址一概不出现。
     """
     rows = list(events)
     if not rows:
-        raise ValueError("没有可推送的差评事件")
+        raise ValueError("没有可推送的评价事件")
     names = {str(row["item_id"]): _review_name(row, aliases) for row in rows}
     grouped: dict[str, list[Any]] = {}
     for row in rows:
@@ -1603,14 +1702,15 @@ def build_review_message(events: Any, *, aliases: dict[str, str] | None = None,
         row = rows[0]
         name = names[str(row["item_id"])]
         kind = _review_type_label(row)
-        lines = [f"商品：{name}", f"类型：{kind}", f"时间：{_review_time(row)}"]
+        label = _review_reason_label(row, reasons)
+        lines = [f"商品：{name}", f"类型：{kind}", f"触发：{label}", f"时间：{_review_time(row)}"]
         media = _review_media_label(row["media_json"])
         if media:
             lines.append(media)
         lines += ["—— 买家原文 ——", _review_excerpt(row["content"])]
         if board_url:
             lines.append(f"看板：{board_url}")
-        return (f"🚨 关注商品新差评 · {name}", f"{kind} · {_review_time(row)}", "\n".join(lines), "timeSensitive")
+        return (f"🚨 评价待审提醒 · {name}", f"{label} · {_review_time(row)}", "\n".join(lines), "timeSensitive")
 
     lines = [f"{names[item_id]}：{len(grouped[item_id])} 条" for item_id in order]
     lines.append("—— 原文摘要 ——")
@@ -1623,15 +1723,16 @@ def build_review_message(events: Any, *, aliases: dict[str, str] | None = None,
             if shown >= _REVIEW_SAMPLE_LIMIT:
                 break
             shown += 1
-            lines.append(f"{shown}. {_review_excerpt(row['content'])}")
+            lines.append(f"{shown}. [{_review_reason_label(row, reasons)}] {_review_excerpt(row['content'])}")
     rest = len(rows) - shown
     if rest > 0:
-        lines.append(f"另有 {rest} 条差评，请打开看板查看全文")
+        lines.append(f"另有 {rest} 条评价，请打开看板查看全文")
     if board_url:
         lines.append(f"看板：{board_url}")
     newest = _review_time(max(rows, key=_review_order))
-    return (f"🚨 关注商品新差评 · 本批 {len(rows)} 条",
-            f"{len(order)} 个商品 · 最近一条 {newest}", "\n".join(lines), "timeSensitive")
+    summary = _review_reason_summary(rows, reasons)
+    subtitle = " · ".join(part for part in (summary, f"{len(order)} 个商品", f"最近一条 {newest}") if part)
+    return (f"🚨 评价待审提醒 · 本批 {len(rows)} 条", subtitle, "\n".join(lines), "timeSensitive")
 
 
 def _review_preview_rows(db_path: Path, shop: str) -> list[Any]:
@@ -1645,7 +1746,8 @@ def _review_preview_rows(db_path: Path, shop: str) -> list[Any]:
                        w.alias AS alias
                 FROM watched_reviews r
                 LEFT JOIN watched_items w ON w.shop = r.shop AND w.item_id = r.item_id
-                WHERE r.shop = ? AND r.emotion = 'negative'
+                WHERE r.shop = ?
+                  AND (r.emotion = 'negative' OR COALESCE(r.media_json, '[]') NOT IN ('[]', '', 'null'))
                 ORDER BY COALESCE(r.occurred_at, r.first_seen_at) DESC
                 LIMIT ?
                 """,
@@ -1655,24 +1757,48 @@ def _review_preview_rows(db_path: Path, shop: str) -> list[Any]:
         return []
 
 
+def _review_reason_index(db_path: Path, shop: str) -> dict[tuple[str, str], str]:
+    """预览用：该店每条评价最近一次的 alert_reason（列还不存在时为空，按中性兜底渲染）。"""
+    try:
+        with read_connection(db_path) as conn:
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(review_alert_events)")}
+            if "alert_reason" not in columns:
+                return {}
+            rows = conn.execute(
+                "SELECT feed_id, rate_type, alert_reason FROM review_alert_events "
+                "WHERE shop=? ORDER BY detected_at",
+                (shop,),
+            ).fetchall()
+    except sqlite3.OperationalError:
+        return {}
+    return {(str(feed_id), str(rate_type)): str(reason or "").strip() for feed_id, rate_type, reason in rows}
+
+
 def build_review_preview(db_path: Path, shop: str | None = None) -> _Message:
-    """优先用该店最近的真实差评做脱敏预览；没有数据时给一份明确标注的演示样例。"""
+    """优先用该店最近的真实评价做脱敏预览；没有数据时给一份明确标注的演示样例。"""
     active = shop or _infer_shop(db_path)
     rows = _review_preview_rows(db_path, active) if active else []
     if rows:
         aliases = {str(row["item_id"]): str(row["alias"]) for row in rows if row["alias"]}
-        title, subtitle, body, level = build_review_message(rows, aliases=aliases)
+        reasons = _review_reason_index(db_path, active) if active else {}
+        title, subtitle, body, level = build_review_message(rows, aliases=aliases, reasons=reasons)
         return (title, subtitle,
-                body + "\n（预览：该店最近的真实差评，已去掉买家昵称与订单号）",
+                body + "\n（预览：该店最近的真实评价，已去掉买家昵称与订单号）",
                 level or "timeSensitive")
-    return (
-        "🚨 关注商品新差评 · 示例商品",
-        "新负面评价 · 12-14 15:32",
-        "商品：示例商品\n类型：新负面评价\n时间：12-14 15:32\n含 2 张图\n"
-        "—— 买家原文 ——\n尺码偏小，洗一次就变形了，客服也一直没回消息…\n"
-        f"看板：{BOARD_URL}\n（演示样例：该店暂无真实差评数据，开启监控后按真实原文推送）",
-        "timeSensitive",
-    )
+
+    now = datetime.now(CN).isoformat(timespec="seconds")
+    demo = [
+        {"item_id": "demo-a", "item_title": "示例商品 A", "feed_id": "demo-f1", "rate_type": "main",
+         "content": None, "media_json": json.dumps([{"type": "image"}, {"type": "image"}]),
+         "occurred_at": now, "detected_at": now, "alert_reason": "media"},
+        {"item_id": "demo-b", "item_title": "示例商品 B", "feed_id": "demo-f2", "rate_type": "append",
+         "content": "追评：用了一周就开线了，客服也一直没回消息。", "media_json": "[]",
+         "occurred_at": now, "detected_at": now, "alert_reason": "non_positive"},
+    ]
+    title, subtitle, body, level = build_review_message(demo, reasons={})
+    return (title, subtitle,
+            body + "\n（演示样例：该店暂无真实评价数据，开启监控后按真实原文推送）",
+            level or "timeSensitive")
 
 
 def notify_review_batch(db_path: Path, *, shop: str, batch_key: str) -> dict[str, Any] | None:
@@ -1682,7 +1808,7 @@ def notify_review_batch(db_path: Path, *, shop: str, batch_key: str) -> dict[str
     cfg = get_notify_config(db_path)
     if not cfg.get("enabled"):
         return None
-    skip_reason = "没有订阅「关注商品新差评」的渠道"
+    skip_reason = "没有订阅「评价待审提醒」的渠道"
     if not any(inst["enabled"] and _REVIEW_SCENE in inst["scenes"] for inst in cfg["channel_instances"]):
         return {"ok": False, "skipped": True, "reason": skip_reason, "results": []}
 
@@ -1694,15 +1820,26 @@ def notify_review_batch(db_path: Path, *, shop: str, batch_key: str) -> dict[str
                 (shop,),
             )
         }
-    messages = {_REVIEW_SCENE: build_review_message(events, aliases=aliases)} if events else {}
-    # 没有新差评也要走一次账本：服务重启后靠这里把窗口内未投递的旧批次补上
-    detected = min((str(row["detected_at"]) for row in events), default="")
+    rows = list(events)
+    # 按 alert_reason 过滤：只有 media / non_positive / media_and_non_positive 才是 V1.1 该提醒的行；
+    # 整批都是切换前的遗留行（字段为空或旧官方标记）时不再补发。库还没迁移出这一列时分不出来，按旧规则投递。
+    reasons = _review_event_reasons(db_path, shop, [batch_key])
+    batch_reasons = (reasons or {}).get(batch_key, {})
+    deliverable = rows if reasons is None else [
+        row for row in rows if _review_row_reason(row, batch_reasons) in _REVIEW_REASONS
+    ]
+    messages = (
+        {_REVIEW_SCENE: build_review_message(deliverable, aliases=aliases, reasons=batch_reasons)}
+        if deliverable else {}
+    )
+    # 没有可推送的评价也要走一次账本：服务重启后靠这里把窗口内未投递的旧批次补上
+    detected = min((str(row["detected_at"]) for row in rows), default="")
     business_date = (detected or datetime.now(CN).isoformat(timespec="seconds"))[:10]
     outcome = _dispatch_automatic(
         db_path, cfg, shop, business_date, batch_key, messages, {_REVIEW_SCENE}, skip_reason=skip_reason,
     )
-    if not events and outcome.get("skipped"):
-        outcome = {**outcome, "reason": "本次采集没有需要推送的新差评"}
+    if not deliverable and outcome.get("skipped"):
+        outcome = {**outcome, "reason": _REVIEW_LEGACY_REASON if rows else "本次采集没有需要推送的新评价"}
     return outcome
 
 

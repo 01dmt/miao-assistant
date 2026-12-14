@@ -1,5 +1,7 @@
-"""关注商品新差评（negative_review）通知的离线 QA。
+"""评价待审提醒（场景 ID 仍是 negative_review）通知的离线 QA。
 
+V1.1：按后端 alert_reason（media / non_positive / media_and_non_positive）渲染触发标签，
+正文内手机号与长订单号遮盖，切换前的遗留批次不再补发。
 昵称、订单号、评价原文与图片地址全部是合成数据；不联网、不发任何真实推送。
 """
 import json
@@ -111,7 +113,7 @@ class ReviewNotifyTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.db = Path(tmp.name) / "test.sqlite"
+        self.tmp = tmp
         self.now = NOW
         self.deliveries = []
         self.outcomes = []
@@ -129,9 +131,44 @@ class ReviewNotifyTests(unittest.TestCase):
             stack.enter_context(patch.object(module, "datetime", Clock))
         stack.enter_context(patch.object(notify, "urlopen", side_effect=AssertionError("network is disabled")))
         self.sender = stack.enter_context(patch.object(notify, "_send_instance", side_effect=self.send))
+        self.db = self.make_db()
 
-        with write_connection(self.db) as conn:
+    # ---- 夹具 ----
+
+    def make_db(self, *, alert_reason_column=True, stand_in_writer=False):
+        """造一个标准库。
+
+        alert_reason_column=False：模拟 V1.1 迁移前的旧库（没有这一列）。
+        stand_in_writer=True：装一个替身触发器，代替 PR-1 的写入方补 alert_reason，
+        让走真实采集链路（ReviewService）的用例也能带上原因。
+        """
+        folder = Path(tempfile.mkdtemp(dir=self.tmp.name))
+        db = folder / "test.sqlite"
+        with write_connection(db) as conn:
             ensure_miao_schema(conn)
+            if alert_reason_column:
+                conn.execute("ALTER TABLE review_alert_events ADD COLUMN alert_reason TEXT")
+            # 替身：V1.1 的写入方（miao/reviews.py，PR-1）会在写事件时给出 alert_reason。
+            # 本分支只改通知侧，所以用触发器按「有没有图 + 是否负面」补上，让真实采集链路也能跑通。
+            if stand_in_writer:
+                conn.execute("""
+                    CREATE TRIGGER IF NOT EXISTS test_v11_alert_reason
+                    AFTER INSERT ON review_alert_events
+                    WHEN NEW.alert_reason IS NULL
+                    BEGIN
+                        UPDATE review_alert_events SET alert_reason = (
+                            SELECT CASE
+                                WHEN COALESCE(json_array_length(r.media_json), 0) > 0 AND r.emotion = 'negative'
+                                    THEN 'media_and_non_positive'
+                                WHEN COALESCE(json_array_length(r.media_json), 0) > 0 THEN 'media'
+                                ELSE 'non_positive'
+                            END
+                            FROM watched_reviews r
+                            WHERE r.shop = NEW.shop AND r.feed_id = NEW.feed_id AND r.rate_type = NEW.rate_type
+                        )
+                        WHERE shop = NEW.shop AND feed_id = NEW.feed_id AND rate_type = NEW.rate_type;
+                    END
+                """)
             conn.executemany(
                 "INSERT INTO watched_items(shop, item_id, alias, title, enabled, added_at) VALUES(?,?,?,?,1,?)",
                 [(SHOP, ITEM, "主推款", "合成商品甲", self.time(hours=-120)),
@@ -144,8 +181,7 @@ class ReviewNotifyTests(unittest.TestCase):
                     "UPDATE review_sync_state SET enabled=1, enabled_at=?, baseline_at=NULL WHERE shop=?",
                     (self.time(hours=-48), shop),
                 )
-
-    # ---- 夹具 ----
+        return db
 
     def time(self, *, hours=0, minutes=0, seconds=0):
         return stamp(self.now + timedelta(hours=hours, minutes=minutes, seconds=seconds))
@@ -157,14 +193,17 @@ class ReviewNotifyTests(unittest.TestCase):
         self.deliveries.append((instance["id"], title, body, kwargs.get("subtitle")))
         return {"ok": True}
 
-    def configure(self, *instances):
-        notify.save_notify_config(self.db, {"enabled": True, "channel_instances": [
+    def configure(self, *instances, db=None):
+        notify.save_notify_config(db or self.db, {"enabled": True, "channel_instances": [
             {"id": instance_id, "type": "bark", "scenes": scenes, "config": {"device_key": "synthetic"}}
             for instance_id, scenes in instances
         ]})
 
-    def seed(self, rows, *, batch=BATCH, shop=SHOP, detected=None):
-        with write_connection(self.db) as conn:
+    def seed(self, rows, *, batch=BATCH, shop=SHOP, detected=None, reason="media", reasons=None, db=None):
+        """reasons 按 feed_id 覆盖原因；reason=None 表示遗留行（alert_reason 为空）。"""
+        target = db or self.db
+        with write_connection(target) as conn:
+            has_reason = "alert_reason" in {row[1] for row in conn.execute("PRAGMA table_info(review_alert_events)")}
             for row in rows:
                 conn.execute(
                     f"INSERT OR REPLACE INTO watched_reviews({REVIEW_COLUMNS}) "
@@ -174,22 +213,34 @@ class ReviewNotifyTests(unittest.TestCase):
                     ":sort_at,:seller_replied)",
                     row,
                 )
-                conn.execute(
-                    "INSERT OR REPLACE INTO review_alert_events(shop, feed_id, rate_type, detected_at, silent_reason, batch_key) "
-                    "VALUES(?,?,?,?,NULL,?)",
-                    (row["shop"], row["feed_id"], row["rate_type"], detected or row["occurred_at"] or self.time(), batch),
-                )
+                value = (reasons or {}).get(row["feed_id"], reason)
+                params = (row["shop"], row["feed_id"], row["rate_type"],
+                          detected or row["occurred_at"] or self.time())
+                if has_reason:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO review_alert_events"
+                        "(shop, feed_id, rate_type, detected_at, silent_reason, batch_key, alert_reason) "
+                        "VALUES(?,?,?,?,NULL,?,?)",
+                        (*params, batch, value),
+                    )
+                else:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO review_alert_events"
+                        "(shop, feed_id, rate_type, detected_at, silent_reason, batch_key) "
+                        "VALUES(?,?,?,?,NULL,?)",
+                        (*params, batch),
+                    )
         return rows
 
-    def ledger(self):
-        with read_connection(self.db) as conn:
+    def ledger(self, db=None):
+        with read_connection(db or self.db) as conn:
             return conn.execute(
                 "SELECT shop, business_date, scene, event_key, instance_id, state, attempts "
                 "FROM notification_delivery ORDER BY instance_id"
             ).fetchall()
 
-    def notify_batch(self, batch=BATCH, shop=SHOP):
-        outcome = notify.notify_review_batch(self.db, shop=shop, batch_key=batch)
+    def notify_batch(self, batch=BATCH, shop=SHOP, db=None):
+        outcome = notify.notify_review_batch(db or self.db, shop=shop, batch_key=batch)
         self.outcomes.append(outcome)
         return outcome
 
@@ -197,7 +248,7 @@ class ReviewNotifyTests(unittest.TestCase):
 
     def test_scene_registered_off_by_default(self):
         meta = next(item for item in notify.NOTIFY_SCENES if item["id"] == "negative_review")
-        self.assertEqual(meta["name"], "关注商品新差评")
+        self.assertEqual(meta["name"], "评价待审提醒")
         self.assertEqual([item["id"] for item in notify.NOTIFY_SCENES][-1], "negative_review")
         self.assertEqual(len(notify.NOTIFY_SCENES), 5)
         self.assertNotIn("negative_review", notify.DEFAULT_INSTANCE_SCENES)
@@ -221,9 +272,11 @@ class ReviewNotifyTests(unittest.TestCase):
         self.assertEqual(len(self.deliveries), 1)
         _, title, body, subtitle = self.deliveries[0]
         self.assertIn("主推款", title)
-        self.assertIn("新负面评价", subtitle)
+        self.assertIn("评价待审提醒", title)
+        self.assertEqual(subtitle, "带图/视频 · 需人工审图 · 12-14 15:32")
         self.assertIn("商品：主推款", body)
-        self.assertIn("类型：新负面评价", body)
+        self.assertIn("类型：新评价", body)
+        self.assertIn("触发：带图/视频 · 需人工审图", body)
         self.assertIn("含 2 张图", body)
         self.assertIn("实物与描述不符，做工粗糙", body)
         self.assertNotIn("…", body)
@@ -236,7 +289,7 @@ class ReviewNotifyTests(unittest.TestCase):
                               occurred_at=self.time())])
         self.notify_batch()
         _, _, body, subtitle = self.deliveries[0]
-        self.assertIn("新负面追评", subtitle)
+        self.assertIn("类型：新追评", body)
         self.assertIn("追评：还是有问题", body)
 
     def test_long_review_truncated_at_120_chars_with_ellipsis(self):
@@ -267,10 +320,11 @@ class ReviewNotifyTests(unittest.TestCase):
         _, title, body, subtitle = self.deliveries[0]
         self.assertIn("本批 7 条", title)
         self.assertIn("2 个商品", subtitle)
+        self.assertIn("含 7 条带图待审", subtitle)
         self.assertIn("主推款：4 条", body)
         self.assertIn("合成商品乙：3 条", body)
         self.assertEqual(len([line for line in body.splitlines() if line[:1].isdigit()]), 5)
-        self.assertIn("另有 2 条差评", body)
+        self.assertIn("另有 2 条评价", body)
 
     def test_message_never_leaks_buyer_order_or_media_urls(self):
         self.configure(("bark-main", ["negative_review"]))
@@ -315,7 +369,7 @@ class ReviewNotifyTests(unittest.TestCase):
         self.seed([review_row("f-9", occurred_at=self.time())])
         outcome = self.notify_batch()
         self.assertTrue(outcome["skipped"])
-        self.assertIn("关注商品新差评", outcome["reason"])
+        self.assertIn("评价待审提醒", outcome["reason"])
         self.assertEqual(self.deliveries, [])
         self.assertEqual(self.ledger(), [])
         notify.save_notify_config(self.db, {"enabled": False})
@@ -387,6 +441,7 @@ class ReviewNotifyTests(unittest.TestCase):
     # ---- 采集完成钩子 ----
 
     def test_baseline_run_is_silent_then_new_review_notifies(self):
+        self.db = self.make_db(stand_in_writer=True)
         self.configure(("bark-a", ["negative_review"]))
         bridge = MockTransport()
         service = reviews.ReviewService(
@@ -418,6 +473,7 @@ class ReviewNotifyTests(unittest.TestCase):
         self.assertEqual([(row[3], row[5]) for row in self.ledger()], [(self.last_run(), "sent")])
 
     def test_row_level_negative_alerts_once_for_each_mixed_review(self):
+        self.db = self.make_db(stand_in_writer=True)
         self.configure(("bark-a", ["negative_review"]))
         bridge = MockTransport()
         service = reviews.ReviewService(
@@ -472,6 +528,7 @@ class ReviewNotifyTests(unittest.TestCase):
         self.assertEqual(self.sql("SELECT COUNT(*) FROM review_alert_events"), [(4,)])
 
     def test_duplicate_collection_of_same_batch_delivers_once(self):
+        self.db = self.make_db(stand_in_writer=True)
         self.configure(("bark-a", ["negative_review"]))
         bridge = MockTransport()
         service = reviews.ReviewService(
@@ -502,7 +559,7 @@ class ReviewNotifyTests(unittest.TestCase):
         self.configure(("bark-a", ["negative_review"]))
         preview = notify.build_scene_preview(self.db, "negative_review", SHOP)
         self.assertEqual(preview["scene"], "negative_review")
-        self.assertEqual(preview["meta"]["name"], "关注商品新差评")
+        self.assertEqual(preview["meta"]["name"], "评价待审提醒")
         self.assertIn("真实差评预览原文", preview["body"])
         self.assertIn("已去掉买家昵称与订单号", preview["body"])
         self.assertEqual([item["id"] for item in preview["subscribers"]], ["bark-a"])
@@ -512,7 +569,149 @@ class ReviewNotifyTests(unittest.TestCase):
     def test_preview_falls_back_to_labelled_demo(self):
         preview = notify.build_scene_preview(self.db, "negative_review", SHOP)
         self.assertIn("演示样例", preview["body"])
-        self.assertIn("示例商品", preview["title"])
+        self.assertIn("本批 2 条", preview["title"])
+        # 演示样例要同时展示「带图待审」与「非正面」，并演示纯带图无字的温和占位
+        self.assertIn("含 1 条带图待审、1 条非正面", preview["subtitle"])
+        self.assertIn("1. [带图/视频 · 需人工审图] （买家未填写文字评价）", preview["body"])
+        self.assertIn("2. [非正面] 追评：用了一周就开线了", preview["body"])
+        self.assertIn("示例商品 A", preview["body"])
+        self.assertNotIn("http", preview["body"].replace(f"看板：{notify.BOARD_URL}", ""))
+
+    # ---- V1.1：alert_reason 三种触发原因 ----
+
+    def test_each_alert_reason_renders_its_own_label(self):
+        cases = {
+            "media": "带图/视频 · 需人工审图",
+            "non_positive": "非正面",
+            "media_and_non_positive": "带图/视频 + 非正面",
+        }
+        for reason, label in cases.items():
+            with self.subTest(reason=reason):
+                self.setUp()                      # 每种原因一个干净库
+                self.configure(("bark-a", ["negative_review"]))
+                self.seed([review_row(f"f-{reason}", occurred_at=self.time())], reason=reason)
+                self.notify_batch()
+                self.assertEqual(len(self.deliveries), 1)
+                _, _, body, subtitle = self.deliveries[0]
+                self.assertEqual(subtitle, f"{label} · 12-14 15:32")
+                self.assertIn(f"触发：{label}", body)
+
+    def test_mixed_batch_counts_each_reason_and_labels_every_excerpt(self):
+        self.configure(("bark-a", ["negative_review"]))
+        rows = [
+            review_row("m-1", content="带图一", occurred_at=self.time(minutes=1)),
+            review_row("m-2", content="带图二", occurred_at=self.time(minutes=2)),
+            review_row("n-1", content="非正面一", occurred_at=self.time(minutes=3)),
+            review_row("b-1", item=ITEM_B, title="合成商品乙", content="两者都有",
+                       occurred_at=self.time(minutes=4)),
+        ]
+        self.seed(rows, reasons={"m-1": "media", "m-2": "media", "n-1": "non_positive",
+                                 "b-1": "media_and_non_positive"})
+        self.notify_batch()
+        _, title, body, subtitle = self.deliveries[0]
+        self.assertIn("本批 4 条", title)
+        self.assertIn("含 2 条带图待审、1 条非正面、1 条带图且非正面", subtitle)
+        self.assertIn("[带图/视频 · 需人工审图] 带图一", body)
+        self.assertIn("[非正面] 非正面一", body)
+        self.assertIn("[带图/视频 + 非正面] 两者都有", body)
+
+    def test_media_only_review_without_text_uses_placeholder(self):
+        self.configure(("bark-a", ["negative_review"]))
+        self.seed([review_row("img-1", content=None, occurred_at=self.time())], reason="media")
+        self.notify_batch()
+        body = self.deliveries[0][2]
+        self.assertIn("触发：带图/视频 · 需人工审图", body)
+        self.assertIn("含 2 张图", body)
+        self.assertIn("（买家未填写文字评价）", body)
+
+    def test_body_masks_mobile_and_long_order_number(self):
+        self.configure(("bark-a", ["negative_review"]))
+        self.seed([review_row(
+            "priv-1",
+            content="联系我 13812345678，订单 123456789012345678，货不对板",
+            occurred_at=self.time(),
+        )], reason="non_positive")
+        self.notify_batch()
+        body = self.deliveries[0][2]
+        self.assertIn("138****5678", body)
+        self.assertIn("（订单号已隐藏）", body)
+        self.assertNotIn("13812345678", body)
+        self.assertNotIn("123456789012345678", body)
+        self.assertIn("货不对板", body)
+
+    def test_unmaskable_long_number_falls_back_to_board_hint(self):
+        self.configure(("bark-a", ["negative_review"]))
+        self.seed([review_row("priv-2", content="卡号 6222021234567890123456789 转错了",
+                              occurred_at=self.time())], reason="non_positive")
+        self.notify_batch()
+        body = self.deliveries[0][2]
+        self.assertIn("（正文含敏感信息，请打开看板查看）", body)
+        self.assertNotIn("622202", body)
+        self.assertNotIn("转错了", body)
+
+    # ---- V1.1：旧规则遗留批次阻断 ----
+
+    def test_legacy_batch_with_empty_reason_is_not_delivered(self):
+        self.configure(("bark-a", ["negative_review"]))
+        self.seed([review_row("old-1", occurred_at=self.time())], reason=None)
+        outcome = self.notify_batch()
+        self.assertTrue(outcome["skipped"])
+        self.assertIn("切换前的旧规则", outcome["reason"])
+        self.assertEqual(self.deliveries, [])
+        self.assertEqual(self.ledger(), [])
+
+    def test_unknown_legacy_marker_is_blocked_but_new_rows_in_same_batch_deliver(self):
+        self.configure(("bark-a", ["negative_review"]))
+        rows = [
+            review_row("mix-old", content="旧官方情感判定的差评", occurred_at=self.time(minutes=1)),
+            review_row("mix-new", content="新规则该提醒的差评", occurred_at=self.time(minutes=2)),
+        ]
+        self.seed(rows, reasons={"mix-old": "official_negative", "mix-new": "non_positive"})
+        self.notify_batch()
+        self.assertEqual(len(self.deliveries), 1)
+        body = self.deliveries[0][2]
+        self.assertIn("新规则该提醒的差评", body)
+        self.assertNotIn("旧官方情感判定的差评", body)
+
+    def test_pending_legacy_batch_is_not_retried(self):
+        self.configure(("bark-a", ["negative_review"]))
+        # 切换前留下的 pending 批次：账本里还有一行没投出去
+        self.seed([review_row("legacy-1", occurred_at=self.time(minutes=-30))],
+                  batch="run-legacy", detected=self.time(minutes=-30), reason=None)
+        with write_connection(self.db) as conn:
+            conn.execute(
+                "INSERT INTO notification_delivery"
+                "(shop, business_date, scene, event_key, instance_id, payload_json, state, updated_at) "
+                "VALUES(?,?,?,?,?,?,'pending',?)",
+                (SHOP, "2026-12-14", "negative_review", "run-legacy", "bark-a",
+                 json.dumps(["旧标题", "旧副标题", "旧正文", "timeSensitive"], ensure_ascii=False), self.time()),
+            )
+        # 新批次正常推送时，重领投递也不能把这条旧批次补出去
+        self.seed([review_row("new-1", occurred_at=self.time())], batch="run-new", reason="media")
+        self.notify_batch(batch="run-new")
+        self.assertEqual(len(self.deliveries), 1)
+        self.assertIn("评价待审提醒 · 主推款", self.deliveries[0][1])   # 只推了新批次
+        self.assertNotIn("旧标题", self.deliveries[0][1])
+        states = {row[3]: row[5] for row in self.ledger()}
+        self.assertEqual(states["run-legacy"], "pending")     # 没被重领，也没被补发
+        self.assertEqual(states["run-new"], "sent")
+
+    def test_database_without_alert_reason_column_still_delivers(self):
+        old = self.make_db(alert_reason_column=False)          # V1.1 迁移前的旧库
+        self.configure(("bark-a", ["negative_review"]), db=old)
+        self.seed([review_row("pre-1", occurred_at=self.time())], db=old)
+        self.notify_batch(db=old)
+        self.assertEqual(len(self.deliveries), 1)
+        self.assertIn("触发：待人工审阅", self.deliveries[0][2])
+        self.assertEqual([row[5] for row in self.ledger(db=old)], ["sent"])
+
+    def test_preview_uses_real_alert_reason(self):
+        self.configure(("bark-a", ["negative_review"]))
+        self.seed([review_row("pv-1", content="预览用的非正面原文", occurred_at=self.time())],
+                  reason="non_positive")
+        preview = notify.build_scene_preview(self.db, "negative_review", SHOP)
+        self.assertIn("触发：非正面", preview["body"])
+        self.assertIn("预览用的非正面原文", preview["body"])
 
     def test_preview_and_test_endpoints(self):
         self.configure(("bark-a", ["negative_review"]))
