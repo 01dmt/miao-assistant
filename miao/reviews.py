@@ -589,10 +589,12 @@ def _finish_run(conn: sqlite3.Connection, run_id: str, at: str, status: str, sum
 
 class ReviewService:
     def __init__(self, db_path: Path, *, transport_factory: TransportFactory = open_live_transport,
-                 on_sync_failure: FailureHook | None = None, clock: Callable[[], datetime] | None = None):
+                 on_sync_failure: FailureHook | None = None, clock: Callable[[], datetime] | None = None,
+                 on_run_complete: Callable[[Path, str, str, str], None] | None = None):
         self.db_path = db_path
         self.transport_factory = transport_factory
         self.on_sync_failure = on_sync_failure
+        self.on_run_complete = on_run_complete
         self.clock = clock or (lambda: datetime.now(CN))
 
     def start(self, shop: str, *, slot: str | None = None) -> dict | None:
@@ -641,11 +643,12 @@ class ReviewService:
 
     def _worker(self, shop: str, run_id: str, start_state: sqlite3.Row, lease: CollectionLease) -> None:
         outage = None
+        coverage = None
         generation = start_state["config_generation"]
         try:
             with use_collection_lease(lease):
                 try:
-                    self._collect(shop, run_id, start_state)
+                    coverage = self._collect(shop, run_id, start_state)
                 except ReviewFailure as exc:
                     outage = self._failed(shop, run_id, exc.code, generation)
                 except Exception:
@@ -660,8 +663,14 @@ class ReviewService:
                 self.on_sync_failure(self.db_path, shop, run_id, outage)
             except Exception:
                 LOG.warning("评价采集暂停通知调用失败")
+        # 只有成功落库的采集才推送本批次新差评；失败时账本不动，等下一次成功采集再补
+        if coverage and self.on_run_complete:
+            try:
+                self.on_run_complete(self.db_path, shop, run_id, coverage)
+            except Exception:
+                LOG.warning("评价采集完成通知调用失败")
 
-    def _collect(self, shop: str, run_id: str, start_state: sqlite3.Row) -> None:
+    def _collect(self, shop: str, run_id: str, start_state: sqlite3.Row) -> str:
         with read_connection(self.db_path) as conn:
             binding = _read_binding(conn, shop)
         if binding is None or not _valid_key(binding.tenant_id) or not _valid_key(binding.instance_id):
@@ -692,6 +701,7 @@ class ReviewService:
             """, (complete, now, save_anchors, _json(result.anchors), now if result.scanned_first_page else None,
                   result.coverage, complete, complete, shop))
             _finish_run(conn, run_id, now, "ok" if complete else "partial", result.coverage)
+        return result.coverage
 
     def _failed(self, shop: str, run_id: str, code: str, generation: int) -> str | None:
         now = _stamp(self.clock())
