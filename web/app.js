@@ -74,7 +74,7 @@
     watchedAdsHourlyPlanId: "all",
     watchedAdsHourlyHour: "",
     reviewsItemId: "all", // "all" | <item_id>
-    reviewsFilter: "negative", // "negative" | "all" | "media_append"
+    reviewsFilter: "actionable", // "actionable" | "pending" | "media" | "all"
     reviewsHandled: "unhandled", // "unhandled" | "all"
     reviewsShop: "",
     reviewsItems: [],
@@ -86,6 +86,7 @@
     reviewsWatchedItems: [],
     reviewsLoadingMore: false,
     reviewsFetching: false,
+    reviewsHandlingAll: false,
     reviewsPollTimer: null,
     reviewsLastKnownUnhandledNeg: null,
     showWatchManager: false,
@@ -4487,9 +4488,9 @@
   const FALLBACK_NOTIFY_SCENES = {
     negative_review: {
       id: "negative_review",
-      name: "关注商品新差评",
-      short: "新负面评价 / 追评即时推送",
-      description: "监控到关注商品产生新的负面评价或负面追评时，立即推送买家正文、附图数量、评价时间与脱敏订单号，按评价 ID 精准去重。",
+      name: "评价待审提醒",
+      short: "带图评价 / AI 判定非正面即时推送",
+      description: "监控到关注商品产生带图/视频评价或 AI 严格判定为非正面的评价/追评时，立即推送买家原文、附图数量、评价时间与脱敏订单号，按评价 ID 精准去重。",
       tone: "red",
     },
   };
@@ -5083,6 +5084,13 @@
     const instances = cfg.provider_instances;
     const providers = info.providers_meta;
     const scene = info.scenes_meta.title_search;
+    const reviewScene = info.scenes_meta.review_sentiment || {
+      id: "review_sentiment",
+      name: "评价情感严格判定",
+      short: "纯文案严格语义判定 · 仅 100% 纯正向免推",
+      description: "对关注商品纯文案评价进行严格语义判定，仅 100% 纯正向无转折免推，其余均进待处理",
+      tone: "amber",
+    };
     const prompt = cfg.prompts || {};
     const sources = scene.data_sources || [];
     let systemPromptCustomized = info.system_prompt_customized ?? cfg.system_prompt_customized;
@@ -5093,12 +5101,25 @@
     const defaultName = defaultRuntime.ai_ready ? defaultRuntime.effective_instance_name : "未配置";
     const sceneBinding = instances.find((inst) => inst.id === (cfg.scene_bindings || {}).title_search);
     const isConfigured = ({ config }) => Boolean(config.has_api_key && config.base_url && config.model);
+    const reviewBindingId = String((cfg.scene_bindings || {}).review_sentiment || "").trim();
+    const reviewBinding = instances.find((inst) => inst.id === reviewBindingId) || null;
+    const reviewModelOverride = String((cfg.scene_models || {}).review_sentiment || "").trim();
+    const reviewRuntime = info.review_sentiment_runtime || {
+      ai_ready: Boolean(reviewBinding && reviewBinding.enabled && isConfigured(reviewBinding)),
+      effective_instance_id: reviewBinding?.id || "",
+      effective_instance_name: reviewBinding?.name || "",
+      effective_model: reviewModelOverride || reviewBinding?.config?.model || "",
+    };
+    const reviewEffectiveInstance = reviewRuntime.effective_instance_name || reviewBinding?.name || "";
+    const reviewEffectiveModel = reviewRuntime.effective_model || reviewModelOverride || reviewBinding?.config?.model || "";
+    const reviewNotes = String(prompt.review_sentiment_notes || "");
     const check = (value) => value ? "checked" : "";
 
     const icons = {
       deepseek: '<img src="/icons/deepseek.png" alt="DeepSeek" draggable="false" />',
       openai_compat: '<img src="/icons/openai.png" alt="OpenAI 兼容" draggable="false" />',
       title_search: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="10.5" cy="10.5" r="5.5"/><path d="m15 15 4 4"/></svg>',
+      review_sentiment: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1.1-4.8A8 8 0 1 1 21 12Z"/><path d="m9 12 2 2 4-4"/></svg>',
     };
     const providerIcon = (type) => '<span class="notify-ch-icon ' + esc(type) + '">' + icons[type] + '</span>';
     const field = (label, input, note = "") => '<label class="ai-modal-field"><span>' + label + '</span>' + input
@@ -5177,6 +5198,7 @@
     };
     const sceneRoute = sceneBinding ? "指定：" + sceneBinding.name : "跟随默认：" + defaultName;
     const sceneIcon = '<span class="notify-scene-icon ' + esc(scene.tone) + '">' + icons.title_search + '</span>';
+    const reviewSceneIcon = '<span class="notify-scene-icon ' + esc(reviewScene.tone || "amber") + '">' + icons.review_sentiment + '</span>';
     const sceneTags = () => {
       const count = prompt.title_search_data_sources?.length || 0;
       return `
@@ -5185,6 +5207,23 @@
         <span class="badge">${systemPromptCustomized ? "已自定义提示词" : "默认提示词"}</span>
         ${prompt.title_search_brand_excludes ? '<span class="badge">已设品牌过滤</span>' : ""}`;
     };
+    const reviewSceneBound = Boolean(reviewRuntime.effective_instance_id || reviewBinding);
+    const reviewSceneTags = () => `
+      ${reviewSceneBound
+        ? `<span class="badge ai-scene-route">指定：${esc(reviewEffectiveInstance || reviewBinding?.name || "已绑定")}</span>`
+        : '<span class="badge">暂不绑定（评价留待识别）</span>'}
+      ${reviewSceneBound && reviewEffectiveModel
+        ? `<span class="badge${reviewModelOverride ? " green" : ""}">${esc(reviewModelOverride ? "覆盖模型：" + reviewEffectiveModel : "模型：" + reviewEffectiveModel)}</span>`
+        : ""}
+      <span class="badge${reviewNotes.trim() ? " green" : ""}">${reviewNotes.trim() ? "已填补充示例" : "系统锁死严格规则"}</span>`;
+    const reviewSceneStatusText = reviewRuntime.ai_ready
+      ? `已就绪${reviewEffectiveModel ? " · " + reviewEffectiveModel : ""}`
+      : (reviewBinding ? "绑定实例未就绪" : "未绑定模型");
+    const reviewSceneSoftNote = !reviewRuntime.ai_ready
+      ? `<span class="ai-scene-soft-note">${reviewBinding
+          ? `绑定实例「${esc(reviewBinding.name)}」尚未启用或未配置完整密钥，新纯文案评价将留在『待识别』供人工扫一眼通过`
+          : "未绑定模型，新纯文案评价将留在『待识别』供人工扫一眼通过"}</span>`
+      : "";
     root.innerHTML = `
       <div class="card ai-section" id="aiConfigView">
         <div class="card-header">
@@ -5217,8 +5256,8 @@
             <div class="card-sub">按业务场景指定模型、投喂数据维度与分析规则（生成参数由系统自动匹配）</div>
           </div>
         </div>
-        <div class="ai-instance-grid">
-          <button type="button" class="notify-ch-card ai-ch-card ai-scene-card" id="aiEditScene">
+        <div class="ai-scene-grid">
+          <button type="button" class="notify-ch-card ai-ch-card ai-scene-card" id="aiEditScene" data-ai-scene="title_search">
             <span class="notify-ch-top">
               ${sceneIcon}
               <span class="notify-ch-meta">
@@ -5230,6 +5269,23 @@
             <span class="notify-ch-foot">
               <span class="notify-status-dot ${sceneRuntime.ai_ready ? "on" : "pending"}">
                 <i></i>${sceneRuntime.ai_ready ? "已就绪" : "待配置模型"}
+              </span>
+              <span class="ai-ch-config">配置场景 <span aria-hidden="true">›</span></span>
+            </span>
+          </button>
+          <button type="button" class="notify-ch-card ai-ch-card ai-scene-card" id="aiEditReviewScene" data-ai-scene="review_sentiment">
+            <span class="notify-ch-top">
+              ${reviewSceneIcon}
+              <span class="notify-ch-meta">
+                <span class="notify-ch-name">${esc(reviewScene.name)}</span>
+                <span class="notify-ch-type">${esc(reviewScene.short)}</span>
+              </span>
+            </span>
+            <span class="ai-ch-tags">${reviewSceneTags()}</span>
+            ${reviewSceneSoftNote}
+            <span class="notify-ch-foot">
+              <span class="notify-status-dot ${reviewRuntime.ai_ready ? "on" : "pending"}">
+                <i></i>${esc(reviewSceneStatusText)}
               </span>
               <span class="ai-ch-config">配置场景 <span aria-hidden="true">›</span></span>
             </span>
@@ -5696,9 +5752,81 @@
               title_search_system_prompt: systemPrompt.value.trim(),
               title_search_data_sources: selectedSources(),
             };
-            await saveConfig({ scene_bindings: { ...cfg.scene_bindings, title_search: binding.value }, prompts }, modal);
+            await saveConfig({ scene_bindings: { ...(cfg.scene_bindings || {}), title_search: binding.value }, prompts }, modal);
           } catch (err) { showResult(result, false, "保存失败 · " + err.message); }
           finally { resetButton.disabled = false; }
+        });
+      });
+    });
+
+    $("aiEditReviewScene").addEventListener("click", (event) => {
+      const selectableInstances = instances.filter((inst) => inst.enabled || inst.id === reviewBinding?.id);
+      const optionLabel = (inst) => inst.name
+        + (inst.config?.model ? " · " + inst.config.model : "")
+        + (inst.enabled ? "" : "（已停用）")
+        + (inst.config?.has_api_key ? "" : "（未填密钥）");
+      const runtimeBannerClass = reviewRuntime.ai_ready
+        ? "is-ready"
+        : (reviewBinding ? "is-warn" : "is-unbound");
+      const runtimeBannerText = reviewRuntime.ai_ready
+        ? `当前已就绪：${reviewEffectiveInstance || "已绑定实例"}${reviewEffectiveModel ? " · 模型：" + reviewEffectiveModel : ""}`
+        : (reviewBinding
+            ? `已绑定「${reviewBinding.name}」，但当前未就绪；未就绪前新纯文案评价将留在『待识别』供人工扫一眼通过`
+            : "未绑定模型，新纯文案评价将留在『待识别』供人工扫一眼通过");
+      const modal = openModal({
+        title: reviewScene.name + " · 场景配置",
+        icon: reviewSceneIcon,
+        note: "仅用于纯文案评价严格情感判定（带图评价一律直接推送，空白评价跳过不调 AI）",
+        size: "ai-modal-wide",
+        trigger: event.currentTarget,
+        body: `
+          <div class="ai-runtime-banner ${runtimeBannerClass}" id="mAiReviewRuntimeStatus">
+            <span class="badge ${reviewRuntime.ai_ready ? "green" : (reviewBinding ? "amber" : "blue")}">${reviewRuntime.ai_ready ? "已就绪" : (reviewBinding ? "待完善" : "未绑定")}</span>
+            <span>${esc(runtimeBannerText)}</span>
+          </div>
+          <div class="ai-modal-columns ai-modal-columns-2">
+            ${field("绑定模型实例",
+              '<select class="input" id="mAiReviewBinding"><option value="">暂不绑定（评价留待识别）</option>'
+                + selectableInstances.map((inst) => '<option value="' + esc(inst.id) + '">' + esc(optionLabel(inst)) + '</option>').join("")
+                + '</select>',
+              selectableInstances.length ? "仅列出已启用的 DeepSeek / OpenAI 兼容模型实例" : "当前暂无已启用模型实例，请先在上方添加并启用")}
+            ${field("覆盖模型（可选）",
+              '<input class="input" id="mAiReviewModel" maxlength="120" placeholder="留空则沿用绑定实例默认模型" />',
+              "留空则沿用绑定实例默认模型，可按需指定更轻快的模型")}
+          </div>
+          ${field('补充示例 / 行业用语（可选） <span class="badge" id="mAiReviewNotesCount"></span>',
+            '<textarea class="input ai-prompt-textarea" id="mAiReviewNotes" rows="6" maxlength="4000" spellcheck="false" placeholder="例如：本店主营女装，买家提到『略透』『偏小』『线头』等任何瑕疵均视为非正面"></textarea>',
+            '核心硬规则与输出格式由系统锁死：只有 100% 纯正向无转折才算正面；此处仅用于补充本店行业用语或反例')}
+          <div id="mAiReviewSceneResult" class="ai-test-result hidden" role="status"></div>`,
+        foot: '<button type="button" class="btn btn-ghost" data-ai-close>关闭</button>'
+          + '<button type="button" class="btn btn-primary" id="mAiSaveReviewScene">保存配置</button>',
+      });
+      const get = (id) => modal.querySelector("#" + id);
+      const binding = get("mAiReviewBinding");
+      const modelOverride = get("mAiReviewModel");
+      const notes = get("mAiReviewNotes");
+      const result = get("mAiReviewSceneResult");
+      const saveButton = get("mAiSaveReviewScene");
+      const countNotes = () => {
+        const counter = get("mAiReviewNotesCount");
+        if (counter) counter.textContent = fmtInt(notes.value.length) + " 字";
+      };
+      binding.value = reviewBinding?.id || "";
+      modelOverride.value = reviewModelOverride;
+      notes.value = reviewNotes;
+      countNotes();
+      notes.addEventListener("input", countNotes);
+      saveButton.addEventListener("click", () => {
+        runButton(saveButton, async () => {
+          try {
+            await saveConfig({
+              scene_bindings: { ...(cfg.scene_bindings || {}), review_sentiment: binding.value },
+              scene_models: { ...(cfg.scene_models || {}), review_sentiment: modelOverride.value.trim() },
+              prompts: { review_sentiment_notes: notes.value.trim() },
+            }, modal);
+          } catch (err) {
+            showResult(result, false, "保存失败 · " + err.message);
+          }
         });
       });
     });
@@ -7850,13 +7978,13 @@
     try {
       const data = await api("/api/reviews", {
         shop,
-        filter: "negative",
+        filter: "actionable",
         handled: "unhandled",
         limit: 1,
       });
-      const resolved = resolveReviewCounts(data.counts, data.items || [], "all", "negative", "unhandled");
-      state.reviewsLastKnownUnhandledNeg = resolved.totalUnhandledNeg;
-      updateReviewsNavBadge(resolved.totalUnhandledNeg);
+      const resolved = resolveReviewCounts(data.counts, data.items || [], "all", "actionable", "unhandled");
+      state.reviewsLastKnownUnhandledNeg = resolved.unhandledActionable;
+      updateReviewsNavBadge(resolved.unhandledActionable);
     } catch (_) {}
   }
 
@@ -7965,6 +8093,77 @@
     return groups;
   }
 
+  function reviewSentimentOf(row) {
+    if (!row || typeof row !== "object") return "";
+    const sentiment = String(row.sentiment || "").trim();
+    if (["non_positive", "pending", "positive", "empty"].includes(sentiment)) return sentiment;
+    const emotion = String(row.emotion || "").trim();
+    if (emotion === "negative") return "non_positive";
+    if (emotion === "pending") return "pending";
+    if (emotion === "positive") return "positive";
+    if (emotion === "neutral") return "neutral";
+    return "";
+  }
+
+  function isReviewMediaAlert(row) {
+    if (!row || typeof row !== "object") return false;
+    return row.alert_reason === "media" || row.alert_reason === "media_and_non_positive";
+  }
+
+  function isReviewNonPositive(row) {
+    if (!row || typeof row !== "object") return false;
+    return row.alert_reason === "media_and_non_positive"
+      || row.sentiment === "non_positive"
+      || (!row.sentiment && row.emotion === "negative");
+  }
+
+  function isReviewPending(row) {
+    if (!row || typeof row !== "object") return false;
+    return row.sentiment === "pending" || (!row.sentiment && row.emotion === "pending");
+  }
+
+  function isReviewActionable(row) {
+    if (!row || typeof row !== "object") return false;
+    if (typeof row.needs_action === "boolean") return row.needs_action;
+    if (row.alert_reason && row.alert_reason !== "none") return true;
+    return isReviewNonPositive(row) || isReviewPending(row) || isReviewMediaAlert(row);
+  }
+
+  function reviewRowSeverity(row) {
+    if (!row || typeof row !== "object") return 0;
+    if (row.alert_reason === "media_and_non_positive") return 5;
+    if (isReviewNonPositive(row)) return 4;
+    if (row.alert_reason === "media") return 3;
+    if (isReviewPending(row)) return 2;
+    if (reviewSentimentOf(row) === "positive") return 1;
+    return 0;
+  }
+
+  function reviewBadgeKey(row) {
+    return `${row?.alert_reason || ""}|${reviewSentimentOf(row)}`;
+  }
+
+  function renderReviewBadges(row) {
+    const alertReason = String(row?.alert_reason || "").trim();
+    const sentiment = reviewSentimentOf(row);
+    if (alertReason === "media_and_non_positive") {
+      return `<span class="badge review-badge-media-nonpos">带图待审 · 非正面</span>`;
+    }
+    if (alertReason === "media") {
+      const badges = [`<span class="badge review-badge-media">带图/视频 · 需审图</span>`];
+      if (sentiment === "positive") badges.push(`<span class="badge green">AI判定 · 纯好评</span>`);
+      else if (sentiment === "pending") badges.push(`<span class="badge blue">待识别 · AI暂未判定</span>`);
+      else if (sentiment === "non_positive") badges.push(`<span class="badge red">AI判定 · 非正面</span>`);
+      return badges.join("");
+    }
+    if (sentiment === "non_positive") return `<span class="badge red">AI判定 · 非正面</span>`;
+    if (sentiment === "pending") return `<span class="badge blue">待识别 · AI暂未判定</span>`;
+    if (sentiment === "positive") return `<span class="badge green">AI判定 · 纯好评</span>`;
+    if (sentiment === "empty") return `<span class="badge review-badge-empty">无图无字</span>`;
+    if (sentiment === "neutral") return `<span class="badge">中性</span>`;
+    return `<span class="badge">未识别</span>`;
+  }
+
   function resolveReviewCounts(counts, items, activeItemId, filter, handled) {
     const perItemUnhandledNeg = {};
     const rows = Array.isArray(items) ? items : [];
@@ -7972,13 +8171,17 @@
     const readItemCount = (val) => {
       if (isNum(val)) return Math.max(0, Math.round(Number(val)));
       if (val && typeof val === "object") {
-        const candidate = val.unhandled_negative ?? val.negative_unhandled ?? val.unhandled ?? val.count;
+        const candidate = val.unhandled_actionable
+          ?? val.unhandled_negative
+          ?? val.negative_unhandled
+          ?? val.unhandled
+          ?? val.count;
         if (isNum(candidate)) return Math.max(0, Math.round(Number(candidate)));
       }
       return null;
     };
 
-    const rawByItem = counts?.unhandled_negative_by_item ?? counts?.by_item ?? counts?.items;
+    const rawByItem = counts?.by_item ?? counts?.unhandled_negative_by_item ?? counts?.items;
     if (Array.isArray(rawByItem)) {
       for (const entry of rawByItem) {
         if (!entry || !entry.item_id) continue;
@@ -7992,61 +8195,110 @@
       }
     }
 
-    const explicitTotal = counts?.global_unhandled_negative
+    const explicitTotal = counts?.unhandled_actionable
+      ?? counts?.global_unhandled_negative
       ?? counts?.unhandled_negative
       ?? counts?.negative_unhandled
       ?? counts?.total_unhandled_negative;
-    let totalUnhandledNeg = null;
+    let unhandledActionable = null;
     if (isNum(explicitTotal)) {
-      totalUnhandledNeg = Math.max(0, Math.round(Number(explicitTotal)));
+      unhandledActionable = Math.max(0, Math.round(Number(explicitTotal)));
     } else if (Object.keys(perItemUnhandledNeg).length > 0) {
-      totalUnhandledNeg = Object.values(perItemUnhandledNeg).reduce((sum, v) => sum + v, 0);
-    } else if (filter === "negative" && handled === "unhandled") {
+      unhandledActionable = Object.values(perItemUnhandledNeg).reduce((sum, v) => sum + v, 0);
+    } else if ((filter === "actionable" || filter === "negative") && handled === "unhandled") {
       const unhandledRows = rows.filter((r) => !r.handled);
       if (!activeItemId || activeItemId === "all") {
-        totalUnhandledNeg = unhandledRows.length;
+        unhandledActionable = unhandledRows.length;
         for (const r of unhandledRows) {
           const iid = String(r.item_id || "");
           if (iid) perItemUnhandledNeg[iid] = (perItemUnhandledNeg[iid] || 0) + 1;
         }
       } else {
         perItemUnhandledNeg[String(activeItemId)] = unhandledRows.length;
-        totalUnhandledNeg = isNum(state.reviewsLastKnownUnhandledNeg)
+        unhandledActionable = isNum(state.reviewsLastKnownUnhandledNeg)
           ? Math.max(Number(state.reviewsLastKnownUnhandledNeg), unhandledRows.length)
           : unhandledRows.length;
       }
     } else if (isNum(state.reviewsLastKnownUnhandledNeg)) {
-      totalUnhandledNeg = Number(state.reviewsLastKnownUnhandledNeg);
+      unhandledActionable = Number(state.reviewsLastKnownUnhandledNeg);
     } else {
-      totalUnhandledNeg = 0;
+      unhandledActionable = 0;
     }
+
+    let unhandledPending = 0;
+    if (isNum(counts?.unhandled_pending)) {
+      unhandledPending = Math.max(0, Math.round(Number(counts.unhandled_pending)));
+    } else if (filter === "pending" && handled === "unhandled") {
+      unhandledPending = rows.filter((r) => !r.handled).length;
+    } else if ((filter === "actionable" || filter === "negative") && handled === "unhandled") {
+      unhandledPending = rows.filter((r) => !r.handled && isReviewPending(r)).length;
+    }
+
+    const unhandledMedia = isNum(counts?.unhandled_media)
+      ? Math.max(0, Math.round(Number(counts.unhandled_media)))
+      : 0;
+    const unhandledNonPositive = isNum(counts?.unhandled_non_positive)
+      ? Math.max(0, Math.round(Number(counts.unhandled_non_positive)))
+      : 0;
 
     const rawRecent = counts?.recent_total ?? counts?.total_recent ?? counts?.total ?? counts?.all;
     const recentTotal = isNum(rawRecent) ? Math.max(0, Math.round(Number(rawRecent))) : null;
 
-    return { totalUnhandledNeg, recentTotal, perItemUnhandledNeg };
+    return {
+      totalUnhandledNeg: unhandledActionable,
+      unhandledActionable,
+      unhandledPending,
+      unhandledMedia,
+      unhandledNonPositive,
+      recentTotal,
+      perItemUnhandledNeg,
+      byItem: perItemUnhandledNeg,
+    };
   }
 
   function adjustLocalReviewCounts(row, nextHandled) {
-    if (!row || row.emotion !== "negative") return;
+    if (!row) return;
+    const actionable = isReviewActionable(row);
+    const pending = isReviewPending(row);
+    const media = isReviewMediaAlert(row);
+    const nonPositive = isReviewNonPositive(row);
+    if (!actionable && !pending && !media && !nonPositive) return;
     const delta = nextHandled ? -1 : 1;
     const clamp = (v) => Math.max(0, Math.round(Number(v || 0)) + delta);
-    if (isNum(state.reviewsLastKnownUnhandledNeg)) {
+    if (actionable && isNum(state.reviewsLastKnownUnhandledNeg)) {
       state.reviewsLastKnownUnhandledNeg = clamp(state.reviewsLastKnownUnhandledNeg);
     }
     const counts = state.reviewsCounts;
     if (!counts || typeof counts !== "object") return;
-    for (const key of ["global_unhandled_negative", "unhandled_negative", "negative_unhandled", "total_unhandled_negative"]) {
-      if (isNum(counts[key])) counts[key] = clamp(counts[key]);
+    if (actionable) {
+      for (const key of [
+        "unhandled_actionable",
+        "global_unhandled_negative",
+        "unhandled_negative",
+        "negative_unhandled",
+        "total_unhandled_negative",
+      ]) {
+        if (isNum(counts[key])) counts[key] = clamp(counts[key]);
+      }
     }
+    if (pending && isNum(counts.unhandled_pending)) {
+      counts.unhandled_pending = clamp(counts.unhandled_pending);
+    }
+    if (media && isNum(counts.unhandled_media)) {
+      counts.unhandled_media = clamp(counts.unhandled_media);
+    }
+    if (nonPositive && isNum(counts.unhandled_non_positive)) {
+      counts.unhandled_non_positive = clamp(counts.unhandled_non_positive);
+    }
+    if (!actionable) return;
     const iid = String(row.item_id || "");
-    const byItemContainers = new Set([counts.unhandled_negative_by_item, counts.by_item, counts.items].filter(Boolean));
+    const byItemContainers = new Set([counts.by_item, counts.unhandled_negative_by_item, counts.items].filter(Boolean));
     if (!iid || !byItemContainers.size) return;
     for (const rawByItem of byItemContainers) {
       if (Array.isArray(rawByItem)) {
         const hit = rawByItem.find((x) => String(x?.item_id || "") === iid);
         if (hit) {
-          for (const key of ["unhandled_negative", "negative_unhandled", "unhandled", "count"]) {
+          for (const key of ["unhandled_actionable", "unhandled_negative", "negative_unhandled", "unhandled", "count"]) {
             if (isNum(hit[key])) hit[key] = clamp(hit[key]);
           }
         }
@@ -8055,12 +8307,35 @@
         if (isNum(cur)) {
           rawByItem[iid] = clamp(cur);
         } else if (cur && typeof cur === "object") {
-          for (const key of ["unhandled_negative", "negative_unhandled", "unhandled", "count"]) {
+          for (const key of ["unhandled_actionable", "unhandled_negative", "negative_unhandled", "unhandled", "count"]) {
             if (isNum(cur[key])) cur[key] = clamp(cur[key]);
           }
         }
       }
     }
+  }
+
+  function collectVisibleUnhandledReviewKeys(groups, maxCount = 100) {
+    const keys = [];
+    const seen = new Set();
+    for (const g of (Array.isArray(groups) ? groups : [])) {
+      if (!g) continue;
+      const rows = [g.row, ...(Array.isArray(g.appends) ? g.appends : [])];
+      for (const row of rows) {
+        if (!row || row.handled || !row.feed_id) continue;
+        const rateType = row.rate_type || "main";
+        const keyId = `${rateType}:${row.feed_id}`;
+        if (seen.has(keyId)) continue;
+        seen.add(keyId);
+        keys.push({
+          feed_id: String(row.feed_id),
+          rate_type: rateType,
+          review_version: isNum(row.review_version) ? Number(row.review_version) : (row.review_version ?? 1),
+        });
+        if (keys.length >= maxCount) return keys;
+      }
+    }
+    return keys;
   }
 
   function stopReviewsPolling() {
@@ -8069,14 +8344,6 @@
       clearTimeout(state.reviewsPollTimer);
       state.reviewsPollTimer = null;
     }
-  }
-
-  function reviewEmotionBadge(emotion) {
-    if (emotion === "negative") return `<span class="badge red">负面评价</span>`;
-    if (emotion === "pending") return `<span class="badge amber">情感识别中</span>`;
-    if (emotion === "positive") return `<span class="badge green">正面</span>`;
-    if (emotion === "neutral") return `<span class="badge">中性</span>`;
-    return `<span class="badge">未识别</span>`;
   }
 
   function reviewStatusMessage(reason) {
@@ -8092,7 +8359,7 @@
     const shop = shopOverride || resolveReviewsShop();
     const params = {
       shop,
-      filter: state.reviewsFilter || "negative",
+      filter: state.reviewsFilter || "actionable",
       handled: state.reviewsHandled || "unhandled",
       limit: 20,
     };
@@ -8260,21 +8527,100 @@
       handled: nextHandled,
     })));
     if (resolveReviewsShop() !== shop || state.tab !== tab) return;
+    let serverCounts = null;
     for (const [index, outcome] of results.entries()) {
       if (outcome.status !== "fulfilled") continue;
       const target = targets[index];
       const matched = (state.reviewsItems || []).find(
-        (row) => row.feed_id === target.feed_id && row.rate_type === target.rate_type,
+        (row) => row.feed_id === target.feed_id && (row.rate_type || "main") === (target.rate_type || "main"),
       );
+      if (outcome.value?.counts !== undefined) {
+        serverCounts = outcome.value.counts;
+      }
       if (!matched || Boolean(matched.handled) === nextHandled) continue;
       matched.handled = nextHandled;
       matched.handled_at = outcome.value?.handled_at ?? null;
-      adjustLocalReviewCounts(matched, nextHandled);
+      if (!serverCounts) adjustLocalReviewCounts(matched, nextHandled);
+    }
+    if (serverCounts !== null) {
+      state.reviewsCounts = serverCounts;
     }
     renderWatchedReviewsDom();
     const failure = results.find((outcome) => outcome.status === "rejected");
     if (failure) throw failure.reason;
-    showToast(nextHandled ? "已标记为已处理" : "已撤销已处理标记", "success");
+    showToast(nextHandled ? "已通过该条评价" : "已撤销通过标记", "success");
+  }
+
+  async function handleAllVisibleReviews(keys) {
+    const batchKeys = (Array.isArray(keys) ? keys : []).slice(0, 100);
+    if (!batchKeys.length || state.reviewsHandlingAll) return;
+    const shop = resolveReviewsShop();
+    const tab = state.tab;
+    const itemId = state.reviewsItemId && state.reviewsItemId !== "all" ? state.reviewsItemId : undefined;
+    state.reviewsHandlingAll = true;
+    renderWatchedReviewsDom();
+    try {
+      const payload = {
+        shop,
+        ...(itemId ? { item_id: itemId } : {}),
+        filter: state.reviewsFilter || "actionable",
+        keys: batchKeys,
+      };
+      const res = await postJson("/api/reviews/handle_all", payload);
+      if (resolveReviewsShop() !== shop || state.tab !== tab) return;
+
+      const skippedList = Array.isArray(res?.skipped) ? res.skipped : [];
+      const skippedKeySet = new Set(skippedList.map((entry) => {
+        if (entry && typeof entry === "object") {
+          return `${entry.rate_type || "main"}:${entry.feed_id || ""}`;
+        }
+        return String(entry || "");
+      }));
+      const submittedKeySet = new Set(batchKeys.map((k) => `${k.rate_type || "main"}:${k.feed_id}`));
+      const passedKeySet = new Set([...submittedKeySet].filter((k) => !skippedKeySet.has(k)));
+
+      if (res?.counts !== undefined) {
+        state.reviewsCounts = res.counts;
+      }
+      state.reviewsItems = (state.reviewsItems || []).map((row) => {
+        const key = `${row?.rate_type || "main"}:${row?.feed_id || ""}`;
+        if (passedKeySet.has(key)) {
+          return { ...row, handled: true };
+        }
+        return row;
+      });
+      if ((state.reviewsHandled || "unhandled") === "unhandled") {
+        state.reviewsItems = state.reviewsItems.filter((row) => {
+          const key = `${row?.rate_type || "main"}:${row?.feed_id || ""}`;
+          return !passedKeySet.has(key);
+        });
+      }
+
+      const updated = isNum(res?.updated) ? Number(res.updated) : 0;
+      const alreadyHandled = isNum(res?.already_handled) ? Number(res.already_handled) : 0;
+      renderWatchedReviewsDom();
+      if (skippedList.length > 0) {
+        showToast(`已通过 ${updated} 条，另有 ${skippedList.length} 条因状态变动已保留在待处理`, "info", 4800);
+      } else {
+        const passedCount = updated > 0 ? updated : (alreadyHandled > 0 ? alreadyHandled : batchKeys.length);
+        showToast(`已全部通过 ${passedCount} 条评价`, "success");
+      }
+
+      try {
+        const refreshed = await api("/api/reviews", buildReviewQueryParams("", shop));
+        if (resolveReviewsShop() === shop && state.tab === tab) {
+          state.reviewsItems = Array.isArray(refreshed.items) ? refreshed.items : state.reviewsItems;
+          state.reviewsNextCursor = refreshed.next_cursor || null;
+          if (refreshed.sync) state.reviewsSync = { ...(state.reviewsSync || {}), ...refreshed.sync };
+          if (refreshed.counts !== undefined) state.reviewsCounts = refreshed.counts;
+        }
+      } catch (_) {}
+    } catch (err) {
+      showToast("批量通过评价失败：" + formatApiError(err), "error");
+    } finally {
+      state.reviewsHandlingAll = false;
+      if (state.tab === tab) renderWatchedReviewsDom();
+    }
   }
 
   async function loadMoreReviews() {
@@ -8300,13 +8646,13 @@
     const watchedMap = new Map(watchedList.map((w) => [String(w.item_id), w]));
     const items = state.reviewsItems || [];
     const sync = state.reviewsSync || {};
-    const filter = state.reviewsFilter || "negative";
+    const filter = state.reviewsFilter || "actionable";
     const handled = state.reviewsHandled || "unhandled";
     const activeItemId = state.reviewsItemId || "all";
 
     const countsInfo = resolveReviewCounts(state.reviewsCounts, items, activeItemId, filter, handled);
-    state.reviewsLastKnownUnhandledNeg = countsInfo.totalUnhandledNeg;
-    updateReviewsNavBadge(countsInfo.totalUnhandledNeg);
+    state.reviewsLastKnownUnhandledNeg = countsInfo.unhandledActionable;
+    updateReviewsNavBadge(countsInfo.unhandledActionable);
 
     const isSyncing = Boolean(state.reviewsFetching || sync.running);
     const autoEnabled = Boolean(sync.enabled);
@@ -8338,15 +8684,15 @@
 
     const switcherHtml = renderProductSwitcherCard({
       title: `关注商品评价（共 ${watchedList.length} 款）`,
-      subtitle: "按关注商品切换查看最新评价与待处理负面评价",
+      subtitle: "按关注商品切换查看待处理评价、带图实拍与 AI 严格判定结果",
       items: watchedList,
       activeId: activeItemId,
       dataAttr: "data-review-pick-item",
       allCard: {
         title: "全部关注商品",
         leftHtml: `共 ${watchedList.length} 款`,
-        rightHtml: countsInfo.totalUnhandledNeg > 0
-          ? `<span class="badge red">未处理负面 ${countsInfo.totalUnhandledNeg}</span>`
+        rightHtml: countsInfo.unhandledActionable > 0
+          ? `<span class="badge red">待处理 ${countsInfo.unhandledActionable}</span>`
           : `<span class="badge green">0 待处理</span>`,
       },
       renderSub: (it) => {
@@ -8407,9 +8753,14 @@
     };
 
     const groups = groupReviewsForDisplay(items);
+    const visibleUnhandledKeys = collectVisibleUnhandledReviewKeys(groups, 100);
+    const batchCount = visibleUnhandledKeys.length;
+    const canHandleAll = batchCount > 0 && !state.reviewsHandlingAll;
+
     const cardsHtml = groups.map((g, index) => {
       const row = g.row;
       const appends = g.appends || [];
+      const allRows = [row, ...appends];
       const isStandaloneAppend = g.kind === "standalone_append";
       const hasMergedAppends = !isStandaloneAppend && appends.length > 0;
 
@@ -8418,19 +8769,22 @@
       const shortName = watched?.alias || watched?.title || row.item_title || `商品 ${row.item_id || ""}`;
       const fullTitle = watched?.title || row.item_title || row.item_id || "";
 
-      // Prefer a negative row for the card's metadata.
+      // Pick highest-severity row in merged card for primary badge & metadata.
       let primaryRow = row;
-      if (hasMergedAppends && row.emotion !== "negative") {
-        const negAppend = appends.find((a) => a.emotion === "negative");
-        if (negAppend) primaryRow = negAppend;
+      for (const candidate of appends) {
+        if (reviewRowSeverity(candidate) > reviewRowSeverity(primaryRow)) {
+          primaryRow = candidate;
+        }
       }
+      const primaryBadgeKey = reviewBadgeKey(primaryRow);
 
-      const anyNegative = row.emotion === "negative" || appends.some((a) => a.emotion === "negative");
-      const anyPending = row.emotion === "pending" || appends.some((a) => a.emotion === "pending");
-      const effectiveEmotion = anyNegative
-        ? "negative"
-        : (anyPending ? "pending" : row.emotion);
-      const isHandled = [row, ...appends].every((review) => review.handled);
+      const anyNonPositive = allRows.some((r) => isReviewNonPositive(r));
+      const anyMediaAlert = allRows.some((r) => isReviewMediaAlert(r));
+      const anyPending = allRows.some((r) => isReviewPending(r));
+      const isHandled = allRows.every((review) => review.handled);
+      const cardToneClass = anyNonPositive
+        ? "is-non-positive is-negative"
+        : (anyMediaAlert ? "is-media" : (anyPending ? "is-pending" : ""));
 
       const displayTime = formatReviewTime(
         hasMergedAppends ? (appends[0]?.occurred_at || row.occurred_at) : row.occurred_at,
@@ -8443,18 +8797,19 @@
       const qnUrl = safeReviewUrl(primaryRow.qianniu_order_url || row.qianniu_order_url || fallbackMetaRow.qianniu_order_url);
 
       const standaloneAppendTag = isStandaloneAppend
-        ? `<span class="badge ${row.emotion === "negative" ? "red" : "amber"}">${row.emotion === "negative" ? "负面追评" : "追评"}${isNum(row.append_days) ? ` · 收货 ${Math.round(Number(row.append_days))} 天后` : ""}</span>`
+        ? `<span class="badge ${isReviewNonPositive(row) ? "red" : "amber"}">追评${isNum(row.append_days) ? ` · 收货 ${Math.round(Number(row.append_days))} 天后` : ""}</span>`
         : "";
 
       const appendBlocksHtml = hasMergedAppends
         ? appends.map((ap) => {
             const daysText = isNum(ap.append_days) ? ` · 收货 ${Math.round(Number(ap.append_days))} 天后` : "";
+            const apIsNonPos = isReviewNonPositive(ap);
             return `
-              <div class="review-append-box ${ap.emotion === "negative" ? "is-negative" : ""}" data-append-feed-id="${esc(ap.feed_id)}">
+              <div class="review-append-box ${apIsNonPos ? "is-negative" : ""}" data-append-feed-id="${esc(ap.feed_id)}">
                 <div class="review-append-head">
                   <span class="review-append-tag">追评${esc(daysText)}</span>
                   <div class="toolbar" style="gap:6px;">
-                    ${ap.emotion && ap.emotion !== effectiveEmotion ? reviewEmotionBadge(ap.emotion) : ""}
+                    ${reviewBadgeKey(ap) !== primaryBadgeKey ? renderReviewBadges(ap) : ""}
                     <span class="review-time">${esc(formatReviewTime(ap.occurred_at))}</span>
                   </div>
                 </div>
@@ -8476,16 +8831,16 @@
         </div>`;
 
       return `
-        <article class="review-card ${anyNegative ? "is-negative" : ""} ${isHandled ? "is-handled" : ""}" data-review-card="${esc(primaryRow.feed_id)}">
+        <article class="review-card ${cardToneClass} ${isHandled ? "is-handled" : ""}" data-review-card="${esc(primaryRow.feed_id)}">
           <div class="review-card-head">
             <div class="review-product-info">
               ${thumbUrl
                 ? `<img class="item-thumb" src="${esc(thumbUrl)}" referrerpolicy="no-referrer" alt="" />`
                 : `<span class="review-thumb-placeholder" aria-hidden="true">🛍</span>`}
               <span class="review-product-name" title="${esc(fullTitle)}">${esc(shortName)}</span>
-              ${isStandaloneAppend && row.emotion === "negative" ? "" : reviewEmotionBadge(effectiveEmotion)}
+              ${renderReviewBadges(primaryRow)}
               ${standaloneAppendTag}
-              ${isHandled ? `<span class="badge review-handled-badge">✓ 已处理</span>` : ""}
+              ${isHandled ? `<span class="badge review-handled-badge">✓ 已通过</span>` : ""}
             </div>
             <span class="review-time">${esc(displayTime)}</span>
           </div>
@@ -8503,7 +8858,7 @@
             <div class="review-foot-actions">
               <button type="button" class="btn review-handle-btn ${isHandled ? "is-done" : ""}"
                 data-review-handle="${index}">
-                ${isHandled ? "撤销已处理" : "✓ 标记已处理"}
+                ${isHandled ? "撤销通过" : "✓ 通过"}
               </button>
               ${qnUrl
                 ? `<a class="btn review-qn-link" href="${esc(qnUrl)}" target="_blank" rel="noopener noreferrer">去千牛处理 →</a>`
@@ -8518,10 +8873,12 @@
       emptyHint = "尚未配置关注商品，请先前往「采集中心」添加需要监控的关注商品";
     } else if (!sync.last_sync_at) {
       emptyHint = "暂无评价记录，点击右上角「↻ 立即刷新评价」拉取最新评价";
-    } else if (filter === "negative" && handled === "unhandled") {
-      emptyHint = "暂无待处理的负面评价 🎉";
-    } else if (filter === "media_append") {
-      emptyHint = "当前筛选下暂无追评或带图评价";
+    } else if ((filter === "actionable" || filter === "negative") && handled === "unhandled") {
+      emptyHint = "暂无待处理评价 🎉";
+    } else if (filter === "pending" && handled === "unhandled") {
+      emptyHint = "暂无待识别评价 🎉";
+    } else if (filter === "media" || filter === "media_append") {
+      emptyHint = "当前筛选下暂无带图/视频或追评评价";
     }
 
     const feedHtml = groups.length
@@ -8553,14 +8910,20 @@
             ${countsInfo.recentTotal !== null
               ? `<span class="reviews-status-item">最新评价 <strong>${fmtInt(countsInfo.recentTotal)} 条</strong></span><span class="reviews-status-divider"></span>`
               : ""}
-            <span class="reviews-status-item">待处理负面 <span class="badge ${countsInfo.totalUnhandledNeg > 0 ? "red" : "green"}">${countsInfo.totalUnhandledNeg} 条</span></span>
+            <span class="reviews-status-item">
+              待处理 <span class="badge ${countsInfo.unhandledActionable > 0 ? "red" : "green"}">${countsInfo.unhandledActionable}</span>${countsInfo.unhandledPending > 0 ? ` <span class="reviews-status-pending">· 含待识别 <strong class="reviews-pending-num">${countsInfo.unhandledPending}</strong></span>` : ""}
+            </span>
             <span class="reviews-status-divider"></span>
             <span class="reviews-status-item">上次同步 <strong>${esc(sync.last_sync_at ? formatReviewTime(sync.last_sync_at) : "尚未同步")}</strong></span>
             ${isSyncing ? `<span class="badge amber">同步中...</span>` : ""}
           </div>
-          <div class="toolbar">
-            <button type="button" class="btn btn-primary" id="reviewsRefreshBtn" ${isSyncing ? "disabled" : ""}>
+          <div class="toolbar reviews-status-actions">
+            <button type="button" class="btn" id="reviewsRefreshBtn" ${isSyncing ? "disabled" : ""}>
               ${isSyncing ? "同步中..." : "↻ 立即刷新评价"}
+            </button>
+            <button type="button" class="btn btn-primary reviews-handle-all-btn ${canHandleAll ? "" : "is-empty"}"
+              id="reviewsHandleAllBtn" ${canHandleAll ? "" : "disabled"}>
+              ${state.reviewsHandlingAll ? "处理中..." : `✓ 全部通过 (${batchCount})`}
             </button>
           </div>
         </div>
@@ -8571,16 +8934,23 @@
         <div class="reviews-filter-group">
           <span class="reviews-filter-label">筛选</span>
           <div class="ios-segmented" id="reviewsFilterSeg" role="tablist" aria-label="评价类型筛选">
-            <button type="button" class="pill ${filter === "negative" ? "active" : ""}" data-review-filter="negative">仅看负面</button>
+            <button type="button" class="pill ${filter === "actionable" ? "active" : ""}" data-review-filter="actionable">
+              待处理${countsInfo.unhandledActionable > 0 ? ` <span class="reviews-seg-badge is-red">${countsInfo.unhandledActionable}</span>` : ""}
+            </button>
+            <button type="button" class="pill ${filter === "pending" ? "active" : ""}" data-review-filter="pending">
+              待识别${countsInfo.unhandledPending > 0 ? ` <span class="reviews-seg-badge is-blue">${countsInfo.unhandledPending}</span>` : ""}
+            </button>
+            <button type="button" class="pill ${filter === "media" ? "active" : ""}" data-review-filter="media">
+              带图/追评${countsInfo.unhandledMedia > 0 ? ` <span class="reviews-seg-badge is-amber">${countsInfo.unhandledMedia}</span>` : ""}
+            </button>
             <button type="button" class="pill ${filter === "all" ? "active" : ""}" data-review-filter="all">全部最新</button>
-            <button type="button" class="pill ${filter === "media_append" ? "active" : ""}" data-review-filter="media_append">有追评 / 带图</button>
           </div>
         </div>
         <div class="reviews-filter-group">
           <span class="reviews-filter-label">状态</span>
           <div class="ios-segmented" id="reviewsHandledSeg" role="tablist" aria-label="处理状态筛选">
-            <button type="button" class="pill ${handled === "unhandled" ? "active" : ""}" data-review-handled="unhandled">仅看未处理</button>
-            <button type="button" class="pill ${handled === "all" ? "active" : ""}" data-review-handled="all">含已处理</button>
+            <button type="button" class="pill ${handled === "unhandled" ? "active" : ""}" data-review-handled="unhandled">未通过</button>
+            <button type="button" class="pill ${handled === "all" ? "active" : ""}" data-review-handled="all">含已通过</button>
           </div>
         </div>
       </div>
@@ -8594,6 +8964,21 @@
           <button type="button" class="btn btn-ghost" id="reviewMediaDialogClose">关闭</button>
         </div>
         <div class="review-media-dialog-body" id="reviewMediaDialogBody"></div>
+      </dialog>
+
+      <dialog class="review-confirm-dialog" id="reviewHandleAllDialog" aria-labelledby="reviewHandleAllDialogTitle">
+        <div class="review-confirm-dialog-head">
+          <div class="review-confirm-dialog-title" id="reviewHandleAllDialogTitle">确认批量通过评价</div>
+          <button type="button" class="btn btn-ghost" id="reviewHandleAllCancelTop" aria-label="关闭">关闭</button>
+        </div>
+        <div class="review-confirm-dialog-body">
+          <p class="review-confirm-main" id="reviewHandleAllDialogMsg"></p>
+          <p class="review-confirm-sub" id="reviewHandleAllDialogSub"></p>
+        </div>
+        <div class="review-confirm-dialog-foot">
+          <button type="button" class="btn btn-ghost" id="reviewHandleAllCancelBtn">取消</button>
+          <button type="button" class="btn btn-primary reviews-handle-all-confirm" id="reviewHandleAllConfirmBtn">确认全部通过</button>
+        </div>
       </dialog>`;
 
     const root = $("viewRoot");
@@ -8609,7 +8994,7 @@
 
     root.querySelectorAll("[data-review-filter]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        const nextFilter = btn.dataset.reviewFilter || "negative";
+        const nextFilter = btn.dataset.reviewFilter || "actionable";
         if (nextFilter === state.reviewsFilter) return;
         state.reviewsFilter = nextFilter;
         renderWatchedReviews();
@@ -8631,6 +9016,40 @@
     });
 
     $("reviewsRefreshBtn")?.addEventListener("click", () => triggerReviewsFetch());
+
+    let pendingBatchKeys = [];
+    const confirmDialog = $("reviewHandleAllDialog");
+    const closeConfirmDialog = () => {
+      if (!confirmDialog) return;
+      if (typeof confirmDialog.close === "function") confirmDialog.close();
+      else confirmDialog.open = false;
+    };
+    $("reviewsHandleAllBtn")?.addEventListener("click", () => {
+      pendingBatchKeys = collectVisibleUnhandledReviewKeys(groups, 100);
+      if (!pendingBatchKeys.length || state.reviewsHandlingAll) return;
+      const msgEl = $("reviewHandleAllDialogMsg");
+      const subEl = $("reviewHandleAllDialogSub");
+      if (msgEl) msgEl.textContent = `确认通过当前已看到的 ${pendingBatchKeys.length} 条待处理评价？`;
+      if (subEl) subEl.textContent = `仅通过屏幕上已展示的这 ${pendingBatchKeys.length} 条，点击瞬间新进或刚更新的评价不会被误通过`;
+      if (confirmDialog) {
+        if (typeof confirmDialog.showModal === "function") {
+          if (!confirmDialog.open) confirmDialog.showModal();
+        } else {
+          confirmDialog.open = true;
+        }
+      }
+    });
+    $("reviewHandleAllCancelBtn")?.addEventListener("click", closeConfirmDialog);
+    $("reviewHandleAllCancelTop")?.addEventListener("click", closeConfirmDialog);
+    confirmDialog?.addEventListener("click", (e) => {
+      if (e.target === confirmDialog) closeConfirmDialog();
+    });
+    $("reviewHandleAllConfirmBtn")?.addEventListener("click", async () => {
+      const keysToSubmit = pendingBatchKeys.length ? pendingBatchKeys : collectVisibleUnhandledReviewKeys(groups, 100);
+      pendingBatchKeys = [];
+      closeConfirmDialog();
+      await handleAllVisibleReviews(keysToSubmit);
+    });
 
     $("reviewsLoadMoreBtn")?.addEventListener("click", () => loadMoreReviews());
 
