@@ -411,6 +411,11 @@ def _notify_review_sync_failure(db_path: Path, shop: str, run_id: str, reason: s
     )
 
 
+def _notify_review_run_complete(db_path: Path, shop: str, run_id: str, coverage: str) -> None:
+    """评价采集完成后的差评推送入口；没有订阅或本批没有新差评时静默返回。"""
+    notify.notify_review_batch(db_path, shop=shop, batch_key=run_id)
+
+
 def make_handler(
     db_path: Path,
     web_dir: Path = WEB_DIR,
@@ -439,7 +444,9 @@ def make_handler(
             pass  # Recover orphaned sync_runs without interfering with another collector.
     except CollectionBusy:
         pass
-    review_service = review_service or reviews.ReviewService(db_path, on_sync_failure=_notify_review_sync_failure)
+    review_service = review_service or reviews.ReviewService(
+        db_path, on_sync_failure=_notify_review_sync_failure, on_run_complete=_notify_review_run_complete,
+    )
 
     class MiaoHandler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args) -> None:
@@ -613,7 +620,8 @@ def make_handler(
                     return
                 if path == "/api/notify/preview":
                     scene = _first(qs, "scene", "hourly_report") or "hourly_report"
-                    self._send_json(notify.build_scene_preview(db_path, scene))
+                    shop = _first(qs, "shop") or None
+                    self._send_json(notify.build_scene_preview(db_path, scene, shop))
                     return
                 if path == "/api/ai/config":
                     self._send_json({
@@ -1133,7 +1141,10 @@ def make_handler(
                     mode = str(body.get("mode") or "ping").strip()
                     channel_id = str(body.get("channel_id") or "").strip() or None
                     scene = str(body.get("scene") or "").strip() or None
-                    self._send_json(notify.send_test_notification(db_path, mode=mode, channel_id=channel_id, scene=scene))
+                    shop = str(body.get("shop") or "").strip() or None
+                    self._send_json(notify.send_test_notification(
+                        db_path, mode=mode, channel_id=channel_id, scene=scene, shop=shop,
+                    ))
                 elif path == "/api/ai/config":
                     saved = ai.save_ai_config(db_path, body)
                     self._send_json({
@@ -1410,7 +1421,9 @@ def main(argv: list[str] | None = None) -> int:
 
     display_host = "127.0.0.1" if args.host in ("0.0.0.0", "") else args.host
     url = f"http://{display_host}:{args.port}/"
-    review_service = reviews.ReviewService(args.db, on_sync_failure=_notify_review_sync_failure)
+    review_service = reviews.ReviewService(
+        args.db, on_sync_failure=_notify_review_sync_failure, on_run_complete=_notify_review_run_complete,
+    )
     handler_cls = make_handler(
         args.db,
         on_restart=request_restart,

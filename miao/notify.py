@@ -18,6 +18,7 @@ import uuid
 
 from .db import immediate_transaction, read_connection, write_connection
 from . import query as mq
+from . import reviews
 from .collector import FAILURE_LABELS, PLATFORM_LABELS, _infer_shop, daily_batch_coverage
 from .config import CN, DEFAULT_DB
 from .report_metrics import calculate_paid_metrics, round_roi
@@ -74,6 +75,14 @@ NOTIFY_SCENES: list[dict[str, Any]] = [
         "name": "采集失败 / 掉登录",
         "short": "抓取异常第一时间提醒",
         "description": "整点采集失败、部分接口报错或 Cookie 失效需要重新登录时，自动提权标红提醒。",
+        "tone": "red",
+    },
+    {
+        "id": "negative_review",
+        "name": "关注商品新差评",
+        "short": "新差评原文即时提醒",
+        "description": "关注商品出现新差评或新负面追评时，直接把买家原文推给你（超过 120 字截断），"
+                       "同一次采集的多条合成一条；不补发历史旧差评，也不带昵称、订单号与图片链接。",
         "tone": "red",
     },
 ]
@@ -891,10 +900,36 @@ _DELIVERY_LEASE_SECONDS = 120
 _HOURLY_SCENES = {"hourly_report", "hourly_alert", "sync_failure"}
 _HOURLY_DELIVERY_AGE = timedelta(minutes=90)
 _HOURLY_EXPIRED_REASON = "小时通知已超过推送时限"
+# 差评通知：独立按「该批次的首次检测时间」计 90 分钟，和小时报的整点窗口互不影响
+_REVIEW_SCENE = "negative_review"
+_REVIEW_DELIVERY_AGE = timedelta(minutes=90)
+_REVIEW_EXPIRED_REASON = "差评通知已超过 90 分钟推送时限"
+_REVIEW_TEXT_LIMIT = 120
+_REVIEW_SAMPLE_LIMIT = 5
+_REVIEW_EMPTY_TEXT = "（买家未填写文字评价）"
+BOARD_URL = "http://127.0.0.1:4320/"
 _Message = tuple[str, str, str, Optional[str]]
 
 
-def _delivery_window_open(scene: str, day: str, key: str) -> bool:
+def _review_window_open(detected_at: str | None) -> bool:
+    """差评批次从首次检测时间起 90 分钟内可投递；时间缺失或解析不了就按过期处理。"""
+    if not detected_at:
+        return False
+    try:
+        start = datetime.fromisoformat(str(detected_at))
+    except (TypeError, ValueError):
+        return False
+    if start.tzinfo is None:
+        start = start.replace(tzinfo=CN)
+    try:
+        return datetime.now(CN) < start + _REVIEW_DELIVERY_AGE
+    except (OverflowError, ValueError):
+        return False
+
+
+def _delivery_window_open(scene: str, day: str, key: str, *, review: dict[str, str] | None = None) -> bool:
+    if scene == _REVIEW_SCENE:
+        return _review_window_open((review or {}).get(key))
     if scene not in _HOURLY_SCENES:
         return True
     try:
@@ -902,6 +937,32 @@ def _delivery_window_open(scene: str, day: str, key: str) -> bool:
     except ValueError:
         return False
     return datetime.now(CN) < start + _HOURLY_DELIVERY_AGE
+
+
+def _review_window_map(db_path: Path, shop: str, event_key: str) -> dict[str, str]:
+    """各差评批次的首次检测时间：本次批次 + 账本里还没投递完的批次，供 SQL 里的窗口函数查表。"""
+    keys = [event_key]
+    try:
+        with read_connection(db_path) as conn:
+            try:
+                keys += [
+                    row[0] for row in conn.execute(
+                        "SELECT DISTINCT event_key FROM notification_delivery "
+                        "WHERE shop=? AND scene=? AND state IN ('pending', 'failed', 'sending')",
+                        (shop, _REVIEW_SCENE),
+                    ) if row[0] and row[0] not in keys
+                ]
+            except sqlite3.OperationalError:
+                pass   # 账本表还没建：只有本次批次
+            marks = ", ".join("?" for _ in keys)
+            rows = conn.execute(
+                f"SELECT batch_key, MIN(detected_at) FROM review_alert_events "
+                f"WHERE shop=? AND batch_key IN ({marks}) GROUP BY batch_key",
+                (shop, *keys),
+            ).fetchall()
+    except sqlite3.OperationalError:
+        return {}
+    return {row[0]: row[1] for row in rows if row[0]}
 
 
 def _dispatch_automatic(
@@ -927,9 +988,14 @@ def _dispatch_automatic(
     results: list[dict[str, Any]] = []
     changed = False
     now = datetime.now(CN)
+    review_windows = _review_window_map(db_path, shop, event_key) if _REVIEW_SCENE in scenes else {}
+
+    def window_open(scene: str, day: str, key: str) -> bool:
+        return _delivery_window_open(scene, day, key, review=review_windows)
+
     with write_connection(db_path, background=True) as conn:
         ensure_miao_schema(conn)
-        conn.create_function("delivery_window_open", 3, _delivery_window_open)
+        conn.create_function("delivery_window_open", 3, window_open)
         with immediate_transaction(conn):
             conn.executemany(
                 """
@@ -970,7 +1036,7 @@ def _dispatch_automatic(
                 "scene": scene, "business_date": day, "event_key": key,
             }
             claimed = False
-            if state in ("pending", "failed") and _delivery_window_open(scene, day, key):
+            if state in ("pending", "failed") and window_open(scene, day, key):
                 # A writer can wait for SQLite's lock until after the cutoff.
                 # Read the clock after taking the lock and recheck inside the UPDATE.
                 with immediate_transaction(conn):
@@ -1030,13 +1096,13 @@ def _dispatch_automatic(
             result = json.loads(saved) if saved and state in ("sent", "failed", "uncertain") else {}
             if state == "sending":
                 result["error"] = "渠道正在发送"
-            if state in ("pending", "failed") and not _delivery_window_open(scene, day, key):
-                result["skip_reason"] = _HOURLY_EXPIRED_REASON
+            if state in ("pending", "failed") and not window_open(scene, day, key):
+                result["skip_reason"] = _REVIEW_EXPIRED_REASON if scene == _REVIEW_SCENE else _HOURLY_EXPIRED_REASON
             results.append({**result, **attributes, "state": state, "ok": state == "sent", "reused": True})
 
     if not results:
-        if messages and all(not _delivery_window_open(scene, business_date, event_key) for scene in messages):
-            skip_reason = _HOURLY_EXPIRED_REASON
+        if messages and all(not window_open(scene, business_date, event_key) for scene in messages):
+            skip_reason = _REVIEW_EXPIRED_REASON if _REVIEW_SCENE in messages else _HOURLY_EXPIRED_REASON
         return {"ok": False, "skipped": True, "reason": skip_reason, "results": []}
     all_sent = all(row["ok"] for row in results)
     primary_scene = next(iter(messages), results[0]["scene"])
@@ -1054,6 +1120,10 @@ def _dispatch_automatic(
         "body": body,
         "results": results,
     }
+    if not changed:
+        # 没有实际发送时也要给出可读原因：优先用账本里记录的过期说明
+        expired = next((row.get("skip_reason") for row in results if row.get("skip_reason")), None)
+        outcome["reason"] = expired or skip_reason
     if changed:
         _save_last_notify_result(db_path, outcome)
     return outcome
@@ -1471,7 +1541,186 @@ def build_sync_failure_preview(db_path: Path) -> tuple[str, str, str, str | None
     )
 
 
-def build_scene_preview(db_path: Path, scene: str) -> dict[str, Any]:
+def _review_excerpt(content: object) -> str:
+    """买家原文直出：压平空白，超过 120 字截断加省略号，空正文用温和占位。"""
+    text = " ".join(str(content or "").split())
+    if not text:
+        return _REVIEW_EMPTY_TEXT
+    if len(text) <= _REVIEW_TEXT_LIMIT:
+        return text
+    return text[:_REVIEW_TEXT_LIMIT] + "…"
+
+
+def _review_media_label(media_json: object) -> str:
+    """只数张数，不带任何图片 / 视频地址（隐私红线）。"""
+    try:
+        items = json.loads(media_json or "[]")
+    except (TypeError, ValueError):
+        items = []
+    if not isinstance(items, list):
+        return ""
+    images = sum(1 for item in items if isinstance(item, dict) and item.get("type") == "image")
+    videos = sum(1 for item in items if isinstance(item, dict) and item.get("type") == "video")
+    parts = []
+    if images:
+        parts.append(f"{images} 张图")
+    if videos:
+        parts.append(f"{videos} 个视频")
+    return "含 " + "、".join(parts) if parts else ""
+
+
+def _review_type_label(row: Any) -> str:
+    return "新负面追评" if str(row["rate_type"]) == "append" else "新负面评价"
+
+
+def _review_time(row: Any) -> str:
+    raw = row["occurred_at"] or row["detected_at"]
+    try:
+        at = datetime.fromisoformat(str(raw))
+    except (TypeError, ValueError):
+        return "时间未知"
+    if at.tzinfo is not None:
+        at = at.astimezone(CN)
+    return at.strftime("%m-%d %H:%M")
+
+
+def _review_name(row: Any, aliases: dict[str, str] | None = None) -> str:
+    alias = (aliases or {}).get(str(row["item_id"]))
+    for value in (alias, row["item_title"], row["item_id"]):
+        if value and str(value).strip():
+            return str(value).strip()
+    return "关注商品"
+
+
+def _review_order(row: Any) -> str:
+    return str(row["occurred_at"] or row["detected_at"] or "")
+
+
+def build_review_message(events: Any, *, aliases: dict[str, str] | None = None,
+                         board_url: str = BOARD_URL) -> _Message:
+    """把一次采集里的新差评合成一条消息：单条给全文，多条按商品分组给最多 5 条摘要。
+
+    只输出商品名、类型、时间、媒体数量与买家原文；昵称、订单号、图片地址一概不出现。
+    """
+    rows = list(events)
+    if not rows:
+        raise ValueError("没有可推送的差评事件")
+    names = {str(row["item_id"]): _review_name(row, aliases) for row in rows}
+    grouped: dict[str, list[Any]] = {}
+    for row in rows:
+        grouped.setdefault(str(row["item_id"]), []).append(row)
+    for bucket in grouped.values():
+        bucket.sort(key=_review_order, reverse=True)
+    order = sorted(grouped, key=lambda item_id: (-len(grouped[item_id]), names[item_id]))
+
+    if len(rows) == 1:
+        row = rows[0]
+        name = names[str(row["item_id"])]
+        kind = _review_type_label(row)
+        lines = [f"商品：{name}", f"类型：{kind}", f"时间：{_review_time(row)}"]
+        media = _review_media_label(row["media_json"])
+        if media:
+            lines.append(media)
+        lines += ["—— 买家原文 ——", _review_excerpt(row["content"])]
+        if board_url:
+            lines.append(f"看板：{board_url}")
+        return (f"🚨 关注商品新差评 · {name}", f"{kind} · {_review_time(row)}", "\n".join(lines), "timeSensitive")
+
+    lines = [f"{names[item_id]}：{len(grouped[item_id])} 条" for item_id in order]
+    lines.append("—— 原文摘要 ——")
+    shown = 0
+    for item_id in order:
+        if shown >= _REVIEW_SAMPLE_LIMIT:
+            break
+        lines.append(f"「{names[item_id]}」")
+        for row in grouped[item_id]:
+            if shown >= _REVIEW_SAMPLE_LIMIT:
+                break
+            shown += 1
+            lines.append(f"{shown}. {_review_excerpt(row['content'])}")
+    rest = len(rows) - shown
+    if rest > 0:
+        lines.append(f"另有 {rest} 条差评，请打开看板查看全文")
+    if board_url:
+        lines.append(f"看板：{board_url}")
+    newest = _review_time(max(rows, key=_review_order))
+    return (f"🚨 关注商品新差评 · 本批 {len(rows)} 条",
+            f"{len(order)} 个商品 · 最近一条 {newest}", "\n".join(lines), "timeSensitive")
+
+
+def _review_preview_rows(db_path: Path, shop: str) -> list[Any]:
+    """预览用：该店最近的真实差评（已脱敏，只取文案需要的列）。"""
+    try:
+        with read_connection(db_path, row_factory=sqlite3.Row) as conn:
+            return conn.execute(
+                """
+                SELECT r.item_id, r.item_title, r.feed_id, r.rate_type, r.content, r.media_json,
+                       r.occurred_at, COALESCE(r.negative_first_seen_at, r.first_seen_at) AS detected_at,
+                       w.alias AS alias
+                FROM watched_reviews r
+                LEFT JOIN watched_items w ON w.shop = r.shop AND w.item_id = r.item_id
+                WHERE r.shop = ? AND r.emotion = 'negative'
+                ORDER BY COALESCE(r.occurred_at, r.first_seen_at) DESC
+                LIMIT ?
+                """,
+                (shop, _REVIEW_SAMPLE_LIMIT),
+            ).fetchall()
+    except sqlite3.OperationalError:
+        return []
+
+
+def build_review_preview(db_path: Path, shop: str | None = None) -> _Message:
+    """优先用该店最近的真实差评做脱敏预览；没有数据时给一份明确标注的演示样例。"""
+    active = shop or _infer_shop(db_path)
+    rows = _review_preview_rows(db_path, active) if active else []
+    if rows:
+        aliases = {str(row["item_id"]): str(row["alias"]) for row in rows if row["alias"]}
+        title, subtitle, body, level = build_review_message(rows, aliases=aliases)
+        return (title, subtitle,
+                body + "\n（预览：该店最近的真实差评，已去掉买家昵称与订单号）",
+                level or "timeSensitive")
+    return (
+        "🚨 关注商品新差评 · 示例商品",
+        "新负面评价 · 12-14 15:32",
+        "商品：示例商品\n类型：新负面评价\n时间：12-14 15:32\n含 2 张图\n"
+        "—— 买家原文 ——\n尺码偏小，洗一次就变形了，客服也一直没回消息…\n"
+        f"看板：{BOARD_URL}\n（演示样例：该店暂无真实差评数据，开启监控后按真实原文推送）",
+        "timeSensitive",
+    )
+
+
+def notify_review_batch(db_path: Path, *, shop: str, batch_key: str) -> dict[str, Any] | None:
+    """一次评价采集（batch_key）结束后推送其中的新差评；同一批次每个渠道实例只投递一次。"""
+    if not shop or not batch_key:
+        return None
+    cfg = get_notify_config(db_path)
+    if not cfg.get("enabled"):
+        return None
+    skip_reason = "没有订阅「关注商品新差评」的渠道"
+    if not any(inst["enabled"] and _REVIEW_SCENE in inst["scenes"] for inst in cfg["channel_instances"]):
+        return {"ok": False, "skipped": True, "reason": skip_reason, "results": []}
+
+    with read_connection(db_path, row_factory=sqlite3.Row) as conn:
+        events = reviews.eligible_alert_events(conn, shop, batch_key)
+        aliases = {
+            str(row["item_id"]): str(row["alias"]) for row in conn.execute(
+                "SELECT item_id, alias FROM watched_items WHERE shop=? AND enabled=1 AND COALESCE(alias, '') <> ''",
+                (shop,),
+            )
+        }
+    messages = {_REVIEW_SCENE: build_review_message(events, aliases=aliases)} if events else {}
+    # 没有新差评也要走一次账本：服务重启后靠这里把窗口内未投递的旧批次补上
+    detected = min((str(row["detected_at"]) for row in events), default="")
+    business_date = (detected or datetime.now(CN).isoformat(timespec="seconds"))[:10]
+    outcome = _dispatch_automatic(
+        db_path, cfg, shop, business_date, batch_key, messages, {_REVIEW_SCENE}, skip_reason=skip_reason,
+    )
+    if not events and outcome.get("skipped"):
+        outcome = {**outcome, "reason": "本次采集没有需要推送的新差评"}
+    return outcome
+
+
+def build_scene_preview(db_path: Path, scene: str, shop: str | None = None) -> dict[str, Any]:
     """Return live preview content (title/subtitle/body) for any notification scene."""
     if scene == "daily_summary":
         title, subtitle, body, level = build_daily_summary_message(db_path)
@@ -1479,6 +1728,8 @@ def build_scene_preview(db_path: Path, scene: str) -> dict[str, Any]:
         title, subtitle, body, level = build_hourly_alert_message(db_path)
     elif scene == "sync_failure":
         title, subtitle, body, level = build_sync_failure_preview(db_path)
+    elif scene == _REVIEW_SCENE:
+        title, subtitle, body, level = build_review_preview(db_path, shop)
     else:
         scene = "hourly_report"
         title, subtitle, body, level = build_hourly_report_message(db_path)
@@ -1570,12 +1821,13 @@ def send_test_notification(
     *,
     channel_id: str | None = None,
     scene: str | None = None,
+    shop: str | None = None,
 ) -> dict[str, Any]:
     """Send either a ping test or a real scene preview to all matching channels or one channel."""
     now_str = datetime.now(CN).strftime("%Y-%m-%d %H:%M:%S")
     eff_scene = scene or ("hourly_report" if mode == "hourly_preview" else None)
     if eff_scene and eff_scene in ALL_SCENE_IDS:
-        prev = build_scene_preview(db_path, eff_scene)
+        prev = build_scene_preview(db_path, eff_scene, shop)
         return dispatch_notification(
             db_path,
             prev["title"],
