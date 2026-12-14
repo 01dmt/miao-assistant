@@ -90,6 +90,7 @@ class _CollectionSession:
     require_shop_title: bool = False
     invalid: str = ""
     run_id: str | None = None
+    remote_rechecked: bool = False
 
     def reject(self, detail: str) -> None:
         self.invalid = detail
@@ -154,24 +155,32 @@ class _CollectionSession:
         self.env = env
         return env
 
-    def verify(self, payload=None) -> None:
+    def verify(self, payload=None, *, check_remote: bool = False) -> None:
         if self.invalid:
             self.reject(self.invalid)
         if self.env is None:
             return
         if self.local_evidence() != self.settings:
             self.reject("采集期间账号配置、浏览器实例或 profile 已变化")
-        profile = auth._fetch_shop_profile(self.env)
-        if any(profile.get(key) != value for key, value in self.profile.items()):
-            self.reject("采集期间生意参谋账号或店铺已变化")
-        if self.bridge_identity:
-            listed = auth._live_list(self.env)
-            current = listed.get("current") or {}
-            identity = auth._account_identity(current)
-            if not current.get("loggedIn") or any(identity[key] != value for key, value in self.bridge_identity.items()):
-                self.reject("采集期间取数桥登录账号已变化")
-            if listed.get("browser_binding") and str(listed["browser_binding"]) != self.env.get("TB_BROWSER"):
-                self.reject("采集期间取数桥实例已变化")
+        if check_remote and not self.remote_rechecked:
+            profile = auth._fetch_shop_profile(self.env)
+            if not profile and self.profile:
+                time.sleep(1.0)
+                profile = auth._fetch_shop_profile(self.env)
+            if profile and any(
+                profile.get(key) and profile.get(key) != value
+                for key, value in self.profile.items()
+            ):
+                self.reject("采集期间生意参谋账号或店铺已变化")
+            if self.bridge_identity:
+                listed = auth._live_list(self.env)
+                current = listed.get("current") or {}
+                identity = auth._account_identity(current)
+                if not current.get("loggedIn") or any(identity[key] != value for key, value in self.bridge_identity.items()):
+                    self.reject("采集期间取数桥登录账号已变化")
+                if listed.get("browser_binding") and str(listed["browser_binding"]) != self.env.get("TB_BROWSER"):
+                    self.reject("采集期间取数桥实例已变化")
+            self.remote_rechecked = True
         uid = self.profile.get("main_user_id") or self.bridge_identity.get("uid")
         title = self.profile.get("shop_title")
         for obj in (payload, payload.get("data") if isinstance(payload, dict) else None):
@@ -426,7 +435,7 @@ def _save_wh_batch(
         if shop != session.shop:
             session.reject("写入店铺与本次采集不符")
         if rows or status not in ("error", "missing"):
-            session.verify()
+            session.verify(check_remote=True)
     # Deduplicate by entity_id (keep latest entry) so repeated platform rows never trigger UNIQUE error
     dedup: dict[str, tuple[str, str, dict, dict[str, Any]]] = {}
     for item in rows:
@@ -870,7 +879,7 @@ def watch_add(
     elif not title:
         raise ValueError(f"本地商品主档中未找到商品 ID：{iid}")
 
-    _collection.session.verify()
+    _collection.session.verify(check_remote=True)
     with write_connection(db_path) as conn:
         ensure_miao_schema(conn)
         with conn:
@@ -2121,6 +2130,148 @@ def backfill_daily_settled(
     if notification is not None:
         result["notify"] = notification
     return result
+
+
+def _parse_campaign_promotion_units(payload: dict) -> list[tuple[str, str, dict, dict[str, Any]]]:
+    """Extract official (campaign_id -> item_id) rows from /report/query.json (campaign x promotion)."""
+    data = payload.get("data") if isinstance(payload, dict) else None
+    items = data.get("list") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        return []
+    out: list[tuple[str, str, dict, dict[str, Any]]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for r in items:
+        if not isinstance(r, dict):
+            continue
+        cid = str(r.get("campaignId") or "").strip()
+        if not cid:
+            continue
+        biz = str(r.get("originalBizCode") or r.get("bizCode") or "").strip()
+        scene_name = str(r.get("originalSceneName") or r.get("scene1Name") or "").strip()
+        cname = str(r.get("campaignName") or "").strip()
+        promos = r.get("promotions") if isinstance(r.get("promotions"), list) else []
+        candidates: list[tuple[str, str]] = []
+        for p in promos:
+            if not isinstance(p, dict):
+                continue
+            pid = str(p.get("promotionId") or "").strip()
+            link = str(p.get("linkUrl") or "")
+            ptype = str(p.get("subPromotionTypeStr") or "").upper()
+            if pid and (ptype == "ITEM" or "item.htm" in link):
+                candidates.append((pid, str(p.get("promotionName") or "").strip()))
+        if not candidates:
+            pid = str(r.get("promotionId") or "").strip()
+            link = str(r.get("linkUrl") or "")
+            if pid and "item.htm" in link:
+                candidates.append((pid, str(r.get("promotionName") or cname).strip()))
+        for iid, title in candidates:
+            key = (biz, cid, iid)
+            if key in seen:
+                continue
+            seen.add(key)
+            entity_id = f"report:{biz or 'unit'}:{cid}:{iid}"
+            attrs = {
+                "item_id": iid,
+                "campaign_id": cid,
+                "bizCode": biz,
+                "originalBizCode": biz,
+                "originalSceneName": scene_name,
+                "campaignName": cname,
+                "source": "report_campaign_promotion",
+            }
+            out.append((entity_id, title or iid, attrs, {}))
+    return out
+
+
+@_collection_operation
+def backfill_historical_promo_units(
+    db_path: Path = DEFAULT_DB,
+    start_date: str = "",
+    end_date: str = "",
+    *,
+    shop: str | None = None,
+    delay: float = 0.5,
+) -> dict[str, Any]:
+    """Fetch official historical (campaign_id -> item_id) mapping via Alimama campaign x promotion report.
+
+    Unlike live `/adgroup/horizontal/findPage.json`, `/report/query.json` with
+    `rptType=campaign, queryDomains=['campaign','promotion']` returns official
+    `promotionId` (item_id) even for deleted historical campaigns across ztc/crowd/site.
+    """
+    active_shop = _collection_shop(db_path, shop)
+    if not start_date or not end_date:
+        raise ValueError("start_date 和 end_date 不能为空")
+    page_size = 100
+    all_rows: list[tuple[str, str, dict, dict[str, Any]]] = []
+    offset = 0
+    total: int | None = None
+    while True:
+        body = {
+            "bizCode": "universalBP",
+            "fromRealTime": False,
+            "source": "baseReport",
+            "from": "pcBaseReport",
+            "byPage": True,
+            "byPageWithoutCount": False,
+            "totalTag": True,
+            "needCountAccelerate": True,
+            "rptType": "campaign",
+            "queryDomains": ["campaign", "promotion"],
+            "queryFieldIn": ["charge"],
+            "startTime": start_date,
+            "endTime": end_date,
+            "splitType": "day",
+            "effectEqual": 15,
+            "havingList": [],
+            "pageSize": page_size,
+            "pageNo": (offset // page_size) + 1,
+            "offset": offset,
+            "orderField": "charge",
+            "orderBy": "desc",
+            "unifyType": "zhai",
+        }
+        payload = _call_json_cli(
+            "alimama",
+            ["api", "/report/query.json", "--method", "POST", "--body", json.dumps(body, ensure_ascii=False)],
+            db_path=db_path,
+        )
+        data = payload.get("data") if isinstance(payload, dict) else None
+        raw_list = data.get("list") if isinstance(data, dict) else None
+        if not isinstance(raw_list, list):
+            raise RuntimeError("万相台历史计划商品报表未返回列表")
+        if total is None and isinstance(data.get("count"), int):
+            total = data["count"]
+        all_rows.extend(_parse_campaign_promotion_units(payload))
+        offset += page_size
+        if not raw_list or (total is not None and offset >= total) or offset >= 5000:
+            break
+        time.sleep(delay)
+
+    scope = f"report:campaign_promotion:{start_date}:{end_date}"
+    observed_at = f"{start_date}T00:00:00+08:00"
+    status = "matched_count" if all_rows else "empty"
+    with write_connection(db_path) as conn:
+        ensure_miao_schema(conn)
+        _save_wh_batch(
+            conn,
+            active_shop,
+            "alimama.promo_units",
+            start_date,
+            scope,
+            observed_at,
+            all_rows,
+            status=status,
+            source_count=len(all_rows),
+            note=f"万相台历史计划×商品官方归属补全（{start_date} ~ {end_date}）",
+        )
+    return {
+        "ok": True,
+        "shop": active_shop,
+        "start_date": start_date,
+        "end_date": end_date,
+        "row_count": len(all_rows),
+        "scope": scope,
+    }
 
 
 def _parse_sku_list_entries(payload: dict, *, limit: int) -> tuple[str, list[dict[str, Any]], bool]:

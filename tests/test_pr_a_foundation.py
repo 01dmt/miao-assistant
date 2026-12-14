@@ -324,11 +324,12 @@ with collection_lock(path):
         with patch.object(collector, "_tb_env", return_value={"FROZEN_SETTING": "original"}) as build_env, \
              patch.object(auth, "_live_list", return_value={
                  "current": {"loggedIn": True, "uid": "20"}, "browser_binding": "abc123",
-             }), patch.object(auth, "_fetch_shop_profile", side_effect=[original] * 3 + [{"main_user_id": "30"}]), \
+             }), patch.object(auth, "_fetch_shop_profile", side_effect=[original, {"main_user_id": "30"}]) as fetch_profile, \
              patch.object(collector, "_run_json_cli", side_effect=upstream):
             with self.assertRaisesRegex(collector.CollectionError, "账号或店铺已变化"):
                 collector.run_sync_job(self.path, "hour", delay=0)
         build_env.assert_called_once()
+        self.assertEqual(fetch_profile.call_count, 2)
         self.assertEqual(len(envs), 2)
         self.assertEqual(envs[0], envs[1])
         self.assertEqual(envs[0]["TB_BROWSER"], "abc123")

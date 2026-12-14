@@ -211,7 +211,9 @@ def _daily_campaign_plans(conn: sqlite3.Connection, shop: str, day: str) -> tupl
         if metric is not None and entity == plan["entity_id"]:
             plan["metrics"][metric] = float(value)
 
-    mapping = _bq._promo_item_map(conn, shop, day, f"{day}T23:59:59.999999+08:00")
+    mapping = _bq._promo_item_map(
+        conn, shop, day, f"{day}T23:59:59.999999+08:00", allow_future_fallback=True,
+    )
     ambiguous = _bq._ambiguous_campaign_ids(plans)
     for key, plan in plans.items():
         plan["item_ids"] = sorted(_bq._mapped_campaign_items(mapping, key, ambiguous))
@@ -365,7 +367,7 @@ def get_watched_daily(
                 SELECT report_date, entity_id, metric, value
                 FROM warehouse_metric
                 WHERE shop = ? AND dataset = 'sycm.daily_items' AND scope = 'rank' AND report_date IN ({placeholders})
-                  AND metric IN ('payAmt', 'itmUv', 'payItmCnt', 'payByrCnt', 'itemCartCnt', 'itemCltByrCnt', 'seGuideUv', 'seGuidePayByrCnt')
+                  AND metric IN ('payAmt', 'sucRefundAmt', 'rfdSucGoodsAmt', 'itmUv', 'payItmCnt', 'payByrCnt', 'itemCartCnt', 'itemCltByrCnt', 'seGuideUv', 'seGuidePayByrCnt')
                 """,
                 (active_shop, *settled_dates),
             ):
@@ -482,6 +484,8 @@ def get_watched_daily(
                     "ad_attribution_scope": _bq.DAILY_CAMPAIGN_SCOPE,
                     "metrics": {
                         "pay_amt": im.get("payAmt"),
+                        "refund_amt": im.get("sucRefundAmt"),
+                        "pay_refund_amt": im.get("rfdSucGoodsAmt"),
                         "uv": im.get("itmUv"),
                         "pay_units": im.get("payItmCnt"),
                         "pay_buyers": im.get("payByrCnt"),
