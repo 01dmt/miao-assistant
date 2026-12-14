@@ -317,27 +317,72 @@
     };
   }
 
+  const HOURLY_WINDOW_TOLERANCE_MINUTES = 10;
+
+  function parseHourlyWindowPart(raw) {
+    const match = String(raw ?? "").trim().match(
+      /^(?:(\d\d-\d\d)\s+)?(\d\d:\d\d(?::\d\d)?)\s*→\s*(?:(\d\d-\d\d)\s+)?(\d\d:\d\d(?::\d\d)?)$/
+    );
+    if (!match) return null;
+    const toMinutes = (time, dayTag) => {
+      const [h, m, s = 0] = time.split(":").map(Number);
+      return h * 60 + m + s / 60 + (dayTag ? 1440 : 0);
+    };
+    const startDay = match[1] || "";
+    const endDay = match[3] || "";
+    return {
+      start: match[2],
+      end: match[4],
+      startText: startDay ? `${startDay} ${match[2]}` : match[2],
+      endText: endDay ? `${endDay} ${match[4]}` : match[4],
+      startMin: toMinutes(match[2], startDay),
+      endMin: toMinutes(match[4], endDay),
+    };
+  }
+
+  function parseHourlyWindow(raw) {
+    const text = String(raw ?? "").trim();
+    if (!text) return null;
+    const parts = text.split(/\s*\/\s*/).map(parseHourlyWindowPart);
+    if (!parts.length || parts.some((p) => !p)) return null;
+    const startMins = parts.map((p) => p.startMin);
+    const endMins = parts.map((p) => p.endMin);
+    const minStartIdx = startMins.indexOf(Math.min(...startMins));
+    const maxEndIdx = endMins.indexOf(Math.max(...endMins));
+    return {
+      start: parts[minStartIdx].start,
+      end: parts[maxEndIdx].end,
+      startText: parts[minStartIdx].startText,
+      endText: parts[maxEndIdx].endText,
+      startMin: startMins[minStartIdx],
+      endMin: endMins[maxEndIdx],
+      startSpread: Math.max(...startMins) - Math.min(...startMins),
+      endSpread: Math.max(...endMins) - Math.min(...endMins),
+    };
+  }
+
   function hourlyReportWindows(row, isDelta, slots) {
     const sources = [
       ["商品", row.rank_window], ["推广", row.ad_window], ["搜索", row.flow_window],
     ];
-    const windows = sources.map(([, window]) => {
-      const match = String(window ?? "").match(/^(\d\d:\d\d)\s*→\s*(\d\d:\d\d)$/);
-      return match ? { start: match[1], end: match[2] } : null;
-    });
+    const windows = sources.map(([, window]) => parseHourlyWindow(window));
     const [rank, ads] = windows;
     const comparablePayWindow = rank && ads
-      ? rank.end === ads.end && (!isDelta || rank.start === ads.start)
+      ? ads.endSpread <= HOURLY_WINDOW_TOLERANCE_MINUTES
+        && Math.abs(rank.endMin - ads.endMin) <= HOURLY_WINDOW_TOLERANCE_MINUTES
+        && (!isDelta || (
+          ads.startSpread <= HOURLY_WINDOW_TOLERANCE_MINUTES
+          && Math.abs(rank.startMin - ads.startMin) <= HOURLY_WINDOW_TOLERANCE_MINUTES
+        ))
       : row.rank_window === undefined && row.ad_window === undefined;
-    const minutes = (time) => Number(time.slice(0, 2)) * 60 + Number(time.slice(3));
     const labels = sources.map(([label, rawWindow], index) => {
       const window = windows[index];
       if (!window) return `${label} ${rawWindow || "缺数据"}`;
       const slot = slots[index];
-      const end = slot?.snapshot_at?.slice(11, 19) || window.end;
+      const end = window.end.length >= 8 ? window.endText : (slot?.snapshot_at?.slice(11, 19) || window.endText);
       if (!isDelta) return `${label} 截至 ${end}`;
-      const start = slot?.prev_snapshot_at?.slice(11, 19) || window.start;
-      const span = minutes(window.end) - minutes(window.start);
+      const start = window.start.length >= 8 ? window.startText : (slot?.prev_snapshot_at?.slice(11, 19) || window.startText);
+      const span = window.endMin - window.startMin;
       const gap = window.start === "00:00" && !slot?.prev_snapshot_at && span > 81
         ? "（自日初）" : span > 81 ? "（跨整点）" : "";
       return `${label} ${start} → ${end}${gap}`;
