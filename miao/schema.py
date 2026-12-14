@@ -6,6 +6,7 @@ import json
 import sqlite3
 
 from .config import CN
+from .db import immediate_transaction
 
 BASE_WAREHOUSE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS dataset_catalog (
@@ -266,44 +267,89 @@ DEFAULT_JOBS = [
 ]
 
 
+SCHEMA_VERSION = 1
+
+
+def _run_schema(conn: sqlite3.Connection, schema: str) -> None:
+    statement = ""
+    for line in schema.splitlines(keepends=True):
+        statement += line
+        if sqlite3.complete_statement(statement):
+            conn.execute(statement)
+            statement = ""
+    if statement.strip():
+        raise ValueError("Incomplete SQLite schema statement")
+
+
+def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    return {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+
+
 def ensure_miao_schema(conn: sqlite3.Connection) -> None:
-    """Create base warehouse + 喵助理 tables and seed default datasets/jobs if absent."""
-    conn.executescript(BASE_WAREHOUSE_SCHEMA)
-    conn.executescript(MIAO_SCHEMA)
-    # Lightweight column migration for existing databases
-    cols = {r[1] for r in conn.execute("PRAGMA table_info(watched_items)").fetchall()}
+    """Initialize or upgrade the warehouse in a single durable transaction."""
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    if version == SCHEMA_VERSION:
+        return
+    with immediate_transaction(conn):
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if version == SCHEMA_VERSION:
+            return
+        if version > SCHEMA_VERSION:
+            raise RuntimeError(f"数据库版本 {version} 高于当前支持的版本 {SCHEMA_VERSION}")
+        _migrate_initial(conn)
+        conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+
+
+def _migrate_initial(conn: sqlite3.Connection) -> None:
+    _run_schema(conn, BASE_WAREHOUSE_SCHEMA)
+    _run_schema(conn, MIAO_SCHEMA)
+    cols = _columns(conn, "watched_items")
     if "pict_url" not in cols:
         conn.execute("ALTER TABLE watched_items ADD COLUMN pict_url TEXT NOT NULL DEFAULT ''")
-    now = datetime.now(CN).isoformat(timespec="seconds")
-    with conn:
-        try:
-            conn.executemany("INSERT OR IGNORE INTO dataset_catalog VALUES(?,?,?,?)", EXTRA_DATASETS)
-        except sqlite3.OperationalError:
-            pass
-        for job_id, name, desc, caps, tmode, citems, sched, enabled in DEFAULT_JOBS:
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO sync_jobs
-                (job_id, name, description, capabilities_json, target_mode, custom_items, schedule_hourly, enabled, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (job_id, name, desc, json.dumps(caps, ensure_ascii=False), tmode, citems, sched, enabled, now),
+    if "sort_order" not in cols:
+        conn.execute("ALTER TABLE watched_items ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0")
+        conn.execute("""
+            WITH ranked AS (
+                SELECT shop, item_id,
+                       ROW_NUMBER() OVER (PARTITION BY shop ORDER BY added_at, item_id) - 1 AS position
+                FROM watched_items
             )
-        # Upgrade existing watched_hourly job to also refresh campaign status & promo unit mapping every hour
-        wh_row = conn.execute("SELECT capabilities_json FROM sync_jobs WHERE job_id = 'watched_hourly'").fetchone()
-        if wh_row:
-            try:
-                cur_caps = json.loads(wh_row[0])
-            except ValueError:
-                cur_caps = []
-            if isinstance(cur_caps, list):
-                changed = False
-                for req_cap in ("alimama.campaign_status", "alimama.promo_units"):
-                    if req_cap not in cur_caps:
-                        cur_caps.append(req_cap)
-                        changed = True
-                if changed:
-                    conn.execute(
-                        "UPDATE sync_jobs SET capabilities_json = ?, updated_at = ? WHERE job_id = 'watched_hourly'",
-                        (json.dumps(cur_caps, ensure_ascii=False), now),
-                    )
+            UPDATE watched_items SET sort_order = (
+                SELECT position FROM ranked
+                WHERE ranked.shop = watched_items.shop AND ranked.item_id = watched_items.item_id
+            )
+        """)
+    cols = _columns(conn, "warehouse_batch")
+    if "expected_count" not in cols:
+        conn.execute("ALTER TABLE warehouse_batch ADD COLUMN expected_count INTEGER")
+    if "failed_items_json" not in cols:
+        conn.execute("ALTER TABLE warehouse_batch ADD COLUMN failed_items_json TEXT CHECK(json_valid(failed_items_json))")
+    now = datetime.now(CN).isoformat(timespec="seconds")
+    conn.executemany("INSERT OR IGNORE INTO dataset_catalog VALUES(?,?,?,?)", EXTRA_DATASETS)
+    for job_id, name, desc, caps, tmode, citems, sched, enabled in DEFAULT_JOBS:
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO sync_jobs
+            (job_id, name, description, capabilities_json, target_mode, custom_items, schedule_hourly, enabled, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (job_id, name, desc, json.dumps(caps, ensure_ascii=False), tmode, citems, sched, enabled, now),
+        )
+    # Upgrade existing watched_hourly job to also refresh campaign status & promo unit mapping every hour
+    wh_row = conn.execute("SELECT capabilities_json FROM sync_jobs WHERE job_id = 'watched_hourly'").fetchone()
+    if wh_row:
+        try:
+            cur_caps = json.loads(wh_row[0])
+        except ValueError:
+            cur_caps = []
+        if isinstance(cur_caps, list):
+            changed = False
+            for req_cap in ("alimama.campaign_status", "alimama.promo_units"):
+                if req_cap not in cur_caps:
+                    cur_caps.append(req_cap)
+                    changed = True
+            if changed:
+                conn.execute(
+                    "UPDATE sync_jobs SET capabilities_json = ?, updated_at = ? WHERE job_id = 'watched_hourly'",
+                    (json.dumps(cur_caps, ensure_ascii=False), now),
+                )

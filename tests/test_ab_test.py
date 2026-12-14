@@ -40,7 +40,7 @@ def _seed_hourly_snapshot(
 
     # 1. sycm.live_item_overview
     conn.execute(
-        "INSERT OR REPLACE INTO warehouse_batch VALUES (?, 'sycm.live_item_overview', ?, ?, ?, 1, 1, 'matched_count', '')",
+        "INSERT OR REPLACE INTO warehouse_batch (shop, dataset, report_date, observed_at, scope, row_count, source_count, status, note) VALUES (?, 'sycm.live_item_overview', ?, ?, ?, 1, 1, 'matched_count', '')",
         (shop, report_date, scope, scope),
     )
     conn.execute(
@@ -62,7 +62,7 @@ def _seed_hourly_snapshot(
 
     # 2. sycm.live_item_flow (手淘搜索-商品及其他)
     conn.execute(
-        "INSERT OR REPLACE INTO warehouse_batch VALUES (?, 'sycm.live_item_flow', ?, ?, ?, 1, 1, 'matched_count', '')",
+        "INSERT OR REPLACE INTO warehouse_batch (shop, dataset, report_date, observed_at, scope, row_count, source_count, status, note) VALUES (?, 'sycm.live_item_flow', ?, ?, ?, 1, 1, 'matched_count', '')",
         (shop, report_date, scope, scope),
     )
     flow_eid = f"{item_id}:search_item"
@@ -91,7 +91,7 @@ def _seed_hourly_snapshot(
     # 3. alimama.live_campaigns (直通车)
     cid = "camp_ztc_1"
     conn.execute(
-        "INSERT OR REPLACE INTO warehouse_batch VALUES (?, 'alimama.live_campaigns', ?, ?, ?, 1, 1, 'matched_count', '')",
+        "INSERT OR REPLACE INTO warehouse_batch (shop, dataset, report_date, observed_at, scope, row_count, source_count, status, note) VALUES (?, 'alimama.live_campaigns', ?, ?, ?, 1, 1, 'matched_count', '')",
         (shop, report_date, scope, scope),
     )
     camp_attrs = json.dumps({"originalSceneName": "关键词推广", "bizCode": "onebpSearch"}, ensure_ascii=False)
@@ -130,7 +130,7 @@ class TestAbTestModule(unittest.TestCase):
             # The same promotion mapping is effective before both comparison days.
             pu_scope = "2026-12-08T00:00:00+08:00"
             conn.execute(
-                "INSERT INTO warehouse_batch VALUES (?, 'alimama.promo_units', '2026-12-08', ?, ?, 1, 1, 'matched_count', '')",
+                "INSERT INTO warehouse_batch (shop, dataset, report_date, observed_at, scope, row_count, source_count, status, note) VALUES (?, 'alimama.promo_units', '2026-12-08', ?, ?, 1, 1, 'matched_count', '')",
                 (self.shop, pu_scope, pu_scope),
             )
             conn.execute(

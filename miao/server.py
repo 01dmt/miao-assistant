@@ -11,6 +11,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
+import logging
 import mimetypes
 import os
 from pathlib import Path
@@ -25,6 +26,11 @@ from urllib.request import urlopen
 import uuid
 import webbrowser
 
+from .collection_lock import (
+    CollectionBusy, collection_is_busy, collection_lock, recover_interrupted_runs,
+    try_acquire_collection_lock, use_collection_lease,
+)
+from .db import initialize_journal, local_storage_confirmed, read_connection, write_connection
 from . import ab_test, ai, auth, browser, collector, notify, query as mq, sysops, tray, updater
 from .config import ALIMAMA_ROOT, CN, DEFAULT_DB, ROOT
 from .schema import ensure_miao_schema
@@ -32,7 +38,7 @@ from .schema import ensure_miao_schema
 WEB_DIR = ROOT / "web"
 
 _SYNC_LOCK = threading.Lock()
-_ACTIVE_SYNC: dict[str, object] = {
+_EMPTY_SYNC: dict[str, object] = {
     "running": False,
     "job_id": None,
     "job_name": None,
@@ -42,8 +48,13 @@ _ACTIVE_SYNC: dict[str, object] = {
     "logs": [],
     "last_result": None,
 }
+_ACTIVE_SYNCS: dict[Path, dict[str, object]] = {}
 _INFLIGHT_FETCHES = 0
 RESTART_LEAD_SECONDS = 180
+
+
+def _sync_snapshot(db_path: Path) -> dict[str, object]:
+    return dict(_ACTIVE_SYNCS.get(db_path.expanduser().resolve(), _EMPTY_SYNC))
 
 
 @contextmanager
@@ -94,7 +105,7 @@ def _list_enabled_hourly_job_ids(db_path: Path) -> list[str]:
     if not db_path.is_file():
         return []
     try:
-        with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as conn:
+        with read_connection(db_path) as conn:
             rows = conn.execute(
                 """
                 SELECT job_id FROM sync_jobs
@@ -115,7 +126,7 @@ def _has_run_started_since(db_path: Path, since_iso: str, job_id: str | None = N
     if not db_path.is_file():
         return False
     try:
-        with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as conn:
+        with read_connection(db_path) as conn:
             if job_id:
                 row = conn.execute(
                     "SELECT 1 FROM sync_runs WHERE job_id = ? AND started_at >= ? LIMIT 1",
@@ -144,7 +155,7 @@ def check_restart_safety(
     """Return (is_safe, reason). Defers hot-update restart while a job is running or about to start."""
     if active_sync is None or inflight_fetches is None:
         with _SYNC_LOCK:
-            sync_snapshot = dict(_ACTIVE_SYNC) if active_sync is None else active_sync
+            sync_snapshot = _sync_snapshot(db_path) if active_sync is None else active_sync
             inflight = _INFLIGHT_FETCHES if inflight_fetches is None else inflight_fetches
     else:
         sync_snapshot = active_sync
@@ -156,6 +167,9 @@ def check_restart_safety(
 
     if inflight > 0:
         return False, "当前有商品数据拉取正在执行，完成后将自动重启"
+
+    if collection_is_busy(db_path):
+        return False, "当前有采集或账号会话操作正在执行，完成后将自动重启"
 
     cur = now or datetime.now(CN)
     lead_min = max(1, (lead_seconds + 59) // 60)
@@ -230,15 +244,33 @@ def _trigger_async_sync(
 
 def _trigger_async_sync_jobs(
     db_path: Path, job_ids: list[str], *, trigger: str = "ui", shop: str | None = None,
+    hour_start: str | None = None,
 ) -> dict:
     clean_ids = [j for j in job_ids if j]
-    if not clean_ids:
+    if not clean_ids and hour_start is None:
         return {"accepted": False, "running": False, "job_id": None, "message": "没有可执行的采集任务"}
+    lease = try_acquire_collection_lock(db_path)
+    if lease is None:
+        return {"accepted": False, "running": True, "job_id": None, "code": "collection_busy",
+                "message": "该数据库已有采集或会话操作正在运行，请稍候。"}
+    try:
+        with use_collection_lease(lease):
+            recover_interrupted_runs(db_path)
+            if hour_start is not None:
+                clean_ids = collector.hourly_jobs_due(db_path, hour_start)
+    except BaseException:
+        lease.close()
+        raise
+    if not clean_ids:
+        lease.close()
+        return {"accepted": False, "running": False, "job_id": None, "no_due": True}
     first_id = clean_ids[0]
     with _SYNC_LOCK:
-        if _ACTIVE_SYNC["running"]:
-            return {"accepted": False, "running": True, "job_id": _ACTIVE_SYNC["job_id"], "message": "已有采集任务在运行中，请稍候..."}
-        _ACTIVE_SYNC.update({
+        state = _ACTIVE_SYNCS.setdefault(db_path.expanduser().resolve(), dict(_EMPTY_SYNC))
+        if state["running"]:
+            lease.close()
+            return {"accepted": False, "running": True, "job_id": state["job_id"], "message": "已有采集任务在运行中，请稍候..."}
+        state.update({
             "running": True,
             "job_id": first_id,
             "job_name": first_id,
@@ -251,15 +283,15 @@ def _trigger_async_sync_jobs(
     def make_progress(jid: str):
         def on_progress(ev: dict) -> None:
             with _SYNC_LOCK:
-                _ACTIVE_SYNC["job_id"] = jid
-                _ACTIVE_SYNC["job_name"] = ev.get("job_name") or jid
-                _ACTIVE_SYNC["step_done"] = ev.get("step_done", 0)
-                _ACTIVE_SYNC["step_total"] = ev.get("step_total", 0)
-                _ACTIVE_SYNC["current_step"] = ev.get("current_step", "")
-                _ACTIVE_SYNC["logs"] = ev.get("logs", [])
+                state["job_id"] = jid
+                state["job_name"] = ev.get("job_name") or jid
+                state["step_done"] = ev.get("step_done", 0)
+                state["step_total"] = ev.get("step_total", 0)
+                state["current_step"] = ev.get("current_step", "")
+                state["logs"] = ev.get("logs", [])
         return on_progress
 
-    def worker() -> None:
+    def collect() -> None:
         try:
             for jid in clean_ids:
                 try:
@@ -267,28 +299,53 @@ def _trigger_async_sync_jobs(
                         db_path, jid, trigger=trigger, shop=shop, progress_cb=make_progress(jid),
                     )
                     with _SYNC_LOCK:
-                        _ACTIVE_SYNC["last_result"] = res
-                        _ACTIVE_SYNC["logs"] = res.get("logs", [])[-30:]
+                        state["last_result"] = res
+                        state["logs"] = res.get("logs", [])[-30:]
                 except Exception as exc:
                     with _SYNC_LOCK:
-                        _ACTIVE_SYNC["last_result"] = {"job_id": jid, "status": "error", "summary": str(exc)}
+                        state["last_result"] = {"job_id": jid, "status": "error", "summary": str(exc)}
         finally:
             with _SYNC_LOCK:
-                _ACTIVE_SYNC["running"] = False
-                _ACTIVE_SYNC["job_id"] = None
-                _ACTIVE_SYNC["current_step"] = ""
+                state["running"] = False
+                state["job_id"] = None
+                state["current_step"] = ""
 
-    threading.Thread(target=worker, daemon=True).start()
+    def worker() -> None:
+        try:
+            with use_collection_lease(lease):
+                collect()
+        finally:
+            lease.close()
+
+    try:
+        threading.Thread(target=worker, daemon=True).start()
+    except BaseException:
+        with _SYNC_LOCK:
+            state.update(running=False, job_id=None, current_step="")
+        lease.close()
+        raise
     return {"accepted": True, "running": True, "job_id": first_id, "message": "已开始采集，实时进度同步中..."}
 
 
 def _trigger_async_daily_backfill(
-    db_path: Path, lookback_days: int = 30, dates: list[str] | None = None, *, trigger: str = "ui",
+    db_path: Path, lookback_days: int = 30, dates: list[str] | None = None, *, trigger: str = "ui", shop: str | None = None,
 ) -> dict:
+    lease = try_acquire_collection_lock(db_path)
+    if lease is None:
+        return {"accepted": False, "running": True, "job_id": None, "code": "collection_busy",
+                "message": "该数据库已有采集或会话操作正在运行，请稍候。"}
+    try:
+        with use_collection_lease(lease):
+            recover_interrupted_runs(db_path)
+    except BaseException:
+        lease.close()
+        raise
     with _SYNC_LOCK:
-        if _ACTIVE_SYNC["running"]:
-            return {"accepted": False, "running": True, "job_id": _ACTIVE_SYNC["job_id"], "message": "已有采集任务在运行中，请稍候..."}
-        _ACTIVE_SYNC.update({
+        state = _ACTIVE_SYNCS.setdefault(db_path.expanduser().resolve(), dict(_EMPTY_SYNC))
+        if state["running"]:
+            lease.close()
+            return {"accepted": False, "running": True, "job_id": state["job_id"], "message": "已有采集任务在运行中，请稍候..."}
+        state.update({
             "running": True,
             "job_id": "daily_backfill",
             "job_name": "往日日结补全",
@@ -300,34 +357,48 @@ def _trigger_async_daily_backfill(
 
     def on_progress(ev: dict) -> None:
         with _SYNC_LOCK:
-            _ACTIVE_SYNC["job_name"] = ev.get("job_name") or "往日日结补全"
-            _ACTIVE_SYNC["step_done"] = ev.get("step_done", 0)
-            _ACTIVE_SYNC["step_total"] = ev.get("step_total", 0)
-            _ACTIVE_SYNC["current_step"] = ev.get("current_step", "")
-            _ACTIVE_SYNC["logs"] = ev.get("logs", [])
+            state["job_name"] = ev.get("job_name") or "往日日结补全"
+            state["step_done"] = ev.get("step_done", 0)
+            state["step_total"] = ev.get("step_total", 0)
+            state["current_step"] = ev.get("current_step", "")
+            state["logs"] = ev.get("logs", [])
 
-    def worker() -> None:
+    def collect() -> None:
         try:
             res = collector.backfill_daily_settled(
                 db_path,
                 dates=dates,
+                shop=shop,
                 lookback_days=lookback_days,
                 trigger=trigger,
                 progress_cb=on_progress,
             )
             with _SYNC_LOCK:
-                _ACTIVE_SYNC["last_result"] = res
-                _ACTIVE_SYNC["logs"] = res.get("logs", [])[-40:]
+                state["last_result"] = res
+                state["logs"] = res.get("logs", [])[-40:]
         except Exception as exc:
             with _SYNC_LOCK:
-                _ACTIVE_SYNC["last_result"] = {"job_id": "daily_backfill", "status": "error", "summary": str(exc)}
+                state["last_result"] = {"job_id": "daily_backfill", "status": "error", "summary": str(exc)}
         finally:
             with _SYNC_LOCK:
-                _ACTIVE_SYNC["running"] = False
-                _ACTIVE_SYNC["job_id"] = None
-                _ACTIVE_SYNC["current_step"] = ""
+                state["running"] = False
+                state["job_id"] = None
+                state["current_step"] = ""
 
-    threading.Thread(target=worker, daemon=True).start()
+    def worker() -> None:
+        try:
+            with use_collection_lease(lease):
+                collect()
+        finally:
+            lease.close()
+
+    try:
+        threading.Thread(target=worker, daemon=True).start()
+    except BaseException:
+        with _SYNC_LOCK:
+            state.update(running=False, job_id=None, current_step="")
+        lease.close()
+        raise
     return {"accepted": True, "running": True, "job_id": "daily_backfill", "message": "已开始补全往日日结，实时进度同步中..."}
 
 
@@ -350,7 +421,8 @@ def make_handler(
     initial_running_version = running_version or str(updater.load_local_version(repo_root).get("version") or "0.0.0")
     # Ensure Miao database & schema exist on fresh install
     db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with sqlite3.connect(db_path) as conn:
+    with write_connection(db_path) as conn:
+        initialize_journal(conn, local_storage=local_storage_confirmed(db_path))
         ensure_miao_schema(conn)
 
     class MiaoHandler(BaseHTTPRequestHandler):
@@ -564,7 +636,9 @@ def make_handler(
                 if path == "/api/sync/status":
                     with sq_ro(db_path) as conn:
                         runs = mq.list_sync_runs(conn, limit=15)
-                    self._send_json({**_ACTIVE_SYNC, "runs": runs})
+                    with _SYNC_LOCK:
+                        snapshot = _sync_snapshot(db_path)
+                    self._send_json({**snapshot, "runs": runs})
                     return
 
                 with sq_ro(db_path) as conn:
@@ -791,6 +865,8 @@ def make_handler(
                         self._send_json({"error": f"未知接口：{path}"}, HTTPStatus.NOT_FOUND)
             except FileNotFoundError as exc:
                 self._send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+            except CollectionBusy as exc:
+                self._send_json({"error": str(exc), "code": "collection_busy"}, HTTPStatus.CONFLICT)
             except Exception as exc:
                 self._send_json({"error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
@@ -860,7 +936,10 @@ def make_handler(
                     lookback = int(body.get("lookback_days") or 30)
                     dates_arg = body.get("dates")
                     clean_dates = [str(d).strip() for d in dates_arg if str(d).strip()] if isinstance(dates_arg, list) else None
-                    self._send_json(_trigger_async_daily_backfill(db_path, lookback_days=max(1, min(lookback, 90)), dates=clean_dates))
+                    shop_arg = str(body.get("shop") or "").strip() or None
+                    self._send_json(_trigger_async_daily_backfill(
+                        db_path, lookback_days=max(1, min(lookback, 90)), dates=clean_dates, shop=shop_arg,
+                    ))
                 elif path == "/api/sku/fetch":
                     iid = str(body.get("item_id") or "").strip()
                     mode = str(body.get("mode") or "live").strip()
@@ -873,7 +952,7 @@ def make_handler(
                         )
                     with sq_ro(db_path) as conn:
                         data = mq.get_watched_sku(
-                            conn, shop_arg, iid, mode=mode, start_date=s_date, end_date=e_date
+                            conn, fetch_res.get("shop") or shop_arg, iid, mode=mode, start_date=s_date, end_date=e_date
                         )
                     data["fetch"] = fetch_res
                     self._send_json(data)
@@ -888,7 +967,7 @@ def make_handler(
                         )
                     with sq_ro(db_path) as conn:
                         data = mq.get_watched_title(
-                            conn, shop_arg, iid, start_date=s_date, end_date=e_date
+                            conn, fetch_res.get("shop") or shop_arg, iid, start_date=s_date, end_date=e_date
                         )
                     data["fetch"] = fetch_res
                     self._send_json(data)
@@ -956,40 +1035,42 @@ def make_handler(
                 elif path == "/api/auth/account":
                     self._send_json(auth.manage_account(db_path, str(body.get("action") or ""), str(body.get("name") or "")))
                 elif path == "/api/browser/config":
-                    saved = browser.save_browser_config(db_path, body)
-                    mgr = browser.get_manager()
-                    if saved.get("enabled") and body.get("start_now") and not saved.get("idle_release"):
-                        ext = browser.inspect_profile_extension(browser.get_profile_dir(db_path))
-                        if ext.get("installed") and ext.get("enabled") and not mgr.is_running(db_path):
-                            mgr.start(db_path, visible=False)
-                    self._send_json({"ok": True, "config": saved, "status": mgr.get_status(db_path)})
+                    with collection_lock(db_path):
+                        saved = browser.save_browser_config(db_path, body)
+                        mgr = browser.get_manager()
+                        if saved.get("enabled") and body.get("start_now") and not saved.get("idle_release"):
+                            ext = browser.inspect_profile_extension(browser.get_profile_dir(db_path))
+                            if ext.get("installed") and ext.get("enabled") and not mgr.is_running(db_path):
+                                mgr.start(db_path, visible=False)
+                        self._send_json({"ok": True, "config": saved, "status": mgr.get_status(db_path)})
                 elif path == "/api/browser/action":
-                    action = str(body.get("action") or "").strip().lower()
-                    mgr = browser.get_manager()
-                    if action == "setup":
-                        res = mgr.open_setup_or_login(db_path, force_setup=True)
-                    elif action in ("show", "login"):
-                        res = mgr.open_setup_or_login(db_path, force_setup=False)
-                    elif action == "start_hidden":
-                        res = mgr.start(db_path, visible=False)
-                    elif action == "hide":
-                        res = mgr.hide(db_path, auto_bind=True)
-                        if res.get("ok") and body.get("enable"):
-                            browser.save_browser_config(db_path, {"enabled": True})
-                            res["status"] = mgr.get_status(db_path)
-                    elif action == "stop":
-                        res = mgr.stop(db_path, reason="manual")
-                    elif action == "refresh_binding":
-                        inst = mgr._maybe_persist_instance_binding(db_path, browser.get_profile_dir(db_path))
-                        res = {
-                            "ok": True,
-                            "instance_id": inst,
-                            "message": f"已识别并绑定专用浏览器实例：{inst}" if inst else "暂未在专用浏览器中检测到取数桥实例编号（请先加载插件并保持启动几秒后重试）",
-                            "status": mgr.get_status(db_path),
-                        }
-                    else:
-                        raise ValueError(f"不支持的专用浏览器操作：{action}")
-                    self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
+                    with collection_lock(db_path):
+                        action = str(body.get("action") or "").strip().lower()
+                        mgr = browser.get_manager()
+                        if action == "setup":
+                            res = mgr.open_setup_or_login(db_path, force_setup=True)
+                        elif action in ("show", "login"):
+                            res = mgr.open_setup_or_login(db_path, force_setup=False)
+                        elif action == "start_hidden":
+                            res = mgr.start(db_path, visible=False)
+                        elif action == "hide":
+                            res = mgr.hide(db_path, auto_bind=True)
+                            if res.get("ok") and body.get("enable"):
+                                browser.save_browser_config(db_path, {"enabled": True})
+                                res["status"] = mgr.get_status(db_path)
+                        elif action == "stop":
+                            res = mgr.stop(db_path, reason="manual")
+                        elif action == "refresh_binding":
+                            inst = mgr._maybe_persist_instance_binding(db_path, browser.get_profile_dir(db_path))
+                            res = {
+                                "ok": True,
+                                "instance_id": inst,
+                                "message": f"已识别并绑定专用浏览器实例：{inst}" if inst else "暂未在专用浏览器中检测到取数桥实例编号（请先加载插件并保持启动几秒后重试）",
+                                "status": mgr.get_status(db_path),
+                            }
+                        else:
+                            raise ValueError(f"不支持的专用浏览器操作：{action}")
+                        self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
                 elif path == "/api/notify/config":
                     saved = notify.save_notify_config(db_path, body)
                     self._send_json({"config": saved})
@@ -1066,6 +1147,8 @@ def make_handler(
                         on_shutdown()
                 else:
                     self._send_json({"error": f"未知接口：{path}"}, HTTPStatus.NOT_FOUND)
+            except CollectionBusy as exc:
+                self._send_json({"error": str(exc), "code": "collection_busy"}, HTTPStatus.CONFLICT)
             except ValueError as exc:
                 self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
             except Exception as exc:
@@ -1074,8 +1157,8 @@ def make_handler(
     return MiaoHandler
 
 
-def sq_ro(db_path: Path) -> sqlite3.Connection:
-    return mq.connect_ro(db_path)
+def sq_ro(db_path: Path):
+    return read_connection(db_path, row_factory=sqlite3.Row)
 
 
 def _start_daily_auto_scheduler(
@@ -1100,18 +1183,12 @@ def _start_daily_auto_scheduler(
                 now = datetime.now(CN)
                 slot = now.strftime("%Y-%m-%d-%H")
                 if enable_hourly and 1 <= now.hour <= 23 and 0 <= now.minute <= 4 and slot not in hourly_slots:
-                    with _SYNC_LOCK:
-                        busy = bool(_ACTIVE_SYNC["running"])
-                    if not busy:
-                        hour_start = now.replace(minute=0, second=0, microsecond=0).isoformat(timespec="seconds")
-                        due_ids = [
-                            jid for jid in _list_enabled_hourly_job_ids(db_path)
-                            if not _has_run_started_since(db_path, hour_start, job_id=jid)
-                        ]
+                    hour_start = now.replace(minute=0, second=0, microsecond=0).isoformat(timespec="seconds")
+                    result = _trigger_async_sync_jobs(db_path, [], trigger="schedule", hour_start=hour_start)
+                    if result.get("accepted") or result.get("no_due"):
                         hourly_slots.add(slot)
-                        if due_ids:
-                            print(f"[{now.strftime('%H:%M:%S')}] 内置整点调度触发：{slot}:00（任务={due_ids}）", flush=True)
-                            _trigger_async_sync_jobs(db_path, due_ids, trigger="schedule")
+                    if result.get("accepted"):
+                        print(f"[{now.strftime('%H:%M:%S')}] 内置整点调度触发：{slot}:00", flush=True)
                 if enable_daily:
                     due_hour = 12 if (now.hour, now.minute) >= (12, 5) else 9
                     daily_slot = f"{now.date()}-{due_hour:02d}"
@@ -1122,7 +1199,7 @@ def _start_daily_auto_scheduler(
                         if result.get("accepted"):
                             daily_slots.add(daily_slot)
             except Exception:
-                pass
+                logging.getLogger(__name__).exception("内置采集调度失败")
 
     threading.Thread(target=loop, name="miao-daily-scheduler", daemon=True).start()
 

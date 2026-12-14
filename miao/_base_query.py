@@ -13,6 +13,7 @@ from pathlib import Path
 import sqlite3
 from typing import Any
 
+from .db import open_read_connection
 from .config import CN
 from .report_metrics import round_roi
 
@@ -246,9 +247,7 @@ def connect_ro(db_path: Path | str = DEFAULT_DB) -> sqlite3.Connection:
     path = Path(db_path).expanduser().resolve()
     if not path.is_file():
         raise FileNotFoundError(f"数据库不存在：{path}")
-    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-    conn.row_factory = sqlite3.Row
-    return conn
+    return open_read_connection(path, row_factory=sqlite3.Row)
 
 
 def load_metric_catalog(conn: sqlite3.Connection) -> dict[str, dict[str, str]]:
@@ -1550,14 +1549,16 @@ def list_watched_items(conn: sqlite3.Connection, shop: str | None = None) -> dic
     active_shop = _default_shop(conn, shop)
     watched: list[dict[str, Any]] = []
     try:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(watched_items)")}
+        order = "w.sort_order, w.added_at, w.item_id" if "sort_order" in columns else "w.added_at, w.item_id"
         rows = conn.execute(
-            """
+            f"""
             SELECT w.item_id, w.alias, COALESCE(NULLIF(w.title, ''), c.title, w.item_id) AS title,
                    w.pict_url, w.enabled, w.added_at, c.state AS qn_state
             FROM watched_items w
             LEFT JOIN latest_qn_catalog c ON c.shop = w.shop AND c.item_id = w.item_id
             WHERE w.shop = ? AND w.enabled = 1
-            ORDER BY w.added_at ASC, w.item_id ASC
+            ORDER BY {order}
             """,
             (active_shop,),
         ).fetchall()

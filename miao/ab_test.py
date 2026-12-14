@@ -16,6 +16,7 @@ import sqlite3
 from typing import Any
 import uuid
 
+from .db import write_connection
 from . import _base_query as _bq
 from .config import CN
 from .schema import ensure_miao_schema
@@ -251,7 +252,7 @@ def save_ab_test(db_path: Path, payload: dict[str, Any]) -> dict[str, Any]:
     now_iso = datetime.now(CN).isoformat(timespec="seconds")
     test_id = str(payload.get("test_id") or "").strip() or f"ab_{uuid.uuid4().hex[:12]}"
 
-    with sqlite3.connect(db_path) as conn:
+    with write_connection(db_path) as conn:
         conn.row_factory = sqlite3.Row
         ensure_miao_schema(conn)
         shop = _resolve_shop(conn, payload.get("shop"))
@@ -308,7 +309,7 @@ def update_ab_test_verdict(
     if not tid:
         raise ValueError("缺少 test_id")
     now_iso = datetime.now(CN).isoformat(timespec="seconds")
-    with sqlite3.connect(db_path) as conn:
+    with write_connection(db_path) as conn:
         conn.row_factory = sqlite3.Row
         ensure_miao_schema(conn)
         row = conn.execute("SELECT * FROM ab_tests WHERE test_id = ?", (tid,)).fetchone()
@@ -341,7 +342,7 @@ def delete_ab_test(db_path: Path, test_id: str) -> None:
     tid = str(test_id or "").strip()
     if not tid:
         raise ValueError("缺少 test_id")
-    with sqlite3.connect(db_path) as conn:
+    with write_connection(db_path) as conn:
         ensure_miao_schema(conn)
         conn.execute("DELETE FROM ab_tests WHERE test_id = ?", (tid,))
 

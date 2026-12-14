@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import base64
-from contextlib import closing
 from datetime import datetime, timedelta
 import hashlib
 import hmac
@@ -17,6 +16,7 @@ from urllib.parse import quote_plus, urlparse
 from urllib.request import Request, urlopen
 import uuid
 
+from .db import read_connection, write_connection
 from . import query as mq
 from .collector import FAILURE_LABELS, PLATFORM_LABELS, _infer_shop, daily_batch_coverage
 from .config import CN, DEFAULT_DB
@@ -298,7 +298,7 @@ def get_notify_config(db_path: Path = DEFAULT_DB) -> dict[str, Any]:
     if not db_path.exists():
         return _deep_merge_notify_config(None)
     try:
-        with sqlite3.connect(db_path) as conn:
+        with read_connection(db_path) as conn:
             row = conn.execute("SELECT value_json FROM miao_settings WHERE key='notify_config'").fetchone()
             if row:
                 return _deep_merge_notify_config(json.loads(row[0]))
@@ -319,7 +319,7 @@ def save_notify_config(db_path: Path, payload: dict[str, Any]) -> dict[str, Any]
                     in_chs[ch_key] = ch_val
     cfg = _deep_merge_notify_config(merged_in, new_ids=True)
     now = datetime.now(CN).isoformat(timespec="seconds")
-    with sqlite3.connect(db_path) as conn:
+    with write_connection(db_path) as conn:
         ensure_miao_schema(conn)
         with conn:
             conn.execute(
@@ -334,7 +334,7 @@ def get_last_notify_result(db_path: Path = DEFAULT_DB) -> dict[str, Any] | None:
     if not db_path.exists():
         return None
     try:
-        with sqlite3.connect(db_path) as conn:
+        with read_connection(db_path) as conn:
             row = conn.execute("SELECT value_json FROM miao_settings WHERE key='notify_last_result'").fetchone()
             if row:
                 return json.loads(row[0])
@@ -346,7 +346,7 @@ def get_last_notify_result(db_path: Path = DEFAULT_DB) -> dict[str, Any] | None:
 def _save_last_notify_result(db_path: Path, result: dict[str, Any]) -> None:
     now = datetime.now(CN).isoformat(timespec="seconds")
     try:
-        with sqlite3.connect(db_path) as conn:
+        with write_connection(db_path) as conn:
             ensure_miao_schema(conn)
             with conn:
                 conn.execute(
@@ -915,7 +915,7 @@ def _dispatch_automatic(
     results: list[dict[str, Any]] = []
     changed = False
     now = datetime.now(CN)
-    with closing(sqlite3.connect(db_path)) as conn:
+    with write_connection(db_path, background=True) as conn:
         ensure_miao_schema(conn)
         with conn:
             conn.executemany(
@@ -1103,7 +1103,7 @@ def _hourly_window(row: dict[str, Any], source: str, *, use_span: bool = True) -
 def _hourly_data(
     db_path: Path, *, shop: str | None = None, report_date: str | None = None, hour: str | None = None,
 ) -> dict[str, Any]:
-    with closing(mq.connect_ro(db_path)) as conn:
+    with read_connection(db_path, row_factory=sqlite3.Row) as conn:
         conn.execute("BEGIN")
         for all_snapshots in (False, True):
             hourly = mq.get_hourly_live(conn, shop, report_date, all_snapshots=all_snapshots)
@@ -1317,7 +1317,7 @@ def build_daily_summary_message(
     """Build a preview for the requested business day, defaulting to yesterday in China."""
     day = report_date or (datetime.now(CN).date() - timedelta(days=1)).isoformat()
     try:
-        with closing(mq.connect_ro(db_path)) as conn:
+        with read_connection(db_path, row_factory=sqlite3.Row) as conn:
             conn.execute("BEGIN")
             return _daily_summary(conn, _infer_shop(db_path, shop), day)
     except (FileNotFoundError, sqlite3.OperationalError):
@@ -1364,7 +1364,7 @@ def notify_daily_ready(
         return None
     if not any(inst["enabled"] and "daily_summary" in inst["scenes"] for inst in cfg["channel_instances"]):
         return {"ok": False, "skipped": True, "reason": "没有订阅日报的渠道", "results": []}
-    with closing(mq.connect_ro(db_path)) as conn:
+    with read_connection(db_path, row_factory=sqlite3.Row) as conn:
         conn.execute("BEGIN")
         gaps = _daily_gaps(conn, shop, report_date)
         messages = {"daily_summary": _daily_summary(conn, shop, report_date)} if not gaps else {}
@@ -1423,7 +1423,7 @@ def build_sync_failure_preview(db_path: Path) -> tuple[str, str, str, str | None
     """Build a failure / login-expired alert preview (uses recent failed run if available)."""
     last_fail = None
     try:
-        with mq.connect_ro(db_path) as conn:
+        with read_connection(db_path, row_factory=sqlite3.Row) as conn:
             runs = mq.list_sync_runs(conn, limit=15)
             last_fail = next((r for r in runs if r.get("status") in ("error", "partial")), None)
     except Exception:
@@ -1494,7 +1494,7 @@ def notify_hourly_sync_result(
     now = datetime.now(CN)
     started_at = sync_result.get("started_at")
     if not started_at and sync_result.get("run_id"):
-        with closing(mq.connect_ro(db_path)) as conn:
+        with read_connection(db_path, row_factory=sqlite3.Row) as conn:
             row = conn.execute(
                 "SELECT started_at FROM sync_runs WHERE run_id = ?", (sync_result["run_id"],),
             ).fetchone()

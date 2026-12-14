@@ -27,6 +27,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from .db import read_connection, write_connection
 from .config import CN, DEFAULT_DB
 from .schema import ensure_miao_schema
 
@@ -568,7 +569,7 @@ def _get_raw_ai_config(db_path: Path = DEFAULT_DB) -> dict[str, Any]:
     if not db_path.exists():
         return _merge_raw_config(None)
     try:
-        with sqlite3.connect(db_path) as conn:
+        with read_connection(db_path) as conn:
             return _read_ai_config(conn, db_path)
     except (sqlite3.OperationalError, ValueError, TypeError):
         pass
@@ -633,7 +634,7 @@ def get_last_ai_test(db_path: Path = DEFAULT_DB) -> dict[str, Any] | None:
     if not db_path.exists():
         return None
     try:
-        with sqlite3.connect(db_path) as conn:
+        with read_connection(db_path) as conn:
             row = conn.execute("SELECT value_json FROM miao_settings WHERE key='ai_last_test'").fetchone()
             if row and row[0]:
                 result = json.loads(row[0])
@@ -657,7 +658,7 @@ def get_last_ai_test(db_path: Path = DEFAULT_DB) -> dict[str, Any] | None:
 def _save_last_ai_test(db_path: Path, result: dict[str, Any]) -> None:
     now = datetime.now(CN).isoformat(timespec="seconds")
     try:
-        with sqlite3.connect(db_path) as conn:
+        with write_connection(db_path) as conn:
             ensure_miao_schema(conn)
             with conn:
                 conn.execute(
@@ -859,7 +860,7 @@ def save_ai_config(db_path: Path, payload: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise ValueError("配置格式必须为 JSON 对象")
     now = datetime.now(CN).isoformat(timespec="seconds")
-    with sqlite3.connect(db_path) as conn:
+    with write_connection(db_path) as conn:
         ensure_miao_schema(conn)
         with conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -1488,7 +1489,7 @@ def build_title_ai_payload(
     if not iid:
         raise ValueError("缺少商品 ID（item_id）")
 
-    with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as conn:
+    with read_connection(db_path) as conn:
         conn.row_factory = sqlite3.Row
         t_cur = mq.get_watched_title(conn, shop, iid, start_date=start_date, end_date=end_date)
         active_shop = str(t_cur.get("shop") or shop or "")
@@ -2125,7 +2126,7 @@ def get_cached_title_ai_report(
         return None
     key = _title_ai_report_key(shop, item_id, start_date, end_date)
     try:
-        with sqlite3.connect(db_path) as conn:
+        with read_connection(db_path) as conn:
             row = conn.execute("SELECT value_json FROM miao_settings WHERE key = ?", (key,)).fetchone()
             if row and row[0]:
                 data = json.loads(row[0])
@@ -2146,7 +2147,7 @@ def _save_title_ai_report(
 ) -> None:
     key = _title_ai_report_key(shop, item_id, start_date, end_date)
     now = datetime.now(CN).isoformat(timespec="seconds")
-    with sqlite3.connect(db_path) as conn:
+    with write_connection(db_path) as conn:
         ensure_miao_schema(conn)
         with conn:
             conn.execute(

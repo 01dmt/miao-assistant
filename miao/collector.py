@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta
+from dataclasses import dataclass, field
+from functools import wraps
 import json
 import os
 from pathlib import Path
@@ -10,10 +12,14 @@ import sqlite3
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import threading
 import time
 from typing import Any, Callable
 import uuid
 
+from .collection_lock import CollectionBusy, INTERRUPTED_RUN, collection_lock, recover_interrupted_runs
+from .db import immediate_transaction, read_connection, write_connection
+from . import auth
 from . import browser as managed_browser
 from ._base_query import _ambiguous_campaign_ids, _campaign_channel, _mapped_campaign_items, _promo_item_map
 from .auth import build_tb_env, build_tb_subprocess_spec, decode_subprocess_output, record_collection_auth
@@ -62,6 +68,7 @@ FAILURE_LABELS = {
     "unknown": "采集异常",
 }
 PLATFORM_LABELS = {"sycm": "生意参谋", "alimama": "万相台"}
+_collection = threading.local()
 
 
 class CollectionError(RuntimeError):
@@ -70,6 +77,160 @@ class CollectionError(RuntimeError):
         self.endpoint = endpoint
         self.detail = _safe_diagnostic(detail)
         super().__init__(f"{PLATFORM_LABELS[platform]} · {FAILURE_LABELS[category]} · {endpoint}：{self.detail}")
+
+
+@dataclass
+class _CollectionSession:
+    db_path: Path
+    shop: str | None = None
+    env: dict[str, str] | None = None
+    settings: tuple = ()
+    profile: dict[str, str] = field(default_factory=dict)
+    bridge_identity: dict[str, str] = field(default_factory=dict)
+    require_shop_title: bool = False
+    invalid: str = ""
+    run_id: str | None = None
+
+    def reject(self, detail: str) -> None:
+        self.invalid = detail
+        raise CollectionError("sycm", "bridge", "collection_session", detail)
+
+    def local_evidence(self) -> tuple:
+        cfg = auth.get_auth_config(self.db_path)
+        browser_cfg = managed_browser.get_browser_config(self.db_path)
+        profile_dir = managed_browser.get_profile_dir(self.db_path)
+        instance = managed_browser.detect_profile_instance_id(profile_dir) if browser_cfg["enabled"] else ""
+        return (
+            cfg, auth._get_setting(self.db_path, "auth_config"), browser_cfg, profile_dir,
+            instance, managed_browser.get_manager().session_generation(self.db_path) if browser_cfg["enabled"] else (),
+        )
+
+    def freeze(self) -> dict[str, str]:
+        if self.invalid:
+            self.reject(self.invalid)
+        if self.env is not None:
+            return self.env
+        cfg = auth.get_auth_config(self.db_path)
+        if cfg["mode"] != "cookies":
+            wake = managed_browser.get_manager().ensure_ready_for_collection(self.db_path)
+            if not wake.get("ready"):
+                raise CollectionError("sycm", "bridge", "collection_session", str(wake.get("error") or "专用浏览器未就绪"))
+        env = dict(_tb_env(self.db_path))
+        # A collection command must never select a saved account itself.
+        env.pop("TB_ACCOUNT", None)
+        if cfg["mode"] != "cookies":
+            listed = auth._live_list(env)
+            current = listed.get("current") or {}
+            if current.get("loggedIn") and listed.get("browser_binding"):
+                binding = str(listed["browser_binding"])
+                if env.get("TB_BROWSER") and binding != env["TB_BROWSER"]:
+                    self.reject("取数桥返回了不同的浏览器实例")
+                env.update(TB_BROWSER=binding, SYCM_MODE="extension", ALIMAMA_MODE="extension")
+            elif cfg["mode"] == "auto" and not env.get("TB_BROWSER"):
+                env.update(SYCM_MODE="cookies", ALIMAMA_MODE="cookies")
+            elif not env.get("TB_BROWSER"):
+                self.reject("取数桥未提供可冻结的浏览器实例，请先确认绑定")
+            if current.get("loggedIn"):
+                self.bridge_identity = {key: value for key, value in auth._account_identity(current).items() if value}
+        self.profile = auth._fetch_shop_profile(env)
+        if cfg["shop_uid"] and self.profile.get("main_user_id") != cfg["shop_uid"]:
+            self.reject("当前账号 UID 与店铺绑定不符，请切换账号后重试")
+        if not cfg["shop_uid"] and self.shop not in (None, "默认店铺"):
+            title = self.profile.get("shop_title")
+            if (title or self.require_shop_title) and title != self.shop:
+                self.reject("当前平台店铺与本地店铺不符，请配置 shop 和 shop_uid")
+        if cfg["account"]:
+            names = {self.profile.get("login_user_name")}
+            if cfg["mode"] != "cookies":
+                names.update(current.get(key) for key in ("name", "nick"))
+            if cfg["account"] not in names:
+                self.reject("当前登录账号与配置不符，请先切换浏览器账号")
+        self.settings = self.local_evidence()
+        if self.settings[0] != cfg:
+            self.reject("采集准备期间账号配置已变化")
+        detected_instance = self.settings[4]
+        if detected_instance and cfg["mode"] != "cookies" and env.get("TB_BROWSER") != detected_instance:
+            self.reject("取数桥实例与专用浏览器 profile 不一致")
+        self.env = env
+        return env
+
+    def verify(self, payload=None) -> None:
+        if self.invalid:
+            self.reject(self.invalid)
+        if self.env is None:
+            return
+        if self.local_evidence() != self.settings:
+            self.reject("采集期间账号配置、浏览器实例或 profile 已变化")
+        profile = auth._fetch_shop_profile(self.env)
+        if any(profile.get(key) != value for key, value in self.profile.items()):
+            self.reject("采集期间生意参谋账号或店铺已变化")
+        if self.bridge_identity:
+            listed = auth._live_list(self.env)
+            current = listed.get("current") or {}
+            identity = auth._account_identity(current)
+            if not current.get("loggedIn") or any(identity[key] != value for key, value in self.bridge_identity.items()):
+                self.reject("采集期间取数桥登录账号已变化")
+            if listed.get("browser_binding") and str(listed["browser_binding"]) != self.env.get("TB_BROWSER"):
+                self.reject("采集期间取数桥实例已变化")
+        uid = self.profile.get("main_user_id") or self.bridge_identity.get("uid")
+        title = self.profile.get("shop_title")
+        for obj in (payload, payload.get("data") if isinstance(payload, dict) else None):
+            if isinstance(obj, dict):
+                observed = obj.get("mainUserId") or obj.get("runAsUserId") or obj.get("shopUid")
+                if uid and observed and str(observed) != uid:
+                    self.reject("平台响应中的店铺 UID 与本次采集不符")
+                if title and obj.get("runAsShopTitle") and str(obj["runAsShopTitle"]).strip() != title:
+                    self.reject("平台响应中的店铺名称与本次采集不符")
+
+
+def _collection_operation(func=None, *, background: bool = False):
+    if func is None:
+        return lambda wrapped: _collection_operation(wrapped, background=background)
+
+    @wraps(func)
+    def run(db_path=DEFAULT_DB, *args, **kwargs):
+        path = Path(db_path).expanduser().resolve()
+        with collection_lock(path):
+            previous = getattr(_collection, "session", None)
+            if previous is not None and previous.db_path == path:
+                return func(path, *args, **kwargs)
+            with write_connection(path, background=background) as conn:
+                ensure_miao_schema(conn)
+            session = _CollectionSession(path)
+            _collection.session = session
+            try:
+                return func(path, *args, **kwargs)
+            except BaseException:
+                if session.run_id:
+                    recover_interrupted_runs(path, run_id=session.run_id)
+                raise
+            finally:
+                _collection.session = previous
+
+    return run
+
+
+def _collection_shop(db_path: Path, explicit: str | None = None) -> str:
+    session = _collection.session
+    if session.shop is not None:
+        if explicit and explicit != session.shop:
+            session.reject("同一次采集不能切换店铺")
+        return session.shop
+    cfg = auth.get_auth_config(db_path)
+    shops = _known_shops(db_path)
+    if cfg["shop_uid"] and cfg["shop"]:
+        if explicit and explicit != cfg["shop"]:
+            session.reject("请求店铺与已绑定账号不符")
+        shop = cfg["shop"]
+    else:
+        if len(shops) > 1 or (shops and explicit and explicit not in shops):
+            session.reject("请先配置当前账号绑定的 shop 和 shop_uid，再采集该店铺")
+        if cfg["shop"] and shops and cfg["shop"] not in shops:
+            session.reject("配置店铺与本地店铺不符，请核验 shop 和 shop_uid")
+        shop = explicit or next(iter(shops), cfg["shop"] or "默认店铺")
+        session.require_shop_title = not shops and shop != "默认店铺"
+    session.shop = shop
+    return shop
 
 
 def _safe_diagnostic(text: str) -> str:
@@ -256,60 +417,82 @@ def _save_wh_batch(
     status: str = "matched_count",
     note: str = "",
     source_count: int | None = -1,
+    expected_count: int | None = None,
+    failed_items: list[str] | None = None,
+    replace_scope: bool = False,
 ) -> None:
+    session = getattr(_collection, "session", None)
+    if session is not None:
+        if shop != session.shop:
+            session.reject("写入店铺与本次采集不符")
+        if rows or status not in ("error", "missing"):
+            session.verify()
     # Deduplicate by entity_id (keep latest entry) so repeated platform rows never trigger UNIQUE error
     dedup: dict[str, tuple[str, str, dict, dict[str, Any]]] = {}
     for item in rows:
         dedup[str(item[0])] = item
     clean_rows = list(dedup.values())
-
-    with conn:
-        if dataset in ("sycm.daily_items", "alimama.campaigns") and not conn.in_transaction:
-            conn.execute("BEGIN IMMEDIATE")
-        if status in ("partial", "missing", "error") and dataset in ("sycm.daily_items", "alimama.campaigns"):
+    row_count = sum(not row[2].get("empty_response") for row in clean_rows)
+    encoded_failures = json.dumps(failed_items, ensure_ascii=False) if failed_items is not None else None
+    daily_counted = dataset in ("sycm.daily_items", "alimama.campaigns")
+    daily_flow = dataset == "sycm.daily_item_flow"
+    row_records = []
+    metric_records = []
+    for entity_id, title, attrs, metrics in clean_rows:
+        key = (shop, dataset, report_date, scope, entity_id)
+        row_records.append((*key, title, json.dumps(attrs, ensure_ascii=False)))
+        for metric, value in metrics.items():
+            numeric = _num(value)
+            if numeric is not None:
+                cycle = value.get("cycleCrc") if isinstance(value, dict) else None
+                metric_records.append((*key, metric, numeric, _num(cycle), None, None))
+    transaction = immediate_transaction(conn) if not conn.in_transaction else conn
+    with transaction:
+        if status in ("partial", "missing", "error") and (daily_counted or daily_flow):
             previous = conn.execute(
                 "SELECT status, row_count, source_count, note FROM warehouse_batch "
                 "WHERE shop=? AND dataset=? AND report_date=? AND scope=?",
                 (shop, dataset, report_date, scope),
             ).fetchone()
-            if previous and daily_batch_coverage(dataset, *previous) in ("complete", "empty"):
+            if previous and (
+                (daily_counted and daily_batch_coverage(dataset, *previous) in ("complete", "empty"))
+                or (daily_flow and previous[0] in ("matched_count", "returned", "empty"))
+            ):
                 return
-        # Explicitly delete child tables first — SQLite disables PRAGMA foreign_keys by default,
-        # so DELETE FROM warehouse_batch alone does not cascade to warehouse_row / warehouse_metric.
-        conn.execute(
-            "DELETE FROM warehouse_metric WHERE shop=? AND dataset=? AND report_date=? AND scope=?",
-            (shop, dataset, report_date, scope),
-        )
-        conn.execute(
-            "DELETE FROM warehouse_row WHERE shop=? AND dataset=? AND report_date=? AND scope=?",
-            (shop, dataset, report_date, scope),
-        )
-        conn.execute(
-            "DELETE FROM warehouse_batch WHERE shop=? AND dataset=? AND report_date=? AND scope=?",
-            (shop, dataset, report_date, scope),
-        )
+        where = "shop=? AND dataset=? AND scope=?"
+        params = (shop, dataset, scope)
+        if not replace_scope:
+            where += " AND report_date=?"
+            params += (report_date,)
+        for table in ("warehouse_metric", "warehouse_row", "warehouse_batch"):
+            conn.execute(f"DELETE FROM {table} WHERE {where}", params)
         conn.execute(
             """
-            INSERT INTO warehouse_batch(shop, dataset, report_date, observed_at, scope, row_count, source_count, status, note)
-            VALUES(?,?,?,?,?,?,?,?,?)
+            INSERT INTO warehouse_batch(
+                shop, dataset, report_date, observed_at, scope, row_count, source_count, status, note,
+                expected_count, failed_items_json
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
             """,
-            (shop, dataset, report_date, observed_at, scope, len(clean_rows),
-             len(clean_rows) if source_count == -1 else source_count, status, note),
+            (shop, dataset, report_date, observed_at, scope, row_count,
+             row_count if source_count == -1 else source_count, status, note, expected_count, encoded_failures),
         )
-        for entity_id, title, attrs, metrics in clean_rows:
-            conn.execute(
-                "INSERT INTO warehouse_row VALUES(?,?,?,?,?,?,?)",
-                (shop, dataset, report_date, scope, entity_id, title, json.dumps(attrs, ensure_ascii=False)),
-            )
-            for mk, mv in metrics.items():
-                nv = _num(mv)
-                if nv is None:
-                    continue
-                crc = mv.get("cycleCrc") if isinstance(mv, dict) else None
-                conn.execute(
-                    "INSERT INTO warehouse_metric VALUES(?,?,?,?,?,?,?,?,?,?)",
-                    (shop, dataset, report_date, scope, entity_id, mk, nv, _num(crc), None, None),
-                )
+        conn.executemany("INSERT INTO warehouse_row VALUES(?,?,?,?,?,?,?)", row_records)
+        conn.executemany("INSERT INTO warehouse_metric VALUES(?,?,?,?,?,?,?,?,?,?)", metric_records)
+
+
+def _save_item_batch(conn, shop, dataset, day, scope, stamp, rows, targets, failed, *, note, unit):
+    expected_count = len(targets)
+    if not failed:
+        status = "matched_count" if any(not row[2].get("empty_response") for row in rows) else "empty"
+    elif len(failed) == expected_count and not rows:
+        status = "error"
+    else:
+        status = "partial"
+    _save_wh_batch(
+        conn, shop, dataset, day, scope, stamp, rows, status=status,
+        note=f"{note}；预期数单位：商品；行数单位：{unit}",
+        expected_count=expected_count, failed_items=failed,
+    )
 
 
 def _call_json_cli(
@@ -325,16 +508,24 @@ def _call_json_cli(
 ) -> dict | list:
     checked_at = datetime.now(CN).isoformat()
     effective_db = db_path or DEFAULT_DB
+    session = getattr(_collection, "session", None)
     endpoint = argv_tail[1].split("?", 1)[0] if argv_tail and argv_tail[0] == "api" and len(argv_tail) > 1 else (argv_tail[0] if argv_tail else "")
     mgr = managed_browser.get_manager()
     try:
-        wake = mgr.ensure_ready_for_collection(effective_db)
-        if not wake.get("ready"):
-            raise CollectionError(platform, "bridge", endpoint, str(wake.get("error") or "专用后台浏览器未就绪"))
-        payload = _run_json_cli(
-            platform, argv_tail, _tb_env(effective_db), timeout=timeout,
-            out_file=out_file, max_retries=max_retries, retry_delay=retry_delay, on_retry=on_retry,
-        )
+        with collection_lock(effective_db):
+            if session is not None and session.db_path == effective_db.expanduser().resolve():
+                env = session.freeze()
+            else:
+                wake = mgr.ensure_ready_for_collection(effective_db)
+                if not wake.get("ready"):
+                    raise CollectionError(platform, "bridge", endpoint, str(wake.get("error") or "专用后台浏览器未就绪"))
+                env = _tb_env(effective_db)
+            payload = _run_json_cli(
+                platform, argv_tail, dict(env), timeout=timeout, out_file=out_file,
+                max_retries=max_retries, retry_delay=retry_delay, on_retry=on_retry,
+            )
+            if session is not None:
+                session.verify(payload)
     except CollectionError as exc:
         if db_path is not None:
             record_collection_auth(db_path, platform, exc.category, checked_at)
@@ -374,6 +565,8 @@ def _run_json_cli(
     proc = None
     for attempt in range(max_retries + 1):
         try:
+            if out_file is not None:
+                out_file.unlink(missing_ok=True)
             proc = subprocess.run(
                 cmd,
                 cwd=str(base),
@@ -460,19 +653,27 @@ def _run_json_cli(
     return payload
 
 
+def _known_shops(db_path: Path) -> set[str]:
+    shops = set()
+    if db_path.is_file():
+        with read_connection(db_path) as conn:
+            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            for table, column in (("watched_items", "shop"), ("warehouse_batch", "shop"), ("live_item_batch", "shop_name")):
+                if table in tables:
+                    shops.update(str(r[0]) for r in conn.execute(f"SELECT DISTINCT {column} FROM {table}") if r[0])
+    return shops
+
+
 def _infer_shop(db_path: Path, explicit: str | None = None) -> str:
     if explicit:
         return explicit
-    if db_path.is_file():
-        with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as conn:
-            for sql in ("SELECT shop FROM watched_items LIMIT 1", "SELECT shop FROM warehouse_batch LIMIT 1", "SELECT shop_name FROM live_item_batch LIMIT 1"):
-                try:
-                    r = conn.execute(sql).fetchone()
-                    if r and r[0]:
-                        return str(r[0])
-                except sqlite3.OperationalError:
-                    continue
-    return "默认店铺"
+    shops = _known_shops(db_path)
+    if len(shops) > 1:
+        configured = auth.get_auth_config(db_path).get("shop")
+        if configured not in shops:
+            raise ValueError("数据库含多个店铺，请指定 shop")
+        return configured
+    return next(iter(shops), "默认店铺")
 
 
 def _normalize_img_url(url: str | None) -> str:
@@ -618,6 +819,7 @@ def _verify_item_via_sycm(db_path: Path, item_id: str) -> dict[str, Any] | None:
     return None
 
 
+@_collection_operation
 def watch_add(
     db_path: Path,
     shop: str | None,
@@ -629,13 +831,13 @@ def watch_add(
     iid = item_id.strip()
     if not iid.isascii() or not iid.isdigit():
         raise ValueError(f"商品 ID 必须为纯数字：{item_id}")
-    active_shop = _infer_shop(db_path, shop)
+    active_shop = _collection_shop(db_path, shop) if verify_live else _infer_shop(db_path, shop)
     now = datetime.now(CN).isoformat(timespec="seconds")
     title = ""
     pict_url = ""
     verified_by = "local_catalog"
 
-    with sqlite3.connect(db_path) as conn:
+    with write_connection(db_path) as conn:
         ensure_miao_schema(conn)
         try:
             r = conn.execute("SELECT title FROM latest_qn_catalog WHERE shop=? AND item_id=?", (active_shop, iid)).fetchone()
@@ -668,20 +870,22 @@ def watch_add(
     elif not title:
         raise ValueError(f"本地商品主档中未找到商品 ID：{iid}")
 
-    with sqlite3.connect(db_path) as conn:
+    _collection.session.verify()
+    with write_connection(db_path) as conn:
         ensure_miao_schema(conn)
         with conn:
             conn.execute(
                 """
-                INSERT INTO watched_items(shop, item_id, alias, title, pict_url, enabled, added_at)
-                VALUES(?, ?, ?, ?, ?, 1, ?)
+                INSERT INTO watched_items(shop, item_id, alias, title, pict_url, enabled, added_at, sort_order)
+                VALUES(?, ?, ?, ?, ?, 1, ?,
+                       (SELECT COALESCE(MAX(sort_order) + 1, 0) FROM watched_items WHERE shop=?))
                 ON CONFLICT(shop, item_id) DO UPDATE SET
                   alias = CASE WHEN excluded.alias != '' THEN excluded.alias ELSE watched_items.alias END,
                   title = CASE WHEN excluded.title != '' THEN excluded.title ELSE watched_items.title END,
                   pict_url = CASE WHEN excluded.pict_url != '' THEN excluded.pict_url ELSE watched_items.pict_url END,
                   enabled = 1
                 """,
-                (active_shop, iid, alias.strip(), title, pict_url, now),
+                (active_shop, iid, alias.strip(), title, pict_url, now, active_shop),
             )
     return {
         "shop": active_shop,
@@ -696,7 +900,7 @@ def watch_add(
 
 def watch_remove(db_path: Path, shop: str | None, item_id: str) -> bool:
     active_shop = _infer_shop(db_path, shop)
-    with sqlite3.connect(db_path) as conn:
+    with write_connection(db_path) as conn:
         ensure_miao_schema(conn)
         with conn:
             cur = conn.execute("DELETE FROM watched_items WHERE shop=? AND item_id=?", (active_shop, item_id.strip()))
@@ -709,7 +913,7 @@ def watch_update_alias(db_path: Path, shop: str | None, item_id: str, alias: str
         raise ValueError("缺少商品 ID")
     active_shop = _infer_shop(db_path, shop)
     clean_alias = alias.strip()
-    with sqlite3.connect(db_path) as conn:
+    with write_connection(db_path) as conn:
         ensure_miao_schema(conn)
         with conn:
             cur = conn.execute(
@@ -738,7 +942,7 @@ def save_sync_job(db_path: Path, payload: dict[str, Any]) -> dict[str, Any]:
     desc = str(payload.get("description") or "").strip()
     now = datetime.now(CN).isoformat(timespec="seconds")
 
-    with sqlite3.connect(db_path) as conn:
+    with write_connection(db_path) as conn:
         ensure_miao_schema(conn)
         with conn:
             conn.execute(
@@ -763,7 +967,7 @@ def save_sync_job(db_path: Path, payload: dict[str, Any]) -> dict[str, Any]:
 def delete_sync_job(db_path: Path, job_id: str) -> bool:
     if job_id == "watched_hourly":
         raise ValueError("内置整点监控任务不可删除，可编辑其采集能力或取消勾选整点调度。")
-    with sqlite3.connect(db_path) as conn:
+    with write_connection(db_path) as conn:
         ensure_miao_schema(conn)
         with conn:
             cur = conn.execute("DELETE FROM sync_jobs WHERE job_id=?", (job_id,))
@@ -773,7 +977,7 @@ def delete_sync_job(db_path: Path, job_id: str) -> bool:
 def save_alert_thresholds(db_path: Path, thresholds: dict[str, Any]) -> dict[str, float]:
     now = datetime.now(CN).isoformat(timespec="seconds")
     clean = {k: float(v) for k, v in thresholds.items() if v is not None and v != ""}
-    with sqlite3.connect(db_path) as conn:
+    with write_connection(db_path) as conn:
         ensure_miao_schema(conn)
         with conn:
             conn.execute(
@@ -798,7 +1002,7 @@ def save_title_analysis_roots(
     active_shop = _infer_shop(db_path, shop)
     key = f"title_analysis_roots:{active_shop}:{iid}"
     now = datetime.now(CN).isoformat(timespec="seconds")
-    with sqlite3.connect(db_path) as conn:
+    with write_connection(db_path) as conn:
         ensure_miao_schema(conn)
         with conn:
             if roots is None:
@@ -823,7 +1027,7 @@ def save_title_analysis_roots(
 
 def _resolve_targets(conn: sqlite3.Connection, shop: str, target_mode: str, custom_items: str) -> list[tuple[str, str]]:
     if target_mode == "custom":
-        ids = [x.strip() for x in custom_items.split(",") if x.strip()]
+        ids = dict.fromkeys(x.strip() for x in custom_items.split(",") if x.strip())
         titles = {}
         try:
             for r in conn.execute("SELECT item_id, title FROM latest_qn_catalog WHERE shop=?", (shop,)):
@@ -837,7 +1041,7 @@ def _resolve_targets(conn: sqlite3.Connection, shop: str, target_mode: str, cust
         FROM watched_items w
         LEFT JOIN latest_qn_catalog c ON c.shop = w.shop AND c.item_id = w.item_id
         WHERE w.shop = ? AND w.enabled = 1
-        ORDER BY w.added_at ASC, w.item_id ASC
+        ORDER BY w.sort_order ASC, w.added_at ASC, w.item_id ASC
         """,
         (shop,),
     ).fetchall()
@@ -862,7 +1066,7 @@ def _flatten_flow_rows(item_id: str, item_title: str, payload: dict) -> list[tup
             pid = str(_val(n, "pageId") or "").strip()
             pname = str(_val(n, "pageName") or pid).strip()
             if not pid:
-                continue
+                raise RuntimeError("流量来源节点缺少 pageId")
             cur_path = [*path_parts, pname]
             uv_obj = n.get("uv") if isinstance(n.get("uv"), dict) else {}
             metrics = {
@@ -882,12 +1086,16 @@ def _flatten_flow_rows(item_id: str, item_title: str, payload: dict) -> list[tup
                 "path": " > ".join(cur_path), "device": "mobile", "updateTime": update_time,
             }
             out.append((f"{item_id}:{pid}", f"{item_title} | {pname}", attrs, metrics))
-            walk(n.get("children") or [], cur_path)
+            children = n.get("children")
+            if children is not None and not isinstance(children, list):
+                raise RuntimeError("流量来源子节点格式异常")
+            walk(children or [], cur_path)
 
     walk(nodes, [])
     return out
 
 
+@_collection_operation(background=True)
 def run_sync_job(
     db_path: Path = DEFAULT_DB,
     job_id: str = "watched_hourly",
@@ -899,7 +1107,7 @@ def run_sync_job(
     progress_cb: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Execute a configured sync job and persist run log into sync_runs."""
-    active_shop = _infer_shop(db_path, shop)
+    active_shop = _collection_shop(db_path, shop)
     started = datetime.now(CN)
     day = started.date().isoformat()
     run_id = f"run_{started.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:4]}"
@@ -939,7 +1147,7 @@ def run_sync_job(
             emit(f"等待重试 {label}（{attempt}/{total}）...")
         return _on_retry
 
-    with sqlite3.connect(db_path) as conn:
+    with write_connection(db_path, background=True) as conn:
         conn.row_factory = sqlite3.Row
         ensure_miao_schema(conn)
         jrow = conn.execute("SELECT * FROM sync_jobs WHERE job_id=?", (job_id,)).fetchone()
@@ -952,6 +1160,7 @@ def run_sync_job(
         shop_caps = [c for c in ("alimama.live_campaigns", "alimama.campaign_status", "alimama.promo_units") if c in caps]
         prog["step_total"] = len(per_item_caps) * len(targets) + len(shop_caps)
         if not dry_run:
+            _collection.session.run_id = run_id
             with conn:
                 conn.execute(
                     "INSERT INTO sync_runs(run_id, job_id, trigger, started_at, status, summary, log_text) VALUES(?,?,?,?,?,?,?)",
@@ -971,12 +1180,13 @@ def run_sync_job(
         stage = Path(tmp).resolve()
         stamp = datetime.now(CN).isoformat(timespec="seconds")
 
-        with sqlite3.connect(db_path) as conn:
+        with write_connection(db_path, background=True) as conn:
             ensure_miao_schema(conn)
 
             # 1. sycm.item_overview
             if "sycm.item_overview" in caps and targets:
                 ov_rows = []
+                ov_failed = []
                 for iid, title in targets:
                     emit(f"正在采集：[单品实时总览] {title} ({iid})")
                     try:
@@ -991,8 +1201,8 @@ def run_sync_job(
                         if payload.get("code") != 0:
                             code = payload.get("code")
                             raise CollectionError("sycm", "platform", "/cc/live/item/sale/overview.json", f"平台返回 code={code}")
-                        dobj = payload.get("data") or {}
-                        if not isinstance(dobj, dict):
+                        dobj = payload.get("data")
+                        if not isinstance(dobj, dict) or not isinstance(dobj.get("data"), dict) or not dobj["data"]:
                             raise CollectionError("sycm", "response", "/cc/live/item/sale/overview.json", "data 字段格式异常")
                         observed_at = datetime.now(CN).isoformat(timespec="seconds")
                         attrs = {"item_id": iid, "updateTime": dobj.get("updateTime", ""), "observed_at": observed_at}
@@ -1000,18 +1210,20 @@ def run_sync_job(
                         emit(done_delta=1)
                         log(f"[单品实时总览] {iid} 成功")
                     except Exception as exc:
+                        ov_failed.append(iid)
                         err_parts.append(f"overview:{iid}")
                         emit(done_delta=1)
                         _record_collection_failure(log, failures, "sycm", f"[单品实时总览] {iid}", exc)
                     time.sleep(delay)
-                if ov_rows:
-                    _save_wh_batch(conn, active_shop, "sycm.live_item_overview", day, live_scope,
-                                   ov_rows[-1][2]["observed_at"], ov_rows, note=live_note)
+                _save_item_batch(conn, active_shop, "sycm.live_item_overview", day, live_scope,
+                                 ov_rows[-1][2]["observed_at"] if ov_rows else stamp, ov_rows, targets, ov_failed, note=live_note, unit="商品")
+                if len(ov_failed) < len(targets):
                     ok_parts.append(f"单品总览 {len(ov_rows)}条")
 
             # 2. sycm.item_flow
             if "sycm.item_flow" in caps and targets:
                 fl_rows = []
+                fl_failed = []
                 for iid, title in targets:
                     emit(f"正在采集：[实时流量来源] {title} ({iid})")
                     try:
@@ -1033,28 +1245,33 @@ def run_sync_job(
                         if not isinstance(nodes, list):
                             raise CollectionError("sycm", "response", "item_flow", "data 字段格式异常")
                         item_rows = _flatten_flow_rows(iid, title, payload)
-                        if not nodes:
+                        _, count = _page_data("sycm", payload)
+                        if not nodes and count in (None, 0):
                             item_rows.append((f"empty:{iid}", title, {
                                 "item_id": iid, "item_title": title, "empty_response": True,
                             }, {}))
                         for _, _, attrs, _ in item_rows:
                             attrs["observed_at"] = observed_at
                         fl_rows.extend(item_rows)
+                        if (count is None and len(nodes) >= 50) or (count is not None and (count != len(nodes) or not nodes and count)):
+                            raise RuntimeError("实时流量来源分页覆盖不完整")
                         emit(done_delta=1)
                         log(f"[实时流量来源] {iid} 成功")
                     except Exception as exc:
+                        fl_failed.append(iid)
                         err_parts.append(f"flow:{iid}")
                         emit(done_delta=1)
                         _record_collection_failure(log, failures, "sycm", f"[实时流量来源] {iid}", exc)
                     time.sleep(delay)
-                if fl_rows:
-                    _save_wh_batch(conn, active_shop, "sycm.live_item_flow", day, live_scope,
-                                   fl_rows[-1][2]["observed_at"], fl_rows, note=live_note)
+                _save_item_batch(conn, active_shop, "sycm.live_item_flow", day, live_scope,
+                                 fl_rows[-1][2]["observed_at"] if fl_rows else stamp, fl_rows, targets, fl_failed, note=live_note, unit="流量来源节点")
+                if len(fl_failed) < len(targets):
                     ok_parts.append(f"流量来源 {len(fl_rows)}行")
 
             # 3. sycm.item_trend
             if "sycm.item_trend" in caps and targets:
                 tr_rows = []
+                tr_failed = []
                 for iid, title in targets:
                     emit(f"正在采集：[官方24h分时] {title} ({iid})")
                     try:
@@ -1065,27 +1282,39 @@ def run_sync_job(
                             db_path=db_path,
                         )
                         dobj = (payload.get("data") or {}) if isinstance(payload, dict) else {}
-                        today_obj = (dobj.get("data") or {}).get("today") or {}
-                        dates = today_obj.get("statDate") or []
+                        if payload.get("code") not in (0, "0") or not isinstance(dobj.get("data"), dict):
+                            raise RuntimeError("分时趋势返回格式异常")
+                        today_obj = dobj["data"].get("today")
+                        if not isinstance(today_obj, dict) or not isinstance(today_obj.get("statDate"), list):
+                            raise RuntimeError("分时趋势缺少 statDate")
+                        dates = today_obj["statDate"]
+                        series = {key: values for key, values in today_obj.items() if key != "statDate"}
+                        if dates and (not series or any(not isinstance(values, list) or len(values) != len(dates) for values in series.values())):
+                            raise RuntimeError("分时趋势各指标长度与时点不一致")
+                        item_rows = []
                         for i, ts_ms in enumerate(dates):
                             hh = datetime.fromtimestamp(ts_ms / 1000, CN).strftime("%H:00")
                             metrics = {k: today_obj[k][i] for k in today_obj if k != "statDate" and i < len(today_obj[k]) and today_obj[k][i] is not None}
                             if metrics:
-                                tr_rows.append((f"{iid}:{hh}", f"{title} ({hh})", {"item_id": iid, "hour": hh, "updateTime": dobj.get("updateTime", "")}, metrics))
+                                item_rows.append((f"{iid}:{hh}", f"{title} ({hh})", {"item_id": iid, "hour": hh, "updateTime": dobj.get("updateTime", "")}, metrics))
+                        tr_rows.extend(item_rows)
                         emit(done_delta=1)
                         log(f"[官方24h分时] {iid} 成功")
                     except Exception as exc:
+                        tr_failed.append(iid)
                         err_parts.append(f"trend:{iid}")
                         emit(done_delta=1)
                         _record_collection_failure(log, failures, "sycm", f"[官方24h分时] {iid}", exc)
                     time.sleep(delay)
-                if tr_rows:
-                    _save_wh_batch(conn, active_shop, "sycm.live_item_trend", day, stamp, stamp, tr_rows, note=f"喵助理任务 {job_id}")
+                _save_item_batch(conn, active_shop, "sycm.live_item_trend", day, live_scope,
+                                 stamp, tr_rows, targets, tr_failed, note=live_note, unit="商品小时")
+                if len(tr_failed) < len(targets):
                     ok_parts.append(f"官方分时 {len(tr_rows)}行")
 
             # 4. sycm.item_sku_live
             if "sycm.item_sku_live" in caps and targets:
                 sku_rows = []
+                sku_failed = []
                 for iid, title in targets:
                     emit(f"正在采集：[SKU实时库存] {title} ({iid})")
                     try:
@@ -1097,21 +1326,25 @@ def run_sync_job(
                             on_retry=make_retry_cb(f"[SKU实时库存] {iid}"),
                             db_path=db_path,
                         )
-                        entries = (((payload.get("data") or {}).get("data") or {}).get("data")) or []
+                        _, entries, complete = _parse_sku_list_entries(payload, limit=50)
                         for idx, r in enumerate(entries):
                             skuid = str((r.get("skuId") or {}).get("value") if isinstance(r.get("skuId"), dict) else (r.get("skuId") or idx))
                             skuname = str((r.get("skuName") or {}).get("value") if isinstance(r.get("skuName"), dict) else (r.get("skuName") or skuid))
                             metrics = {k: r.get(k) for k in ("cartCnt", "payAmt", "payItmCnt", "payByrCnt", "currentStockCnt", "sellRate", "stockDays") if k in r}
                             sku_rows.append((f"{iid}:{skuid}", f"{title} | {skuname}", {"item_id": iid, "sku_id": skuid, "sku_name": skuname}, metrics))
+                        if not complete:
+                            raise RuntimeError("SKU实时库存分页覆盖不完整")
                         emit(done_delta=1)
                         log(f"[SKU实时库存] {iid} 成功 ({len(entries)} SKU)")
                     except Exception as exc:
+                        sku_failed.append(iid)
                         err_parts.append(f"sku:{iid}")
                         emit(done_delta=1)
                         _record_collection_failure(log, failures, "sycm", f"[SKU实时库存] {iid}", exc)
                     time.sleep(delay)
-                if sku_rows:
-                    _save_wh_batch(conn, active_shop, "sycm.live_item_sku", day, stamp, stamp, sku_rows, note=f"喵助理任务 {job_id}")
+                _save_item_batch(conn, active_shop, "sycm.live_item_sku", day, live_scope,
+                                 stamp, sku_rows, targets, sku_failed, note=live_note, unit="SKU")
+                if len(sku_failed) < len(targets):
                     ok_parts.append(f"SKU实时 {len(sku_rows)}行")
 
             # 5. alimama.live_campaigns (universalBP: 关键词+人群 + onebpSite: 货品全站推广)
@@ -1130,7 +1363,7 @@ def run_sync_job(
                             on_retry=make_retry_cb("[万相台计划实时]"), db_path=db_path,
                         )
 
-                    rows, _, universal_status, universal_detail = _collect_pages(
+                    rows, universal_count, universal_status, universal_detail = _collect_pages(
                         fetch_live, _parse_alimama_daily_campaigns, platform="alimama", page_size=100,
                     )
                     ad_observed_at = datetime.now(CN).isoformat(timespec="seconds")
@@ -1160,12 +1393,12 @@ def run_sync_job(
                         and universal_detail.category in ("login", "risk", "bridge")
                     )
                     if may_query_site:
-                        site_rows, _, site_status, site_detail = _collect_pages(
+                        site_rows, site_count, site_status, site_detail = _collect_pages(
                             fetch_site, lambda payload: _parse_alimama_daily_campaigns(payload, biz="onebpSite"),
                             platform="alimama", page_size=100,
                         )
                     else:
-                        site_rows, site_status, site_detail = [], "missing", None
+                        site_rows, site_count, site_status, site_detail = [], None, "missing", None
                     site_observed_at = datetime.now(CN).isoformat(timespec="seconds")
                     statuses = (
                         ("alimama.live_campaigns", "[万相台计划实时]", universal_status, universal_detail),
@@ -1175,7 +1408,10 @@ def run_sync_job(
                     for shard_rows, observed_at in ((rows, ad_observed_at), (site_rows, site_observed_at)):
                         for entity_id, title, attrs, metrics in shard_rows:
                             ad_rows[entity_id] = (entity_id, title, {**attrs, "observed_at": observed_at}, metrics)
-                    complete = True
+                    overlap = len(ad_rows) != len(rows) + len(site_rows)
+                    complete = not overlap
+                    if overlap:
+                        err_parts.append("alimama.live_campaigns.overlap")
                     for cap, label, coverage, detail in statuses:
                         if coverage in ("matched_count", "empty"):
                             continue
@@ -1190,13 +1426,17 @@ def run_sync_job(
                         status = "matched_count" if ad_rows else "empty"
                         ok_parts.append(f"万相台计划 {len(ad_rows)}条")
                     else:
-                        status = "partial" if ad_rows else ("error" if "error" in (universal_status, site_status) else "partial")
+                        any_verified = any(s in ("matched_count", "empty") for s in (universal_status, site_status))
+                        status = "partial" if ad_rows or any_verified else "error"
                     note = f"{live_note} 实时分页：universalBP={universal_status} onebpSite={site_status}"
                     if site_status not in ("matched_count", "empty"):
                         note += " [全站实时缺失]"
                     _save_wh_batch(
                         conn, active_shop, "alimama.live_campaigns", day, live_scope, ad_observed_at, list(ad_rows.values()),
                         status=status, source_count=len(ad_rows) if complete else None, note=note,
+                        expected_count=universal_count + site_count if universal_count is not None and site_count is not None else None,
+                        failed_items=[shard for shard, coverage in (("universalBP", universal_status), ("onebpSite", site_status))
+                                      if coverage not in ("matched_count", "empty")] + (["overlap"] if overlap else []),
                     )
                     seen_cids_this_run.update(
                         (_campaign_channel(attrs, title), str(attrs["campaign_id"]))
@@ -1259,6 +1499,7 @@ def run_sync_job(
                             conn, active_shop, "alimama.campaign_status", day,
                             f"{scene_key}/{st_stamp}", st_stamp, st_rows,
                             status=st_status, source_count=count, note=f"实时计划状态分页：{st_status}",
+                            expected_count=count, failed_items=[] if st_status in ("matched_count", "empty") else [scene_key],
                         )
                         if st_status in ("matched_count", "empty"):
                             st_total += len(st_rows)
@@ -1300,37 +1541,58 @@ def run_sync_job(
                             on_retry=make_retry_cb("[万相台单元映射]"),
                             db_path=db_path,
                         )
-                        items = (
-                            payload
-                            if isinstance(payload, list)
-                            else (payload.get("units") or payload.get("data") or payload.get("list") or [])
-                        )
+                        expected = None
+                        if isinstance(payload, list):
+                            items = payload
+                        elif isinstance(payload, dict):
+                            if payload.get("success") is False or payload.get("code") not in (None, 0, "0", 200, "200"):
+                                raise RuntimeError("推广单元接口返回失败")
+                            items = next((payload[key] for key in ("units", "data", "list") if key in payload), None)
+                            declared = payload.get("unitCount")
+                            if declared is not None:
+                                if not str(declared).isascii() or not str(declared).isdigit():
+                                    raise RuntimeError("推广单元声明总数格式异常")
+                                expected = int(declared)
+                        else:
+                            items = None
+                        if not isinstance(items, list):
+                            raise RuntimeError("推广单元接口未返回明细列表")
                         pu_rows = []
-                        for idx, r in enumerate(items):
+                        for r in items:
                             if not isinstance(r, dict):
                                 continue
                             biz = str(r.get("biz") or r.get("scene") or "unit")
-                            agid = str(r.get("adgroup_id") or r.get("adgroupId") or idx)
+                            agid = str(r.get("adgroup_id") or r.get("adgroupId") or "")
                             iid = str(r.get("item_id") or r.get("itemId") or "")
                             cid = str(r.get("campaign_id") or r.get("campaignId") or "")
+                            if not agid or not iid or not cid:
+                                continue
                             eid = f"{biz}:{agid}:{iid}"
                             attrs = {"item_id": iid, "campaign_id": cid, "adgroup_id": agid, "campaignName": r.get("campaignName") or "", "biz": biz}
                             pu_rows.append((eid, str(r.get("title") or r.get("itemName") or iid), attrs, {}))
-                        confirmed_empty = isinstance(payload, dict) and payload.get("unitCount") == 0 and payload.get("units") == []
-                        if pu_rows or confirmed_empty:
-                            _save_wh_batch(
-                                conn, active_shop, "alimama.promo_units", day, stamp, stamp, pu_rows,
-                                status="returned" if pu_rows else "empty", note=f"喵助理任务 {job_id}",
-                            )
-                            ok_parts.append(f"推广单元映射 {len(pu_rows)}条")
-                            emit(done_delta=1)
-                            log(f"[万相台单元映射] 成功 ({len(pu_rows)} 条)")
+                        unique_count = len({row[0] for row in pu_rows})
+                        if len(pu_rows) != len(items) or (expected is not None and unique_count != expected):
+                            pu_status = "partial" if unique_count else "error"
+                        elif unique_count:
+                            pu_status = "matched_count" if expected is not None else "returned"
                         else:
-                            emit(done_delta=1)
+                            pu_status = "empty" if expected == 0 else "missing"
                     except Exception as exc:
+                        expected, pu_rows, pu_status = None, [], "error"
                         err_parts.append("alimama.promo_units")
-                        emit(done_delta=1)
                         _record_collection_failure(log, failures, "alimama", "[万相台单元映射]", exc)
+                    if pu_status in ("returned", "matched_count", "empty"):
+                        ok_parts.append(f"推广单元映射 {len(pu_rows)}条")
+                    elif "alimama.promo_units" not in err_parts:
+                        err_parts.append("alimama.promo_units")
+                        _record_collection_failure(log, failures, "alimama", "[万相台单元映射]", RuntimeError("无法验证完整覆盖"))
+                    _save_wh_batch(
+                        conn, active_shop, "alimama.promo_units", day, live_scope, stamp, pu_rows,
+                        status=pu_status, expected_count=expected, source_count=expected,
+                        failed_items=[] if pu_status in ("returned", "matched_count", "empty") else ["promo_units"],
+                        note=f"喵助理任务 {job_id}；预期数和行数单位：单元映射",
+                    )
+                    emit(done_delta=1)
 
             status = "ok" if not err_parts else ("partial" if ok_parts else "error")
             summary = "；".join([*ok_parts, *([f"失败({len(err_parts)}): {', '.join(err_parts)}"] if err_parts else [])]) or "无数据写入"
@@ -1445,17 +1707,24 @@ def _campaign_entity_id(cid: str, title: str, attrs: dict[str, Any]) -> str:
 def _page_data(platform: str, payload: Any) -> tuple[list, int | None]:
     list_key, count_key = ("data", "recordCount") if platform == "sycm" else ("list", "count")
     envelope = payload
+    count = None
     while isinstance(envelope, dict):
         if envelope.get("success") is False or envelope.get("code") not in (None, 0, "0", 200, "200"):
             raise RuntimeError("分页接口返回失败")
+        raw_count = envelope.get(count_key)
+        if raw_count is not None:
+            if isinstance(raw_count, bool) or not str(raw_count).isascii() or not str(raw_count).isdigit():
+                raise RuntimeError("分页接口声明总数格式异常")
+            declared = int(raw_count)
+            if count is not None and declared != count:
+                raise RuntimeError("分页接口声明总数不一致")
+            count = declared
         entries = envelope.get(list_key)
         if isinstance(entries, list):
-            raw_count = envelope.get(count_key)
-            count = int(raw_count) if not isinstance(raw_count, bool) and str(raw_count).isdigit() else None
             return entries, count
         envelope = envelope.get("data")
     if isinstance(envelope, list):
-        return envelope, None
+        return envelope, count
     raise RuntimeError("分页接口返回结构不含列表")
 
 
@@ -1480,8 +1749,8 @@ def _collect_pages(fetch, parse, *, platform: str, page_size: int, max_pages: in
             rows.setdefault(key, row)
         if (count is not None and count != expected) or overlap or len(page_rows) != len(entries):
             break
-        if count is not None and len(rows) == count:
-            return list(rows.values()), count, "matched_count" if rows else "empty", "已匹配声明总数"
+        if expected is not None and len(rows) == expected:
+            return list(rows.values()), expected, "matched_count" if rows else "empty", "已匹配声明总数"
         if expected is None and short_page_ends and len(entries) < page_size:
             return list(rows.values()), None, "returned" if rows else "empty", "已返回末页"
         if len(entries) != page_size or (expected is not None and len(rows) > expected):
@@ -1535,8 +1804,7 @@ def find_missing_daily_dates(
     has_flow: set[tuple[str, str]] = set()
     watched_iids: list[str] = []
     if db_path.is_file():
-        with sqlite3.connect(db_path) as conn:
-            ensure_miao_schema(conn)
+        with read_connection(db_path) as conn:
             watched_iids = [
                 str(r[0]) for r in conn.execute(
                     "SELECT item_id FROM watched_items WHERE shop = ? AND enabled = 1 ORDER BY added_at ASC",
@@ -1569,6 +1837,7 @@ def find_missing_daily_dates(
     return out
 
 
+@_collection_operation(background=True)
 def backfill_daily_settled(
     db_path: Path = DEFAULT_DB,
     *,
@@ -1580,7 +1849,7 @@ def backfill_daily_settled(
     progress_cb: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Backfill missing settled daily data (`sycm.daily_items` + `alimama.campaigns` + `sycm.daily_item_flow`) for past dates."""
-    active_shop = _infer_shop(db_path, shop)
+    active_shop = _collection_shop(db_path, shop)
     now = datetime.now(CN)
     report_date = (now.date() - timedelta(days=1)).isoformat()
     run_id = f"daily_{now.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:4]}"
@@ -1589,7 +1858,7 @@ def backfill_daily_settled(
 
     watched_titles: dict[str, str] = {}
     if db_path.is_file():
-        with sqlite3.connect(db_path) as conn:
+        with write_connection(db_path, background=True) as conn:
             ensure_miao_schema(conn)
             for iid, title in _resolve_targets(conn, active_shop, "watched", ""):
                 watched_titles[iid] = title
@@ -1658,8 +1927,8 @@ def backfill_daily_settled(
     yesterday_in_plan = any(day == report_date for day, *_ in plan)
     notification = None if yesterday_in_plan else deliver_daily_report()
 
-    with sqlite3.connect(db_path) as conn:
-        ensure_miao_schema(conn)
+    _collection.session.run_id = run_id
+    with write_connection(db_path, background=True) as conn:
         with conn:
             conn.execute(
                 "INSERT INTO sync_runs(run_id, job_id, trigger, started_at, status, summary, log_text) VALUES(?,?,?,?,?,?,?)",
@@ -1674,7 +1943,7 @@ def backfill_daily_settled(
 
     with TemporaryDirectory(prefix="miao-daily-") as tmp:
         stage = Path(tmp).resolve()
-        with sqlite3.connect(db_path) as conn:
+        with write_connection(db_path, background=True) as conn:
             ensure_miao_schema(conn)
             with conn:
                 conn.execute(
@@ -1712,7 +1981,9 @@ def backfill_daily_settled(
                         rows, count, coverage, detail = _collect_pages(fetch, parser, platform=platform, page_size=page_size)
                         _save_wh_batch(
                             conn, active_shop, dataset, d, scope, stamp, rows, status=coverage,
-                            source_count=count, note=f"日结分页：{detail}" if isinstance(detail, str) else "日结分页：分片请求失败",
+                            source_count=count, expected_count=count,
+                            failed_items=[] if coverage in ("matched_count", "empty") else [scope],
+                            note=f"日结分页：{detail}" if isinstance(detail, str) else "日结分页：分片请求失败",
                         )
                         if coverage not in ("matched_count", "empty"):
                             if isinstance(detail, Exception):
@@ -1752,11 +2023,15 @@ def backfill_daily_settled(
                             fetch_flow, _parse_daily_flow_roots, platform="sycm", page_size=50,
                             short_page_ends=True,
                         )
-                        rows = _flatten_flow_rows(iid, title, {"code": 0, "data": [node for _, node in roots]})
+                        try:
+                            rows = _flatten_flow_rows(iid, title, {"code": 0, "data": [node for _, node in roots]})
+                        except (AttributeError, RuntimeError, TypeError) as exc:
+                            rows, coverage, detail = [], "error", exc
                         _save_wh_batch(
                             conn, active_shop, "sycm.daily_item_flow", d, f"day:{d}:{iid}", stamp, rows,
                             status=coverage, source_count=count,
-                            note="喵助理日结流量来源（总数为根节点，行数含子节点）",
+                            note="喵助理日结流量来源（预期数单位：商品；source_count 为根节点，行数含子节点）",
+                            expected_count=1, failed_items=[] if coverage in ("matched_count", "returned", "empty") else [iid],
                         )
                         if coverage not in ("matched_count", "returned", "empty"):
                             if isinstance(detail, Exception):
@@ -1803,24 +2078,21 @@ def backfill_daily_settled(
     return result
 
 
-def _parse_sku_list_entries(payload: dict) -> tuple[str, list[dict[str, Any]]]:
-    """Extract (update_time, entries) from `sycm item-sku-list --raw` output."""
-    if not isinstance(payload, dict):
-        raise RuntimeError("item-sku-list 返回格式异常")
-    if payload.get("code") not in (0, None):
-        raise RuntimeError(f"item-sku-list 返回 code={payload.get('code')} {payload.get('message') or ''}")
-    outer = payload.get("data") if isinstance(payload.get("data"), dict) else {}
-    update_time = str(outer.get("updateTime") or "")
-    inner = outer.get("data")
-    if isinstance(inner, dict):
-        entries = inner.get("data") or []
-    elif isinstance(inner, list):
-        entries = inner
+def _parse_sku_list_entries(payload: dict, *, limit: int) -> tuple[str, list[dict[str, Any]], bool]:
+    """Return identifiable SKU rows and whether the response verifies item coverage."""
+    entries, count = _page_data("sycm", payload)
+    outer = payload.get("data")
+    update_time = str(outer.get("updateTime") or "") if isinstance(outer, dict) else ""
+    by_id = {
+        str(_sku_field(row, "skuId")): row for row in entries
+        if isinstance(row, dict) and _sku_field(row, "skuId")
+    }
+    valid = all(isinstance(row, dict) and _sku_field(row, "skuId") for row in entries)
+    if count is not None:
+        complete = valid and len(by_id) == count
     else:
-        entries = []
-    if not isinstance(entries, list):
-        entries = []
-    return update_time, entries
+        complete = valid and len(entries) < limit
+    return update_time, list(by_id.values()), complete
 
 
 def _sku_field(entry: dict[str, Any], key: str) -> Any:
@@ -1839,6 +2111,7 @@ def make_sku_scope(item_id: str, mode: str, start_date: str | None = None, end_d
     return f"range:{s}_{e}:{iid}"
 
 
+@_collection_operation
 def fetch_item_sku_sales(
     db_path: Path = DEFAULT_DB,
     item_id: str = "",
@@ -1853,21 +2126,33 @@ def fetch_item_sku_sales(
     iid = str(item_id or "").strip()
     if not iid:
         raise ValueError("缺少商品 ID")
-    active_shop = _infer_shop(db_path, shop)
+    active_shop = _collection_shop(db_path, shop)
     now_dt = datetime.now(CN)
     today_iso = now_dt.date().isoformat()
     stamp = now_dt.isoformat(timespec="seconds")
 
     mode = "live" if str(mode or "live").strip().lower() == "live" else "range"
+    failed = []
+    covered = []
+
+    def fetch_entries(argv, failure_key):
+        try:
+            payload = _call_json_cli("sycm", argv, db_path=db_path)
+            update_time, entries, complete = _parse_sku_list_entries(payload, limit=100)
+        except Exception:
+            if _collection.session.invalid:
+                raise
+            failed.append(failure_key)
+            return "", []
+        (covered if complete else failed).append(failure_key)
+        return update_time, entries
+
     if mode == "live":
         report_date = today_iso
         scope = make_sku_scope(iid, "live")
-        payload = _call_json_cli(
-            "sycm",
-            ["item-sku-list", "--live", "--item-id", iid, "--limit", "100", "--raw"],
-            db_path=db_path,
+        update_time, entries = fetch_entries(
+            ["item-sku-list", "--live", "--item-id", iid, "--limit", "100", "--raw"], iid,
         )
-        update_time, entries = _parse_sku_list_entries(payload)
         rows: list[tuple[str, str, dict, dict[str, Any]]] = []
         for idx, r in enumerate(entries):
             if not isinstance(r, dict):
@@ -1909,8 +2194,7 @@ def fetch_item_sku_sales(
             argv = ["item-sku-list", "--item-id", iid, "--date", s_str, "--limit", "100", "--raw"]
             if span > 1:
                 argv.extend(["--end-date", e_str])
-            payload = _call_json_cli("sycm", argv, db_path=db_path)
-            update_time, entries = _parse_sku_list_entries(payload)
+            update_time, entries = fetch_entries(argv, iid)
             rows = []
             for idx, r in enumerate(entries):
                 if not isinstance(r, dict):
@@ -1935,12 +2219,9 @@ def fetch_item_sku_sales(
             agg: dict[str, dict[str, Any]] = {}
             for offset in range(span):
                 d_iso = (s_dt + timedelta(days=offset)).isoformat()
-                payload = _call_json_cli(
-                    "sycm",
-                    ["item-sku-list", "--item-id", iid, "--date", d_iso, "--limit", "100", "--raw"],
-                    db_path=db_path,
+                _, entries = fetch_entries(
+                    ["item-sku-list", "--item-id", iid, "--date", d_iso, "--limit", "100", "--raw"], d_iso,
                 )
-                _, entries = _parse_sku_list_entries(payload)
                 for idx, r in enumerate(entries):
                     if not isinstance(r, dict):
                         continue
@@ -1978,7 +2259,11 @@ def fetch_item_sku_sales(
                 rows.append((f"{iid}:{skuid}", b["sku_name"], attrs, metrics))
             note = f"商品360 SKU自定义区间按日汇总 ({s_str} ~ {e_str}, {span}天)"
 
-    with sqlite3.connect(db_path) as conn:
+    if failed:
+        status = "partial" if rows or covered else "error"
+    else:
+        status = "returned" if rows else "empty"
+    with write_connection(db_path) as conn:
         ensure_miao_schema(conn)
         with conn:
             conn.execute(
@@ -1986,19 +2271,6 @@ def fetch_item_sku_sales(
                 INSERT OR IGNORE INTO dataset_catalog
                 VALUES('sycm.sku_sales', '生意参谋 / 商品360 SKU销量', '店铺 × 窗口 × SKU', '支持实时库存及单日/7/15/30天/自定义区间汇总')
                 """
-            )
-            # Replace previous snapshot for same (shop, dataset, scope) so each window keeps latest clean pull
-            conn.execute(
-                "DELETE FROM warehouse_metric WHERE shop=? AND dataset='sycm.sku_sales' AND scope=?",
-                (active_shop, scope),
-            )
-            conn.execute(
-                "DELETE FROM warehouse_row WHERE shop=? AND dataset='sycm.sku_sales' AND scope=?",
-                (active_shop, scope),
-            )
-            conn.execute(
-                "DELETE FROM warehouse_batch WHERE shop=? AND dataset='sycm.sku_sales' AND scope=?",
-                (active_shop, scope),
             )
         _save_wh_batch(
             conn,
@@ -2008,12 +2280,14 @@ def fetch_item_sku_sales(
             scope,
             stamp,
             rows,
-            status="returned" if rows else "empty",
-            note=note,
+            status=status,
+            note=f"{note}；预期数单位：商品；行数单位：SKU",
+            expected_count=1, failed_items=[iid] if failed else [], replace_scope=True,
         )
 
     return {
-        "ok": True,
+        "ok": not failed,
+        **({"failed_windows": failed} if failed else {}),
         "shop": active_shop,
         "item_id": iid,
         "scope": scope,
@@ -2058,7 +2332,7 @@ def _resolve_item_cate(
     cate_id = ""
     if iid and db_path.is_file():
         try:
-            with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as conn:
+            with read_connection(db_path) as conn:
                 conn.row_factory = sqlite3.Row
                 row = conn.execute(
                     """
@@ -2114,7 +2388,7 @@ def _resolve_item_cate(
     if not cate_id:
         if iid and db_path.is_file():
             try:
-                with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as conn:
+                with read_connection(db_path) as conn:
                     row = conn.execute(
                         "SELECT value_json FROM miao_settings WHERE key = ?",
                         (f"item_cate:{active_shop}:{iid}",),
@@ -2166,13 +2440,9 @@ def _resolve_market_cate_name(db_path: Path, cate_id: str) -> str:
     return f"类目 {cid}"
 
 
-def _parse_market_search_rank_rows(payload: Any) -> tuple[int | None, list[dict[str, Any]]]:
-    data_box = payload.get("data") if isinstance(payload, dict) else None
-    if not isinstance(data_box, dict):
-        return None, []
-    rec_cnt = data_box.get("recordCount")
-    raw_rows = data_box.get("data") or []
-    out: list[dict[str, Any]] = []
+def _parse_market_search_rank_rows(payload: Any) -> list[tuple[str, dict[str, Any]]]:
+    raw_rows, _ = _page_data("sycm", payload)
+    out = []
     for it in raw_rows:
         if not isinstance(it, dict):
             continue
@@ -2180,16 +2450,17 @@ def _parse_market_search_rank_rows(payload: Any) -> tuple[int | None, list[dict[
         if not kw:
             continue
         rn = _num(_sku_field(it, "rn"))
-        out.append({
+        out.append((kw, {
             "rank": int(round(rn)) if rn is not None else None,
             "keyword": kw,
             "popularity": str(_sku_field(it, "seIpvUvHits") or "").strip(),
             "click_rate": _num(_sku_field(it, "clickThroughRate")),
             "pay_rate": str(_sku_field(it, "payRate") or "").strip(),
-        })
-    return (int(rec_cnt) if rec_cnt is not None else None), out
+        }))
+    return out
 
 
+@_collection_operation
 def fetch_market_search_rank_for_item(
     db_path: Path = DEFAULT_DB,
     shop: str | None = None,
@@ -2204,7 +2475,7 @@ def fetch_market_search_rank_for_item(
     Skips automatically if today's settled snapshot for this category already exists in DB,
     unless force=True.
     """
-    active_shop = _infer_shop(db_path, shop)
+    active_shop = _collection_shop(db_path, shop)
     now_dt = datetime.now(CN)
     today_iso = now_dt.date().isoformat()
     yesterday_dt = now_dt.date() - timedelta(days=1)
@@ -2219,7 +2490,7 @@ def fetch_market_search_rank_for_item(
 
     if not force and db_path.is_file():
         try:
-            with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as conn:
+            with read_connection(db_path) as conn:
                 conn.row_factory = sqlite3.Row
                 existing = conn.execute(
                     """
@@ -2258,13 +2529,12 @@ def fetch_market_search_rank_for_item(
 
     windows_out: dict[str, dict[str, Any]] = {}
     counts: dict[str, int] = {}
+    failed_windows = []
     for date_type, label, s_str, e_str in window_specs:
-        rows: list[dict[str, Any]] = []
-        rec_total: int | None = None
-        for page_num in range(1, 7):
+        def fetch_page(page_num):
             if delay > 0 and (page_num > 1 or windows_out):
                 time.sleep(delay)
-            payload = _call_json_cli(
+            return _call_json_cli(
                 "sycm",
                 [
                     "api", "/mc/mq/mkt/keyword/rank/pro.json",
@@ -2283,12 +2553,12 @@ def fetch_market_search_rank_for_item(
                 ],
                 db_path=db_path,
             )
-            page_total, page_rows = _parse_market_search_rank_rows(payload)
-            if rec_total is None and page_total is not None:
-                rec_total = page_total
-            rows.extend(page_rows)
-            if len(page_rows) < 50:
-                break
+        entries, rec_total, coverage, _ = _collect_pages(
+            fetch_page, _parse_market_search_rank_rows, platform="sycm", page_size=50, max_pages=6, short_page_ends=True,
+        )
+        if coverage not in ("matched_count", "returned", "empty"):
+            failed_windows.append(date_type)
+        rows = [row for _, row in entries]
         windows_out[date_type] = {
             "label": label,
             "start_date": s_str,
@@ -2311,7 +2581,11 @@ def fetch_market_search_rank_for_item(
         f"日 {counts['day']} / 近7天 {counts['recent7']} / 近30天 {counts['recent30']}"
     )
 
-    with sqlite3.connect(db_path) as conn:
+    all_failed = len(failed_windows) == len(window_specs) and not any(counts.values())
+    rows = [] if all_failed else [
+        (cid, f"搜索排行 {cname}", bundle, {key + "_count": count for key, count in counts.items()})
+    ]
+    with write_connection(db_path) as conn:
         ensure_miao_schema(conn)
         with conn:
             conn.execute(
@@ -2327,11 +2601,11 @@ def fetch_market_search_rank_for_item(
             yesterday_iso,
             cid,
             stamp,
-            [(cid, f"搜索排行 {cname}", bundle, {"day_count": counts["day"], "recent7_count": counts["recent7"], "recent30_count": counts["recent30"]})],
-            status="returned",
-            note=note,
+            rows, status="error" if all_failed else ("partial" if failed_windows else "returned"),
+            expected_count=len(window_specs), failed_items=failed_windows,
+            note=f"{note}；预期数单位：周期；行数单位：类目汇总",
         )
-        if item_id:
+        if item_id and not all_failed:
             with conn:
                 conn.execute(
                     """
@@ -2342,7 +2616,9 @@ def fetch_market_search_rank_for_item(
                 )
 
     return {
-        "ok": True,
+        "ok": not all_failed,
+        **({"error": "市场搜索排行未返回可验证的数据"} if all_failed else {}),
+        "failed_windows": failed_windows,
         "skipped": False,
         "cate_id": cid,
         "cate_name": cname,
@@ -2353,6 +2629,7 @@ def fetch_market_search_rank_for_item(
     }
 
 
+@_collection_operation
 def fetch_item_title_analysis(
     db_path: Path = DEFAULT_DB,
     item_id: str = "",
@@ -2366,7 +2643,7 @@ def fetch_item_title_analysis(
     iid = str(item_id or "").strip()
     if not iid:
         raise ValueError("缺少商品 ID")
-    active_shop = _infer_shop(db_path, shop)
+    active_shop = _collection_shop(db_path, shop)
     now_dt = datetime.now(CN)
     yesterday_iso = (now_dt.date() - timedelta(days=1)).isoformat()
     s_str = str(start_date or yesterday_iso).strip()
@@ -2423,6 +2700,7 @@ def fetch_item_title_analysis(
 
     # The other tabs use the table API.
     kw_lists: dict[str, list[dict[str, Any]]] = {}
+    incomplete = []
     for kw_type in ("core_keyword", "prop_keyword"):
         if delay > 0:
             time.sleep(delay)
@@ -2444,8 +2722,14 @@ def fetch_item_title_analysis(
                 ],
                 db_path=db_path,
             )
+            source, expected = _page_data("sycm", payload)
             kw_lists[kw_type] = _parse_title_word_list(payload)
+            if len(kw_lists[kw_type]) != len(source) or (expected is None and len(source) >= 50) or (
+                expected is not None and expected != len(source)
+            ):
+                incomplete.append(kw_type)
         except Exception:
+            incomplete.append(kw_type)
             kw_lists[kw_type] = []
 
     stamp = now_dt.isoformat(timespec="seconds")
@@ -2464,7 +2748,10 @@ def fetch_item_title_analysis(
     }
     note = f"标题分析 ({s_str} ~ {e_str}) | 官方导出搜索词 {len(search_rows)} / 品类词 {len(bundle['core_keyword'])} / 修饰词 {len(bundle['prop_keyword'])}"
 
-    with sqlite3.connect(db_path) as conn:
+    if incomplete:
+        note += "；未完整返回：" + "、".join(incomplete)
+
+    with write_connection(db_path) as conn:
         ensure_miao_schema(conn)
         with conn:
             conn.execute(
@@ -2481,8 +2768,8 @@ def fetch_item_title_analysis(
             scope,
             stamp,
             [(iid, f"标题分析 {iid}", bundle, {"se_count": len(search_rows), "word_count": len(words)})],
-            status="returned",
-            note=note,
+            status="partial" if incomplete else "returned", expected_count=1,
+            failed_items=[iid] if incomplete else [], note=f"{note}；预期数和行数单位：商品",
         )
 
     market_rank_res: dict[str, Any]
@@ -2504,31 +2791,51 @@ def fetch_item_title_analysis(
     }
 
 
+def hourly_jobs_due(db_path: Path, hour_start: str) -> list[str]:
+    """Return due jobs or propagate a query failure to the scheduler."""
+    with read_connection(db_path) as conn:
+        return [
+            job_id for (job_id,) in conn.execute(
+                """SELECT job_id FROM sync_jobs j WHERE enabled=1 AND schedule_hourly=1
+                   AND NOT EXISTS (SELECT 1 FROM sync_runs r WHERE r.job_id=j.job_id AND r.started_at>=? AND r.summary<>?)
+                   ORDER BY CASE WHEN job_id='watched_hourly' THEN 0 ELSE 1 END, job_id""",
+                (hour_start, INTERRUPTED_RUN),
+            )
+        ]
+
+
 def run_scheduled_jobs(db_path: Path = DEFAULT_DB) -> int:
     """Run the external hourly schedule and its 09:05 / 12:05 daily slots."""
     now = datetime.now(CN)
     daily_at = now.replace(minute=5, second=0, microsecond=0) if now.hour in (9, 12) else None
     rc = 0
     if daily_at is None or now < daily_at:
-        with sqlite3.connect(db_path) as conn:
-            conn.row_factory = sqlite3.Row
-            ensure_miao_schema(conn)
-            jobs = conn.execute(
-                "SELECT job_id FROM sync_jobs WHERE enabled=1 AND schedule_hourly=1 ORDER BY job_id"
-            ).fetchall()
-        if not jobs:
-            print("没有启用的整点调度任务。", flush=True)
-        for j in jobs:
-            res = run_sync_job(db_path, j["job_id"], trigger="schedule")
-            if res["status"] == "error":
-                rc = 2
+        try:
+            with collection_lock(db_path):
+                with write_connection(db_path, background=True) as conn:
+                    ensure_miao_schema(conn)
+                hour_start = now.replace(minute=0, second=0, microsecond=0).isoformat(timespec="seconds")
+                jobs = hourly_jobs_due(db_path, hour_start)
+                if not jobs:
+                    print("没有待启动的整点调度任务。", flush=True)
+                for job_id in jobs:
+                    res = run_sync_job(db_path, job_id, trigger="schedule")
+                    if res["status"] == "error":
+                        rc = 2
+        except CollectionBusy as exc:
+            print(f"整点调度暂未启动：{exc}", flush=True)
+            rc = 75
 
     if daily_at is not None:
         # Existing external schedules may only wake at :00. Keep their runner through the :05 slot.
         wait_seconds = (daily_at - datetime.now(CN)).total_seconds()
         if wait_seconds > 0:
             time.sleep(wait_seconds)
-        result = backfill_daily_settled(db_path, lookback_days=7, trigger=f"schedule_{daily_at.hour:02d}")
-        if result["status"] == "error":
-            rc = 2
+        try:
+            result = backfill_daily_settled(db_path, lookback_days=7, trigger=f"schedule_{daily_at.hour:02d}")
+            if result["status"] == "error":
+                rc = 2
+        except CollectionBusy as exc:
+            print(f"日结调度暂未启动：{exc}", flush=True)
+            rc = 75
     return rc

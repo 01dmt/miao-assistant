@@ -140,8 +140,8 @@ class NotificationDeliveryTests(unittest.TestCase):
         with sqlite3.connect(self.db) as conn:
             self.watch(conn, other_shop, other_item)
 
-        default_shop = collector._infer_shop(self.db)
-        shop, item = (other_shop, other_item) if default_shop == SHOP else (SHOP, ITEM)
+        shop, item = other_shop, other_item
+        collector.auth.save_auth_config(self.db, {"shop": shop, "shop_uid": "12345"})
         with sqlite3.connect(self.db) as conn:
             conn.execute(
                 "UPDATE watched_items SET alias = '目标商品' WHERE shop = ? AND item_id = ?", (shop, item),
@@ -161,7 +161,6 @@ class NotificationDeliveryTests(unittest.TestCase):
                 headers={"Content-Type": "application/json"},
             )
             with patch.object(server.threading, "Thread", InlineThread), \
-                 patch.dict(server._ACTIVE_SYNC, running=False), \
                  patch.object(collector, "_call_json_cli", side_effect=fetch):
                 with urlopen(request, timeout=5) as response:
                     self.assertTrue(json.load(response)["accepted"])

@@ -35,6 +35,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
+from .collection_lock import session_operation
+from .db import read_connection, write_connection
 from .config import ALIMAMA_ROOT, CN, DATA_DIR, DEFAULT_DB, DEFAULT_EXTENSION_ID
 from .schema import ensure_miao_schema
 
@@ -100,7 +102,7 @@ def get_browser_config(db_path: Path = DEFAULT_DB) -> dict[str, Any]:
     cfg = dict(DEFAULT_MANAGED_BROWSER_CONFIG)
     if db_path.is_file():
         try:
-            with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as conn:
+            with read_connection(db_path) as conn:
                 row = conn.execute(
                     "SELECT value_json FROM miao_settings WHERE key = ?",
                     (SETTINGS_KEY,),
@@ -128,6 +130,7 @@ def get_browser_config(db_path: Path = DEFAULT_DB) -> dict[str, Any]:
     return cfg
 
 
+@session_operation
 def save_browser_config(db_path: Path, payload: dict[str, Any]) -> dict[str, Any]:
     cur = get_browser_config(db_path)
     merged = dict(cur)
@@ -158,7 +161,7 @@ def save_browser_config(db_path: Path, payload: dict[str, Any]) -> dict[str, Any
 
     now = datetime.now(CN).isoformat()
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(db_path) as conn:
+    with write_connection(db_path) as conn:
         ensure_miao_schema(conn)
         with conn:
             conn.execute(
@@ -1011,6 +1014,7 @@ class ManagedBrowserManager:
                 _win_set_windows_visible(cur_pids, False)
         return hid_once
 
+    @session_operation(method=True)
     def start(
         self,
         db_path: Path = DEFAULT_DB,
@@ -1083,6 +1087,7 @@ class ManagedBrowserManager:
                 "status": self.get_status(db_path),
             }
 
+    @session_operation(method=True)
     def open_setup_or_login(self, db_path: Path = DEFAULT_DB, *, force_setup: bool = False) -> dict[str, Any]:
         """Show the dedicated browser window for first-time extension setup or Taobao/SYCM QR login."""
         cfg = get_browser_config(db_path)
@@ -1095,6 +1100,7 @@ class ManagedBrowserManager:
         urls.extend(["https://one.alimama.com/index.html", "https://sycm.taobao.com/"])
         return self.start(db_path, visible=True, urls=urls)
 
+    @session_operation(method=True)
     def hide(self, db_path: Path = DEFAULT_DB, *, auto_bind: bool = True, cleanup_tabs: bool = True) -> dict[str, Any]:
         with self._lock:
             profile_dir = get_profile_dir(db_path)
@@ -1128,6 +1134,7 @@ class ManagedBrowserManager:
                 "status": self.get_status(db_path),
             }
 
+    @session_operation(method=True)
     def stop(self, db_path: Path = DEFAULT_DB, *, reason: str = "manual") -> dict[str, Any]:
         with self._lock:
             profile_dir = get_profile_dir(db_path)
@@ -1190,18 +1197,17 @@ class ManagedBrowserManager:
             label = "闲置超时自动释放内存" if reason == "idle_release" else "已优雅关闭专用浏览器"
             return {"ok": True, "message": label, "status": self.get_status(db_path)}
 
+    @session_operation(method=True)
     def _maybe_persist_instance_binding(self, db_path: Path, profile_dir: Path) -> str:
         inst = detect_profile_instance_id(profile_dir)
         if not inst:
             return ""
         cfg = get_browser_config(db_path)
         if cfg.get("bind_instance") != inst:
-            try:
-                save_browser_config(db_path, {"bind_instance": inst})
-            except Exception:
-                pass
+            save_browser_config(db_path, {"bind_instance": inst})
         return inst
 
+    @session_operation(method=True)
     def ensure_ready_for_collection(self, db_path: Path = DEFAULT_DB) -> dict[str, Any]:
         """Auto-wake the dedicated hidden browser before running tb collection commands (if enabled)."""
         cfg = get_browser_config(db_path)
@@ -1235,6 +1241,7 @@ class ManagedBrowserManager:
             self._maybe_persist_instance_binding(db_path, profile_dir)
             return {"managed": True, "ready": True, "woke_up": True, "pid": res.get("pid")}
 
+    @session_operation(method=True)
     def maybe_idle_release(
         self,
         db_path: Path = DEFAULT_DB,
@@ -1279,13 +1286,13 @@ class ManagedBrowserManager:
         if cfg.get("bind_instance"):
             return str(cfg["bind_instance"])
         profile_dir = get_profile_dir(db_path)
-        inst = detect_profile_instance_id(profile_dir)
-        if inst:
-            try:
-                save_browser_config(db_path, {"bind_instance": inst})
-            except Exception:
-                pass
-        return inst
+        return detect_profile_instance_id(profile_dir)
+
+    def session_generation(self, db_path: Path) -> tuple:
+        """Current managed-browser process and DevTools endpoint, without rebinding."""
+        with self._lock:
+            profile_dir = get_profile_dir(db_path)
+            return tuple(sorted(self._active_pids(profile_dir))), _read_devtools_active_port(profile_dir)
 
     def get_status(self, db_path: Path = DEFAULT_DB, *, include_memory: bool = False) -> dict[str, Any]:
         with self._lock:
@@ -1295,11 +1302,6 @@ class ManagedBrowserManager:
             bid, binary = resolve_browser_binary(cfg, detected=detected)
             ext = inspect_profile_extension(profile_dir)
             detected_inst = detect_profile_instance_id(profile_dir)
-            if detected_inst and cfg.get("enabled") and cfg.get("bind_instance") != detected_inst:
-                try:
-                    cfg = save_browser_config(db_path, {"bind_instance": detected_inst})
-                except Exception:
-                    pass
             pids = self._active_pids(profile_dir)
             running = bool(pids)
             if running and os.name == "nt":

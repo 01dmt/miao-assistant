@@ -10,15 +10,8 @@ export PYTHONIOENCODING=utf-8
 
 LOG_DIR="$ROOT/data/logs"
 LOG_FILE="$LOG_DIR/hourly-sync.log"
-LOCK_DIR="$LOG_DIR/.hourly-sync.lock"
 mkdir -p "$LOG_DIR"
 chmod 700 "$LOG_DIR"
-
-if ! mkdir "$LOCK_DIR" 2>/dev/null; then
-  printf '[%s] SKIP: 上一次采集仍在运行中\n' "$(date '+%Y-%m-%d %H:%M:%S %z')" >> "$LOG_FILE"
-  exit 0
-fi
-trap 'rmdir "$LOCK_DIR" 2>/dev/null || true' EXIT
 
 {
   printf '\n[%s] START: 喵助理整点调度任务\n' "$(date '+%Y-%m-%d %H:%M:%S %z')"

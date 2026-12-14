@@ -33,7 +33,9 @@ class AttributionCoverageTest(unittest.TestCase):
         patch.object(query, "datetime", FixedDateTime).start()
         patch.object(collector.time, "sleep").start()
         patch.object(collector, "_call_json_cli", side_effect=AssertionError("需要隔离采集替身")).start()
-        tmp = self.enterContext(TemporaryDirectory())
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        tmp = directory.name
         self.db = Path(tmp) / "coverage.sqlite"
         self.conn = sqlite3.connect(self.db)
         self.addCleanup(self.conn.close)

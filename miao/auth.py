@@ -17,6 +17,8 @@ from typing import Any
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
+from .collection_lock import collection_lock, session_operation
+from .db import read_connection, write_connection
 from . import browser as managed_browser
 from .config import ALIMAMA_ROOT, CN, DEFAULT_DB, DEFAULT_EXTENSION_ID, ROOT, SYCM_ROOT
 from .schema import ensure_miao_schema
@@ -30,7 +32,7 @@ PLATFORMS_META = {
 PLATFORM_DEFAULT_AUTH_CONFIG = {
     key: {
         "mode": meta["modes"][0], "extension_id": DEFAULT_EXTENSION_ID,
-        "account": "", "shop": "", "browser_url": "", "chrome_profile": "",
+        "account": "", "shop": "", "shop_uid": "", "browser_url": "", "chrome_profile": "",
     }
     for key, meta in PLATFORMS_META.items()
 }
@@ -125,7 +127,7 @@ def _write_setting(conn: sqlite3.Connection, key: str, value: dict[str, Any], st
 
 def _get_setting(db_path: Path, key: str) -> dict[str, Any]:
     if db_path.is_file():
-        with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as conn:
+        with read_connection(db_path) as conn:
             return _read_setting(conn, key)[0]
     return {}
 
@@ -158,12 +160,12 @@ def _profile_row(saved: dict[str, Any], stamp: str) -> dict[str, Any]:
 def get_auth_profiles(db_path: Path = DEFAULT_DB) -> dict[str, dict[str, str]]:
     if not db_path.is_file():
         return _profile_row({}, "")["profiles"]
-    with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as conn:
+    with read_connection(db_path) as conn:
         row, stamp = _read_setting(conn, "auth_config")
     data = _profile_row(row, stamp)
     if row and "profiles" not in row:
         # Persist the platform assignment before the database can be moved.
-        with sqlite3.connect(db_path) as conn:
+        with collection_lock(db_path), write_connection(db_path) as conn:
             conn.execute("BEGIN IMMEDIATE")
             row, stamp = _read_setting(conn, "auth_config")
             data = _profile_row(row, stamp)
@@ -176,6 +178,7 @@ def get_auth_config(db_path: Path = DEFAULT_DB, platform_name: str | None = None
     return get_auth_profiles(db_path)[platform_name or current_platform()]
 
 
+@session_operation
 def save_auth_config(
     db_path: Path, payload: dict[str, Any], platform_name: str | None = None,
 ) -> dict[str, str]:
@@ -183,13 +186,17 @@ def save_auth_config(
     target = str(platform_name or payload.get("platform") or "").strip() or local
     if target not in SUPPORTED_PLATFORMS:
         raise ValueError("系统仅支持 Windows、macOS 和 Linux/NAS")
-    with sqlite3.connect(db_path) as conn:
+    with write_connection(db_path) as conn:
         ensure_miao_schema(conn)
         conn.execute("BEGIN IMMEDIATE")
         row, stamp = _read_setting(conn, "auth_config")
         data = _profile_row(row, stamp)
         previous = data["profiles"][target]
         saved = {key: str(payload.get(key, value) or "").strip() for key, value in previous.items()}
+        if saved["shop"] != previous["shop"] and "shop_uid" not in payload:
+            saved["shop_uid"] = ""
+        if saved["shop_uid"] and (not saved["shop"] or not _AVATAR_UID_RE.fullmatch(saved["shop_uid"])):
+            raise ValueError("shop_uid 必须是数字，且需要同时配置 shop")
         mode = saved["mode"]
         if target == "windows" and mode in ("auto", "cookies"):
             raise ValueError("Windows 端仅支持取数桥插件模式（extension），不支持直读 Cookies")
@@ -249,7 +256,7 @@ def get_auth_connections(db_path: Path) -> dict[str, dict[str, Any]]:
     """Return the latest account evidence for each platform in the current configuration."""
     if not db_path.is_file():
         return {}
-    with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as conn:
+    with read_connection(db_path) as conn:
         rows = {
             key: (value, updated) for key, value, updated in conn.execute(
                 """SELECT key, value_json, updated_at FROM miao_settings
@@ -293,7 +300,7 @@ def record_collection_auth(db_path: Path, platform: str, category: str, checked_
         "platform": current_platform(),
     }
     try:
-        with sqlite3.connect(db_path, timeout=1) as conn:
+        with write_connection(db_path, background=True) as conn:
             conn.execute(
                 """INSERT INTO miao_settings(key, value_json, updated_at)
                    SELECT ?, ?, ? WHERE NOT EXISTS (
@@ -664,7 +671,9 @@ def _fetch_shop_profile(env: dict[str, str]) -> dict[str, str]:
         payload = json.loads(output[start:end + 1])
     except ValueError:
         return {}
-    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(payload, dict) or payload.get("success") is False or payload.get("code") not in (None, 0, "0", 200, "200"):
+        return {}
+    data = payload.get("data")
     if not isinstance(data, dict):
         return {}
     main_uid = str(data.get("mainUserId") or data.get("runAsUserId") or "").strip()
@@ -800,6 +809,7 @@ def _live_list(env: dict[str, str]) -> dict[str, Any]:
     return listed
 
 
+@session_operation
 def check_auth_status(db_path: Path = DEFAULT_DB) -> dict[str, Any]:
     """Run both platform checks against the selected browser's current account."""
     with _ACCOUNT_SESSION_LOCK:
@@ -842,7 +852,7 @@ def _check_auth_status(db_path: Path) -> dict[str, Any]:
         "extension_path": str(ALIMAMA_ROOT / "extension" / "unpacked"),
         **doctors,
     }
-    with sqlite3.connect(db_path) as conn:
+    with write_connection(db_path) as conn:
         ensure_miao_schema(conn)
         conn.execute("BEGIN IMMEDIATE")
         checks, _ = _read_setting(conn, "auth_account_checks")
@@ -910,6 +920,7 @@ def _safe_login_url(value: Any) -> str:
     return _LOGIN_URL
 
 
+@session_operation
 def manage_account(db_path: Path, action: str, name: str = "") -> dict[str, Any]:
     action, name = action.strip(), name.strip()
     if action not in ("save", "use", "fresh", "check", "list"):
@@ -942,7 +953,7 @@ def _manage_account(db_path: Path, action: str, name: str) -> dict[str, Any]:
         mgr.mark_activity()
 
     stamp = datetime.now(CN).isoformat()
-    with sqlite3.connect(db_path) as conn:
+    with write_connection(db_path) as conn:
         ensure_miao_schema(conn)
         conn.execute("BEGIN IMMEDIATE")
         local = current_platform()

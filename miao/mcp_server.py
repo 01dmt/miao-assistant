@@ -5,6 +5,8 @@
 """
 from __future__ import annotations
 
+import sqlite3
+
 import json
 from pathlib import Path
 import sys
@@ -14,6 +16,7 @@ from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
+from .db import read_connection
 from . import query as mq
 from .config import DEFAULT_DB
 
@@ -39,7 +42,7 @@ def build(db_path: Path = DEFAULT_DB) -> MCPServer:
         annotations=ro,
     )
     def miao_watched_hourly(item_id: str = "", date: str = "", mode: str = "both") -> str:
-        with mq.connect_ro(db_path) as conn:
+        with read_connection(db_path, row_factory=sqlite3.Row) as conn:
             data = mq.get_hourly_live(conn, report_date=date or None)
         board = data.get("link_hourly_board") or []
         if item_id:
@@ -63,7 +66,7 @@ def build(db_path: Path = DEFAULT_DB) -> MCPServer:
         annotations=ro,
     )
     def miao_alerts(date: str = "") -> str:
-        with mq.connect_ro(db_path) as conn:
+        with read_connection(db_path, row_factory=sqlite3.Row) as conn:
             data = mq.get_hourly_live(conn, report_date=date or None)
         return _dump({
             "shop": data["shop"],
@@ -77,7 +80,7 @@ def build(db_path: Path = DEFAULT_DB) -> MCPServer:
         annotations=ro,
     )
     def miao_shop_overview(start_date: str = "", end_date: str = "") -> str:
-        with mq.connect_ro(db_path) as conn:
+        with read_connection(db_path, row_factory=sqlite3.Row) as conn:
             return _dump(mq.get_overview(conn, start_date=start_date or None, end_date=end_date or None))
 
     @mcp.tool(
@@ -85,7 +88,7 @@ def build(db_path: Path = DEFAULT_DB) -> MCPServer:
         annotations=ro,
     )
     def miao_products(start_date: str = "", end_date: str = "") -> str:
-        with mq.connect_ro(db_path) as conn:
+        with read_connection(db_path, row_factory=sqlite3.Row) as conn:
             return _dump(mq.get_products(conn, start_date=start_date or None, end_date=end_date or None))
 
     @mcp.tool(
@@ -93,7 +96,7 @@ def build(db_path: Path = DEFAULT_DB) -> MCPServer:
         annotations=ro,
     )
     def miao_campaigns(start_date: str = "", end_date: str = "") -> str:
-        with mq.connect_ro(db_path) as conn:
+        with read_connection(db_path, row_factory=sqlite3.Row) as conn:
             return _dump(mq.get_campaigns(conn, start_date=start_date or None, end_date=end_date or None))
 
     @mcp.tool(
@@ -101,7 +104,7 @@ def build(db_path: Path = DEFAULT_DB) -> MCPServer:
         annotations=ro,
     )
     def miao_data_status() -> str:
-        with mq.connect_ro(db_path) as conn:
+        with read_connection(db_path, row_factory=sqlite3.Row) as conn:
             return _dump({
                 "meta": {k: v for k, v in mq.get_meta(conn).items() if k != "metric_catalog"},
                 "watched": mq.list_watched_items(conn)["items"],
@@ -115,7 +118,7 @@ def build(db_path: Path = DEFAULT_DB) -> MCPServer:
     )
     def miao_query_sql(sql: str, limit: int = 100) -> str:
         try:
-            with mq.connect_ro(db_path) as conn:
+            with read_connection(db_path, row_factory=sqlite3.Row) as conn:
                 return _dump(mq.execute_readonly_sql(conn, sql, limit=limit))
         except Exception as exc:
             raise ToolError(str(exc)) from None
