@@ -109,12 +109,25 @@ class ReviewMigrationTests(unittest.TestCase):
                                   ("shop-a", "earlier", "保留", "2025-01-01", 9)])
                     schema.ensure_miao_schema(conn)
                     schema.ensure_miao_schema(conn)
-                    self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 2)
+                    self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 3)
                     previous = conn.execute("SELECT item_id, alias FROM watched_items ORDER BY sort_order").fetchall()
                     expected = [("earlier", "保留"), ("later", "保留")]
                     self.assertEqual(previous, expected if version == 0 else expected[::-1])
                     self.assertEqual(conn.execute("SELECT COUNT(*) FROM review_sync_state").fetchone()[0], 0)
                     self.assertEqual(conn.execute("SELECT COUNT(*) FROM watched_reviews").fetchone()[0], 0)
+
+    def test_v2_keeps_tenant_binding_and_review_state(self):
+        with tempfile.TemporaryDirectory() as tmp, write_connection(Path(tmp) / "v2.sqlite") as conn:
+            with immediate_transaction(conn):
+                schema._migrate_initial(conn)
+                schema._run_schema(conn, schema.REVIEW_SCHEMA)
+                conn.execute("PRAGMA user_version=2")
+                conn.execute("INSERT INTO review_shop_bindings VALUES ('s', 'tenant', 'chrome')")
+                conn.execute("INSERT INTO review_sync_state (shop, enabled, baseline_at) VALUES ('s', 1, 'base')")
+            schema.ensure_miao_schema(conn)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 3)
+            self.assertEqual(reviews._read_binding(conn, "s"), reviews.ShopBinding("tenant", "chrome"))
+            self.assertEqual(conn.execute("SELECT enabled, baseline_at FROM review_sync_state").fetchone(), (1, "base"))
 
 
 class ReviewTests(unittest.TestCase):
@@ -162,6 +175,48 @@ class ReviewTests(unittest.TestCase):
 
     def enable(self, shop="shop-a"):
         return reviews.set_config(self.path, shop, True)
+
+    def single_shop(self):
+        with write_connection(self.path) as conn, immediate_transaction(conn):
+            conn.execute("DELETE FROM review_shop_bindings")
+            conn.execute("UPDATE watched_items SET enabled=0 WHERE shop='shop-b'")
+        reviews.bind_shop(self.path, shop="shop-a", uid="shared-operator", single_shop=True, instance_id="chrome-a")
+        transport = MockTransport(tenant=None)
+        transport.load([[row("sample")]])
+        return transport, reviews.ReviewService(self.path, transport_factory=transport.open)
+
+    def test_uid_mode_requires_explicit_confirmation_and_single_shop(self):
+        with self.assertRaisesRegex(ValueError, "显式确认"):
+            reviews.bind_shop(self.path, shop="shop-a", uid="shared-operator", instance_id="chrome-a")
+        with self.assertRaisesRegex(ValueError, "存在其他店铺"):
+            reviews.bind_shop(self.path, shop="shop-a", uid="shared-operator", single_shop=True, instance_id="chrome-a")
+        bridge, service = self.single_shop()
+        self.assertEqual(self.run_fetch(service=service)[1]["status"], "ok")
+        self.assertEqual(bridge.opens, [reviews.ShopBinding(None, "chrome-a", "shared-operator")])
+        self.assertEqual(self.sql("SELECT feed_id FROM watched_reviews"), [("sample",)])
+
+    def test_uid_mode_fails_closed_before_fetch_when_a_second_shop_is_configured(self):
+        bridge, service = self.single_shop()
+        with write_connection(self.path) as conn, immediate_transaction(conn):
+            conn.execute("INSERT INTO miao_settings VALUES ('auth_config', ?, 'fixture')", (
+                json.dumps({"profiles": {"macos": {"shop": "shop-a"}, "linux": {"shop": "shop-b"}}}),
+            ))
+        self.assertEqual(self.run_fetch(service=service)[1]["last_error"], "identity_unverified")
+        self.assertEqual(bridge.opens, [])
+        self.assertEqual(self.sql("SELECT feed_id FROM watched_reviews"), [])
+
+    def test_uid_mode_rechecks_second_shop_before_commit(self):
+        bridge, service = self.single_shop()
+
+        def enable_other_shop(_page):
+            with write_connection(self.path) as conn, immediate_transaction(conn):
+                conn.execute("UPDATE watched_items SET enabled=1 WHERE shop='shop-b'")
+
+        bridge.before_page = enable_other_shop
+        self.assertEqual(self.run_fetch(service=service)[1]["last_error"], "identity_unverified")
+        self.assertEqual(bridge.calls, [1])
+        self.assertEqual(self.sql("SELECT feed_id FROM watched_reviews"), [])
+        self.assertEqual(self.events(), [])
 
     def events(self):
         return self.sql("SELECT feed_id, rate_type, silent_reason, batch_key FROM review_alert_events ORDER BY feed_id,rate_type")

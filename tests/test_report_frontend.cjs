@@ -1384,3 +1384,65 @@ test("watched reviews displays coverage_gap=true, paused_reason, last_error and 
   assert.match(ui.html(), /未处理负面 4/);
   assert.match(ui.html(), /data-review-pick-item="1001"[\s\S]*?<span class="badge red">2<\/span>/);
 });
+
+test("handling a merged review card updates every changed record and survives a list reload", async () => {
+  const rows = [
+    { feed_id: "main", rate_type: "main", item_id: "1001", emotion: "negative", handled: false },
+    { feed_id: "append", rate_type: "append", parent_feed_id: "main", item_id: "1001", emotion: "negative", handled: false },
+    { feed_id: "already", rate_type: "append", parent_feed_id: "main", item_id: "1001", emotion: "negative", handled: true },
+  ];
+  const ui = app({
+    interactiveDom: true,
+    watched: [{ item_id: "1001", title: "示例商品" }],
+    fetchOverride: async ({ endpoint, method, body, url }) => {
+      if (endpoint === "/api/reviews/handle" && method === "POST") {
+        const row = rows.find((r) => r.feed_id === body.feed_id && r.rate_type === body.rate_type);
+        row.handled = body.handled;
+        return { ok: true, status: 200, json: async () => ({ handled: row.handled, handled_at: row.handled ? "2026-12-14T12:00:00+08:00" : null }) };
+      }
+      if (endpoint === "/api/reviews") {
+        const params = new URLSearchParams(url.split("?")[1]);
+        const unhandled = rows.filter((r) => !r.handled);
+        const items = params.get("handled") === "unhandled" ? unhandled : rows;
+        return { ok: true, status: 200, json: async () => ({
+          shop: "测试店铺", items: items.map((r) => ({ ...r })), next_cursor: null, sync: {},
+          counts: { unhandled_negative: unhandled.length, by_item: { "1001": unhandled.length } },
+        }) };
+      }
+      return null;
+    },
+  });
+  ui.state.shop = "测试店铺";
+  ui.state.tab = "watched_reviews";
+  ui.state.reviewsHandled = "all";
+  await ui.renderWatchedReviews();
+  const handle = () => ui.node("viewRoot").querySelectorAll("[data-review-handle]")[0].handlers.click();
+  const mutations = () => ui.requests.filter((r) => r.endpoint === "/api/reviews/handle").map((r) => r.body);
+  await handle();
+  assert.deepEqual(mutations().map(({ feed_id, handled }) => [feed_id, handled]), [["main", true], ["append", true]]);
+  assert.equal(ui.node("reviewsNavBadge").classList.contains("hidden"), true);
+  ui.state.reviewsHandled = "unhandled";
+  await ui.renderWatchedReviews();
+  assert.equal(ui.node("viewRoot").querySelectorAll("[data-review-handle]").length, 0);
+
+  ui.state.reviewsHandled = "all";
+  await ui.renderWatchedReviews();
+  assert.match(ui.html(), /撤销已处理/);
+  await handle();
+  assert.deepEqual(mutations().slice(2).map(({ feed_id, handled }) => [feed_id, handled]),
+    [["main", false], ["append", false], ["already", false]]);
+  assert.equal(ui.node("reviewsNavBadge").textContent, "3");
+});
+
+test("review pause codes are translated and a readable fallback is preserved", async () => {
+  for (const [reason, message] of [
+    ["login", "千牛登录已失效，请重新登录后手动刷新"],
+    ["risk", "千牛触发风控，请确认页面状态后重试"],
+    ["identity_unverified", "店铺身份未核验，请确认账号绑定后重试"],
+    ["评价上游暂不可用", "评价上游暂不可用"],
+  ]) {
+    const ui = app({ reviews: { shop: "测试店铺", items: [], sync: { paused_reason: reason } } });
+    await ui.renderWatchedReviews();
+    assert.ok(ui.html().includes(message));
+  }
+});

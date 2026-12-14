@@ -113,6 +113,28 @@ class ReviewTransportTests(unittest.TestCase):
         with self.assertRaisesRegex(reviews.ReviewFailure, "^identity_unverified$"):
             reviews._scan(transport, BINDING, set(), False)
 
+    def test_explicit_single_shop_accepts_legacy_stable_uid(self):
+        binding = reviews.ShopBinding(None, "chrome-instance", "operator-id")
+        token = {"instance": binding.instance_id, "who": {"uid": binding.uid}, "value": TOKEN["value"]}
+        page = {"instance": binding.instance_id, "who": {"uid": binding.uid}, "status": 200,
+                "text": json.dumps(EMPTY_PAGE)}
+        bridge = Mock(submit=Mock(side_effect=[token, token, page, token]))
+        transport = review_bridge._Transport(bridge, binding, review_bridge._QN)
+        self.assertEqual(reviews._scan(transport, binding, set(), False).coverage, "complete")
+
+    def test_explicit_single_shop_rejects_uid_drift_or_missing_uid(self):
+        binding = reviews.ShopBinding(None, "chrome-instance", "operator-id")
+        token = {"instance": binding.instance_id, "who": {"uid": binding.uid}, "value": TOKEN["value"]}
+        for before, after in (({"uid": binding.uid}, {"uid": "other"}), ({}, {}),
+                              ({"uid": "other"}, {"uid": "other"})):
+            with self.subTest(before=before, after=after):
+                page = result(who=before, whoAfter=after)
+                bridge = Mock(submit=Mock(side_effect=[token, token, page]))
+                transport = review_bridge._Transport(bridge, binding, review_bridge._QN)
+                with self.assertRaisesRegex(reviews.ReviewFailure, "^identity_unverified$"):
+                    reviews._scan(transport, binding, set(), False)
+                self.assertEqual(bridge.submit.call_count, 3)
+
     def test_landed_and_gateway_failures_do_not_retry(self):
         for outcome, code in (
             (result(landed="https://login.taobao.com/?private=fixture"), "login"),

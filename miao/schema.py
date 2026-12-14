@@ -334,7 +334,21 @@ CREATE INDEX review_alert_events_eligible ON review_alert_events(shop, batch_key
     WHERE silent_reason IS NULL;
 """
 
-SCHEMA_VERSION = 2
+REVIEW_BINDING_SCHEMA = """
+ALTER TABLE review_shop_bindings RENAME TO review_shop_bindings_v2;
+CREATE TABLE review_shop_bindings (
+    shop TEXT PRIMARY KEY,
+    tenant_id TEXT UNIQUE,
+    instance_id TEXT NOT NULL,
+    uid TEXT,
+    CHECK ((tenant_id IS NULL) <> (uid IS NULL))
+) WITHOUT ROWID;
+INSERT INTO review_shop_bindings (shop, tenant_id, instance_id)
+SELECT shop, tenant_id, instance_id FROM review_shop_bindings_v2;
+DROP TABLE review_shop_bindings_v2;
+"""
+
+SCHEMA_VERSION = 3
 
 
 def _run_schema(conn: sqlite3.Connection, schema: str) -> None:
@@ -370,6 +384,10 @@ def ensure_miao_schema(conn: sqlite3.Connection) -> None:
         if version == 1:
             _run_schema(conn, REVIEW_SCHEMA)
             conn.execute("PRAGMA user_version=2")
+            version = 2
+        if version == 2:
+            _run_schema(conn, REVIEW_BINDING_SCHEMA)
+            conn.execute("PRAGMA user_version=3")
 
 
 def _migrate_initial(conn: sqlite3.Connection) -> None:

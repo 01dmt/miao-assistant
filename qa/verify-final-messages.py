@@ -35,16 +35,19 @@ def roi_blocks(case, daily, hourly, expected):
     blocks = {
         "日报汇总": total,
         "日报商品明细": entitled(body.splitlines(), "付费"),
-        "小时增量": entitled(hourly_body.splitlines(), ("本时", "增量", "推广")),
-        "小时今日": entitled(hourly_body.splitlines(), "今日"),
+        "小时增量": entitled(hourly_body.splitlines(), "本时 ▸ 花费"),
+        "小时今日": entitled(hourly_body.splitlines(), "今日 ▸ GMV"),
     }
     for name, line in blocks.items():
         key = "综合ROI" if name == "日报商品明细" else "ROI"
         roi, search, crowd = expected[name]
         parsed = roi_fields(line)
-        check(f"{case}-{name}", {"line": bool(line), "total": parsed.get(key),
-                                "search": parsed.get("直通车ROI"), "crowd": parsed.get("人群ROI")},
-              {"line": True, "total": roi, "search": search, "crowd": crowd})
+        if name.startswith("小时"):
+            check(f"{case}-{name}", parsed, {"ROI": roi})
+        else:
+            check(f"{case}-{name}", {"line": bool(line), "total": parsed.get(key),
+                                    "search": parsed.get("直通车ROI"), "crowd": parsed.get("人群ROI")},
+                  {"line": True, "total": roi, "search": search, "crowd": crowd})
         checks[-1]["evidence_line"] = line
 
 
@@ -66,13 +69,10 @@ for case, common in (("normal", standard), ("rounding", rounding),
 
 for case in ("missing_ad", "unknown_mapping"):
     text = backend[case]["hourly_message"][2].splitlines()
-    markers = {"ROI": "—", "直通车ROI": "—", "人群ROI": "—"}
-    if case == "missing_ad":
-        markers["全站ROI"] = "—"
-    for label, prefix in (("小时增量", ("本时", "增量", "推广")), ("小时今日", "今日")):
+    for label, prefix in (("小时增量", "本时 ▸ 花费"), ("小时今日", "今日 ▸ GMV")):
         line = entitled(text, prefix)
         check(f"{case}-{label}-未知", {"line": bool(line), "totals": roi_fields(line)},
-              {"line": True, "totals": markers})
+              {"line": True, "totals": {"ROI": "—"}})
         checks[-1]["evidence_line"] = line
 
 _, total, body, _ = backend["missing_ad"]["daily_message"]

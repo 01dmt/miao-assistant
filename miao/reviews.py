@@ -1,7 +1,7 @@
 """Read-only review collection and the review API's SQLite contracts.
 
-Live integration uses this repository's local Chrome bridge and requires
-per-request tenant evidence. See review_bridge.py for the transport contract.
+Live integration uses this repository's local Chrome bridge. Tenant evidence
+is required unless an operator explicitly provisions a dedicated single shop.
 
 Coverage QA: a good first page establishes the baseline without backfill. An
 overlap with any previous shop-wide first-page key stops pagination, even if
@@ -69,15 +69,16 @@ class InvalidPage(ValueError):
 
 @dataclass(frozen=True)
 class ShopBinding:
-    tenant_id: str
+    tenant_id: str | None
     instance_id: str
+    uid: str | None = None
 
 
 @dataclass(frozen=True)
 class Identity:
     """Trusted current Qianniu tenant ID, selected instance and logged-in operator ID."""
 
-    tenant_id: str
+    tenant_id: str | None
     instance_id: str
     operator_id: str
 
@@ -159,8 +160,9 @@ def _mapping(value: object) -> dict:
 
 def _verify_identity(identity: Identity, binding: ShopBinding, expected: Identity | None = None) -> None:
     if (not isinstance(identity, Identity)
-            or not all(_valid_key(v) for v in (identity.tenant_id, identity.instance_id, identity.operator_id))
-            or (identity.tenant_id, identity.instance_id) != (binding.tenant_id, binding.instance_id)
+            or not _valid_key(identity.operator_id) or identity.instance_id != binding.instance_id
+            or (binding.tenant_id is not None and identity.tenant_id != binding.tenant_id)
+            or (binding.uid is not None and identity.operator_id != binding.uid)
             or (expected is not None and identity != expected)):
         raise ReviewFailure("identity_unverified")
 
@@ -171,31 +173,82 @@ def open_live_transport(binding: ShopBinding) -> AbstractContextManager[ReviewTr
     return open_transport(binding)
 
 
-def bind_shop(db_path: Path, *, shop: str, tenant_id: str, instance_id: str) -> None:
-    """Local operator provisioning with independently verified stable store ID.
+def _require_single_shop(conn: sqlite3.Connection, shop: str) -> None:
+    # Warehouse and live shops are selectable in the dashboard even without an
+    # enabled review job. An existing binding also counts as configured.
+    other_shop = conn.execute("""
+        SELECT 1 FROM (
+            SELECT shop FROM review_shop_bindings
+            UNION ALL SELECT shop FROM review_sync_state WHERE enabled=1
+            UNION ALL SELECT shop FROM watched_items WHERE enabled=1
+            UNION ALL SELECT shop FROM warehouse_batch
+            UNION ALL SELECT shop_name FROM live_item_batch
+        ) WHERE trim(shop) NOT IN ('', ?) LIMIT 1
+    """, (shop,)).fetchone()
+    if other_shop:
+        raise ReviewFailure("identity_unverified")
 
-    Provision only with stable store evidence from the approved Qianniu context.
-    Rebinding to another Chrome instance is allowed for the same tenant. Use a
-    distinct local shop key for a different tenant, even if the operator is shared.
+    setting = conn.execute("SELECT value_json FROM miao_settings WHERE key='auth_config'").fetchone()
+    if setting:
+        auth = json.loads(setting[0])
+        if not isinstance(auth, dict) or ("profiles" in auth and not isinstance(auth["profiles"], dict)):
+            raise ReviewFailure("identity_unverified")
+        profiles = [auth, *auth.get("profiles", {}).values()]
+        configured_ids = set()
+        for profile in profiles:
+            if not isinstance(profile, dict):
+                raise ReviewFailure("identity_unverified")
+            configured = str(profile.get("shop") or "").strip()
+            if configured and configured != shop:
+                raise ReviewFailure("identity_unverified")
+            if profile.get("shop_uid"):
+                configured_ids.add(str(profile["shop_uid"]).strip())
+        if len(configured_ids) > 1:
+            raise ReviewFailure("identity_unverified")
+
+
+def bind_shop(db_path: Path, *, shop: str, instance_id: str, tenant_id: str | None = None,
+              uid: str | None = None, single_shop: bool = False) -> None:
+    """Provision verified tenant evidence or an explicitly dedicated operator.
+
+    For UID mode, independently confirm that the Qianniu principal serves
+    this one shop. Never populate uid from an unverified first response.
     """
     shop = _key(shop, "shop")
-    binding = ShopBinding(_key(tenant_id, "tenant_id"), _key(instance_id, "instance_id"))
+    instance_id = _key(instance_id, "instance_id")
+    if tenant_id is not None:
+        if uid is not None or single_shop:
+            raise ValueError("店铺 ID 和单店 UID 绑定不能同时配置")
+        binding = ShopBinding(_key(tenant_id, "tenant_id"), instance_id)
+    elif single_shop is True:
+        binding = ShopBinding(None, instance_id, _key(uid, "uid"))
+    else:
+        raise ValueError("未提供店铺 ID，UID 绑定需要显式确认单店模式")
     with collection_lock(db_path), write_connection(db_path) as conn:
         ensure_miao_schema(conn)
         with immediate_transaction(conn):
             current = _read_binding(conn, shop)
-            if (current is not None and current.tenant_id != binding.tenant_id) or conn.execute(
+            if binding.uid is not None:
+                try:
+                    _require_single_shop(conn, shop)
+                except ReviewFailure:
+                    raise ValueError("存在其他店铺或店铺配置无法核验，必须绑定店铺 ID") from None
+            if (current is not None and (
+                (current.tenant_id is not None and current.tenant_id != binding.tenant_id)
+                or (binding.uid is not None and current.uid != binding.uid)
+            )) or conn.execute(
                 "SELECT 1 FROM review_shop_bindings WHERE tenant_id=? AND shop<>?", (binding.tenant_id, shop),
             ).fetchone():
                 raise ValueError("评价店铺已绑定其他店铺标识")
             conn.execute("""
-                INSERT INTO review_shop_bindings VALUES (?, ?, ?)
-                ON CONFLICT(shop) DO UPDATE SET instance_id=excluded.instance_id
-            """, (shop, binding.tenant_id, binding.instance_id))
+                INSERT INTO review_shop_bindings (shop, tenant_id, instance_id, uid) VALUES (?, ?, ?, ?)
+                ON CONFLICT(shop) DO UPDATE SET tenant_id=excluded.tenant_id,
+                    instance_id=excluded.instance_id, uid=excluded.uid
+            """, (shop, binding.tenant_id, binding.instance_id, binding.uid))
 
 
 def _read_binding(conn: sqlite3.Connection, shop: str) -> ShopBinding | None:
-    row = conn.execute("SELECT tenant_id, instance_id FROM review_shop_bindings WHERE shop=?", (shop,)).fetchone()
+    row = conn.execute("SELECT tenant_id, instance_id, uid FROM review_shop_bindings WHERE shop=?", (shop,)).fetchone()
     return ShopBinding(*row) if row else None
 
 
@@ -610,9 +663,13 @@ class ReviewService:
 
     def _collect(self, shop: str, run_id: str, start_state: sqlite3.Row) -> str:
         with read_connection(self.db_path) as conn:
+            conn.execute("BEGIN")
             binding = _read_binding(conn, shop)
-        if binding is None or not _valid_key(binding.tenant_id) or not _valid_key(binding.instance_id):
-            raise ReviewFailure("binding_required")
+            if (binding is None or not _valid_key(binding.instance_id)
+                    or not _valid_key(binding.tenant_id or binding.uid)):
+                raise ReviewFailure("binding_required")
+            if binding.uid is not None:
+                _require_single_shop(conn, shop)
         anchors = {tuple(key) for key in json.loads(start_state["anchors_json"])}
         with self.transport_factory(binding) as transport:
             result = _scan(transport, binding, anchors, start_state["baseline_at"] is not None)
@@ -622,6 +679,8 @@ class ReviewService:
         with write_connection(self.db_path, background=True, row_factory=sqlite3.Row) as conn, immediate_transaction(conn):
             if _read_binding(conn, shop) != binding:
                 raise ReviewFailure("binding_changed")
+            if binding.uid is not None:
+                _require_single_shop(conn, shop)
             state = _state(conn, shop)
             if state["config_generation"] != start_state["config_generation"]:
                 raise ReviewFailure("config_changed")

@@ -503,9 +503,12 @@ def assess_reports(out, backend, browser, check):
               all(re.search(r"ROI\s*[:：]?\s*" + re.escape(expected[2]) + r"(?!\d)", text) for text in msg))
         if label in ("standard", "half-up"):
             channels = [(ch, v) for ch, v in zip(("直(?:通车)?", "人(?:群(?:推广)?)?"), expected[:2]) if v]
-            check("R-" + label + "-message-channels", msg, [v for _, v in channels],
-                  all(all(re.search(ch + r"[^\n·/]{0,32}(?<![\d.])" + re.escape(v) + r"(?!\d)",
-                                    text) for ch, v in channels) for text in msg))
+            check("R-" + label + "-message-channels", msg, "日报保留渠道 ROI，紧凑小时报两行仅显示总 ROI",
+                  all(re.search(ch + r"[^\n·/]{0,32}(?<![\d.])" + re.escape(v) + r"(?!\d)", msg[0])
+                      for ch, v in channels)
+                  and all("本时 ▸ 花费" in text and "今日 ▸ GMV" in text
+                          and len(re.findall(r"(?<!\S)ROI " + re.escape(expected[2]) + r"(?!\d)", text)) == 2
+                          and not re.search(r"(?:直通车|人群|全站)ROI", text) for text in msg[1:]))
     for name in ("normal", "zero_spend"):
         b, day, hour, _, page, record = evidence(name)
         views = ("daily", "cumulative", "delta")
@@ -571,8 +574,9 @@ def assess_reports(out, backend, browser, check):
               f"08:00 → 10:00 promotion; {rank_window} item; 09:00 missing promotion",
               bool(re.search(interval, hour.get("ad_window") or "")) and hour.get("rank_window") == rank_window
               and "09:00" in ad_missing and (name != "gap" or "09:00" in missing))
-        check("R-" + name + "-presentation", [delta, text], "explicit 08:00 → 10:00 across the missing slot",
-              bool(re.search(interval, delta)) and bool(re.search(interval, text)))
+        check("R-" + name + "-presentation", [delta, text], "页面标出缺口区间，紧凑小时报保留花费与当日费比",
+              bool(re.search(interval, delta)) and "本时 ▸ 花费¥80 · ROI 3.13" in text
+              and "今日 ▸ GMV¥1,000 · ROI 2.50 · 费比20.0%" in text)
         dv = hour.get("delta", {})
         roi_cells = page.get("delta", {}).get("headers", {})
         kpis = page.get("delta", {}).get("kpis", {})
@@ -628,7 +632,7 @@ def assess_reports(out, backend, browser, check):
         displayed_blank = all(headers.get(k) == "—" for k in ("ROI", "直通车ROI", "费比"))
         if view == "delta":
             # The hourly notification shows fee ratio in the cumulative section only.
-            message_blank = bool(re.search(r"花费¥0 · ROI — · 直通车ROI —", message))
+            message_blank = "本时 ▸ 花费¥0 · ROI — · 实付0人" in message
             csv_ok = True
         else:
             message_blank = bool(re.search(r"费¥0 · 费比— · ROI — · 直通车ROI —", message)) and bool(

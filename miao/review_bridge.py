@@ -1,9 +1,9 @@
 """Qianniu read-only review transport over the local Chrome extension bridge.
 
-Each token and list result must include the bound instance and who/whoAfter
-objects with uid and an independently observed active tenant_id. The extension
-must sample both tenant IDs even when the operator remains unchanged. The 0.10.0
-route-only extension does not yet supply that evidence.
+Each token and list result must include the bound instance and operator UID.
+Tenant bindings require independent active tenant_id evidence both before and
+after the request. An explicitly dedicated single-shop UID binding can use
+0.10.0's protocol, which omits whoAfter when its two UID reads agree.
 
 MIAO_REVIEW_TOKEN_LAUNCH=myseller moves only the signing-token read to the
 existing myseller launch page. The list POST always uses the qn-only whitelist.
@@ -23,7 +23,10 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 import uuid
 
 from .collection_lock import try_acquire_file_lock
-from .reviews import Identity, LOGIN_CODES, MAX_PAGES, PAGE_SIZE, PageReply, ReviewFailure, RISK_CODES, ShopBinding
+from .reviews import (
+    Identity, LOGIN_CODES, MAX_PAGES, PAGE_SIZE, PageReply, ReviewFailure, RISK_CODES, ShopBinding,
+    _valid_key, _verify_identity,
+)
 
 _MIN_VERSION = (0, 10, 0)
 _PORTS = range(47831, 47841)
@@ -278,22 +281,20 @@ class _Transport:
         if not isinstance(before, dict):
             raise ReviewFailure("identity_unverified")
         uid = before.get("uid")
-        after = reply.get("whoAfter")
         if uid == "" and "whoAfter" not in reply:
             raise ReviewFailure("login")
-        # Older extensions report operator ID and omit whoAfter when it stays
-        # the same. That cannot detect tenant changes under the same operator.
-        if (not isinstance(after, dict)
-                or not isinstance(uid, str) or not re.fullmatch(r"[^\s\x00-\x1f\x7f]{1,160}", uid)
-                or after.get("uid") != uid
-                or before.get("tenant_id") != self._binding.tenant_id
-                or after.get("tenant_id") != self._binding.tenant_id):
+        after = reply.get("whoAfter", before if self._binding.uid is not None else None)
+        if not isinstance(after, dict):
             raise ReviewFailure("identity_unverified")
-        identity = Identity(self._binding.tenant_id, self._binding.instance_id, uid)
-        if self._account is not None and self._account != identity:
+        tenant = before.get("tenant_id")
+        if (tenant is not None and not _valid_key(tenant)) or after.get("tenant_id") != tenant:
             raise ReviewFailure("identity_unverified")
+        identity = Identity(tenant, self._binding.instance_id, uid)
+        after_identity = Identity(tenant, self._binding.instance_id, after.get("uid"))
+        _verify_identity(identity, self._binding, self._account)
+        _verify_identity(after_identity, self._binding, identity)
         self._account = identity
-        return identity, identity
+        return identity, after_identity
 
     def _token_and_identity(self) -> tuple[str, Identity]:
         reply = self._bridge.submit({"launch": self._token_launch, "cookie": _TOKEN})

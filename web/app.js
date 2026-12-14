@@ -8075,6 +8075,15 @@
     return `<span class="badge">未识别</span>`;
   }
 
+  function reviewStatusMessage(reason) {
+    switch (reason) {
+      case "login": return "千牛登录已失效，请重新登录后手动刷新";
+      case "risk": return "千牛触发风控，请确认页面状态后重试";
+      case "identity_unverified": return "店铺身份未核验，请确认账号绑定后重试";
+      default: return reason;
+    }
+  }
+
   function buildReviewQueryParams(cursor = "", shopOverride = "") {
     const shop = shopOverride || resolveReviewsShop();
     const params = {
@@ -8155,7 +8164,7 @@
           renderWatchedReviewsDom();
           if (notifyOnDone) {
             if (data.sync?.last_error) {
-              showToast(`评价同步完成，但存在提示：${data.sync.last_error}`, "error");
+              showToast(`评价同步失败：${reviewStatusMessage(data.sync.last_error)}`, "error");
             } else if (!stillRunning) {
               showToast("最新评价已刷新", "success");
             } else {
@@ -8234,27 +8243,33 @@
     }
   }
 
-  async function handleReviewToggle(feedId, rateType, currentHandled) {
-    const nextHandled = !currentHandled;
-    const res = await postJson("/api/reviews/handle", {
-      shop: resolveReviewsShop(),
-      feed_id: feedId,
-      rate_type: rateType || "main",
+  async function handleReviewToggle(group) {
+    const rows = [group.row, ...group.appends];
+    const nextHandled = !rows.every((row) => row.handled);
+    const targets = rows.filter((row) => Boolean(row.handled) !== nextHandled);
+    const shop = resolveReviewsShop();
+    const tab = state.tab;
+    const results = await Promise.allSettled(targets.map((row) => postJson("/api/reviews/handle", {
+      shop,
+      feed_id: row.feed_id,
+      rate_type: row.rate_type || "main",
       handled: nextHandled,
-    });
-    const matched = (state.reviewsItems || []).find(
-      (r) => String(r.feed_id) === String(feedId) && (r.rate_type || "main") === (rateType || "main"),
-    );
-    if (matched) {
+    })));
+    if (resolveReviewsShop() !== shop || state.tab !== tab) return;
+    for (const [index, outcome] of results.entries()) {
+      if (outcome.status !== "fulfilled") continue;
+      const target = targets[index];
+      const matched = (state.reviewsItems || []).find(
+        (row) => row.feed_id === target.feed_id && row.rate_type === target.rate_type,
+      );
+      if (!matched || Boolean(matched.handled) === nextHandled) continue;
       matched.handled = nextHandled;
-      matched.handled_at = res?.handled_at ?? (nextHandled ? new Date().toISOString() : null);
-    }
-    if (res?.counts) {
-      state.reviewsCounts = res.counts;
-    } else if (matched) {
+      matched.handled_at = outcome.value?.handled_at ?? null;
       adjustLocalReviewCounts(matched, nextHandled);
     }
     renderWatchedReviewsDom();
+    const failure = results.find((outcome) => outcome.status === "rejected");
+    if (failure) throw failure.reason;
     showToast(nextHandled ? "已标记为已处理" : "已撤销已处理标记", "success");
   }
 
@@ -8299,13 +8314,13 @@
 
     const statusAlerts = [];
     if (sync.paused_reason) {
-      statusAlerts.push(`<span class="reviews-status-alert is-danger"><span class="badge red">已暂停</span><span>${esc(sync.paused_reason)}</span></span>`);
+      statusAlerts.push(`<span class="reviews-status-alert is-danger"><span class="badge red">已暂停</span><span>${esc(reviewStatusMessage(sync.paused_reason))}</span></span>`);
     }
     if (hasCoverageGap) {
       statusAlerts.push(`<span class="reviews-status-alert is-warn"><span class="badge amber">覆盖缺口</span><span>${esc(coverageDetail)}</span></span>`);
     }
     if (sync.last_error) {
-      statusAlerts.push(`<span class="reviews-status-alert is-danger"><span class="badge red">同步异常</span><span title="${esc(sync.last_error)}">${esc(sync.last_error)}</span></span>`);
+      statusAlerts.push(`<span class="reviews-status-alert is-danger"><span class="badge red">同步异常</span><span title="${esc(sync.last_error)}">${esc(reviewStatusMessage(sync.last_error))}</span></span>`);
     }
     const statusAlertsHtml = statusAlerts.length
       ? `<div class="reviews-status-alerts">${statusAlerts.join("")}</div>`
@@ -8388,7 +8403,7 @@
     };
 
     const groups = groupReviewsForDisplay(items);
-    const cardsHtml = groups.map((g) => {
+    const cardsHtml = groups.map((g, index) => {
       const row = g.row;
       const appends = g.appends || [];
       const isStandaloneAppend = g.kind === "standalone_append";
@@ -8399,7 +8414,7 @@
       const shortName = watched?.alias || watched?.title || row.item_title || `商品 ${row.item_id || ""}`;
       const fullTitle = watched?.title || row.item_title || row.item_id || "";
 
-      // Pick primary actionable row: default to main; if main isn't negative but an append is negative, target that append
+      // Prefer a negative row for the card's metadata.
       let primaryRow = row;
       if (hasMergedAppends && row.emotion !== "negative") {
         const negAppend = appends.find((a) => a.emotion === "negative");
@@ -8411,7 +8426,7 @@
       const effectiveEmotion = anyNegative
         ? "negative"
         : (anyPending ? "pending" : row.emotion);
-      const isHandled = Boolean(primaryRow.handled);
+      const isHandled = [row, ...appends].every((review) => review.handled);
 
       const displayTime = formatReviewTime(
         hasMergedAppends ? (appends[0]?.occurred_at || row.occurred_at) : row.occurred_at,
@@ -8483,9 +8498,7 @@
             </div>
             <div class="review-foot-actions">
               <button type="button" class="btn review-handle-btn ${isHandled ? "is-done" : ""}"
-                data-review-handle="${esc(primaryRow.feed_id)}"
-                data-rate-type="${esc(primaryRow.rate_type || "main")}"
-                data-handled="${isHandled ? "1" : "0"}">
+                data-review-handle="${index}">
                 ${isHandled ? "撤销已处理" : "✓ 标记已处理"}
               </button>
               ${qnUrl
@@ -8628,12 +8641,9 @@
 
     root.querySelectorAll("[data-review-handle]").forEach((btn) => {
       btn.addEventListener("click", async () => {
-        const feedId = btn.dataset.reviewHandle;
-        const rateType = btn.dataset.rateType || "main";
-        const curHandled = btn.dataset.handled === "1";
         btn.disabled = true;
         try {
-          await handleReviewToggle(feedId, rateType, curHandled);
+          await handleReviewToggle(groups[Number(btn.dataset.reviewHandle)]);
         } catch (err) {
           btn.disabled = false;
           showToast("更新处理状态失败：" + formatApiError(err), "error");
