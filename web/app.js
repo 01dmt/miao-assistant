@@ -1651,7 +1651,7 @@
                 : (marketRank.has_today_data ? `<span class="badge green">今日已同步</span>` : "")}
             </div>
             <div class="card-sub">
-              市场（普惠版）搜索人气榜 · 日 / 近 7 天 / 近 30 天各最多 300 条（点击标题分析自动同步当日数据，已有缓存自动跳过）
+              市场（普惠版）搜索人气榜 · 日 / 近 7 天 / 近 30 天各最多 300 条（拉取标题数据时顺便同步当日榜单，已有缓存自动跳过；平时查看不自动拉取）
               ${marketRank.observed_at ? ` · 最近拉取 ${esc(shortTs(marketRank.observed_at))}` : ""}
               ${state.marketRankError ? ` · <span style="color:var(--red);">同步失败：${esc(state.marketRankError)}</span>` : ""}
             </div>
@@ -1854,13 +1854,17 @@
       if (!activeItem) return;
       if (btnEl) { btnEl.disabled = true; btnEl.textContent = "下载搜索词并拉取标题中..."; }
       try {
-        await postJson("/api/title/fetch", {
+        const fetched = await postJson("/api/title/fetch", {
           shop: state.shop,
           item_id: activeItem.item_id,
           start: win.start,
           end: win.end,
         });
         await renderWatchedTitle();
+        const latestRank = fetched?.market_search_rank || marketRank;
+        if (!latestRank?.has_today_data && !state.marketRankSyncing) {
+          void triggerMarketRankFetch(false, latestRank?.cate_id);
+        }
       } catch (err) {
         alert("拉取标题数据失败：" + err.message);
         await renderWatchedTitle();
@@ -1954,7 +1958,7 @@
       }
     }));
 
-    const triggerMarketRankFetch = async (forceFetch = false) => {
+    const triggerMarketRankFetch = async (forceFetch = false, cateIdOverride = undefined) => {
       if (!activeItem || state.marketRankSyncing) return;
       state.marketRankSyncing = true;
       state.marketRankError = "";
@@ -1963,7 +1967,7 @@
         const res = await postJson("/api/title/search_rank/fetch", {
           shop: data.shop || state.shop,
           item_id: activeItem.item_id,
-          cate_id: marketRank.cate_id || undefined,
+          cate_id: cateIdOverride || marketRank.cate_id || undefined,
           force: forceFetch,
         });
         state.marketRankSyncing = false;
@@ -1999,12 +2003,6 @@
     });
     $("fetchMarketRankBtn")?.addEventListener("click", () => triggerMarketRankFetch(true));
     $("emptyFetchMarketRankBtn")?.addEventListener("click", () => triggerMarketRankFetch(true));
-
-    const autoSyncKey = `${_isoDaysAgo(0)}:${marketRank.cate_id || activeItem?.item_id || ""}`;
-    if (activeItem && !marketRank.has_today_data && !state.marketRankSyncing && !state.marketRankAutoTried[autoSyncKey]) {
-      state.marketRankAutoTried[autoSyncKey] = true;
-      triggerMarketRankFetch(false);
-    }
   }
 
   function _isoDaysAgo(daysAgo) {
