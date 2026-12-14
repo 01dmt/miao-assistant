@@ -16,11 +16,11 @@ import time
 import traceback
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 from miao import collector, notify, query, server
 from miao.schema import ensure_miao_schema
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from reused import probe as source
+from qa.reused import probe as source
 
 DAY, LIVE, ITEM, SHOP = source.DAY, source.LIVE, source.ITEM, source.SHOP
 CHANNELS = ("qa-daily-a", "qa-daily-b")
@@ -62,7 +62,7 @@ def isolation():
     if Path.home() != Path(os.environ["HOME"]) or not Path.home().name == "home":
         raise RuntimeError("Synthetic HOME is required")
     try:
-        os.listdir("/Users/liman/Library/Application Support/orca")
+        os.listdir(os.environ["QA_HOST_HOME"])
     except PermissionError:
         pass
     else:
@@ -300,8 +300,15 @@ def routes(db, has_alert, check):
     config(db, {"brief": ["hourly_report"], "alert": ["hourly_alert"],
                 "both": ["hourly_report", "hourly_alert"]})
     events = []
-    sync_input = {"status": "ok", "shop": SHOP, "started_at": f"{DAY}T10:00:00+08:00"}
-    with fake_integrations(send=capture(events)):
+    started_at = f"{DAY}T10:00:00+08:00"
+    sync_input = {"status": "ok", "shop": SHOP, "started_at": started_at}
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromisoformat(started_at).astimezone(tz)
+
+    with fake_integrations(send=capture(events)), patch.object(notify, "datetime", Clock):
         notify.notify_hourly_sync_result(db, sync_input, trigger="manual")
         check(prefix + "-manual", len(events), 0, not events)
         notify.notify_hourly_sync_result(db, sync_input, trigger="schedule")

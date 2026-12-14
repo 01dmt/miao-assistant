@@ -6,6 +6,7 @@ import sqlite3
 from tempfile import TemporaryDirectory
 import threading
 import unittest
+from urllib.parse import urlencode
 
 from miao import collector, db, notify, query, schema, server
 
@@ -226,13 +227,14 @@ class WatchedOrderTests(unittest.TestCase):
         self.assertEqual(data["shop"], SHOP)
         self.assertEqual([(r["item_id"], r["sort_order"]) for r in data["items"]],
                          [("104", 0), ("101", 1), ("102", 2), ("103", 3)])
-        self.assertEqual(set(data), set(get("/api/watched")[1]))
+        self.assertEqual(get("/api/watched"), (200, data))
 
         # 多店铺隔离
         status, data = post({"action": "reorder", "shop": OTHER_SHOP, "item_ids": ["103"]})
         self.assertEqual(status, 200)
         self.assertEqual(data["shop"], OTHER_SHOP)
         self.assertEqual([(r["item_id"], r["sort_order"]) for r in data["items"]], [("103", 0)])
+        self.assertEqual(get("/api/watched?" + urlencode({"shop": OTHER_SHOP})), (200, data))
         self.assertEqual(self.sort_orders(enabled_only=True),
                          [("104", 0), ("101", 1), ("102", 2), ("103", 3)])
 

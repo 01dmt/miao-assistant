@@ -5,6 +5,7 @@
 set -eu
 qa_dir=${0:A:h}
 repo_dir=${qa_dir:h}
+host_home=${HOME:A}
 cd "$repo_dir"
 
 qa_python=${PYTHON_BIN:-}
@@ -49,7 +50,7 @@ run_suite() {
     TMPDIR="$area/tmp" XDG_CONFIG_HOME="$area/config" XDG_CACHE_HOME="$area/tmp" TZ=Asia/Shanghai \
     MIAO_DB="$area/unused.sqlite" MIAO_SYCM_ROOT="$area/empty-sycm" \
     MIAO_ALIMAMA_ROOT="$area/empty-alimama" PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 \
-    /usr/bin/sandbox-exec -f "$qa_dir/loopback.sb" -D "QA_REPO=$repo_dir" "$@" \
+    /usr/bin/sandbox-exec -f "$qa_dir/loopback.sb" -D "QA_REPO=$repo_dir" -D "QA_HOST_HOME=$host_home" "$@" \
     > "$area/test.log" 2>&1 || result=$?
   printf '%s\n' "$result" > "$area/exit.txt"
   tail -12 "$area/test.log"

@@ -5,6 +5,7 @@
 set -eu
 qa_dir=${0:A:h}
 repo_dir=${qa_dir:h}
+host_home=${HOME:A}
 cd "$repo_dir"
 label=${1:-candidate}
 [[ "$label" =~ '^[A-Za-z0-9_-]+$' ]] || exit 64
@@ -47,7 +48,7 @@ printf 'Evidence: %s\n' "$out"
   XDG_CONFIG_HOME="$out/config" XDG_CACHE_HOME="$out/tmp" TZ=Asia/Shanghai \
   MIAO_DB="$out/unused-default.sqlite" MIAO_SYCM_ROOT="$out/empty-sycm" \
   MIAO_ALIMAMA_ROOT="$out/empty-alimama" PYTHONDONTWRITEBYTECODE=1 \
-  PYTHONNOUSERSITE=1 PYTHONPATH="$repo_dir" QA_NODE="$qa_node" \
-  /usr/bin/sandbox-exec -f "$qa_dir/loopback.sb" -D "QA_REPO=$repo_dir" \
+  PYTHONNOUSERSITE=1 PYTHONPATH="$repo_dir" QA_NODE="$qa_node" QA_HOST_HOME="$host_home" \
+  /usr/bin/sandbox-exec -f "$qa_dir/loopback.sb" -D "QA_REPO=$repo_dir" -D "QA_HOST_HOME=$host_home" \
   "$qa_python" "$qa_dir/regression.py" "$out" "${2:-all}" |& tee "$out/run.log"
 exit ${pipestatus[1]}

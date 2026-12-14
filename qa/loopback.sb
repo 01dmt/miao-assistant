@@ -6,11 +6,8 @@
 (allow network-outbound (remote ip "localhost:*"))
 (allow network-bind network-inbound
   (local unix-socket (regex #"/com\.google\.Chrome\.[A-Za-z0-9]+/SingletonSocket$")))
-(deny file-read* file-write* (subpath "/Users/liman"))
-(allow file-read-metadata
-  (literal "/Users/liman" "/Users/liman/orca" "/Users/liman/orca/workspaces"
-           "/Users/liman/orca/workspaces/miao-assistant"
-           "/Users/liman/Developer" "/Users/liman/Developer/miao-assistant"))
+(deny file-read* file-write* (subpath (param "QA_HOST_HOME")))
+(allow file-read-metadata (subpath (param "QA_HOST_HOME")))
 (allow file-read* (subpath (param "QA_REPO")))
 (deny file-read* file-write* (subpath (string-append (param "QA_REPO") "/data")))
 (allow file-write* (subpath (string-append (param "QA_REPO") "/qa/evidence")))

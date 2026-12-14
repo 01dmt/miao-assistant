@@ -1,11 +1,12 @@
 # 喵助理独立 QA 回归（仓库内归档）
 
 本目录是从独立 QA worktree 提升进版本库的回归资产：启动器、用例脚本、沙箱配置与历史报告。
-脚本从**仓库根目录**运行，证据写入 `qa/evidence/`（已在 `.gitignore` 中忽略，不入库）。
+示例从仓库根目录运行。也可从其他目录调用脚本，启动器会定位自身所在的工作树。证据写入 `qa/evidence/`（已在 `.gitignore` 中忽略）。
 
 ## 前置依赖
 
-- macOS（依赖系统 `/usr/bin/sandbox-exec` 做断网与目录隔离）与已安装的 Google Chrome；
+- macOS（依赖系统 `/usr/bin/sandbox-exec` 做断网与目录隔离）；
+- Google Chrome（仅独立回归的 `all` 和 `reports` 需要，使用独立临时配置）；
 - Python **3.12+**（3.9 跑不动 `tests/` 里的 `TestCase.enterContext`）；
 - Node（跑 `tests/test_report_frontend.cjs`）；
 - 无第三方依赖，不需要 `pip install` / `npm install`。
@@ -22,7 +23,7 @@ PYTHON_BIN=/usr/local/bin/python3.12 NODE_BIN=/usr/local/bin/node ./qa/run.sh my
 # 1) 仓库自带测试（Python unittest 全量 + Node 前端测试），纯离线沙箱，退出码 0 即通过
 ./qa/repo-tests.sh
 
-# 2) 独立回归（全量 104 项断言 + Chromium 真实页面），<标签> 只允许字母数字下划线连字符
+# 2) 独立回归（合成数据库、测试专用回环服务和独立 Chromium），<标签> 只允许字母数字下划线连字符
 ./qa/run.sh <标签>                 # 等价于 ./qa/run.sh <标签> all
 ./qa/run.sh <标签> scheduler       # 只跑调度/通知时序
 ./qa/run.sh <标签> reports         # 只跑指标、消息与导出
@@ -42,6 +43,7 @@ python3.12 qa/verify-final-messages.py qa/evidence/<标签>-<HEAD>-<时间戳>
 | `qa/run.sh` | 独立回归启动器：建证据目录 → 在 `sandbox-exec` + 空环境里跑 `regression.py` |
 | `qa/repo-tests.sh` | 仓库自带测试启动器：Python 全量 unittest 与 Node 前端测试并行，各自留日志 |
 | `qa/regression.py` | 回归用例主体（调度时序、通知去重、指标与展示、分页等断言） |
+| `qa/reused/probe.py` | 合成 SQLite 商品、小时快照和推广数据夹具 |
 | `qa/browser.cjs` | 受控 Chromium 驱动（DevTools 管道），由 `regression.py` 通过 `QA_NODE` 调起 |
 | `qa/verify-final-messages.py` | 从一次证据目录里核对最终消息区块 |
 | `qa/loopback.sb` | macOS 沙箱配置：禁网（仅允许回环与 Chromium SingletonSocket），仓库可读、只允许写 `qa/evidence/` |
@@ -73,6 +75,6 @@ python3.12 qa/verify-final-messages.py qa/evidence/<标签>-<HEAD>-<时间戳>
 
 ## 运行边界
 
-启动器使用空环境、合成 HOME／数据库／采集工具目录和独立 Chrome 配置。macOS 沙箱封锁非回环连接及实际用户配置目录，测试启动时检查远端文档保留地址在内核层返回 `EPERM`，同时验证真实 Orca 配置目录不可读取。应用服务器仅绑定随机 IPv4 回环端口并拒绝 POST。独立浏览器通过 DevTools 管道受控，沙箱允许 Chromium 启动所需的本机 SingletonSocket 绑定，页面 CSP 限制资源和 API 为当前回环来源。各集成的采集与发送均替换为可审计合成输入。
+启动器使用空环境、合成 HOME／数据库／采集工具目录和独立 Chrome 配置。macOS 沙箱封锁非回环连接并限制对启动环境 HOME 的访问，放行当前工作树源码和证据目录，封锁仓库 `data/`。独立回归启动时检查对文档保留地址的连接在内核层返回 `EPERM`，并验证启动环境 HOME 无法列出。测试 HTTP 服务仅绑定随机 IPv4 回环端口并拒绝 POST。独立浏览器通过 DevTools 管道受控，沙箱允许 Chromium 启动所需的本机 SingletonSocket 绑定，页面 CSP 限制资源和 API 为当前回环来源。采集与发送均替换为合成输入及模拟传输。
 
-负修订只核查签名差值保留和对应出口实际值，最终分母、分子和合计口径待产品确认（口径落定后在 PR-D 统一更新断言）。订单标记属于测试夹具，数据源为计划级聚合，不能验证真实重叠订单的判重、渠道归因及共享计划跨商品分配规则。15 日归因窗口来自本基线日结采集的正式 scope，合成查询同时提供 1 日和 30 日的数据以识别串窗。真实上游分页参数、真实调度环境、真实采集和收件不在本次隔离测试范围内。
+负修订用例核查带符号数据保留、受影响的 ROI 和费比在页面与消息中显示 `—`，以及日报 CSV 对应比率留空。小时路由用例将合成时钟固定在样本时点，单元测试另覆盖 90 分钟投递窗口。订单标记属于测试夹具，数据源为计划级聚合，真实重叠订单判重、渠道归因及共享计划跨商品分配无法由这些夹具验证。15 日归因窗口来自基线日结采集的正式 scope，合成查询同时提供 1 日和 30 日的数据以识别串窗。真实上游分页参数、实际调度环境、平台采集和收件均在隔离测试范围之外。
