@@ -8322,7 +8322,7 @@
       if (!g) continue;
       const rows = [g.row, ...(Array.isArray(g.appends) ? g.appends : [])];
       for (const row of rows) {
-        if (!row || row.handled || !row.feed_id) continue;
+        if (!row || row.handled || !row.feed_id || !isReviewActionable(row)) continue;
         const rateType = row.rate_type || "main";
         const keyId = `${rateType}:${row.feed_id}`;
         if (seen.has(keyId)) continue;
@@ -8941,7 +8941,7 @@
               待识别${countsInfo.unhandledPending > 0 ? ` <span class="reviews-seg-badge is-blue">${countsInfo.unhandledPending}</span>` : ""}
             </button>
             <button type="button" class="pill ${filter === "media" ? "active" : ""}" data-review-filter="media">
-              带图/追评${countsInfo.unhandledMedia > 0 ? ` <span class="reviews-seg-badge is-amber">${countsInfo.unhandledMedia}</span>` : ""}
+              带图/视频${countsInfo.unhandledMedia > 0 ? ` <span class="reviews-seg-badge is-amber">${countsInfo.unhandledMedia}</span>` : ""}
             </button>
             <button type="button" class="pill ${filter === "all" ? "active" : ""}" data-review-filter="all">全部最新</button>
           </div>
@@ -9045,7 +9045,7 @@
       if (e.target === confirmDialog) closeConfirmDialog();
     });
     $("reviewHandleAllConfirmBtn")?.addEventListener("click", async () => {
-      const keysToSubmit = pendingBatchKeys.length ? pendingBatchKeys : collectVisibleUnhandledReviewKeys(groups, 100);
+      const keysToSubmit = pendingBatchKeys;
       pendingBatchKeys = [];
       closeConfirmDialog();
       await handleAllVisibleReviews(keysToSubmit);

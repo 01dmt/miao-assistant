@@ -1548,7 +1548,7 @@ test("AI config renders review_sentiment scene card, shows unbound hint, and sav
     },
     default_runtime: { ai_ready: true, effective_instance_id: "ds_1", effective_instance_name: "DeepSeek 主力", effective_model: "deepseek-chat" },
     title_search_runtime: { ai_ready: true, effective_instance_id: "ds_1", effective_instance_name: "DeepSeek 主力", effective_model: "deepseek-chat" },
-    review_sentiment_runtime: { ai_ready: false, effective_instance_id: "", effective_instance_name: "", effective_model: "" },
+    review_sentiment_runtime: { ai_ready: false, effective_instance_id: "", effective_instance_name: "", effective_provider: "", effective_model: "" },
     last_test: null,
     password_protected: true,
   };
@@ -1572,9 +1572,10 @@ test("AI config renders review_sentiment scene card, shows unbound hint, and sav
               ai_ready: true,
               effective_instance_id: boundInst.id,
               effective_instance_name: boundInst.name,
+              effective_provider: boundInst.type,
               effective_model: aiPayloadState.config.scene_models.review_sentiment || boundInst.config.model,
             }
-          : { ai_ready: false, effective_instance_id: "", effective_instance_name: "", effective_model: "" };
+          : { ai_ready: false, effective_instance_id: "", effective_instance_name: "", effective_provider: "", effective_model: "" };
         return { ok: true, status: 200, json: async () => ({ ok: true }) };
       }
       return null;
@@ -1647,7 +1648,10 @@ test("watched reviews V1.1 displays actionable/pending counts, 4-segment filters
         unhandled_pending: 1,
         unhandled_media: 2,
         unhandled_non_positive: 2,
-        by_item: { "1001": 3, "1002": 1 },
+        by_item: {
+          "1001": { unhandled_actionable: 3, unhandled_pending: 0, unhandled_media: 2, unhandled_non_positive: 2 },
+          "1002": 1,
+        },
       },
     },
   });
@@ -1668,10 +1672,13 @@ test("watched reviews V1.1 displays actionable/pending counts, 4-segment filters
   assert.match(html, /· 含待识别 <strong class="reviews-pending-num">1<\/strong>/);
   assert.match(html, /data-review-filter="actionable"[\s\S]*?待处理[\s\S]*?4/);
   assert.match(html, /data-review-filter="pending"[\s\S]*?待识别[\s\S]*?1/);
-  assert.match(html, /data-review-filter="media"[\s\S]*?带图\/追评[\s\S]*?2/);
+  assert.match(html, /data-review-filter="media"[\s\S]*?带图\/视频[\s\S]*?2/);
   assert.match(html, /data-review-filter="all">全部最新/);
   assert.match(html, /data-review-handled="unhandled">未通过/);
   assert.match(html, /data-review-handled="all">含已通过/);
+  assert.match(html, /data-review-pick-item="1001"[\s\S]*?class="badge red">3</);
+  assert.match(html, /data-review-pick-item="1002"[\s\S]*?class="badge red">1</);
+  assert.doesNotMatch(html, /\[object Object\]/);
 
   // All 6 V1.1 badges render cleanly with distinct classes
   assert.match(html, /review-badge-media-nonpos">带图待审 · 非正面<\/span>/);
@@ -1692,6 +1699,7 @@ test("watched reviews top-right handle_all confirms in dialog, submits keys with
     { feed_id: "ap_1", rate_type: "append", parent_feed_id: "m_1", item_id: "1001", alert_reason: "media_and_non_positive", sentiment: "non_positive", content: "追评附图吐槽", occurred_at: "2026-12-14 15:00", handled: false, review_version: 3 },
     { feed_id: "m_2", rate_type: "main", item_id: "1001", alert_reason: "pending", sentiment: "pending", content: "待识别评价", occurred_at: "2026-12-14 15:10", handled: false, review_version: 5 },
     { feed_id: "m_done", rate_type: "main", item_id: "1001", alert_reason: "non_positive", sentiment: "non_positive", content: "已通过记录", occurred_at: "2026-12-14 12:00", handled: true, review_version: 1 },
+    { feed_id: "m_positive", rate_type: "main", item_id: "1001", alert_reason: null, sentiment: "positive", content: "纯好评", occurred_at: "2026-12-14 12:00", handled: false, review_version: 1 },
   ];
   let currentCounts = {
     unhandled_actionable: 3,
@@ -1747,7 +1755,7 @@ test("watched reviews top-right handle_all confirms in dialog, submits keys with
             requested: body.keys.length,
             updated: 2,
             already_handled: 0,
-            skipped: [{ feed_id: "m_2", rate_type: "main", reason: "version_mismatch" }],
+            skipped: [{ feed_id: "m_2", rate_type: "main", code: "version_changed" }],
             counts: structuredClone(currentCounts),
           }),
         };
@@ -1811,7 +1819,7 @@ test("watched reviews top-right handle_all confirms in dialog, submits keys with
   // Verify 100-item batch cap
   const manyGroups = Array.from({ length: 120 }, (_, i) => ({
     kind: "main",
-    row: { feed_id: `f_${i}`, rate_type: "main", handled: false, review_version: 1 },
+    row: { feed_id: `f_${i}`, rate_type: "main", sentiment: "pending", handled: false, review_version: 1 },
     appends: [],
   }));
   assert.equal(ui.collectVisibleUnhandledReviewKeys(manyGroups).length, 100);
