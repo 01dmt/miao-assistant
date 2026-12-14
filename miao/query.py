@@ -230,6 +230,14 @@ def _aggregate_daily_plans(plans: list[dict]) -> dict:
     }
 
 
+def _plan_has_zero_impact(plan: dict) -> bool:
+    metrics = plan.get("metrics") or {}
+    spend = metrics.get("charge")
+    if spend is None or spend != 0:
+        return False
+    return all(v == 0 for v in metrics.values() if v is not None)
+
+
 def _watched_plan_totals(plans: list[dict], coverage: str, watched: set[str]) -> dict:
     selected = [p for p in plans if watched.intersection(p["item_ids"])]
     by_channel: dict[str, list[dict]] = {}
@@ -239,7 +247,12 @@ def _watched_plan_totals(plans: list[dict], coverage: str, watched: set[str]) ->
     shop_by_channel: dict[str, list[dict]] = {}
     for plan in plans:
         shop_by_channel.setdefault(plan["channel"] or "unknown", []).append(plan)
-    unmapped = sum(not p["item_ids"] for p in plans)
+    tracked_unmapped = [
+        p for p in plans
+        if p["channel"] in ("ztc", "crowd", "site") and not p["item_ids"] and not _plan_has_zero_impact(p)
+    ]
+    unmapped = len(tracked_unmapped)
+    unmapped_channels = {p["channel"] for p in tracked_unmapped}
     reliable = coverage in ("complete", "empty", "legacy") and not (unmapped and watched)
     return {
         "scope": _bq.DAILY_CAMPAIGN_SCOPE,
@@ -251,6 +264,7 @@ def _watched_plan_totals(plans: list[dict], coverage: str, watched: set[str]) ->
         "attributed_gmv": _sum_known(ch["gmv"] for ch in channels.values()) if reliable else None,
         "unallocated_plan_count": sum(len(p["item_ids"]) > 1 for p in selected),
         "unmapped_plan_count": unmapped,
+        "unmapped_channels": sorted(unmapped_channels),
     }
 
 
@@ -443,7 +457,7 @@ def get_watched_daily(
                         status = "unallocated"
                     elif coverage in ("truncated", "failed", "unavailable"):
                         status = coverage
-                    elif ad_totals_by_day[dt]["unmapped_plan_count"] or am.get(""):
+                    elif channel in (ad_totals_by_day[dt].get("unmapped_channels") or ()) or am.get(""):
                         status = "mapping_unknown"
                     elif channel_plans:
                         status = "available"

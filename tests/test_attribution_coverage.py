@@ -333,6 +333,39 @@ class AttributionCoverageTest(unittest.TestCase):
         self.assertEqual(b_hours[-1]["cumulative"]["spend"], 50)
         self.assertIsNone(b_hours[-1]["delta"]["spend"])
 
+    def test_paused_zero_impact_and_untracked_channel_do_not_wipe_other_products(self):
+        self.watch("a", "b")
+        # 10:00 snapshot has both plans; 11:00 snapshot drops paused plan "10".
+        self.mapping([("keyword", "9", "a"), ("keyword", "10", "b")], at=f"{DAY}T10:00:00+08:00")
+        self.mapping([("keyword", "9", "a")], at=f"{DAY}T11:00:00+08:00")
+        for hour, s9, s10 in ((10, 50, 10), (11, 80, 10)):
+            stamp = f"{DAY}T{hour}:00:00+08:00"
+            plans = collector._parse_alimama_daily_campaigns({"data": {"count": 3, "list": [
+                self.campaign("9", "onebpSearch", s9, s9 * 3),
+                self.campaign("10", "onebpSearch", s10, s10 * 2),
+                {"campaignId": "77", "campaignName": "人群_零花费停投", "bizCode": "onebpDisplay",
+                 "charge": 0, "adPv": 0, "click": 0},
+            ]}})
+            self.save("alimama.live_campaigns", stamp, plans, at=stamp)
+        live = query.get_hourly_live(self.conn, SHOP, DAY, all_snapshots=True)
+        row_a = next(p for p in live["link_hourly_board"] if p["item_id"] == "a")["rows"][-1]
+        row_b = next(p for p in live["link_hourly_board"] if p["item_id"] == "b")["rows"][-1]
+        self.assertEqual(row_a["ad_unallocated_channels"], {"cumulative": [], "delta": []})
+        self.assertEqual((row_a["cumulative"]["ztc_spend"], row_a["delta"]["ztc_spend"]), (80, 30))
+        self.assertEqual((row_b["cumulative"]["ztc_spend"], row_b["delta"]["ztc_spend"]), (10, 0))
+
+        # Daily settled: untracked short-video plan (onebpShortVideo) must not wipe out ztc/crowd/site.
+        self.save("sycm.daily_items", "rank", [("a", "a", {}, {"payAmt": 1_000})])
+        self.plans(DAY, "15d", [
+            self.campaign("9", "onebpSearch", 80, 240),
+            self.campaign("10", "onebpSearch", 10, 20),
+            self.campaign("1710", "onebpShortVideo", 260.8, 980),
+        ])
+        daily = query.get_watched_daily(self.conn, SHOP, DAY, DAY)["link_daily_board"]
+        a_daily = next(p for p in daily if p["item_id"] == "a")["rows"][0]
+        self.assertEqual(a_daily["ad_channel_status"]["ztc"], "available")
+        self.assertEqual(a_daily["metrics"]["ztc_spend"], 80)
+
 
 if __name__ == "__main__":
     unittest.main()

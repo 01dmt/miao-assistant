@@ -1235,27 +1235,13 @@ def build_hourly_report_message(
 
         d_paid = calculate_paid_metrics(d)
         c_paid = calculate_paid_metrics(c)
-        paid_line = (
-            f"花费{_money(d_paid['spend'])} · ROI {_roi(d_paid['roi'])}"
-            f"{_channel_roi_suffix(d, hourly_row=latest)}"
-        )
-        buyers_line = f"实付{_fi(d.get('pay_buyers'))}人"
-        ad_window = _hourly_window(latest, "ad", use_span=not latest.get("rank_window"))
-        rank_window = _hourly_window(latest, "rank", use_span=not latest.get("ad_window"))
-        if not any(k in latest for k in ("ad_window", "rank_window", "span_hours")):
-            increment = f"本时 ▸ {paid_line} · {buyers_line}"
-        elif ad_window == rank_window:
-            increment = f"增量 {ad_window} ▸ {paid_line} · {buyers_line}"
-        else:
-            increment = f"推广 {ad_window} ▸ {paid_line}\n单品 {rank_window} ▸ {buyers_line}"
         body_sections.append(
             f"「{label}」\n"
-            f"{increment}\n"
-            f"今日 ▸ GMV{_money(c.get('pay_amt'))} · ROI {_roi(c_paid['roi'])} · 费比{_fpct(c_paid['fee_ratio'])}"
-            f"{_channel_roi_suffix(c)}"
+            f"本时 ▸ 花费{_fm(d_paid['spend'])} · ROI {_roi(d_paid['roi'])} · 实付{_fi(d.get('pay_buyers'))}人\n"
+            f"今日 ▸ GMV{_fm(c.get('pay_amt'))} · ROI {_roi(c_paid['roi'])} · 费比{_fpct(c_paid['fee_ratio'])}"
         )
 
-    hr_label = " ".join(filter(None, (hourly.get("report_date"), latest_hour or now_hm)))
+    hr_label = latest_hour or now_hm
     if status == "partial":
         reason_suffix = f" · {failure_label}" if failure_label else ""
         title = f"⚠️ {hr_label} 小时报(部分失败){reason_suffix}"

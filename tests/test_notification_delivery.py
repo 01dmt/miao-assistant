@@ -321,29 +321,28 @@ class NotificationDeliveryTests(unittest.TestCase):
         self.assertCountEqual([(cid, "异动" in title) for _, cid, title, _ in self.deliveries],
                               [("dual", False), ("dual", True), ("brief", False), ("alert", True)])
         bodies = [body for _, cid, _, body in self.deliveries if cid == "dual"]
-        self.assertTrue(any("推广 07:00 → 09:01" in body and "单品 08:00 → 09:03" in body and "ROI 3.13" in body
+        self.assertTrue(any("本时 ▸ 花费¥80 · ROI 3.13 · 实付5人" in body and "今日 ▸ GMV¥1,000 · ROI 3.13 · 费比8.0%" in body
                             for body in bodies))
         self.assertTrue(any("来源 07:00 → 09:01" in body and "本小时" not in body for body in bodies))
 
-    def test_hourly_channels_use_their_own_window_and_keep_zero_distinct_from_unknown(self):
+    def test_hourly_template_renders_three_lines_per_item_and_hides_unknown_metrics(self):
         hourly = self.hourly_data(alert=False)
         row = hourly["link_hourly_board"][0]["rows"][0]
         row.update({
-            "ad_window": "07:00 → 09:01 / 08:00 → 09:01",
-            "ad_channel_windows": {
-                "ztc": {"window": "07:00 → 09:01"},
-                "crowd": {"window": "08:00 → 09:01"},
-            },
             "delta": {"ztc_spend": 80, "ztc_gmv": 250, "crowd_spend": 100, "crowd_gmv": 0,
-                      "site_spend": 0, "site_gmv": 0},
-            "cumulative": {"ztc_spend": 100, "ztc_gmv": 400, "crowd_spend": 200,
+                      "site_spend": 0, "site_gmv": 0, "pay_buyers": 5},
+            "cumulative": {"pay_amt": 3000, "ztc_spend": 100, "ztc_gmv": 400, "crowd_spend": 200,
                            "site_active": None},
         })
-        _, _, body, _ = notify.build_hourly_report_message(self.db, hourly=hourly)
-        _, increment, product, today = body.splitlines()
-        self.assertIn("直通车ROI 3.13（07:00 → 09:01） / 人群ROI 0.00（08:00 → 09:01） / 全站ROI —", increment)
-        self.assertIn("单品 08:00 → 09:03", product)
-        self.assertIn("ROI — · 费比— · 直通车ROI 4.00 / 人群ROI — / 全站ROI —", today)
+        title, subtitle, body, _ = notify.build_hourly_report_message(self.db, hourly=hourly)
+        self.assertEqual(title, "🐱 09:00 小时报")
+        self.assertEqual(subtitle, "")
+        self.assertEqual(
+            body,
+            "「00000000…」\n"
+            "本时 ▸ 花费¥180 · ROI 1.39 · 实付5人\n"
+            "今日 ▸ GMV¥3,000 · ROI — · 费比10.0%",
+        )
 
     def test_hourly_no_alert_and_partial_failure_routes(self):
         self.configure(("dual", ["hourly_alert", "hourly_report", "sync_failure"]), ("alert", ["hourly_alert"]))

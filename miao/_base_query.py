@@ -94,28 +94,52 @@ def _latest_campaign_live(conn: sqlite3.Connection, shop: str) -> dict:
 
 
 def _promo_item_map(conn: sqlite3.Connection, shop: str, day: str, at: str | None = None) -> dict:
-    """Use the latest effective mapping snapshot, including confirmed empty snapshots."""
+    """Resolve each campaign's latest effective item mapping up to (day, at).
+
+    Paused/offline campaigns drop out of active `alimama.promo_units` snapshots while
+    still appearing in campaign spend reports, so per-campaign fallback to the most
+    recent snapshot that included that campaign preserves attribution without letting
+    stale mappings override campaigns present in newer snapshots.
+    """
     rows = conn.execute(
         """
-        WITH snapshot AS (
-            SELECT report_date, scope FROM warehouse_batch
-            WHERE shop = ? AND dataset = 'alimama.promo_units'
-              AND status IN ('matched_count', 'returned', 'empty')
-              AND report_date <= ? AND (? IS NULL OR julianday(observed_at) <= julianday(?))
-            ORDER BY report_date DESC, julianday(observed_at) DESC, scope DESC LIMIT 1
-        )
-        SELECT r.attrs FROM warehouse_row r JOIN snapshot USING (report_date, scope)
-        WHERE r.shop = ? AND r.dataset = 'alimama.promo_units'
+        SELECT b.report_date, b.scope, r.attrs
+        FROM warehouse_batch b
+        JOIN warehouse_row r
+          ON r.shop = b.shop AND r.dataset = b.dataset
+         AND r.report_date = b.report_date AND r.scope = b.scope
+        WHERE b.shop = ? AND b.dataset = 'alimama.promo_units'
+          AND b.status IN ('matched_count', 'returned', 'empty')
+          AND b.report_date <= ? AND (? IS NULL OR julianday(b.observed_at) <= julianday(?))
+        ORDER BY b.report_date DESC, julianday(b.observed_at) DESC, b.scope DESC
         """,
-        (shop, day, at, at, shop),
+        (shop, day, at, at),
     )
     mapping: dict[tuple[str, str], Counter] = {}
-    for (raw_attrs,) in rows:
+    resolved_snapshot: dict[tuple[str, str], tuple[str, str]] = {}
+    for report_date, scope, raw_attrs in rows:
         attrs = json.loads(raw_attrs)
         if attrs.get("item_id") and attrs.get("campaign_id"):
             key = (_campaign_channel(attrs), str(attrs["campaign_id"]))
+            snap = (str(report_date), str(scope))
+            first_snap = resolved_snapshot.get(key)
+            if first_snap is None:
+                resolved_snapshot[key] = snap
+            elif first_snap != snap:
+                continue
             mapping.setdefault(key, Counter())[str(attrs["item_id"])] += 1
     return mapping
+
+
+def _campaign_has_zero_impact(campaign: dict, mode: str, fields) -> bool:
+    spend = campaign.get(f"{mode}_spend")
+    if spend is None or spend != 0:
+        return False
+    for field in fields:
+        val = campaign.get(f"{mode}_{field}")
+        if val is not None and val != 0:
+            return False
+    return True
 
 
 def _mapped_campaign_items(mapping: dict, key: tuple[str, str], ambiguous_ids: set[str]) -> set[str]:
@@ -1919,12 +1943,16 @@ def get_hourly_live(
                     mappings_by_time[observed_at] = _promo_item_map(conn, active_shop, target_date, observed_at)
             current_items = _mapped_campaign_items(mappings_by_time[current_at], key, ambiguous)
             previous_items = _mapped_campaign_items(mappings_by_time[previous_at], key, ambiguous)
-            # A shop-level plan without an effective mapping cannot prove zero for any product.
+            # A shop-level plan without an effective mapping cannot prove zero for any product,
+            # unless the unmapped campaign itself has strictly zero spend and zero other metrics.
             if campaign["present"] and not current_items:
-                unknown_mapping["cumulative"].add(channel)
-                unknown_mapping["delta"].add(channel)
+                if not _campaign_has_zero_impact(campaign, "cum", ad_fields):
+                    unknown_mapping["cumulative"].add(channel)
+                if not _campaign_has_zero_impact(campaign, "delta", ad_fields):
+                    unknown_mapping["delta"].add(channel)
             if campaign["previous_present"] and not previous_items:
-                unknown_mapping["delta"].add(channel)
+                if not _campaign_has_zero_impact(campaign, "delta", ad_fields):
+                    unknown_mapping["delta"].add(channel)
             for iid in current_items | previous_items:
                 by_item.setdefault(iid, {}).setdefault(channel, []).append({
                     **campaign,
