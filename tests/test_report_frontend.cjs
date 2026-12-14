@@ -249,9 +249,10 @@ test("hourly page shows actual source windows and omits cross-window fee ratios"
   });
 
   await ui.renderWatched();
-  assert.match(ui.html(), /商品 截至 13:00:32 · 推广 截至 13:03:45 · 搜索 截至 13:01:55/);
-  assert.match(ui.html(), /商品 截至 10:04 · 推广 截至 10:20 · 搜索 截至 10:01/);
-  assert.match(ui.html(), /商品与推广窗口不同，费比留空/);
+  assert.match(ui.html(), /title="商品 截至 13:00:32 · 推广 截至 13:03:45 · 搜索 截至 13:01:55"/);
+  assert.doesNotMatch(ui.html(), /<span class="sub-code">商品 截至/);
+  assert.match(ui.html(), /title="商品 截至 10:04 · 推广 截至 10:20 · 搜索 截至 10:01 · 商品与推广窗口不同，费比留空"/);
+  assert.match(ui.html(), /<span class="sub-code">窗口不同<\/span>/);
   assert.match(ui.html(), /2\.50x/);
   assert.match(ui.html(), /20\.0%/);
   assert.doesNotMatch(ui.html(), /导出当前表格|下载 CSV/);
@@ -259,9 +260,9 @@ test("hourly page shows actual source windows and omits cross-window fee ratios"
   ui.state.hourlyMode = "delta";
   ui.state.hourlyPaidHour = "13:00";
   await ui.renderWatched();
-  assert.match(ui.html(), /商品 12:00:31 → 13:00:32 · 推广 12:03:23 → 13:03:45 · 搜索 12:01:56 → 13:01:55/);
-  assert.match(ui.html(), /商品 08:03:27 → 10:04:37（跨整点） · 推广 08:03 → 10:04（跨整点） · 搜索 缺数据/);
-  assert.match(ui.html(), /商品 缺数据 · 推广 缺数据 · 搜索 缺数据/);
+  assert.match(ui.html(), /title="商品 12:00:31 → 13:00:32 · 推广 12:03:23 → 13:03:45 · 搜索 12:01:56 → 13:01:55"/);
+  assert.match(ui.html(), /title="商品 08:03:27 → 10:04:37（跨整点） · 推广 08:03 → 10:04（跨整点） · 搜索 缺数据"/);
+  assert.match(ui.html(), /title="商品 缺数据 · 推广 缺数据 · 搜索 缺数据"/);
   assert.match(ui.html(), /8\.0%/);
   assert.match(ui.html(), /3\.13x/);
   assert.doesNotMatch(ui.html(), /3\.12/);
@@ -314,7 +315,7 @@ test("hourly negative revision renders blank ratios and keeps its signed amount"
   const ui = app({ hourly: [link("100000000001", [{ hour: "10:00", delta, cumulative: normal }])] });
   ui.state.hourlyMode = "delta";
   await ui.renderWatched();
-  const row = ui.html().match(/<tr>\s*<td><strong>10:00<\/strong>[\s\S]+?<\/tr>/)?.[0];
+  const row = ui.html().match(/<tr>\s*<td[^>]*><strong>10:00<\/strong>[\s\S]+?<\/tr>/)?.[0];
   assert.match(row, /推广含负值/);
   assert.match(row, /<strong>—<\/strong><\/td>\s*<td class="num"><strong>—<\/strong><\/td>\s*<\/tr>/);
   assert.match(ui.html(), /data-paid-hour="10:00"[^>]*>[\s\S]*?¥-30\.00<\/strong><\/td>\s*<td class="num"><strong>—/);

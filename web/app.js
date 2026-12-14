@@ -2575,7 +2575,7 @@
           ? "推广字段缺失" : "",
         channels.some((channel) => channel.spend < 0 || channel.attributed < 0) ? "推广含负值" : "",
       ].filter(Boolean).join(" · ");
-      return { ...row, metrics, paid, sourceLabel };
+      return { ...row, metrics, paid, comparablePayWindow, sourceLabel };
     });
 
     const validPaidRows = linkRows.filter((r) => !r.missing);
@@ -2699,8 +2699,13 @@
               ${[...linkRows].reverse().map((r) => {
                 const m = r.metrics;
                 const { feeRatio, roi } = r.paid;
+                const warnParts = [
+                  !r.comparablePayWindow && isNum(m.pay_amt) && r.paid.spend !== null ? "窗口不同" : "",
+                  Object.values(r.paid.channels).some((ch) => ch.participates) && (r.paid.spend === null || r.paid.attributedAmount === null) ? "字段缺失" : "",
+                  Object.values(r.paid.channels).some((ch) => ch.spend < 0 || ch.attributed < 0) ? "含负值" : "",
+                ].filter(Boolean);
                 return `<tr${r.missing ? ` style="opacity:0.55;"` : ""}>
-                  <td><strong>${esc(r.hour)}</strong><span class="sub-code">${esc(r.sourceLabel)}</span></td>
+                  <td title="${esc(r.sourceLabel)}"><strong>${esc(r.hour)}</strong>${!r.missing && isDelta && r.span_hours && r.span_hours > 1.35 ? `<span class="span-tag" title="距上一有效快照 ${r.span_hours.toFixed(1)} 小时">${r.span_hours.toFixed(1)}h</span>` : ""}${warnParts.length ? `<span class="sub-code">${esc(warnParts.join(" · "))}</span>` : ""}</td>
                   <td class="num col-group-start"><strong>${fmtCny(m.pay_amt, 2)}</strong></td>
                   <td class="num"><strong>${fmtInt(m.uv)}</strong></td>
                   <td class="num col-group-start"><strong>${fmtInt(m.pay_units)}</strong></td>
@@ -2725,7 +2730,6 @@
           <div class="paid-header-bar">
             <div>
               <div class="card-title">付费统计 · ${esc(paidRow?.hour || "—")} <span class="badge ${isDelta ? "amber" : "blue"}">${modeLabel}</span></div>
-              ${paidRow ? `<div class="card-sub">${esc(paidRow.sourceLabel)}</div>` : ""}
               <div class="card-sub" style="margin-top:3px;">直通车 · 人群推广 · 全站推广（万相台口径 · 直接成交笔数 · 点击下方任意整点行切换时段）</div>
               <div class="card-sub" style="margin-top:2px;">付费合计 <strong>${fmtCny(totalPaidSpend, 2)}</strong> ｜ 归因成交 <strong>${fmtCny(attributedAmount, 2)}</strong> ｜ 单品成交 <strong>${fmtCny(linkPayAmt, 2)}</strong></div>
             </div>
