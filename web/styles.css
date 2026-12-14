@@ -2237,15 +2237,20 @@ ol.ai-details-body { padding-inline-start: 36px; }
 /* Watched Reviews Page (iOS-inspired clean modern layout) */
 .reviews-status-bar {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
+  flex-direction: column;
+  gap: 10px;
   padding: 12px 16px;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius);
   box-shadow: var(--shadow);
+}
+.reviews-status-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
 }
 .reviews-status-meta {
   display: flex;
@@ -2281,6 +2286,88 @@ ol.ai-details-body { padding-inline-start: 36px; }
 .reviews-status-note.is-danger {
   color: var(--red);
   font-weight: 500;
+}
+.reviews-status-alerts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  padding-top: 9px;
+  border-top: 1px solid var(--border);
+}
+.reviews-status-alert {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+}
+.reviews-status-alert.is-warn {
+  color: var(--amber);
+  font-weight: 500;
+}
+.reviews-status-alert.is-danger {
+  color: var(--red);
+  font-weight: 500;
+}
+
+/* iOS-style Toggle Switch */
+.ios-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  user-select: none;
+}
+.ios-switch.is-busy {
+  opacity: 0.65;
+  cursor: progress;
+}
+.ios-switch-input {
+  position: absolute;
+  opacity: 0;
+  width: 1px;
+  height: 1px;
+  pointer-events: none;
+}
+.ios-switch-track {
+  position: relative;
+  width: 36px;
+  height: 20px;
+  border-radius: 999px;
+  background: var(--border);
+  transition: background .18s ease;
+  flex-shrink: 0;
+}
+[data-theme="dark"] .ios-switch-track {
+  background: #334155;
+}
+.ios-switch-track::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.25);
+  transition: transform .18s ease;
+}
+.ios-switch-input:checked + .ios-switch-track {
+  background: var(--green);
+}
+.ios-switch-input:checked + .ios-switch-track::after {
+  transform: translateX(16px);
+}
+.ios-switch-input:focus-visible + .ios-switch-track {
+  outline: 2px solid var(--accent-2);
+  outline-offset: 2px;
+}
+.ios-switch-label {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
 }
 
 .reviews-filter-bar {

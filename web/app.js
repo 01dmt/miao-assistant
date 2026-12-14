@@ -76,9 +76,12 @@
     reviewsItemId: "all", // "all" | <item_id>
     reviewsFilter: "negative", // "negative" | "all" | "media_append"
     reviewsHandled: "unhandled", // "unhandled" | "all"
+    reviewsShop: "",
     reviewsItems: [],
     reviewsNextCursor: null,
     reviewsSync: null,
+    reviewsConfig: null,
+    reviewsConfigSaving: false,
     reviewsCounts: null,
     reviewsWatchedItems: [],
     reviewsLoadingMore: false,
@@ -7786,10 +7789,16 @@
     }
   }
 
+  function resolveReviewsShop(watchData = null) {
+    return String(state.shop || state.meta?.active_shop || watchData?.shop || state.reviewsShop || "").trim();
+  }
+
   async function refreshReviewsNavBadge() {
+    const shop = resolveReviewsShop();
+    if (!shop) return;
     try {
       const data = await api("/api/reviews", {
-        shop: state.shop,
+        shop,
         filter: "negative",
         handled: "unhandled",
         limit: 1,
@@ -7918,7 +7927,7 @@
       return null;
     };
 
-    const rawByItem = counts?.by_item ?? counts?.items;
+    const rawByItem = counts?.unhandled_negative_by_item ?? counts?.by_item ?? counts?.items;
     if (Array.isArray(rawByItem)) {
       for (const entry of rawByItem) {
         if (!entry || !entry.item_id) continue;
@@ -7932,7 +7941,10 @@
       }
     }
 
-    const explicitTotal = counts?.unhandled_negative ?? counts?.negative_unhandled ?? counts?.total_unhandled_negative;
+    const explicitTotal = counts?.global_unhandled_negative
+      ?? counts?.unhandled_negative
+      ?? counts?.negative_unhandled
+      ?? counts?.total_unhandled_negative;
     let totalUnhandledNeg = null;
     if (isNum(explicitTotal)) {
       totalUnhandledNeg = Math.max(0, Math.round(Number(explicitTotal)));
@@ -7973,26 +7985,28 @@
     }
     const counts = state.reviewsCounts;
     if (!counts || typeof counts !== "object") return;
-    for (const key of ["unhandled_negative", "negative_unhandled", "total_unhandled_negative"]) {
+    for (const key of ["global_unhandled_negative", "unhandled_negative", "negative_unhandled", "total_unhandled_negative"]) {
       if (isNum(counts[key])) counts[key] = clamp(counts[key]);
     }
     const iid = String(row.item_id || "");
-    const rawByItem = counts.by_item ?? counts.items;
-    if (!iid || !rawByItem) return;
-    if (Array.isArray(rawByItem)) {
-      const hit = rawByItem.find((x) => String(x?.item_id || "") === iid);
-      if (hit) {
-        for (const key of ["unhandled_negative", "negative_unhandled", "unhandled", "count"]) {
-          if (isNum(hit[key])) hit[key] = clamp(hit[key]);
+    const byItemContainers = new Set([counts.unhandled_negative_by_item, counts.by_item, counts.items].filter(Boolean));
+    if (!iid || !byItemContainers.size) return;
+    for (const rawByItem of byItemContainers) {
+      if (Array.isArray(rawByItem)) {
+        const hit = rawByItem.find((x) => String(x?.item_id || "") === iid);
+        if (hit) {
+          for (const key of ["unhandled_negative", "negative_unhandled", "unhandled", "count"]) {
+            if (isNum(hit[key])) hit[key] = clamp(hit[key]);
+          }
         }
-      }
-    } else if (typeof rawByItem === "object" && Object.hasOwn(rawByItem, iid)) {
-      const cur = rawByItem[iid];
-      if (isNum(cur)) {
-        rawByItem[iid] = clamp(cur);
-      } else if (cur && typeof cur === "object") {
-        for (const key of ["unhandled_negative", "negative_unhandled", "unhandled", "count"]) {
-          if (isNum(cur[key])) cur[key] = clamp(cur[key]);
+      } else if (typeof rawByItem === "object" && Object.hasOwn(rawByItem, iid)) {
+        const cur = rawByItem[iid];
+        if (isNum(cur)) {
+          rawByItem[iid] = clamp(cur);
+        } else if (cur && typeof cur === "object") {
+          for (const key of ["unhandled_negative", "negative_unhandled", "unhandled", "count"]) {
+            if (isNum(cur[key])) cur[key] = clamp(cur[key]);
+          }
         }
       }
     }
@@ -8014,9 +8028,10 @@
     return `<span class="badge">${esc(emotion || "中性")}</span>`;
   }
 
-  function buildReviewQueryParams(cursor = "") {
+  function buildReviewQueryParams(cursor = "", shopOverride = "") {
+    const shop = shopOverride || resolveReviewsShop();
     const params = {
-      shop: state.shop,
+      shop,
       filter: state.reviewsFilter || "negative",
       handled: state.reviewsHandled || "unhandled",
       limit: 20,
@@ -8082,7 +8097,7 @@
         const data = await api("/api/reviews", buildReviewQueryParams());
         if (myPollSeq !== reviewsPollSeq) return;
         consecutiveErrors = 0;
-        state.reviewsSync = data.sync || state.reviewsSync;
+        state.reviewsSync = { ...(state.reviewsSync || {}), ...(data.sync || {}) };
         if (data.counts !== undefined) state.reviewsCounts = data.counts;
         const stillRunning = Boolean(data.sync?.running);
         if (!stillRunning || attempts >= maxAttempts) {
@@ -8126,8 +8141,8 @@
     state.reviewsFetching = true;
     renderWatchedReviewsDom();
     try {
-      const res = await postJson("/api/reviews/fetch", { shop: state.shop });
-      if (res?.sync) state.reviewsSync = res.sync;
+      const res = await postJson("/api/reviews/fetch", { shop: resolveReviewsShop() });
+      if (res?.sync) state.reviewsSync = { ...(state.reviewsSync || {}), ...res.sync };
       showToast("已开始刷新最新评价...", "info");
       renderWatchedReviewsDom();
       startReviewsPolling(true);
@@ -8142,10 +8157,40 @@
     }
   }
 
+  async function toggleReviewsAutoMonitor(nextEnabled) {
+    if (state.reviewsConfigSaving) return;
+    const enabled = Boolean(nextEnabled);
+    state.reviewsConfigSaving = true;
+    renderWatchedReviewsDom();
+    try {
+      const res = await postJson("/api/reviews/config", {
+        shop: resolveReviewsShop(),
+        enabled,
+      });
+      state.reviewsConfig = res || { enabled };
+      state.reviewsSync = {
+        ...(state.reviewsSync || {}),
+        ...(res || {}),
+        enabled: typeof res?.enabled === "boolean" ? res.enabled : enabled,
+      };
+      state.reviewsConfigSaving = false;
+      renderWatchedReviewsDom();
+      if (state.reviewsSync.enabled) {
+        showToast("已开启自动评价监控，首次同步将建立基线不补发旧差评", "success");
+      } else {
+        showToast("已暂停自动评价监控", "info");
+      }
+    } catch (err) {
+      state.reviewsConfigSaving = false;
+      renderWatchedReviewsDom();
+      showToast("更新自动监控状态失败：" + formatApiError(err), "error");
+    }
+  }
+
   async function handleReviewToggle(feedId, rateType, currentHandled) {
     const nextHandled = !currentHandled;
     const res = await postJson("/api/reviews/handle", {
-      shop: state.shop,
+      shop: resolveReviewsShop(),
       feed_id: feedId,
       rate_type: rateType || "main",
       handled: nextHandled,
@@ -8174,7 +8219,7 @@
       const data = await api("/api/reviews", buildReviewQueryParams(state.reviewsNextCursor));
       state.reviewsItems = mergeReviewItems(state.reviewsItems, data.items || []);
       state.reviewsNextCursor = data.next_cursor || null;
-      if (data.sync) state.reviewsSync = data.sync;
+      if (data.sync) state.reviewsSync = { ...(state.reviewsSync || {}), ...data.sync };
       if (data.counts !== undefined) state.reviewsCounts = data.counts;
     } catch (err) {
       showToast("加载更多评价失败：" + formatApiError(err), "error");
@@ -8198,29 +8243,32 @@
     updateReviewsNavBadge(countsInfo.totalUnhandledNeg);
 
     const isSyncing = Boolean(state.reviewsFetching || sync.running);
+    const autoEnabled = Boolean(sync.enabled);
+    const baselineAt = sync.baseline_at || state.reviewsConfig?.baseline_at || "";
     const hasCoverageGap = sync.coverage === "partial" || Boolean(sync.coverage_gap);
     const coverageDetail = typeof sync.coverage_gap === "string" && sync.coverage_gap.trim()
       ? sync.coverage_gap.trim()
-      : (sync.coverage_note || "部分评价页未完整覆盖，建议稍后刷新");
+      : (sync.coverage_note || "存在覆盖缺口，部分旧评价未扫全");
 
-    let monitorStatusHtml = `<span class="badge">待首次同步</span>`;
-    let monitorNoteHtml = "";
-    if (isSyncing) {
-      monitorStatusHtml = `<span class="badge amber">同步中...</span>`;
-    } else if (sync.paused_reason) {
-      monitorStatusHtml = `<span class="badge red">已暂停</span>`;
-      monitorNoteHtml = `<span class="reviews-status-note is-danger">${esc(sync.paused_reason)}</span>`;
-    } else if (sync.last_error) {
-      monitorStatusHtml = `<span class="badge red">同步异常</span>`;
-      monitorNoteHtml = `<span class="reviews-status-note is-danger" title="${esc(sync.last_error)}">${esc(sync.last_error)}</span>`;
-    } else if (hasCoverageGap) {
-      monitorStatusHtml = `<span class="badge amber">覆盖缺口</span>`;
-      monitorNoteHtml = `<span class="reviews-status-note is-warn">${esc(coverageDetail)}</span>`;
-    } else if (sync.enabled === false) {
-      monitorStatusHtml = `<span class="badge">自动追踪未开启</span>`;
-    } else if (sync.last_sync_at) {
-      monitorStatusHtml = `<span class="badge green">监控正常</span>`;
+    const statusAlerts = [];
+    if (sync.paused_reason) {
+      statusAlerts.push(`<span class="reviews-status-alert is-danger"><span class="badge red">已暂停</span><span>${esc(sync.paused_reason)}</span></span>`);
     }
+    if (hasCoverageGap) {
+      statusAlerts.push(`<span class="reviews-status-alert is-warn"><span class="badge amber">覆盖缺口</span><span>${esc(coverageDetail)}</span></span>`);
+    }
+    if (sync.last_error) {
+      statusAlerts.push(`<span class="reviews-status-alert is-danger"><span class="badge red">同步异常</span><span title="${esc(sync.last_error)}">${esc(sync.last_error)}</span></span>`);
+    }
+    const statusAlertsHtml = statusAlerts.length
+      ? `<div class="reviews-status-alerts">${statusAlerts.join("")}</div>`
+      : "";
+
+    const autoHintHtml = autoEnabled
+      ? (baselineAt
+          ? `<span class="reviews-status-note">已建立基线</span>`
+          : "")
+      : "";
 
     const switcherHtml = renderProductSwitcherCard({
       title: `关注商品评价（共 ${watchedList.length} 款）`,
@@ -8427,21 +8475,31 @@
       ${switcherHtml}
 
       <div class="reviews-status-bar">
-        <div class="reviews-status-meta">
-          ${countsInfo.recentTotal !== null
-            ? `<span class="reviews-status-item">最新评价 <strong>${fmtInt(countsInfo.recentTotal)} 条</strong></span><span class="reviews-status-divider"></span>`
-            : ""}
-          <span class="reviews-status-item">待处理负面 <span class="badge ${countsInfo.totalUnhandledNeg > 0 ? "red" : "green"}">${countsInfo.totalUnhandledNeg} 条</span></span>
-          <span class="reviews-status-divider"></span>
-          <span class="reviews-status-item">上次同步 <strong>${esc(sync.last_sync_at ? formatReviewTime(sync.last_sync_at) : "尚未同步")}</strong></span>
-          <span class="reviews-status-divider"></span>
-          <span class="reviews-status-item">${monitorStatusHtml}${monitorNoteHtml}</span>
+        <div class="reviews-status-row">
+          <div class="reviews-status-meta">
+            <label class="ios-switch ${state.reviewsConfigSaving ? "is-busy" : ""}" for="reviewsAutoMonitorChk">
+              <input type="checkbox" class="ios-switch-input" id="reviewsAutoMonitorChk" ${autoEnabled ? "checked" : ""} ${state.reviewsConfigSaving ? "disabled" : ""} />
+              <span class="ios-switch-track" aria-hidden="true"></span>
+              <span class="ios-switch-label">自动监控（每 60 分钟）</span>
+              <span class="badge ${autoEnabled ? "green" : ""}">${autoEnabled ? "已开启" : "未开启"}</span>
+            </label>
+            ${autoHintHtml}
+            <span class="reviews-status-divider"></span>
+            ${countsInfo.recentTotal !== null
+              ? `<span class="reviews-status-item">最新评价 <strong>${fmtInt(countsInfo.recentTotal)} 条</strong></span><span class="reviews-status-divider"></span>`
+              : ""}
+            <span class="reviews-status-item">待处理负面 <span class="badge ${countsInfo.totalUnhandledNeg > 0 ? "red" : "green"}">${countsInfo.totalUnhandledNeg} 条</span></span>
+            <span class="reviews-status-divider"></span>
+            <span class="reviews-status-item">上次同步 <strong>${esc(sync.last_sync_at ? formatReviewTime(sync.last_sync_at) : "尚未同步")}</strong></span>
+            ${isSyncing ? `<span class="badge amber">同步中...</span>` : ""}
+          </div>
+          <div class="toolbar">
+            <button type="button" class="btn btn-primary" id="reviewsRefreshBtn" ${isSyncing ? "disabled" : ""}>
+              ${isSyncing ? "同步中..." : "↻ 立即刷新评价"}
+            </button>
+          </div>
         </div>
-        <div class="toolbar">
-          <button type="button" class="btn btn-primary" id="reviewsRefreshBtn" ${isSyncing ? "disabled" : ""}>
-            ${isSyncing ? "同步中..." : "↻ 立即刷新评价"}
-          </button>
-        </div>
+        ${statusAlertsHtml}
       </div>
 
       <div class="reviews-filter-bar">
@@ -8502,13 +8560,14 @@
       });
     });
 
-    $("reviewsRefreshBtn")?.addEventListener("click", () => {
-      triggerReviewsFetch();
+    $("reviewsAutoMonitorChk")?.addEventListener("change", (e) => {
+      const checked = Boolean(e?.target?.checked ?? $("reviewsAutoMonitorChk")?.checked);
+      return toggleReviewsAutoMonitor(checked);
     });
 
-    $("reviewsLoadMoreBtn")?.addEventListener("click", () => {
-      loadMoreReviews();
-    });
+    $("reviewsRefreshBtn")?.addEventListener("click", () => triggerReviewsFetch());
+
+    $("reviewsLoadMoreBtn")?.addEventListener("click", () => loadMoreReviews());
 
     root.querySelectorAll("[data-copy-order]").forEach((btn) => {
       btn.addEventListener("click", async () => {
@@ -8561,12 +8620,33 @@
   async function renderWatchedReviews() {
     const seq = ++reviewsRenderSeq;
     stopReviewsPolling();
-    const [watchData, reviewsDataInitial] = await Promise.all([
-      api("/api/watched", { shop: state.shop }),
-      api("/api/reviews", buildReviewQueryParams()),
-    ]);
-    if (seq !== reviewsRenderSeq) return;
 
+    let watchData;
+    let reviewsDataInitial;
+    let configData = null;
+    let effectiveShop = resolveReviewsShop();
+
+    if (effectiveShop) {
+      [watchData, reviewsDataInitial, configData] = await Promise.all([
+        api("/api/watched", { shop: effectiveShop }),
+        api("/api/reviews", buildReviewQueryParams("", effectiveShop)),
+        api("/api/reviews/config", { shop: effectiveShop }).catch(() => null),
+      ]);
+      if (seq !== reviewsRenderSeq) return;
+      effectiveShop = resolveReviewsShop(watchData) || effectiveShop;
+    } else {
+      watchData = await api("/api/watched", { shop: state.shop });
+      if (seq !== reviewsRenderSeq) return;
+      effectiveShop = resolveReviewsShop(watchData);
+      state.reviewsShop = effectiveShop;
+      [reviewsDataInitial, configData] = await Promise.all([
+        api("/api/reviews", buildReviewQueryParams("", effectiveShop)),
+        api("/api/reviews/config", { shop: effectiveShop }).catch(() => null),
+      ]);
+      if (seq !== reviewsRenderSeq) return;
+    }
+
+    state.reviewsShop = effectiveShop || reviewsDataInitial?.shop || "";
     const watchedList = watchData.items || [];
     state.reviewsWatchedItems = watchedList;
 
@@ -8574,13 +8654,27 @@
     if (state.reviewsItemId && state.reviewsItemId !== "all"
       && !watchedList.some((w) => String(w.item_id) === String(state.reviewsItemId))) {
       state.reviewsItemId = "all";
-      reviewsData = await api("/api/reviews", buildReviewQueryParams());
+      reviewsData = await api("/api/reviews", buildReviewQueryParams("", state.reviewsShop));
       if (seq !== reviewsRenderSeq) return;
     }
 
     state.reviewsItems = Array.isArray(reviewsData.items) ? reviewsData.items : [];
     state.reviewsNextCursor = reviewsData.next_cursor || null;
-    state.reviewsSync = reviewsData.sync || {};
+    state.reviewsConfig = configData || null;
+    const mergedSync = {
+      ...(configData || {}),
+      ...(reviewsData.sync || {}),
+    };
+    if (typeof configData?.enabled === "boolean") {
+      mergedSync.enabled = configData.enabled;
+    } else if (typeof reviewsData.sync?.enabled === "boolean") {
+      mergedSync.enabled = reviewsData.sync.enabled;
+    } else {
+      mergedSync.enabled = false;
+    }
+    if (configData?.baseline_at && !mergedSync.baseline_at) mergedSync.baseline_at = configData.baseline_at;
+    if (configData?.enabled_at && !mergedSync.enabled_at) mergedSync.enabled_at = configData.enabled_at;
+    state.reviewsSync = mergedSync;
     state.reviewsCounts = reviewsData.counts ?? null;
     state.reviewsFetching = Boolean(state.reviewsSync.running);
 

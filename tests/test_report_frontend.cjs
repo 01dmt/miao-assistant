@@ -137,6 +137,7 @@ function app({
   watched = [],
   candidates = [],
   reviews = null,
+  reviewsConfig = null,
   notifyConfig = null,
   fetchOverride = null,
   interactiveDom = false,
@@ -162,6 +163,7 @@ function app({
     "/api/jobs": { jobs, capabilities: [], scheduler: { hourly_builtin_enabled: true } },
     "/api/sync/status": { runs: [] },
     ...(reviews ? { "/api/reviews": reviews } : {}),
+    ...(reviewsConfig ? { "/api/reviews/config": reviewsConfig } : {}),
     ...(notifyConfig ? { "/api/notify/config": notifyConfig } : {}),
   };
   const body = makeMockElement("body");
@@ -245,6 +247,8 @@ function app({
     "normalizeNotifyScenesMeta",
     "copyTextToClipboard",
     "triggerReviewsFetch",
+    "toggleReviewsAutoMonitor",
+    "resolveReviewsShop",
     "handleReviewToggle",
     "loadMoreReviews",
     "openReviewMediaDialog",
@@ -1216,4 +1220,150 @@ test("watched reviews renders neutral/positive badges and standalone non-negativ
   assert.match(html, />中性<\/span>/);
   assert.match(html, />追评 · 收货 5 天后<\/span>/);
   assert.doesNotMatch(html, /负面追评/);
+});
+
+test("watched reviews auto-monitor toggle calls GET/POST /api/reviews/config and resolves fallback shop from /api/watched", async () => {
+  let configState = {
+    shop: "测试店铺",
+    enabled: false,
+    enabled_at: null,
+    baseline_at: null,
+    running: false,
+    last_sync_at: null,
+  };
+  const ui = app({
+    interactiveDom: true,
+    watched: [{ item_id: "1001", title: "商品A", alias: "A款" }],
+    fetchOverride: async ({ endpoint, method, body }) => {
+      if (endpoint === "/api/reviews/config" && method === "GET") {
+        return { ok: true, status: 200, json: async () => ({ ...configState }) };
+      }
+      if (endpoint === "/api/reviews/config" && method === "POST") {
+        configState = {
+          ...configState,
+          shop: body.shop,
+          enabled: Boolean(body.enabled),
+          enabled_at: body.enabled ? "2026-12-14 13:50:00" : configState.enabled_at,
+          baseline_at: body.enabled ? "2026-12-14 13:50:00" : configState.baseline_at,
+        };
+        return { ok: true, status: 200, json: async () => ({ ...configState }) };
+      }
+      if (endpoint === "/api/reviews" && method === "GET") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            shop: "测试店铺",
+            items: [],
+            next_cursor: null,
+            sync: { ...configState },
+            counts: { global_unhandled_negative: 0, unhandled_negative_by_item: { "1001": 0 } },
+          }),
+        };
+      }
+      return null;
+    },
+  });
+  // Intentionally leave ui.state.shop empty to verify fallback to watched.shop
+  ui.state.shop = "";
+  ui.state.tab = "watched_reviews";
+
+  await ui.renderWatchedReviews();
+  const getReviewsReq = ui.requests.find((r) => r.endpoint === "/api/reviews" && r.method === "GET");
+  const getConfigReq = ui.requests.find((r) => r.endpoint === "/api/reviews/config" && r.method === "GET");
+  assert.ok(getReviewsReq && getReviewsReq.url.includes("shop=%E6%B5%8B%E8%AF%95%E5%BA%97%E9%93%BA"));
+  assert.ok(getConfigReq && getConfigReq.url.includes("shop=%E6%B5%8B%E8%AF%95%E5%BA%97%E9%93%BA"));
+  assert.match(ui.html(), /自动监控（每 60 分钟）/);
+  assert.match(ui.html(), /未开启/);
+
+  // Turn ON auto-monitor via checkbox change event
+  await ui.node("reviewsAutoMonitorChk").handlers.change({ target: { checked: true } });
+  const enableReq = ui.requests.find((r) => r.endpoint === "/api/reviews/config" && r.method === "POST");
+  assert.deepEqual(enableReq.body, { shop: "测试店铺", enabled: true });
+  assert.match(ui.html(), /已开启/);
+  assert.match(ui.html(), /已建立基线/);
+  assert.ok(ui.toasts.some((t) => t.className.includes("is-success") && t.html.includes("已开启自动评价监控，首次同步将建立基线不补发旧差评")));
+
+  // Turn OFF auto-monitor via checkbox change event
+  await ui.node("reviewsAutoMonitorChk").handlers.change({ target: { checked: false } });
+  const disableReq = ui.requests.filter((r) => r.endpoint === "/api/reviews/config" && r.method === "POST").at(-1);
+  assert.deepEqual(disableReq.body, { shop: "测试店铺", enabled: false });
+  assert.match(ui.html(), /未开启/);
+  assert.ok(ui.toasts.some((t) => t.className.includes("is-info") && t.html.includes("已暂停自动评价监控")));
+});
+
+test("watched reviews displays coverage_gap=true, paused_reason, last_error and reads global_unhandled_negative / unhandled_negative_by_item", async () => {
+  const ui = app({
+    interactiveDom: true,
+    watched: [
+      { item_id: "1001", title: "主推商品A", alias: "A款" },
+      { item_id: "1002", title: "主推商品B", alias: "B款" },
+    ],
+    reviewsConfig: {
+      shop: "测试店铺",
+      enabled: true,
+      enabled_at: "2026-12-14 10:00:00",
+      baseline_at: "2026-12-14 10:00:00",
+    },
+    fetchOverride: async ({ endpoint, method, body }) => {
+      if (endpoint === "/api/reviews/handle" && method === "POST") {
+        return { ok: true, status: 200, json: async () => ({ ok: true, handled: body.handled, handled_at: "2026-12-14 13:55:00" }) };
+      }
+      return null;
+    },
+    reviews: {
+      shop: "测试店铺",
+      items: [
+        {
+          feed_id: "neg_1001",
+          rate_type: "main",
+          item_id: "1001",
+          emotion: "negative",
+          content: "尺码偏差太大",
+          occurred_at: "2026-12-14 13:00:00",
+          buyer_masked: "z**",
+          copy_order_no: "880011223344",
+          handled: false,
+        },
+      ],
+      next_cursor: null,
+      sync: {
+        enabled: true,
+        running: false,
+        last_sync_at: "2026-12-14 13:30:00",
+        coverage_gap: true,
+        paused_reason: "登录态已过期，请先重新登录",
+        last_error: "千牛评价接口限流",
+      },
+      counts: {
+        global_unhandled_negative: 5,
+        unhandled_negative_by_item: { "1001": 3, "1002": 2 },
+      },
+    },
+  });
+  ui.state.shop = "测试店铺";
+  ui.state.tab = "watched_reviews";
+
+  await ui.renderWatchedReviews();
+  const html = ui.html();
+
+  // Verify coverage_gap=true, paused_reason, and last_error all display cleanly
+  assert.match(html, /存在覆盖缺口，部分旧评价未扫全/);
+  assert.match(html, /已暂停/);
+  assert.match(html, /登录态已过期，请先重新登录/);
+  assert.match(html, /同步异常/);
+  assert.match(html, /千牛评价接口限流/);
+
+  // Verify PR-B count fields are read for global badge, all-watched card, and per-item switcher cards
+  assert.equal(ui.node("reviewsNavBadge").textContent, "5");
+  assert.match(html, /未处理负面 5/);
+  assert.match(html, /data-review-pick-item="1001"[\s\S]*?<span class="badge red">3<\/span>/);
+  assert.match(html, /data-review-pick-item="1002"[\s\S]*?<span class="badge red">2<\/span>/);
+
+  // Marking handled optimistically decrements global_unhandled_negative and unhandled_negative_by_item["1001"]
+  const handleBtn = ui.node("viewRoot").querySelectorAll("[data-review-handle]")[0];
+  await handleBtn.handlers.click();
+  assert.equal(ui.node("reviewsNavBadge").textContent, "4");
+  assert.match(ui.html(), /未处理负面 4/);
+  assert.match(ui.html(), /data-review-pick-item="1001"[\s\S]*?<span class="badge red">2<\/span>/);
 });
