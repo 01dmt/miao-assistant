@@ -925,6 +925,50 @@ def watch_update_alias(db_path: Path, shop: str | None, item_id: str, alias: str
     return {"shop": active_shop, "item_id": iid, "alias": clean_alias}
 
 
+def watch_reorder(db_path: Path, item_ids: list[str], shop: str | None = None) -> list[str]:
+    """Apply a manual order to one shop's enabled watched items and return the new order.
+
+    Submitted IDs are trimmed and de-duplicated in submission order, unknown or disabled
+    IDs are ignored, and every enabled item that was not submitted keeps its relative
+    order after them. The shop's enabled items are then compacted to ``0..n-1``.
+    """
+    if not isinstance(item_ids, list):
+        raise ValueError("item_ids 必须为商品 ID 数组")
+    requested: list[str] = []
+    seen: set[str] = set()
+    for raw in item_ids:
+        if not isinstance(raw, str):
+            raise ValueError("item_ids 必须为商品 ID 字符串数组")
+        iid = raw.strip()
+        if iid and iid not in seen:
+            seen.add(iid)
+            requested.append(iid)
+    if not requested:
+        raise ValueError("item_ids 不能为空")
+    active_shop = _infer_shop(db_path, shop)
+    ordered: list[str] = []
+    with write_connection(db_path) as conn:
+        ensure_miao_schema(conn)
+        with immediate_transaction(conn):
+            current = [
+                str(row[0]) for row in conn.execute(
+                    "SELECT item_id FROM watched_items WHERE shop = ? AND enabled = 1"
+                    " ORDER BY sort_order ASC, added_at ASC, item_id ASC",
+                    (active_shop,),
+                )
+            ]
+            known = set(current)
+            submitted = [iid for iid in requested if iid in known]
+            if not submitted:
+                return current
+            ordered = submitted + [iid for iid in current if iid not in seen]
+            conn.executemany(
+                "UPDATE watched_items SET sort_order = ? WHERE shop = ? AND item_id = ? AND enabled = 1",
+                ((position, active_shop, iid) for position, iid in enumerate(ordered)),
+            )
+    return ordered
+
+
 def save_sync_job(db_path: Path, payload: dict[str, Any]) -> dict[str, Any]:
     job_id = re.sub(r"[^a-zA-Z0-9_-]+", "_", str(payload.get("job_id") or f"job_{uuid.uuid4().hex[:6]}")).strip("_")
     name = str(payload.get("name") or "").strip()
@@ -1807,7 +1851,8 @@ def find_missing_daily_dates(
         with read_connection(db_path) as conn:
             watched_iids = [
                 str(r[0]) for r in conn.execute(
-                    "SELECT item_id FROM watched_items WHERE shop = ? AND enabled = 1 ORDER BY added_at ASC",
+                    "SELECT item_id FROM watched_items WHERE shop = ? AND enabled = 1"
+                    " ORDER BY sort_order ASC, added_at ASC, item_id ASC",
                     (active_shop,),
                 ).fetchall()
             ]

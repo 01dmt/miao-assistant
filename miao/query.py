@@ -56,6 +56,10 @@ def compute_hourly_alerts(
 
     alerts: list[dict[str, Any]] = []
     board = hourly_data.get("link_hourly_board") or []
+    watched_rank = {
+        str(item["item_id"]): position
+        for position, item in enumerate(item for item in board if item.get("watched"))
+    }
     for item in board:
         if not item.get("watched"):
             continue
@@ -145,7 +149,12 @@ def compute_hourly_alerts(
             })
 
     rank = {"danger": 0, "warn": 1, "good": 2, "info": 3}
-    alerts.sort(key=lambda a: (rank.get(a["level"], 9), a["item_id"], a["hour"]))
+    alerts.sort(key=lambda a: (
+        watched_rank.get(str(a["item_id"]), len(watched_rank)),
+        rank.get(a["level"], 9),
+        a["hour"],
+        str(a["item_id"]),
+    ))
     return alerts
 
 
@@ -284,7 +293,8 @@ def get_watched_daily(
     try:
         for idx, r in enumerate(
             conn.execute(
-                "SELECT item_id, alias, title, pict_url FROM watched_items WHERE shop = ? AND enabled = 1 ORDER BY added_at ASC",
+                "SELECT item_id, alias, title, pict_url FROM watched_items WHERE shop = ? AND enabled = 1"
+                " ORDER BY sort_order ASC, added_at ASC, item_id ASC",
                 (active_shop,),
             )
         ):
@@ -1122,7 +1132,7 @@ def get_watched_campaigns(
             FROM watched_items w
             LEFT JOIN latest_qn_catalog c ON c.shop = w.shop AND c.item_id = w.item_id
             WHERE w.shop = ? AND w.enabled = 1
-            ORDER BY w.added_at ASC, w.item_id ASC
+            ORDER BY w.sort_order ASC, w.added_at ASC, w.item_id ASC
             """,
             (active_shop,),
         ):

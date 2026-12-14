@@ -1271,7 +1271,8 @@ def _query_title_history_and_context(
     watched_title = ""
     try:
         wrows = conn.execute(
-            "SELECT item_id, alias, title FROM watched_items WHERE shop = ? AND enabled = 1 ORDER BY added_at ASC",
+            "SELECT item_id, alias, title FROM watched_items WHERE shop = ? AND enabled = 1"
+            " ORDER BY sort_order ASC, added_at ASC, item_id ASC",
             (shop,),
         ).fetchall()
         for wr in wrows:
