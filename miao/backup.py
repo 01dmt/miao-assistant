@@ -16,13 +16,6 @@
   绝不把异常抛给主服务。
 - **命名**：``miao-YYYY-MM-DD.sqlite3``，只清理符合该规则的文件，其它文件不动。
 
-server.py 后续接入（Wave 2，本 PR 不改 server.py）::
-
-    from miao import backup
-    backup_scheduler = backup.start_backup_scheduler(db_path, stop_event=scheduler_stop)
-    ...
-    backup_scheduler.stop()          # 关服务时
-
 单次手动触发::
 
     backup.run_backup_once(db_path, force=True)
@@ -40,7 +33,6 @@ from dataclasses import dataclass
 from datetime import date, datetime, time as dtime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
-from urllib.parse import quote
 
 try:  # POSIX（macOS / Linux / NAS）
     import fcntl
@@ -48,6 +40,7 @@ except ImportError:  # pragma: no cover - Windows
     fcntl = None  # type: ignore[assignment]
 
 from .config import CN, DEFAULT_DB
+from .db import open_read_connection
 
 __all__ = [
     "BackupError",
@@ -308,7 +301,7 @@ def backup_lock(backup_dir: str | os.PathLike[str]) -> Iterator[bool]:
             except OSError:
                 pass
             os.close(handle)
-        if exclusive_path is not None:
+        if acquired and exclusive_path is not None:
             try:
                 exclusive_path.unlink()
             except OSError:
@@ -316,11 +309,6 @@ def backup_lock(backup_dir: str | os.PathLike[str]) -> Iterator[bool]:
 
 
 # ---------------------------------------------------------------- 在线热备核心
-
-
-def _open_readonly(db_path: Path) -> sqlite3.Connection:
-    uri = "file:" + quote(db_path.as_posix(), safe="/") + "?mode=ro"
-    return sqlite3.connect(uri, uri=True, timeout=10.0)
 
 
 def _fsync(path: Path) -> None:
@@ -338,6 +326,7 @@ def hot_backup(
     open_ro_conn: Callable[[Path], sqlite3.Connection] | None = None,
     pages: int = COPY_PAGES,
     sleep: float = COPY_SLEEP,
+    stop_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """把 ``db_path`` 在线复制成 ``target_path`` 并做 ``quick_check`` 校验。
 
@@ -348,35 +337,20 @@ def hot_backup(
     if not source_path.exists():
         raise BackupError(f"源数据库不存在：{source_path}")
 
-    src: sqlite3.Connection | None = None
-    readonly = True
-    try:
-        if open_ro_conn is not None:
-            src = open_ro_conn(source_path)
-        else:
-            try:
-                src = _open_readonly(source_path)
-            except sqlite3.Error:
-                # 只读打开失败（个别 WAL 库在 -shm 不可写时会拒绝），退回普通连接，
-                # 仍然只用 backup() 读，不写源库。
-                readonly = False
-                src = sqlite3.connect(str(source_path), timeout=10.0)
-        dest = sqlite3.connect(str(target))
-        try:
-            src.backup(dest, pages=pages, sleep=sleep)
+    def check_stopped(status: int, remaining: int, total: int) -> None:
+        if stop_event is not None and stop_event.is_set():
+            raise BackupError("服务正在停止，取消本次热备")
+
+    with contextlib.closing((open_ro_conn or open_read_connection)(source_path)) as src:
+        # The temporary destination is separate from the live database's WAL policy.
+        with contextlib.closing(sqlite3.connect(str(target))) as dest:
+            check_stopped(0, 0, 0)
+            src.backup(dest, pages=pages, sleep=sleep, progress=check_stopped)
             rows = [str(row[0]) for row in dest.execute("PRAGMA quick_check").fetchall()]
-        finally:
-            dest.close()
-    finally:
-        if src is not None:
-            try:
-                src.close()
-            except sqlite3.Error:
-                pass
 
     if not rows or any(value.lower() != "ok" for value in rows):
         raise BackupError("quick_check 未通过：" + "; ".join(rows or ["<empty>"]))
-    return {"readonly": readonly, "check": "ok", "target": str(target)}
+    return {"readonly": True, "check": "ok", "target": str(target)}
 
 
 def run_backup_once(
@@ -389,6 +363,7 @@ def run_backup_once(
     open_ro_conn: Callable[[Path], sqlite3.Connection] | None = None,
     logger: Callable[[str], None] | None = None,
     force: bool = False,
+    stop_event: threading.Event | None = None,
     keep_days: int = KEEP_DAYS,
     keep_weeks: int = KEEP_WEEKS,
     window: tuple[dtime, dtime] = (WINDOW_START, WINDOW_END),
@@ -452,7 +427,7 @@ def run_backup_once(
             try:
                 if temp_path.exists():
                     temp_path.unlink()
-                info = hot_backup(source, temp_path, open_ro_conn=open_ro_conn)
+                info = hot_backup(source, temp_path, open_ro_conn=open_ro_conn, stop_event=stop_event)
                 _fsync(temp_path)
                 size_bytes = temp_path.stat().st_size
                 try:
@@ -567,6 +542,7 @@ def _run_scheduler_loop(
                         keep_days=keep_days,
                         keep_weeks=keep_weeks,
                         window=window,
+                        stop_event=stop_event,
                     )
                     if outcome.get("status") in {"ok", "skipped", "disabled", "locked", "error"}:
                         flags["done"] = True

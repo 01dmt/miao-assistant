@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import argparse
 import base64
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import csv
 from datetime import datetime, timedelta
 import hmac
@@ -31,7 +31,7 @@ from .collection_lock import (
     try_acquire_collection_lock, use_collection_lease,
 )
 from .db import initialize_journal, local_storage_confirmed, read_connection, write_connection
-from . import ab_test, ai, auth, browser, collector, notify, query as mq, sysops, tray, updater
+from . import ab_test, ai, auth, backup, browser, collector, db, notify, query as mq, sysops, tray, updater
 from .config import ALIMAMA_ROOT, CN, DEFAULT_DB, ROOT
 from .schema import ensure_miao_schema
 
@@ -1384,21 +1384,6 @@ def main(argv: list[str] | None = None) -> int:
         assert last_bind_err is not None
         raise last_bind_err
 
-    server_holder.append(server)
-    sysops.restore_keep_awake_on_startup(args.db.parent)
-    browser.on_server_startup(args.db)
-    scheduler_stop = threading.Event()
-    raw_daily_env = (os.environ.get("MIAO_ENABLE_DAILY_SCHEDULER") or "").strip().lower()
-    enable_daily = raw_daily_env not in ("0", "false", "no", "off")
-    _start_daily_auto_scheduler(
-        args.db,
-        scheduler_stop,
-        enable_hourly=enable_hourly,
-        enable_daily=enable_daily,
-        attempted_daily_slots=attempted_daily_slots,
-        attempted_hourly_slots=attempted_hourly_slots,
-    )
-
     def _safe_restart_watcher() -> None:
         tick = 0
         while not scheduler_stop.wait(5.0):
@@ -1454,56 +1439,80 @@ def main(argv: list[str] | None = None) -> int:
             except Exception:
                 pass
 
-    threading.Thread(target=_safe_restart_watcher, name="miao-safe-restart", daemon=True).start()
-
-    tray_icon: tray.WindowsTrayIcon | None = None
-    if os.name == "nt" and not disable_tray:
-        def _quit_from_tray() -> None:
-            try:
-                browser.get_manager().stop(args.db, reason="shutdown")
-            except Exception:
-                pass
-            try:
-                sysops.cleanup_other_miao_processes()
-            except Exception:
-                pass
-            request_shutdown()
-
-        tray_icon = tray.WindowsTrayIcon(
-            url=url,
-            tooltip=f"喵助理 v{running_version} 运行中 · 端口 {args.port}",
-            root=ROOT,
-            data_dir=args.db.parent,
-            log_file=log_file,
-            on_open_web=lambda: webbrowser.open(url),
-            on_show_browser=lambda: browser.get_manager().open_setup_or_login(args.db),
-            on_hide_browser=lambda: browser.get_manager().hide(args.db, auto_bind=True),
-            get_browser_state=lambda: browser.get_manager().get_status(args.db),
-            on_quit=_quit_from_tray,
+    with ExitStack() as cleanup:
+        cleanup.callback(server.server_close)
+        cleanup.callback(sysops._KEEP_AWAKE_MGR.stop)
+        scheduler_stop = threading.Event()
+        cleanup.callback(scheduler_stop.set)
+        server_holder.append(server)
+        if backup.resolve_backup_enabled():
+            backup_scheduler = backup.start_backup_scheduler(
+                args.db,
+                stop_event=scheduler_stop,
+                open_ro_conn=db.open_read_connection,
+                is_busy=lambda: collection_is_busy(args.db),
+            )
+            cleanup.callback(backup_scheduler.stop, timeout=None)
+        else:
+            print("[backup] result=disabled env=MIAO_ENABLE_BACKUP", flush=True)
+        sysops.restore_keep_awake_on_startup(args.db.parent)
+        browser.on_server_startup(args.db)
+        raw_daily_env = (os.environ.get("MIAO_ENABLE_DAILY_SCHEDULER") or "").strip().lower()
+        enable_daily = raw_daily_env not in ("0", "false", "no", "off")
+        _start_daily_auto_scheduler(
+            args.db,
+            scheduler_stop,
+            enable_hourly=enable_hourly,
+            enable_daily=enable_daily,
+            attempted_daily_slots=attempted_daily_slots,
+            attempted_hourly_slots=attempted_hourly_slots,
         )
-        tray_icon.start()
 
-    print(f"🐱 喵助理已启动：http://{args.host}:{args.port}/" + (" (已启用访问密码)" if password else ""), flush=True)
-    sched_flags = []
-    if enable_hourly:
-        sched_flags.append("内置整点采集已开启")
-    else:
-        sched_flags.append("内置整点采集已关闭")
-    if not enable_daily:
-        sched_flags.append("内置日结补抓已关闭")
-    print(f"数据源：{args.db} | {'，'.join(sched_flags)}", flush=True)
-    if args.open:
-        webbrowser.open(url)
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        print("\n喵助理服务已停止。")
-    finally:
-        if tray_icon is not None:
-            tray_icon.stop()
-        scheduler_stop.set()
-        sysops._KEEP_AWAKE_MGR.stop()
-        server.server_close()
+        threading.Thread(target=_safe_restart_watcher, name="miao-safe-restart", daemon=True).start()
+
+        tray_icon: tray.WindowsTrayIcon | None = None
+        if os.name == "nt" and not disable_tray:
+            def _quit_from_tray() -> None:
+                try:
+                    browser.get_manager().stop(args.db, reason="shutdown")
+                except Exception:
+                    pass
+                try:
+                    sysops.cleanup_other_miao_processes()
+                except Exception:
+                    pass
+                request_shutdown()
+
+            tray_icon = tray.WindowsTrayIcon(
+                url=url,
+                tooltip=f"喵助理 v{running_version} 运行中 · 端口 {args.port}",
+                root=ROOT,
+                data_dir=args.db.parent,
+                log_file=log_file,
+                on_open_web=lambda: webbrowser.open(url),
+                on_show_browser=lambda: browser.get_manager().open_setup_or_login(args.db),
+                on_hide_browser=lambda: browser.get_manager().hide(args.db, auto_bind=True),
+                get_browser_state=lambda: browser.get_manager().get_status(args.db),
+                on_quit=_quit_from_tray,
+            )
+            cleanup.callback(tray_icon.stop)
+            tray_icon.start()
+
+        print(f"🐱 喵助理已启动：http://{args.host}:{args.port}/" + (" (已启用访问密码)" if password else ""), flush=True)
+        sched_flags = []
+        if enable_hourly:
+            sched_flags.append("内置整点采集已开启")
+        else:
+            sched_flags.append("内置整点采集已关闭")
+        if not enable_daily:
+            sched_flags.append("内置日结补抓已关闭")
+        print(f"数据源：{args.db} | {'，'.join(sched_flags)}", flush=True)
+        if args.open:
+            webbrowser.open(url)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            print("\n喵助理服务已停止。")
 
     if restart_state["requested"]:
         restart_py = _resolve_restart_python(sys.executable, keep_console=keep_console)

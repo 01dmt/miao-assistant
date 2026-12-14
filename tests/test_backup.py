@@ -19,7 +19,7 @@ from tempfile import TemporaryDirectory
 from unittest import mock
 from urllib.parse import quote
 
-from miao import backup
+from miao import backup, db, server
 from miao.config import CN
 from miao.schema import ensure_miao_schema
 
@@ -85,6 +85,32 @@ class BackupTestBase(unittest.TestCase):
         self.backup_dir.mkdir(parents=True, exist_ok=True)
         for day in days:
             (self.backup_dir / backup._filename_for(day)).write_bytes(b"")
+
+
+class ServerBackupLifecycleTests(BackupTestBase):
+    def test_partial_startup_stops_scheduler_and_closes_server(self):
+        fake_server = mock.Mock()
+        with (
+            mock.patch.object(server, "_configure_stdio", return_value=None),
+            mock.patch.object(server, "resolve_builtin_hourly_scheduler", return_value=(False, "test")),
+            mock.patch.object(server, "ThreadingHTTPServer", return_value=fake_server),
+            mock.patch.object(server.sysops, "_KEEP_AWAKE_MGR"),
+            mock.patch.object(server.sysops, "restore_keep_awake_on_startup"),
+            mock.patch.object(server.browser, "on_server_startup", side_effect=RuntimeError("startup failed")),
+            mock.patch.object(server, "collection_is_busy", return_value=True) as busy,
+            mock.patch.object(backup, "resolve_backup_enabled", return_value=True),
+            mock.patch.object(backup, "start_backup_scheduler", wraps=backup.start_backup_scheduler) as start,
+            mock.patch.object(backup.BackupScheduler, "stop", autospec=True,
+                              side_effect=backup.BackupScheduler.stop) as stop,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "startup failed"):
+                server.main(["--db", str(self.db_path), "--port", "0"])
+            self.assertIs(start.call_args.kwargs["open_ro_conn"], db.open_read_connection)
+            self.assertTrue(start.call_args.kwargs["is_busy"]())
+            busy.assert_called_with(self.db_path)
+            stop.assert_called_once()
+            self.assertFalse(stop.call_args.args[0].is_alive())
+            fake_server.server_close.assert_called_once()
 
 
 class HotBackupTests(BackupTestBase):
