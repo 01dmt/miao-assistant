@@ -475,6 +475,24 @@ test("HTTP 409 collection_busy produces friendly message and IME search defers d
   assert.deepEqual(seen, ["拼色"]);
 });
 
+test("HTTP 409 without a busy code preserves the general API error", async () => {
+  const cases = [
+    { data: {}, code: "", message: "HTTP 409" },
+    { data: { error: "账号冲突" }, code: "", message: "账号冲突" },
+    { data: { code: "account_conflict", message: "账号冲突" }, code: "account_conflict", message: "账号冲突" },
+  ];
+  for (const { data, code, message } of cases) {
+    const ui = app({
+      fetchOverride: async () => ({ ok: false, status: 409, json: async () => data }),
+    });
+    await assert.rejects(
+      () => ui.postJson("/api/auth/account", { action: "use", name: "shopB" }),
+      (err) => err.status === 409 && err.code === code && err.message === message
+        && !ui.isCollectionBusyError(err) && ui.formatApiError(err) === message,
+    );
+  }
+});
+
 test("no undefined showUpdateBanner or hideUpdateBanner calls remain and red-up/green-down CSS is unified", () => {
   assert.doesNotMatch(source, /\bshowUpdateBanner\b/);
   assert.doesNotMatch(source, /\bhideUpdateBanner\b/);

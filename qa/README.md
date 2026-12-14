@@ -23,7 +23,7 @@ PYTHON_BIN=/usr/local/bin/python3.12 NODE_BIN=/usr/local/bin/node ./qa/run.sh my
 # 1) 仓库自带测试（Python unittest 全量 + Node 前端测试），纯离线沙箱，退出码 0 即通过
 ./qa/repo-tests.sh
 
-# 2) 独立回归（合成数据库、测试专用回环服务和独立 Chromium），<标签> 只允许字母数字下划线连字符
+# 2) 独立回归（合成数据库、测试专用回环服务和独立 Chromium），<标签> 只允许 ASCII 字母、数字、点号、下划线和连字符，且不能以点号开头
 ./qa/run.sh <标签>                 # 等价于 ./qa/run.sh <标签> all
 ./qa/run.sh <标签> scheduler       # 只跑调度/通知时序
 ./qa/run.sh <标签> reports         # 只跑指标、消息与导出

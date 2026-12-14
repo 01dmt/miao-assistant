@@ -141,7 +141,7 @@ def schedule_phase(folder, mode, phase):
 
         def wait(self, _):
             deadline = time.monotonic() + 10
-            while server._ACTIVE_SYNC["running"]:
+            while server._sync_snapshot(db)["running"]:
                 if time.monotonic() > deadline:
                     raise TimeoutError("Asynchronous backfill did not finish")
                 time.sleep(0.01)
@@ -506,16 +506,23 @@ def assess_reports(out, backend, browser, check):
             check("R-" + label + "-message-channels", msg, [v for _, v in channels],
                   all(all(re.search(ch + r"[^\n·/]{0,32}(?<![\d.])" + re.escape(v) + r"(?!\d)",
                                     text) for ch, v in channels) for text in msg))
-    for name, expected_pct in (("normal", 20), ("zero_spend", 0)):
+    for name in ("normal", "zero_spend"):
         b, day, hour, _, page, record = evidence(name)
-        dom = [page.get(mode, {}).get("headers", {}).get("费比", "") for mode in ("daily", "cumulative", "delta")]
+        views = ("daily", "cumulative", "delta")
+        dom = [page.get(mode, {}).get("headers", {}).get("费比") for mode in views]
+        csv_fee = record.get("费比")
         texts = ["\n".join(str(p) for p in b[k][:3]) for k in ("daily_message", "hourly_message")]
-        percent = rf"(?<![\d.]){expected_pct}(?:\.0+)?%"
-        for i, export in enumerate(("daily", "cumulative", "delta", "daily-csv", "daily-message", "hourly-message")):
-            v = [*dom, record.get("费比", ""), *texts][i]
-            check(f"R-fee-{name}-{export}", v, f"{expected_pct}%", bool(re.search(percent, v)))
+        exports = (*views, "daily-csv", "daily-message", "hourly-message")
+        values = (*dom, csv_fee, *texts)
+        if name == "normal":
+            for export, value in zip(exports, values):
+                check(f"R-fee-{name}-{export}", value, "20%", bool(re.search(r"(?<![\d.])20(?:\.0+)?%", value or "")))
         if name == "zero_spend":
-            rois = [page.get(mode, {}).get("headers", {}).get("ROI") for mode in ("daily", "cumulative", "delta")]
+            for export, value, expected in zip(exports[:4], values[:4], ("—", "—", "—", "")):
+                check(f"R-fee-{name}-{export}", value, expected, value == expected)
+            for export, value in zip(exports[4:], texts):
+                check(f"R-fee-{name}-{export}", value, "费比—", "费比—" in value)
+            rois = [page.get(mode, {}).get("headers", {}).get("ROI") for mode in views]
             check("R-zero-spend-ROI", {"csv": record.get("ROI"), "messages": texts, "page": rois},
                   "CSV blank and message ROI placeholder",
                   record.get("ROI") == "" and all(v in ("", "—", "-") for v in rois)

@@ -7,8 +7,14 @@ qa_dir=${0:A:h}
 repo_dir=${qa_dir:h}
 host_home=${HOME:A}
 cd "$repo_dir"
-label=${1:-candidate}
-[[ "$label" =~ '^[A-Za-z0-9_-]+$' ]] || exit 64
+export LC_ALL=C
+label=${1-}
+selection=${2-all}
+if (( $# < 1 || $# > 2 )) || [[ ! "$label" =~ '^[A-Za-z0-9_-][A-Za-z0-9._-]*$' || \
+    "$selection" != (all|scheduler|reports|pagination) ]]; then
+  print -u2 '用法：./qa/run.sh <标签（ASCII 字母、数字、.、_、-，且不能以 . 开头）> [all|scheduler|reports|pagination]'
+  exit 64
+fi
 
 qa_python=${PYTHON_BIN:-}
 if [[ -z "$qa_python" ]]; then
@@ -50,5 +56,5 @@ printf 'Evidence: %s\n' "$out"
   MIAO_ALIMAMA_ROOT="$out/empty-alimama" PYTHONDONTWRITEBYTECODE=1 \
   PYTHONNOUSERSITE=1 PYTHONPATH="$repo_dir" QA_NODE="$qa_node" QA_HOST_HOME="$host_home" \
   /usr/bin/sandbox-exec -f "$qa_dir/loopback.sb" -D "QA_REPO=$repo_dir" -D "QA_HOST_HOME=$host_home" \
-  "$qa_python" "$qa_dir/regression.py" "$out" "${2:-all}" |& tee "$out/run.log"
+  "$qa_python" "$qa_dir/regression.py" "$out" "$selection" |& tee "$out/run.log"
 exit ${pipestatus[1]}

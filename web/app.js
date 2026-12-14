@@ -136,9 +136,7 @@
     return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}-${String(d.getUTCDate()).padStart(2, "0")}`;
   };
   const COLLECTION_BUSY_MSG = "当前正在采集中，请等待采集结束后再切换账号或操作";
-  const isCollectionBusyError = (err) => Boolean(
-    err && (err.code === "collection_busy" || (err.status === 409 && (!err.code || err.code === "collection_busy")))
-  );
+  const isCollectionBusyError = (err) => err?.code === "collection_busy";
   const formatApiError = (err, fallback = "操作失败") => (
     isCollectionBusyError(err) ? COLLECTION_BUSY_MSG : (err?.message || fallback)
   );
@@ -370,10 +368,9 @@
     let data = {};
     try { data = await res.json(); } catch { data = {}; }
     if (!res.ok || data?.accepted === false) {
-      const isBusy = data.code === "collection_busy" || (res.status === 409 && !data.code);
-      const err = new Error(isBusy ? COLLECTION_BUSY_MSG : (data.error || data.message || `HTTP ${res.status}`));
+      const err = new Error(formatApiError({ code: data?.code, message: data?.error || data?.message }, `HTTP ${res.status}`));
       err.status = res.status;
-      err.code = data.code || (isBusy ? "collection_busy" : "");
+      err.code = data?.code || "";
       err.data = data;
       throw err;
     }
