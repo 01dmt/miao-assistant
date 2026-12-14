@@ -69,7 +69,7 @@ class ReviewTransportTests(unittest.TestCase):
         scan = reviews._scan(transport, BINDING, set(), False)
         self.assertEqual(scan.coverage, "complete")
         self.assertEqual(scan.reviews[0].source["emotion_code"], "13")
-        self.assertIsNone(scan.reviews[0].source["emotion"])
+        self.assertNotIn("emotion", scan.reviews[0].source)
         jobs = [call.args[0] for call in mocked.submit.call_args_list]
         self.assertEqual(jobs[0], {"launch": review_bridge._QN, "cookie": "_m_h5_tk"})
         self.assertEqual([job.get("method") for job in jobs], [None, None, "POST", None])

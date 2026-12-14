@@ -15,7 +15,7 @@ import unittest
 from unittest.mock import Mock, patch
 from urllib.parse import urlencode
 
-from miao import reviews, schema, server
+from miao import ai, reviews, schema, server
 from miao.collection_lock import collection_is_busy, collection_lock
 from miao.config import CN
 from miao.db import immediate_transaction, read_connection, write_connection
@@ -40,10 +40,9 @@ def bulk(prefix, length=20):
     return [row(f"{prefix}-{i:02}", "unwatched") for i in range(length)]
 
 
-def counts(by_item):
-    total = sum(by_item.values())
-    return {"global_unhandled_negative": total, "unhandled_negative_by_item": by_item,
-            "unhandled_negative": total, "by_item": by_item}
+def with_image(record):
+    record["rateContent"]["mainRate"]["mediaList"] = [{"thumbnail": "https://example.invalid/image"}]
+    return record
 
 
 def envelope(page, rows, total=None):
@@ -109,7 +108,7 @@ class ReviewMigrationTests(unittest.TestCase):
                                   ("shop-a", "earlier", "保留", "2025-01-01", 9)])
                     schema.ensure_miao_schema(conn)
                     schema.ensure_miao_schema(conn)
-                    self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 3)
+                    self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 4)
                     previous = conn.execute("SELECT item_id, alias FROM watched_items ORDER BY sort_order").fetchall()
                     expected = [("earlier", "保留"), ("later", "保留")]
                     self.assertEqual(previous, expected if version == 0 else expected[::-1])
@@ -125,9 +124,31 @@ class ReviewMigrationTests(unittest.TestCase):
                 conn.execute("INSERT INTO review_shop_bindings VALUES ('s', 'tenant', 'chrome')")
                 conn.execute("INSERT INTO review_sync_state (shop, enabled, baseline_at) VALUES ('s', 1, 'base')")
             schema.ensure_miao_schema(conn)
-            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 3)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 4)
             self.assertEqual(reviews._read_binding(conn, "s"), reviews.ShopBinding("tenant", "chrome"))
             self.assertEqual(conn.execute("SELECT enabled, baseline_at FROM review_sync_state").fetchone(), (1, "base"))
+
+    def test_v3_migration_does_not_queue_legacy_reviews_or_deliver_official_alerts(self):
+        with tempfile.TemporaryDirectory() as tmp, write_connection(Path(tmp) / "v3.sqlite") as conn:
+            with immediate_transaction(conn):
+                schema._migrate_initial(conn)
+                schema._run_schema(conn, schema.REVIEW_SCHEMA)
+                schema._run_schema(conn, schema.REVIEW_BINDING_SCHEMA)
+                conn.execute("PRAGMA user_version=3")
+                conn.execute("""
+                    INSERT INTO watched_reviews(shop,feed_id,rate_type,item_id,emotion,emotion_code,content,
+                        labels_json,media_json,first_seen_at,last_seen_at,sort_at,handled_at)
+                    VALUES ('s','f','main','i','negative','13','fixture','[]','[]','first','last','sort','handled')
+                """)
+                conn.execute("INSERT INTO review_alert_events VALUES ('s','f','main','seen',NULL,'legacy')")
+            schema.ensure_miao_schema(conn)
+            schema.ensure_miao_schema(conn)
+            self.assertEqual(conn.execute("""
+                SELECT emotion_code, sentiment, handled_at, ai_queued_at, notify_eligible_at
+                FROM watched_reviews
+            """).fetchone(), ("13", "pending", "handled", None, None))
+            self.assertEqual(conn.execute("SELECT silent_reason FROM review_alert_events").fetchone(),
+                             ("legacy_official",))
 
 
 class ReviewTests(unittest.TestCase):
@@ -175,6 +196,13 @@ class ReviewTests(unittest.TestCase):
 
     def enable(self, shop="shop-a"):
         return reviews.set_config(self.path, shop, True)
+
+    def configure_review_ai(self):
+        return ai.save_ai_config(self.path, {
+            "provider_instances": [{"id": "review-ai", "type": "deepseek", "enabled": True,
+                                    "config": {"api_key": "synthetic-classifier-key", "model": "fixture-model"}}],
+            "scene_bindings": {"review_sentiment": "review-ai"},
+        })
 
     def single_shop(self):
         with write_connection(self.path) as conn, immediate_transaction(conn):
@@ -263,7 +291,7 @@ class ReviewTests(unittest.TestCase):
             lock.assert_called_once()
         self.assertEqual(self.events(), [])
 
-    def test_new_negative_row_with_append_falls_back_to_main_and_preserves_private_fields(self):
+    def test_official_code_is_diagnostic_and_append_media_is_independent(self):
         self.bridge.load([[row("main", append=append("append", media=[
             {"thumbnail": "//example.invalid/thumb", "mp4Url": "https://example.invalid/video"},
             {"thumbnail": "javascript:alert(1)"},
@@ -279,8 +307,10 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(by_type["append"]["media"], [{
             "type": "video", "thumbnail_url": "https://example.invalid/thumb", "url": "https://example.invalid/video",
         }])
-        self.assertEqual(by_type["main"]["emotion"], "negative")
-        self.assertIsNone(by_type["append"]["emotion"])
+        self.assertEqual(by_type["main"]["sentiment"], "pending")
+        self.assertIsNone(by_type["main"]["alert_reason"])
+        self.assertEqual(by_type["append"]["sentiment"], "not_applicable")
+        self.assertEqual(by_type["append"]["alert_reason"], "media")
         for item in by_type.values():
             for name in ("buyer_masked", "occurred_at", "seller_replied", "reply_content", "reply_at"):
                 self.assertIsNone(item[name])
@@ -288,7 +318,7 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(self.sql("SELECT rate_type,emotion_code FROM watched_reviews ORDER BY rate_type"),
                          [("append", None), ("main", "13")])
         self.assertEqual(self.events(), [
-            ("main", "main", "monitoring_disabled", reviews.get_config(self.path, "shop-a")["last_run_id"]),
+            ("append", "append", "monitoring_disabled", reviews.get_config(self.path, "shop-a")["last_run_id"]),
         ])
 
     def test_qianniu_millisecond_date_is_normalized_without_guessing_other_units(self):
@@ -296,28 +326,28 @@ class ReviewTests(unittest.TestCase):
         for raw in (None, True, 1730000000, 1730000000123000, 1730000000123.0, "1730000000123"):
             self.assertIsNone(reviews._source_time(raw))
 
-    def test_verified_negative_status_maps_main_only_when_append_is_explicitly_absent(self):
+    def test_only_media_triggers_without_ai_even_with_official_negative_and_blank_text(self):
         self.enable()
         unknown_append = row("unknown-append", status="13")
         unknown_append["rateContent"].pop("appendRate")
         self.bridge.load([[row("verified", status="13"), row("numeric", status=13),
                            row("unmapped", status="11"), unknown_append]])
-        base_run, sync = self.run_fetch()
+        _, sync = self.run_fetch()
         self.assertIsNotNone(sync["baseline_at"])
-        self.assertEqual(self.sql("SELECT feed_id, emotion, emotion_code FROM watched_reviews ORDER BY feed_id"),
-                         [("numeric", None, "13"), ("unknown-append", None, "13"),
-                          ("unmapped", None, "11"), ("verified", "negative", "13")])
-        self.assertEqual(self.events(), [("verified", "main", "baseline", base_run)])
+        self.assertEqual(self.sql("SELECT feed_id, sentiment, emotion_code FROM watched_reviews ORDER BY feed_id"),
+                         [("numeric", "pending", "13"), ("unknown-append", "pending", "13"),
+                          ("unmapped", "pending", "11"), ("verified", "pending", "13")])
+        self.assertEqual(self.events(), [])
 
         self.now += timedelta(hours=1)
-        self.bridge.load([[row("verified", status="13"), row("new-unverified-date", status="13"),
-                           row("late-negative", status="13", at=self.time(minutes=-10))]])
+        empty = row("empty", status="13", at=self.time(minutes=-10))
+        empty["rateContent"]["mainRate"]["content"] = " \t\n"
+        self.bridge.load([[row("verified", status="13"), empty,
+                           with_image(row("media-positive", status="11", at=self.time(minutes=-10)))]])
         live_run, _ = self.run_fetch()
-        self.assertEqual(self.events(), [
-            ("late-negative", "main", None, live_run),
-            ("new-unverified-date", "main", "historical_or_unproven", live_run),
-            ("verified", "main", "baseline", base_run),
-        ])
+        self.assertEqual(self.events(), [("media-positive", "main", None, live_run)])
+        self.assertEqual(self.sql("SELECT sentiment, alert_reason FROM watched_reviews WHERE feed_id='empty'"),
+                         [("empty", None)])
 
     def test_one_page_precedence_and_shop_wide_overlap(self):
         self.enable()
@@ -384,26 +414,21 @@ class ReviewTests(unittest.TestCase):
         self.assertIn("burst-00", self.anchors())
         self.assertEqual(self.run_fetch()[1]["coverage"], "complete")
 
-    def test_baseline_delayed_classification_old_negative_and_restart_dedup(self):
+    def test_media_baseline_freshness_and_restart_dedup(self):
         self.enable()
-        old_known = row("baseline", at=self.time(hours=-60))
-        delayed = row("delayed", at=self.time(hours=-3))
-        negative = reviews.ReviewFacts("negative")
-        self.bridge.load([[old_known, delayed]], facts={
-            ("baseline", "main"): negative, ("delayed", "main"): reviews.ReviewFacts("pending"),
-        })
+        old_known = with_image(row("baseline", at=self.time(hours=-60)))
+        self.bridge.load([[old_known]])
         base_run, _ = self.run_fetch()
         self.assertEqual(self.events(), [("baseline", "main", "baseline", base_run)])
 
         self.now += timedelta(hours=1)
-        missed = row("missed", at=self.time(hours=-49))
-        fresh = row("fresh", at=self.time(minutes=-15))
-        facts = {(feed, "main"): negative for feed in ("baseline", "delayed", "fresh", "missed")}
-        self.bridge.load([[old_known, delayed, fresh, missed]], facts=facts)
+        missed = with_image(row("missed", at=self.time(hours=-49)))
+        fresh = with_image(row("fresh", at=self.time(minutes=-15)))
+        self.bridge.load([[old_known, fresh, missed]])
         new_run, _ = self.run_fetch()
         expected = [
-            ("baseline", "main", "baseline", base_run), ("delayed", "main", None, new_run),
-            ("fresh", "main", None, new_run), ("missed", "main", "outside_window", new_run),
+            ("baseline", "main", "baseline", base_run),
+            ("fresh", "main", None, new_run), ("missed", "main", "historical_or_unproven", new_run),
         ]
         self.assertEqual(self.events(), expected)
         restarted = reviews.ReviewService(self.path, transport_factory=self.bridge.open, clock=lambda: self.now)
@@ -411,71 +436,120 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(self.events(), expected)
         with read_connection(self.path, row_factory=sqlite3.Row) as conn:
             eligible = reviews.eligible_alert_events(conn, "shop-a", new_run)
-            self.assertEqual([event["feed_id"] for event in eligible], ["delayed", "fresh"])
+            self.assertEqual([(event["feed_id"], event["sentiment"], event["alert_reason"]) for event in eligible],
+                             [("fresh", "not_applicable", "media")])
             self.assertNotIn("main_order_id", eligible[0].keys())
             self.assertEqual(reviews.eligible_alert_events(conn, "shop-b", new_run), [])
         reviews.set_config(self.path, "shop-a", False)
         with read_connection(self.path, row_factory=sqlite3.Row) as conn:
             self.assertEqual(reviews.eligible_alert_events(conn, "shop-a", new_run), [])
 
-    def test_48h_pending_cutoff_and_baseline_partial_stay_silent(self):
+    def test_partial_before_baseline_is_silent_and_never_replayed(self):
         self.enable()
         pending = row("pending")
-        self.bridge.load([[pending, row("partial-neg")]], total=3, facts={
-            ("partial-neg", "main"): reviews.ReviewFacts("negative"),
-        })
+        partial_media = with_image(row("partial-media"))
+        self.bridge.load([[pending, partial_media]], total=3)
         partial, state = self.run_fetch()
         self.assertIsNone(state["baseline_at"])
-        self.assertEqual(self.events(), [("partial-neg", "main", "before_baseline", partial)])
+        self.assertEqual(self.events(), [("partial-media", "main", "before_baseline", partial)])
         self.bridge.load([[pending]])
         self.run_fetch()
         self.now += timedelta(hours=49)
-        self.bridge.load([[pending]], facts={("pending", "main"): reviews.ReviewFacts("negative")})
+        self.bridge.load([[partial_media, pending]])
         self.run_fetch()
-        self.assertEqual(self.events()[1][0:3], ("pending", "main", "historical_or_unproven"))
+        self.assertEqual(self.events(), [("partial-media", "main", "before_baseline", partial)])
 
-    def test_append_age_proof_and_independent_classification(self):
+    def test_append_media_requires_its_own_freshness_evidence(self):
         self.enable()
         parent = row("parent", at=self.time(hours=-72))
-        parent_pending = row("parent-pending", at=self.time(hours=-80))
-        ambiguous = row("old-parent", append=append("old-append"))
-        facts = {(name, "main"): reviews.ReviewFacts("positive") for name in ("parent", "parent-pending", "old-parent")}
-        self.bridge.load([[parent, parent_pending]], facts=facts)
+        media = [{"thumbnail": "https://example.invalid/image"}]
+        ambiguous = row("old-parent", append=append("old-append", media=media))
+        self.bridge.load([[parent]])
         self.run_fetch()
 
         self.now += timedelta(hours=1)
-        parent["rateContent"]["appendRate"] = append("new-append")
-        parent_pending["rateContent"]["appendRate"] = append("pending-append")
-        dated = row("dated-parent", append=append("dated-append"))
-        facts.update({
-            ("new-append", "append"): reviews.ReviewFacts("negative"),
-            ("old-append", "append"): reviews.ReviewFacts("negative"),
-            ("pending-append", "append"): reviews.ReviewFacts("pending"),
-            ("dated-append", "append"): reviews.ReviewFacts("negative", self.time(minutes=-12)),
-        })
-        self.bridge.load([[parent, parent_pending, ambiguous, dated]], facts=facts)
+        parent["rateContent"]["appendRate"] = append("new-append", media=media)
+        dated = row("dated-parent", append=append("dated-append", media=media))
+        facts = {("dated-append", "append"): reviews.ReviewFacts(occurred_at=self.time(minutes=-12))}
+        self.bridge.load([[parent, ambiguous, dated]], facts=facts)
         run_id, _ = self.run_fetch()
         self.assertEqual(self.events(), [
             ("dated-append", "append", None, run_id), ("new-append", "append", None, run_id),
-            ("old-append", "append", "append_age_unproven", run_id),
+            ("old-append", "append", "historical_or_unproven", run_id),
         ])
-        self.assertEqual(self.sql("SELECT emotion FROM watched_reviews WHERE feed_id='parent'"), [("positive",)])
+        self.assertEqual(self.sql("SELECT sentiment FROM watched_reviews WHERE feed_id='parent'"), [("pending",)])
 
-        self.now += timedelta(hours=1)
-        facts[("pending-append", "append")] = reviews.ReviewFacts("negative")
-        self.bridge.load([[parent, parent_pending, ambiguous, dated]], facts=facts)
-        late_run, _ = self.run_fetch()
-        self.assertEqual(self.events()[-1], ("pending-append", "append", None, late_run))
+    def test_pending_resumes_once_and_expired_or_handled_rows_do_not_deliver(self):
+        self.enable()
+        base = row("base")
+        self.bridge.load([[base]])
+        self.run_fetch()
+        self.now += timedelta(minutes=10)
+        fresh = row("pending-a", at=self.time(), status="13")
+        fresh["rateContent"]["mainRate"]["content"] = "订单号：98765432112345。 合成差评"
+        handled = row("pending-b", at=self.time())
+        self.bridge.load([[base, fresh, handled]])
+        self.run_fetch()
+        self.assertEqual(self.sql("SELECT ai_attempted_at FROM watched_reviews WHERE feed_id='pending-a'"), [(None,)])
+        reviews.handle(self.path, "shop-a", "pending-b", "main", True)
+        self.now += timedelta(minutes=91)
+        with patch.object(ai, "classify_review_sentiment", return_value={0: "non_positive"}) as classify:
+            self.configure_review_ai()
+            self.service.process_pending("shop-a")
+            self.service.process_pending("shop-a")
+        classify.assert_called_once()
+        self.assertNotIn("98765432112345", classify.call_args.args[1][0])
+        self.assertEqual(self.sql("SELECT sentiment, ai_model FROM watched_reviews WHERE feed_id='pending-a'"),
+                         [("non_positive", "fixture-model")])
+        self.assertEqual(self.sql("SELECT feed_id,silent_reason FROM review_alert_events"), [("pending-a", "review_expired")])
+
+    def test_failed_request_stays_pending_and_is_not_repeated(self):
+        self.enable()
+        base = row("base")
+        self.bridge.load([[base]])
+        self.run_fetch()
+        self.now += timedelta(minutes=10)
+        self.bridge.load([[base, row("pending", at=self.time(), status="13")]])
+        self.run_fetch()
+        with patch.object(ai, "classify_review_sentiment", side_effect=TimeoutError) as classify:
+            self.configure_review_ai()
+            self.service.process_pending("shop-a")
+            self.service.process_pending("shop-a")
+        classify.assert_called_once()
+        self.assertEqual(self.sql("SELECT sentiment, ai_error_code FROM watched_reviews WHERE feed_id='pending'"),
+                         [("pending", "ai_request_failed")])
+        self.assertEqual(self.events(), [])
+
+    def test_approval_during_ai_request_prevents_alert_creation(self):
+        self.enable()
+        base = row("base")
+        self.bridge.load([[base]])
+        self.run_fetch()
+        self.now += timedelta(minutes=10)
+        self.bridge.load([[base, row("pending", at=self.time())]])
+        self.run_fetch()
+
+        def approve_while_waiting(db_path, texts, runtime):
+            reviews.handle(db_path, "shop-a", "pending", "main", True)
+            return {0: "non_positive"}
+
+        with patch.object(ai, "classify_review_sentiment", side_effect=approve_while_waiting) as classify:
+            self.configure_review_ai()
+            self.service.process_pending("shop-a")
+        classify.assert_called_once()
+        self.assertEqual(self.sql("""
+            SELECT sentiment, handled_at IS NOT NULL FROM watched_reviews WHERE feed_id='pending'
+        """),
+                         [("non_positive", 1)])
+        self.assertEqual(self.events(), [])
 
     def test_disabled_preview_is_silent_and_enable_starts_new_baseline(self):
-        neg = reviews.ReviewFacts("negative")
-        self.bridge.load([[row("preview")]], facts={("preview", "main"): neg})
+        self.bridge.load([[with_image(row("preview"))]])
         preview_run, before = self.run_fetch()
         self.assertFalse(before["enabled"])
         self.assertEqual(self.events(), [("preview", "main", "monitoring_disabled", preview_run)])
         self.assertIsNone(self.enable()["baseline_at"])
-        self.bridge.load([[row("preview"), row("enabled-base")]],
-                         facts={("preview", "main"): neg, ("enabled-base", "main"): neg})
+        self.bridge.load([[with_image(row("preview")), with_image(row("enabled-base"))]])
         run_id, _ = self.run_fetch()
         self.assertEqual(self.events(), [
             ("enabled-base", "main", "baseline", run_id), ("preview", "main", "monitoring_disabled", preview_run),
@@ -633,11 +707,8 @@ class ReviewTests(unittest.TestCase):
         no_media_append = append("append")
         main_with_image = row("third")
         main_with_image["rateContent"]["mainRate"]["mediaList"] = [{"thumbnail": "https://example.invalid/image"}]
-        negative = reviews.ReviewFacts("negative")
         self.bridge.load([[row("first", append=no_media_append), row("second", "item-b"),
-                           row("hidden", "item-disabled"), main_with_image]], facts={
-            (feed, "main"): negative for feed in ("first", "second", "hidden", "third")
-        })
+                           row("hidden", "item-disabled"), main_with_image]])
         waiting, release = threading.Event(), threading.Event()
 
         def wait_on_page(_page):
@@ -665,7 +736,11 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(first["sync"]["status"], "ok")
         self.assertEqual(first["sync"]["coverage"], "complete")
         self.assertEqual(first["sync"]["last_run_id"], started["run_id"])
-        self.assertEqual(first["counts"], counts({"item-a": 2, "item-b": 1}))
+        self.assertEqual(first["counts"]["unhandled_actionable"], 4)
+        self.assertEqual(first["counts"]["unhandled_pending"], 3)
+        self.assertEqual(first["counts"]["unhandled_media"], 1)
+        self.assertEqual(first["counts"]["unhandled_non_positive"], 0)
+        self.assertEqual(first["counts"]["by_item"]["item-a"]["unhandled_actionable"], 3)
         ids, page = [], first
         while True:
             ids.extend(item["feed_id"] for item in page["items"])
@@ -674,7 +749,7 @@ class ReviewTests(unittest.TestCase):
             params = urlencode({"shop": "shop-a", "limit": 1, "cursor": page["next_cursor"]})
             status, page = http("/api/reviews?" + params)
             self.assertEqual(status, 200)
-        self.assertEqual(ids, ["third", "second", "first"])
+        self.assertEqual(ids, ["third", "second", "first", "append"])
         self.assertEqual(http("/api/reviews?shop=shop-a&item_id=item-a&cursor=" + first["next_cursor"])[0], 400)
 
         status, media = http("/api/reviews?shop=shop-a&filter=media_append")
@@ -684,7 +759,7 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(media["counts"], first["counts"])
         other = http("/api/reviews?shop=shop-b&filter=all")[1]
         self.assertEqual(other["items"], [])
-        self.assertEqual(other["counts"], counts({"item-a": 0}))
+        self.assertEqual(other["counts"]["by_item"]["item-a"]["unhandled_actionable"], 0)
 
         body = {"shop": "shop-a", "feed_id": "second", "rate_type": "main", "handled": True}
         status, handled = http("/api/reviews/handle", body)
@@ -694,9 +769,40 @@ class ReviewTests(unittest.TestCase):
         filtered = http("/api/reviews?shop=shop-a&item_id=item-b&filter=all&handled=all")[1]
         self.assertEqual([item["feed_id"] for item in filtered["items"]], ["second"])
         self.assertTrue(filtered["items"][0]["handled"])
-        self.assertEqual(filtered["counts"], counts({"item-a": 2, "item-b": 0}))
+        self.assertEqual(filtered["counts"]["unhandled_actionable"], 3)
+        self.assertEqual(filtered["counts"]["by_item"]["item-b"]["unhandled_actionable"], 0)
         self.assertEqual(http("/api/reviews/handle", {**body, "shop": "shop-b"})[0], 404)
         self.assertEqual(http("/api/reviews/config", {"shop": "shop-a", "enabled": False})[1]["enabled"], False)
+
+    def test_handle_all_only_approves_displayed_unchanged_keys(self):
+        http = self.start_http()
+        first = with_image(row("visible"))
+        changed = row("changed")
+        wrong_item = row("wrong-item", "item-b")
+        self.bridge.load([[first, changed, wrong_item]])
+        self.run_fetch()
+        snapshot = http("/api/reviews?shop=shop-a")[1]["items"]
+        keys = [{k: entry[k] for k in ("feed_id", "rate_type", "review_version")} for entry in snapshot]
+        changed["rateContent"]["mainRate"]["content"] = "确认弹窗打开后内容有变"
+        self.now += timedelta(minutes=1)
+        self.bridge.load([[row("new"), first, changed, wrong_item]])
+        self.run_fetch()
+
+        payload = {"shop": "shop-a", "item_id": "item-a", "filter": "actionable", "keys": keys}
+        status, result = http("/api/reviews/handle_all", payload)
+        self.assertEqual(status, 200)
+        self.assertEqual((result["requested"], result["updated"], result["already_handled"]), (3, 1, 0))
+        self.assertEqual({item["feed_id"]: item["code"] for item in result["skipped"]},
+                         {"changed": "version_changed", "wrong-item": "out_of_scope"})
+        self.assertEqual(result["counts"]["unhandled_actionable"], 3)
+        self.assertEqual(self.sql("SELECT feed_id FROM watched_reviews WHERE handled_at IS NULL ORDER BY feed_id"),
+                         [("changed",), ("new",), ("wrong-item",)])
+        status, repeated = http("/api/reviews/handle_all", payload)
+        self.assertEqual((status, repeated["updated"], repeated["already_handled"]), (200, 0, 1))
+        for invalid in ({**payload, "keys": []}, {**payload, "keys": [keys[0], keys[0]]},
+                        {**payload, "keys": [{**keys[0], "review_version": True}]},
+                        {**payload, "up_to_sort_at": self.time()}):
+            self.assertEqual(http("/api/reviews/handle_all", invalid)[0], 400)
 
     def test_http_invalid_queries_and_bodies(self):
         http = self.start_http()

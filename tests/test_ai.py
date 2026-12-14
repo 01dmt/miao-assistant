@@ -865,5 +865,64 @@ class TestTitleSearchDataSources(unittest.TestCase):
                 self.assertEqual(missing[source], {"has_data": False})
 
 
+class TestReviewSentiment(unittest.TestCase):
+    def test_requires_explicit_binding_and_keeps_the_review_model_separate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "reviews.sqlite"
+            ai.save_ai_config(db, {"provider_instances": [{
+                "id": "fixture-ai", "type": "deepseek", "enabled": True,
+                "config": {"api_key": "fixture-key", "model": "default-model", "timeout_sec": 55},
+            }], "scene_bindings": {"title_search": "fixture-ai"}})
+            self.assertFalse(ai.get_review_sentiment_runtime(db)["ai_ready"])
+            saved = ai.save_ai_config(db, {
+                "scene_bindings": {"review_sentiment": "fixture-ai"},
+                "scene_models": {"review_sentiment": "review-model"},
+                "prompts": {"review_sentiment_notes": "仅用于解释商品术语"},
+            })
+            self.assertEqual(saved["scene_bindings"], {"title_search": "fixture-ai", "review_sentiment": "fixture-ai"})
+            self.assertEqual(ai.get_effective_runtime_info(db)["effective_model"], "default-model")
+            self.assertNotIn("fixture-key", json.dumps(saved))
+            runtime = ai.get_review_sentiment_runtime(db)
+            self.assertEqual(runtime["effective_model"], "review-model")
+            self.assertTrue(runtime["ai_ready"])
+            sample = "用起来很不错，就是这个材质我不喜欢，功能很强"
+            with patch.object(ai, "chat_completion", return_value={
+                "content": '{"results":[{"id":"r1","label":"positive"},{"id":"r2","label":"positive"}]}',
+            }) as chat:
+                self.assertEqual(ai.classify_review_sentiment(db, [sample, "很满意"], runtime),
+                                 {0: "non_positive", 1: "positive"})
+                _, messages = chat.call_args.args
+                self.assertIn(sample, messages[0]["content"])
+                self.assertEqual(json.loads(messages[1]["content"]), {
+                    "notes": "仅用于解释商品术语", "reviews": [
+                        {"id": "r1", "text": sample}, {"id": "r2", "text": "很满意"},
+                    ],
+                })
+                self.assertEqual(chat.call_args.kwargs["overrides"], {"model": "review-model", "timeout_sec": 15})
+            ai.save_ai_config(db, {"scene_bindings": {"review_sentiment": ""}})
+            with patch.object(ai, "chat_completion") as chat:
+                with self.assertRaisesRegex(RuntimeError, "review_sentiment_config_changed"):
+                    ai.classify_review_sentiment(db, [sample], runtime)
+                chat.assert_not_called()
+
+    def test_strict_label_matching_and_review_text_redaction(self):
+        inputs = {"r1": "很好", "r2": "还能用", "r3": "试试吧"}
+        self.assertEqual(ai._review_sentiment_labels(
+            '{"results":[{"id":"r1","label":"neutral"},{"id":"r3","label":"non_positive"}]}', inputs,
+        ), {"r3": "non_positive"})
+        for payload in (
+            '{"results":[{"id":"r2","label":"non_positive"},{"id":"r1","label":"positive"}]}',
+            '{"results":[{"id":"r1","label":"positive"},{"id":"other","label":"non_positive"}]}',
+            '{"results":[{"id":"r1","label":"positive"},{"id":"r1","label":"non_positive"}]}',
+            '{"results":[{"id":"r1","id":"r2","label":"positive"}]}',
+            '```json\n{"results":[]}\n```',
+        ):
+            self.assertEqual(ai._review_sentiment_labels(payload, inputs), {})
+        original = "联系13800138000，订单98765432112345。地址：示例路88号；邮箱 a@example.invalid"
+        cleaned = ai.redact_review_text(original)
+        for private in ("13800138000", "98765432112345", "示例路88号", "a@example.invalid"):
+            self.assertNotIn(private, cleaned)
+
+
 if __name__ == "__main__":
     unittest.main()

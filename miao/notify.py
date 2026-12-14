@@ -957,7 +957,7 @@ def _review_window_map(db_path: Path, shop: str, event_key: str) -> dict[str, st
             marks = ", ".join("?" for _ in keys)
             rows = conn.execute(
                 f"SELECT batch_key, MIN(detected_at) FROM review_alert_events "
-                f"WHERE shop=? AND batch_key IN ({marks}) GROUP BY batch_key",
+                f"WHERE shop=? AND silent_reason IS NULL AND batch_key IN ({marks}) GROUP BY batch_key",
                 (shop, *keys),
             ).fetchall()
     except sqlite3.OperationalError:

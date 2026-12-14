@@ -32,6 +32,7 @@ from typing import Callable, Mapping, Protocol
 from urllib.parse import urlsplit
 import uuid
 
+from . import ai
 from .collection_lock import (
     CollectionBusy, CollectionLease, collection_lock, recover_interrupted_runs, try_acquire_collection_lock,
     use_collection_lease,
@@ -44,9 +45,18 @@ JOB_ID = "reviews"
 PAGE_SIZE = 20
 MAX_PAGES = 3
 FRESH_WINDOW = timedelta(hours=48)
+DELIVERY_WINDOW = timedelta(minutes=90)
 ORDER_URL = "https://qn.taobao.com/home.htm/trade-platform/tp/sold"
-EMOTIONS = {"negative", "positive", "neutral", "pending"}
 RATE_TYPES = {"main", "append"}
+_ACTIONABLE = "(r.alert_reason IS NOT NULL OR r.sentiment='pending')"
+_REVIEW_FILTER_SQL = {
+    "all": "1",
+    "actionable": _ACTIONABLE,
+    "pending": "r.sentiment='pending'",
+    "media": "json_array_length(r.media_json)>0",
+    "negative": "r.sentiment='non_positive'",
+    "media_append": "(r.rate_type='append' OR json_array_length(r.media_json)>0)",
+}
 LOGIN_CODES = {"FAIL_SYS_SESSION_EXPIRED", "FAIL_SYS_USER_NOT_LOGIN", "FAIL_SYS_SESSION_NOT_EXIST"}
 RISK_CODES = {"FAIL_SYS_USER_VALIDATE", "FAIL_SYS_FLOWLIMIT", "FAIL_SYS_TRAFFIC_LIMIT",
               "FAIL_SYS_RGV587", "FAIL_SYS_EXCESSIVE_ACCESS"}
@@ -85,12 +95,7 @@ class Identity:
 
 @dataclass(frozen=True)
 class ReviewFacts:
-    """Optional source-verified facts for exactly one (feed_id, rate_type).
-
-    A row-level negative status does not distinguish a main rate from its append.
-    Providers may supply independently verified per-rate emotion or timing.
-    Append days alone cannot attest occurred_at.
-    """
+    """Optional per-rate timing evidence. Provider sentiment is never used."""
 
     emotion: str | None = None
     occurred_at: str | None = None
@@ -259,7 +264,6 @@ def _read_binding(conn: sqlite3.Connection, shop: str) -> ShopBinding | None:
 class Review:
     source: dict
     append_absent: bool = False
-    row_negative: bool = False
 
 
 @dataclass
@@ -338,13 +342,12 @@ def _masked_buyer(value: object) -> str | None:
 def _rate(common: dict, record: dict, rate_type: str, feed_id: str, facts: Mapping,
           *, parent_feed_id: str | None = None, raw_status: object = None) -> Review:
     evidence = facts.get((feed_id, rate_type), ReviewFacts())
-    emotion = evidence.emotion if isinstance(evidence.emotion, str) and evidence.emotion in EMOTIONS else None
     raw_code = _source_id(raw_status)
     emotion_code = raw_code if raw_code and re.fullmatch(r"[0-9A-Za-z_:-]{1,40}", raw_code) else None
     return Review({
         **common, "feed_id": feed_id, "rate_type": rate_type, "parent_feed_id": parent_feed_id,
-        "emotion": emotion, "emotion_code": emotion_code,
-        "labels_json": "[]", "content": _text(record.get("content")),
+        "emotion_code": emotion_code, "labels_json": "[]",
+        "content": record["content"] if isinstance(record.get("content"), str) else None,
         "media_json": _json(_media(record.get("mediaList"))),
         "occurred_at": (_source_time(evidence.occurred_at) or
                         (_source_time(record.get("date")) if rate_type == "main" else None)),
@@ -373,8 +376,6 @@ def _decode_row(value: object, facts: Mapping) -> tuple[tuple[str, str] | None, 
     primary.append_absent = "appendRate" in rates and append_raw is None
     append = _mapping(append_raw)
     append_id = _source_id(append.get("feedId"))
-    # Attribute the verified row-level status against the previously saved row.
-    primary.row_negative = raw_status == "13" and (primary.append_absent or append_id is not None)
     anchor = (item_id, main_id)
     if append_id is None:
         return anchor, [primary], append_raw is None or append_raw == {}
@@ -437,29 +438,31 @@ def _scan(transport: ReviewTransport, binding: ShopBinding, old_anchors: set[tup
 _UPSERT_REVIEW = """
     INSERT INTO watched_reviews
         (shop, feed_id, rate_type, item_id, item_title, parent_feed_id, order_id, main_order_id,
-         buyer_masked, emotion, emotion_code, labels_json, content, media_json, occurred_at,
-         append_days, first_seen_at, last_seen_at, negative_first_seen_at, sort_at,
-         append_absent_at, append_new_at)
+         buyer_masked, emotion_code, labels_json, content, media_json, occurred_at,
+         append_days, first_seen_at, last_seen_at, sort_at, append_absent_at, append_new_at,
+         sentiment, alert_reason, review_version, ai_queued_at, ai_error_code, notify_eligible_at)
     VALUES
         (:shop, :feed_id, :rate_type, :item_id, :item_title, :parent_feed_id, :order_id, :main_order_id,
-         :buyer_masked, :emotion, :emotion_code, :labels_json, :content, :media_json, :occurred_at,
-         :append_days, :now, :now, :negative_at, COALESCE(:occurred_at, :now),
-         :append_absent_at, :append_new_at)
+         :buyer_masked, :emotion_code, :labels_json, :content, :media_json, :occurred_at,
+         :append_days, :now, :now, COALESCE(:occurred_at, :now), :append_absent_at, :append_new_at,
+         :sentiment, :alert_reason, :review_version, :ai_queued_at, :ai_error_code, :notify_eligible_at)
     ON CONFLICT(shop, feed_id, rate_type) DO UPDATE SET
         item_title=COALESCE(excluded.item_title, watched_reviews.item_title),
         order_id=COALESCE(excluded.order_id, watched_reviews.order_id),
         main_order_id=COALESCE(excluded.main_order_id, watched_reviews.main_order_id),
         buyer_masked=COALESCE(excluded.buyer_masked, watched_reviews.buyer_masked),
-        emotion=COALESCE(excluded.emotion, watched_reviews.emotion),
         emotion_code=COALESCE(excluded.emotion_code, watched_reviews.emotion_code),
         content=COALESCE(excluded.content, watched_reviews.content),
         media_json=excluded.media_json,
         occurred_at=COALESCE(excluded.occurred_at, watched_reviews.occurred_at),
         append_days=COALESCE(excluded.append_days, watched_reviews.append_days),
         last_seen_at=excluded.last_seen_at,
-        negative_first_seen_at=COALESCE(watched_reviews.negative_first_seen_at, excluded.negative_first_seen_at),
         append_absent_at=excluded.append_absent_at,
-        append_new_at=COALESCE(watched_reviews.append_new_at, excluded.append_new_at)
+        append_new_at=COALESCE(watched_reviews.append_new_at, excluded.append_new_at),
+        sentiment=excluded.sentiment,
+        alert_reason=excluded.alert_reason,
+        review_version=excluded.review_version,
+        ai_error_code=excluded.ai_error_code
 """
 
 
@@ -474,42 +477,48 @@ def _recent_append_absence(parent: sqlite3.Row | None, baseline: str | None, cut
     return bool(absent_at and baseline and max(baseline, cutoff) <= absent_at <= now)
 
 
-def _silent_reason(state: sqlite3.Row, scan: Scan, record: dict, previous: sqlite3.Row | None,
-                   append_new_at: str | None, now: str, cutoff: str, watched_since: str | None) -> str | None:
+def _eligible_since(state: sqlite3.Row, occurred_at: str | None, append_new_at: str | None,
+                    now: str, cutoff: str, watched_since: str | None) -> str | None:
+    baseline = state["baseline_at"]
+    if not state["enabled"] or not baseline:
+        return None
+    source_time = occurred_at or append_new_at
+    earliest = max(baseline, cutoff, watched_since or "", state["enabled_at"] or "")
+    return now if source_time and earliest <= source_time <= now else None
+
+
+def _alert_reason(sentiment: str, has_media: bool) -> str | None:
+    if has_media:
+        return "media_and_non_positive" if sentiment == "non_positive" else "media"
+    return "non_positive" if sentiment == "non_positive" else None
+
+
+def _record_alert(conn: sqlite3.Connection, shop: str, feed_id: str, rate_type: str, batch_key: str,
+                  alert_reason: str, detected_at: str, silent_reason: str | None) -> None:
+    conn.execute("""
+        INSERT OR IGNORE INTO review_alert_events
+            (shop, feed_id, rate_type, detected_at, silent_reason, batch_key, alert_reason)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+    """, (shop, feed_id, rate_type, detected_at, silent_reason, batch_key, alert_reason))
+
+
+def _media_silence(state: sqlite3.Row, scan: Scan, previous: sqlite3.Row | None,
+                   eligible_at: str | None, at: datetime) -> str | None:
+    if previous and previous["handled_at"]:
+        return "handled"
     if not state["enabled"]:
         return "monitoring_disabled"
-    baseline = state["baseline_at"]
-    if baseline is None:
+    if not state["baseline_at"]:
         return "baseline" if scan.coverage == "complete" else "before_baseline"
-
-    occurred_at = record["occurred_at"] or (previous["occurred_at"] if previous else None)
-    earliest_new = max(baseline, cutoff, watched_since or "")
-    if occurred_at and (occurred_at < cutoff or occurred_at > now):
-        return "outside_window"
-
-    if record["rate_type"] == "append":
-        fresh = (occurred_at and earliest_new <= occurred_at <= now) or (
-            append_new_at and earliest_new <= append_new_at <= now
-        )
-        return None if fresh else "append_age_unproven"
-
-    if occurred_at and earliest_new <= occurred_at <= now:
-        return None
-    # A confirmed change from nonnegative to "13" is new even when the review
-    # itself predates the baseline, provided both observations are recent.
-    if (occurred_at and previous and record["emotion_code"] == "13"
-            and previous["emotion_code"] != "13" and previous["emotion"] != "negative"
-            and earliest_new <= previous["last_seen_at"] <= now):
-        return None
-    if (previous and previous["emotion"] in (None, "pending")
-            and previous["first_seen_at"] >= max(cutoff, watched_since or "")
-            and previous["last_seen_at"] >= baseline):
-        return None
-    return "historical_or_unproven"
+    if not eligible_at or eligible_at < max(state["baseline_at"], state["enabled_at"] or ""):
+        return "historical_or_unproven"
+    if _stamp(at - DELIVERY_WINDOW) >= eligible_at:
+        return "review_expired"
+    return None
 
 
 def _persist_reviews(conn: sqlite3.Connection, state: sqlite3.Row, scan: Scan, run_id: str, at: datetime) -> None:
-    """Persist safe rows and one immutable event per confirmed negative rate."""
+    """Persist watched reviews and queue eligible media before text classification."""
     shop = state["shop"]
     now, cutoff = _stamp(at), _stamp(at - FRESH_WINDOW)
     watched = {
@@ -518,12 +527,7 @@ def _persist_reviews(conn: sqlite3.Connection, state: sqlite3.Row, scan: Scan, r
         )
     }
     baseline = state["baseline_at"]
-    appends = {
-        review.source["parent_feed_id"]: review.source for review in scan.reviews
-        if review.source["rate_type"] == "append"
-    }
     parents = {}
-    inferred_appends = set()
     for review in scan.reviews:
         record = dict(review.source)
         if record["item_id"] not in watched:
@@ -538,66 +542,129 @@ def _persist_reviews(conn: sqlite3.Connection, state: sqlite3.Row, scan: Scan, r
         append_new_at = None
         if rate_type == "main":
             parents[feed_id] = previous
-            linked_append = appends.get(feed_id)
-            if (review.row_negative and record["emotion"] != "negative"
-                    and (previous is None or (previous["emotion_code"] != "13" and previous["emotion"] != "negative"))):
-                prior_append = _review_row(conn, shop, linked_append["feed_id"], "append") if linked_append else None
-                append_negative = (
-                    (linked_append and linked_append["emotion"] == "negative")
-                    or (prior_append and prior_append["emotion"] == "negative")
-                )
-                if (linked_append and linked_append["emotion"] is None and prior_append is None
-                        and _recent_append_absence(previous, baseline, cutoff, now)):
-                    inferred_appends.add(linked_append["feed_id"])
-                elif record["emotion"] is None and not append_negative:
-                    record["emotion"] = "negative"
         else:
             parent = parents.get(record["parent_feed_id"])
             if previous:
                 append_new_at = previous["append_new_at"]
             elif _recent_append_absence(parent, baseline, cutoff, now):
                 append_new_at = now
-            if feed_id in inferred_appends:
-                record["emotion"] = "negative"
-
-        negative = record["emotion"] == "negative"
+        if previous and record["content"] is None:
+            record["content"] = previous["content"]
+        has_media = record["media_json"] != "[]"
+        content_changed = previous is not None and previous["content"] != record["content"]
+        has_text = _text(record["content"]) is not None
+        cached = previous["sentiment"] if previous and not content_changed else None
+        if cached in ("positive", "non_positive"):
+            sentiment = cached
+        elif has_media:
+            sentiment = "not_applicable"
+        else:
+            sentiment = "pending" if has_text else "empty"
+        alert_reason = _alert_reason(sentiment, has_media)
+        changed = previous is not None and (content_changed or previous["media_json"] != record["media_json"]
+                                            or previous["sentiment"] != sentiment
+                                            or previous["alert_reason"] != alert_reason)
+        eligible_at = previous["notify_eligible_at"] if previous else _eligible_since(
+            state, record["occurred_at"], append_new_at, now, cutoff, watched[record["item_id"]],
+        )
         conn.execute(_UPSERT_REVIEW, {
-            **record, "shop": shop, "now": now, "negative_at": now if negative else None,
+            **record, "shop": shop, "now": now, "sentiment": sentiment, "alert_reason": alert_reason,
+            "review_version": previous["review_version"] + int(changed) if previous else 1,
+            "ai_queued_at": previous["ai_queued_at"] if previous else now if baseline else None,
+            "ai_error_code": ("content_changed" if content_changed and previous["ai_attempted_at"]
+                              else previous["ai_error_code"] if previous and not content_changed else None),
+            "notify_eligible_at": eligible_at,
             "append_absent_at": now if review.append_absent else None, "append_new_at": append_new_at,
         })
-        if negative:
-            reason = _silent_reason(state, scan, record, previous, append_new_at, now, cutoff, watched[record["item_id"]])
-            conn.execute("""
-                INSERT OR IGNORE INTO review_alert_events
-                    (shop, feed_id, rate_type, detected_at, silent_reason, batch_key)
-                VALUES (?, ?, ?, ?, ?, ?)
-            """, (shop, feed_id, rate_type, now, reason, run_id))
+        if has_media:
+            silence = _media_silence(state, scan, previous, eligible_at, at)
+            _record_alert(conn, shop, feed_id, rate_type, run_id, alert_reason, eligible_at or now, silence)
 
 
 def eligible_alert_events(conn: sqlite3.Connection, shop: str, batch_key: str) -> list[sqlite3.Row]:
-    """PR-C: call with a Row connection, one shop and one persistent batch key.
-
-    A batch key is the committed sync_runs.run_id. Enumerate candidates using
-    SELECT DISTINCT batch_key FROM review_alert_events WHERE shop=? AND silent_reason IS NULL.
-    This returns review fields joined on (shop, feed_id, rate_type), excluding order
-    IDs, and only while enabled for a currently watched product. Each rate has one
-    event even if re-read, reclassified or handled. Delivery dedup belongs to PR-C.
-
-    Synthetic rows for batch "run-a": ("demo", "main-1", "main", silent_reason="baseline")
-    is silent, ("demo", "append-2", "append", silent_reason=NULL) can be notified.
-    """
+    """Return active review events for a collection run or an AI classification batch."""
     return conn.execute("""
         SELECT e.shop, e.feed_id, e.rate_type, e.detected_at, e.batch_key,
-               r.item_id, r.item_title, r.parent_feed_id, r.emotion, r.labels_json,
+               r.item_id, r.item_title, r.parent_feed_id, r.emotion, r.sentiment, e.alert_reason, r.labels_json,
                r.content, r.media_json, r.occurred_at, r.handled_at
         FROM review_alert_events e
         JOIN watched_reviews r USING(shop, feed_id, rate_type)
         JOIN review_sync_state s USING(shop)
         JOIN watched_items w ON w.shop=e.shop AND w.item_id=r.item_id
-        WHERE e.shop=? AND e.batch_key=? AND e.silent_reason IS NULL
+        WHERE e.shop=? AND e.batch_key=? AND e.silent_reason IS NULL AND e.alert_reason IS NOT NULL
+          AND r.handled_at IS NULL
           AND s.enabled=1 AND e.detected_at>=s.enabled_at AND w.enabled=1
         ORDER BY e.feed_id, e.rate_type
     """, (shop, batch_key)).fetchall()
+
+
+def _claim_sentiment(db_path: Path, shop: str, model: str, at: datetime) -> list[tuple[sqlite3.Row, str]]:
+    cutoff = _stamp(at - FRESH_WINDOW)
+    claimed = []
+    byte_count = 0
+    with write_connection(db_path, background=True, row_factory=sqlite3.Row) as conn, immediate_transaction(conn):
+        rows = conn.execute("""
+            SELECT r.feed_id, r.rate_type, r.content, r.order_id, r.main_order_id, r.buyer_masked
+            FROM watched_reviews r
+            JOIN watched_items w USING (shop, item_id)
+            JOIN review_sync_state s USING (shop)
+            WHERE r.shop=? AND w.enabled=1 AND s.baseline_at IS NOT NULL
+              AND r.sentiment='pending' AND r.handled_at IS NULL AND r.ai_attempted_at IS NULL
+              AND r.ai_error_code IS NULL AND r.ai_queued_at>=? AND r.ai_queued_at>=s.baseline_at
+            ORDER BY r.ai_queued_at, r.feed_id, r.rate_type LIMIT ?
+        """, (shop, cutoff, ai.REVIEW_BATCH_SIZE)).fetchall()
+        for row in rows:
+            text = ai.redact_review_text(row["content"] or "", (row["order_id"], row["main_order_id"], row["buyer_masked"]))
+            size = len(_json(text).encode("utf-8"))
+            if size > ai.REVIEW_BATCH_BYTES:
+                conn.execute("""
+                    UPDATE watched_reviews SET ai_error_code='text_too_long'
+                    WHERE shop=? AND feed_id=? AND rate_type=?
+                """, (shop, row["feed_id"], row["rate_type"]))
+                continue
+            if byte_count + size > ai.REVIEW_BATCH_BYTES:
+                break
+            conn.execute("""
+                UPDATE watched_reviews SET ai_attempted_at=?, ai_model=?, ai_prompt_version=?
+                WHERE shop=? AND feed_id=? AND rate_type=?
+            """, (_stamp(at), model, ai.REVIEW_SENTIMENT_PROMPT_VERSION, shop, row["feed_id"], row["rate_type"]))
+            claimed.append((row, text))
+            byte_count += size
+    return claimed
+
+
+def _store_sentiment(db_path: Path, shop: str, batch_key: str, claimed: list[tuple[sqlite3.Row, str]],
+                     labels: dict[int, str], error: str | None, at: datetime) -> None:
+    now = _stamp(at)
+    cutoff = _stamp(at - DELIVERY_WINDOW)
+    with write_connection(db_path, background=True, row_factory=sqlite3.Row) as conn, immediate_transaction(conn):
+        state = _state(conn, shop)
+        for index, (original, _) in enumerate(claimed):
+            key = (shop, original["feed_id"], original["rate_type"])
+            row = _review_row(conn, *key)
+            if row is None:
+                continue
+            label = labels.get(index)
+            if label not in ("positive", "non_positive") or row["content"] != original["content"]:
+                code = "content_changed" if row["content"] != original["content"] else error or "invalid_model_output"
+                conn.execute("UPDATE watched_reviews SET ai_error_code=? WHERE shop=? AND feed_id=? AND rate_type=?",
+                             (code, *key))
+                continue
+            reason = _alert_reason(label, row["media_json"] != "[]")
+            conn.execute("""
+                UPDATE watched_reviews
+                SET sentiment=?, alert_reason=?, ai_classified_at=?, ai_error_code=NULL,
+                    review_version=review_version+1
+                WHERE shop=? AND feed_id=? AND rate_type=?
+            """, (label, reason, now, *key))
+            eligible_at = row["notify_eligible_at"]
+            if reason and not row["handled_at"] and state and state["enabled"] and state["baseline_at"] and eligible_at:
+                allowed = max(state["baseline_at"], state["enabled_at"] or "") <= eligible_at and cutoff < eligible_at <= now
+                watched = conn.execute("SELECT enabled FROM watched_items WHERE shop=? AND item_id=?",
+                                       (shop, row["item_id"])).fetchone()
+                if watched and watched["enabled"]:
+                    silence = None if allowed else "review_expired"
+                    _record_alert(conn, *key, batch_key, reason, eligible_at, silence)
 
 
 def _ensure_state(conn: sqlite3.Connection, shop: str) -> None:
@@ -624,6 +691,7 @@ class ReviewService:
         self.on_sync_failure = on_sync_failure
         self.on_run_complete = on_run_complete
         self.clock = clock or (lambda: datetime.now(CN))
+        self._sentiment_lock = threading.Lock()
 
     def start(self, shop: str, *, slot: str | None = None) -> dict | None:
         """Acquire the DB-wide process lease before persisting/accepting a review run."""
@@ -691,12 +759,82 @@ class ReviewService:
                 self.on_sync_failure(self.db_path, shop, run_id, outage)
             except Exception:
                 LOG.warning("评价采集暂停通知调用失败")
-        # 只有成功落库的采集才推送本批次新差评；失败时账本不动，等下一次成功采集再补
-        if coverage and self.on_run_complete:
+        if coverage:
+            # Media must be dispatched before waiting for the text classifier.
+            self._notify_batch(shop, run_id, coverage)
+            self.process_pending(shop, delivered_batch=run_id)
+
+    def _notify_batch(self, shop: str, batch_key: str, coverage: str) -> None:
+        if self.on_run_complete:
             try:
-                self.on_run_complete(self.db_path, shop, run_id, coverage)
+                self.on_run_complete(self.db_path, shop, batch_key, coverage)
             except Exception:
                 LOG.warning("评价采集完成通知调用失败")
+
+    def _recover_unqueued_alerts(self, shop: str, delivered_batch: str | None) -> None:
+        if not self.on_run_complete:
+            return
+        with read_connection(self.db_path) as conn:
+            batches = conn.execute("""
+                SELECT DISTINCT e.batch_key
+                FROM review_alert_events e
+                JOIN watched_reviews r USING (shop, feed_id, rate_type)
+                JOIN review_sync_state s USING (shop)
+                JOIN watched_items w USING (shop, item_id)
+                WHERE e.shop=? AND e.silent_reason IS NULL AND e.alert_reason IS NOT NULL
+                  AND r.handled_at IS NULL AND w.enabled=1 AND s.enabled=1
+                  AND e.detected_at>=s.enabled_at AND e.detected_at>?
+                  AND e.batch_key<>?
+                  AND NOT EXISTS (
+                      SELECT 1 FROM notification_delivery d WHERE d.shop=e.shop
+                        AND d.scene='negative_review' AND d.event_key=e.batch_key
+                  )
+            """, (shop, _stamp(self.clock() - DELIVERY_WINDOW), delivered_batch or "")).fetchall()
+        for (batch_key,) in batches:
+            self._notify_batch(shop, batch_key, "complete")
+
+    def process_pending(self, shop: str | None = None, *, delivered_batch: str | None = None) -> None:
+        """Drain new committed reviews, never retaining the browser or SQLite write lock."""
+        try:
+            with self._sentiment_lock:
+                if shop is None:
+                    with read_connection(self.db_path) as conn:
+                        shops = [name for (name,) in conn.execute("SELECT shop FROM review_sync_state")]
+                else:
+                    shops = [shop]
+                for name in shops:
+                    self._recover_unqueued_alerts(name, delivered_batch)
+                    self._classify_pending(name)
+        except Exception:
+            LOG.warning("评价待识别任务失败")
+
+    def _classify_pending(self, shop: str) -> None:
+        # 3 pages contain at most 120 main/append records. Larger backlogs resume
+        # on the next collection or review-scene configuration save.
+        for _ in range(8):
+            runtime = ai.get_review_sentiment_runtime(self.db_path)
+            if not runtime["ai_ready"]:
+                return
+            claimed_at = self.clock()
+            claimed = _claim_sentiment(self.db_path, shop, runtime["effective_model"], claimed_at)
+            if not claimed:
+                return
+            error = None
+            try:
+                labels = ai.classify_review_sentiment(self.db_path, [text for _, text in claimed], runtime)
+            except ai.ReviewSentimentConfigChanged:
+                with write_connection(self.db_path, background=True) as conn, immediate_transaction(conn):
+                    conn.executemany("""
+                        UPDATE watched_reviews SET ai_attempted_at=NULL, ai_model=NULL, ai_prompt_version=NULL
+                        WHERE shop=? AND feed_id=? AND rate_type=? AND ai_attempted_at=?
+                    """, [(shop, row["feed_id"], row["rate_type"], _stamp(claimed_at)) for row, _ in claimed])
+                return
+            except Exception:
+                labels, error = {}, "ai_request_failed"
+            batch_key = "review-ai-" + uuid.uuid4().hex
+            _store_sentiment(self.db_path, shop, batch_key, claimed, labels, error, self.clock())
+            if labels:
+                self._notify_batch(shop, batch_key, "complete")
 
     def _collect(self, shop: str, run_id: str, start_state: sqlite3.Row) -> str:
         with read_connection(self.db_path) as conn:
@@ -886,8 +1024,92 @@ def handle(db_path: Path, shop: str, feed_id: str, rate_type: str, handled: bool
         """, (handled, _stamp(datetime.now(CN)), shop, feed_id, rate_type)).fetchone()
         if row is None:
             raise ReviewNotFound("评价不存在")
+        if handled:
+            _silence_handled_event(conn, shop, feed_id, rate_type)
         return {"shop": shop, "feed_id": feed_id, "rate_type": rate_type,
                 "handled": handled, "handled_at": row["handled_at"]}
+
+
+def _silence_handled_event(conn: sqlite3.Connection, shop: str, feed_id: str, rate_type: str) -> None:
+    conn.execute("""
+        UPDATE review_alert_events SET silent_reason='handled'
+        WHERE shop=? AND feed_id=? AND rate_type=? AND silent_reason IS NULL
+    """, (shop, feed_id, rate_type))
+
+
+def _review_counts(conn: sqlite3.Connection, shop: str) -> dict:
+    columns = ("unhandled_actionable", "unhandled_pending", "unhandled_media", "unhandled_non_positive")
+    rows = conn.execute(f"""
+        SELECT w.item_id, COUNT(CASE WHEN {_ACTIONABLE} THEN 1 END),
+               COUNT(CASE WHEN r.sentiment='pending' THEN 1 END),
+               COUNT(CASE WHEN json_array_length(r.media_json)>0 THEN 1 END),
+               COUNT(CASE WHEN r.sentiment='non_positive' THEN 1 END)
+        FROM watched_items w
+        LEFT JOIN watched_reviews r ON r.shop=w.shop AND r.item_id=w.item_id AND r.handled_at IS NULL
+        WHERE w.shop=? AND w.enabled=1
+        GROUP BY w.item_id ORDER BY w.item_id
+    """, (shop,)).fetchall()
+    by_item = {row[0]: dict(zip(columns, row[1:])) for row in rows}
+    counts = {name: sum(values[name] for values in by_item.values()) for name in columns}
+    negative = counts["unhandled_non_positive"]
+    return {
+        **counts, "by_item": by_item, "global_unhandled_negative": negative, "unhandled_negative": negative,
+        "unhandled_negative_by_item": {item: values["unhandled_non_positive"] for item, values in by_item.items()},
+    }
+
+
+def handle_all(db_path: Path, body: object) -> dict:
+    if (not isinstance(body, dict) or set(body) - {"shop", "item_id", "filter", "keys"}
+            or not {"shop", "filter", "keys"} <= set(body)):
+        raise ValueError("无效的批量通过请求字段")
+    shop = _key(body["shop"], "shop")
+    item_id = _key(body["item_id"], "item_id") if "item_id" in body else None
+    view_filter, keys = body["filter"], body["keys"]
+    if not isinstance(view_filter, str) or view_filter not in _REVIEW_FILTER_SQL:
+        raise ValueError("无效的评价筛选参数")
+    if not isinstance(keys, list) or not 1 <= len(keys) <= 100:
+        raise ValueError("keys 必须包含 1 至 100 条已看到的评价")
+    expected = {}
+    for key in keys:
+        if not isinstance(key, dict) or set(key) != {"feed_id", "rate_type", "review_version"}:
+            raise ValueError("无效的评价键")
+        feed_id, rate_type, version = _key(key["feed_id"], "feed_id"), key["rate_type"], key["review_version"]
+        if (not isinstance(rate_type, str) or rate_type not in RATE_TYPES or type(version) is not int
+                or not 1 <= version <= 2**63 - 1 or (feed_id, rate_type) in expected):
+            raise ValueError("无效或重复的评价键")
+        expected[(feed_id, rate_type)] = version
+
+    skipped = []
+    updated = already = 0
+    with write_connection(db_path, row_factory=sqlite3.Row) as conn, immediate_transaction(conn):
+        now = _stamp(datetime.now(CN))
+        for (feed_id, rate_type), version in expected.items():
+            row = conn.execute(f"""
+                SELECT r.item_id, r.review_version, r.handled_at, w.enabled,
+                       {_ACTIONABLE} AND ({_REVIEW_FILTER_SQL[view_filter]}) AS matches
+                FROM watched_reviews r LEFT JOIN watched_items w USING(shop, item_id)
+                WHERE r.shop=? AND r.feed_id=? AND r.rate_type=?
+            """, (shop, feed_id, rate_type)).fetchone()
+            if row is None:
+                code = "not_found"
+            elif not row["enabled"] or (item_id is not None and row["item_id"] != item_id):
+                code = "out_of_scope"
+            elif row["handled_at"]:
+                already += 1
+                continue
+            elif row["review_version"] != version:
+                code = "version_changed"
+            elif not row["matches"]:
+                code = "not_actionable"
+            else:
+                conn.execute("UPDATE watched_reviews SET handled_at=? WHERE shop=? AND feed_id=? AND rate_type=?",
+                             (now, shop, feed_id, rate_type))
+                _silence_handled_event(conn, shop, feed_id, rate_type)
+                updated += 1
+                continue
+            skipped.append({"feed_id": feed_id, "rate_type": rate_type, "code": code})
+        counts = _review_counts(conn, shop)
+    return {"requested": len(keys), "updated": updated, "already_handled": already, "skipped": skipped, "counts": counts}
 
 
 def query_fields(args: Mapping[str, list[str]], allowed: set[str]) -> dict:
@@ -928,13 +1150,14 @@ def _encode_cursor(scope: str, sort_at: str, feed_id: str, rate_type: str) -> st
 
 def _api_item(row: sqlite3.Row) -> dict:
     result = {field: row[field] for field in (
-        "feed_id", "rate_type", "parent_feed_id", "item_id", "item_title", "emotion", "content",
+        "feed_id", "rate_type", "parent_feed_id", "item_id", "item_title", "content",
         "occurred_at", "append_days", "buyer_masked", "main_order_id", "order_id", "handled_at",
-        "reply_content", "reply_at", "first_seen_at",
+        "reply_content", "reply_at", "first_seen_at", "sentiment", "alert_reason", "review_version",
     )}
     order = row["main_order_id"] or row["order_id"]
     return {
         **result, "labels": json.loads(row["labels_json"]), "media": json.loads(row["media_json"]),
+        "emotion": {"non_positive": "negative", "positive": "positive", "pending": "pending"}.get(row["sentiment"]),
         "copy_order_no": order, "qianniu_order_url": ORDER_URL if order else None,
         "handled": row["handled_at"] is not None,
         "seller_replied": None if row["seller_replied"] is None else bool(row["seller_replied"]),
@@ -944,7 +1167,7 @@ def _api_item(row: sqlite3.Row) -> dict:
 def list_reviews(db_path: Path, args: Mapping[str, list[str]]) -> dict:
     """Return a current-shop page. Unknown fields and exhausted cursors are JSON null.
 
-    Defaults are negative, unhandled, and 20 rows. media_append is independent of
+    Defaults are actionable, unhandled, and 20 rows. media_append is independent of
     emotion and matches any append or a main rate with recognized media. The cursor is opaque
     and bound to shop/item/filter/handled, with no tie between sort keys. Counts are
     shop-wide for enabled watched products and include zeroes for tracked items.
@@ -952,8 +1175,8 @@ def list_reviews(db_path: Path, args: Mapping[str, list[str]]) -> dict:
     fields = query_fields(args, {"shop", "item_id", "filter", "handled", "limit", "cursor"})
     shop = fields["shop"]
     item_id = _key(fields["item_id"], "item_id") if "item_id" in fields else None
-    view_filter, handled = fields.get("filter", "negative"), fields.get("handled", "unhandled")
-    if view_filter not in ("negative", "all", "media_append") or handled not in ("unhandled", "all"):
+    view_filter, handled = fields.get("filter", "actionable"), fields.get("handled", "unhandled")
+    if view_filter not in _REVIEW_FILTER_SQL or handled not in ("unhandled", "all"):
         raise ValueError("无效的评价筛选参数")
     limit = fields.get("limit", "20")
     if not re.fullmatch(r"[0-9]{1,3}", limit) or not 1 <= int(limit) <= 100:
@@ -967,10 +1190,7 @@ def list_reviews(db_path: Path, args: Mapping[str, list[str]]) -> dict:
         params.append(item_id)
     if handled == "unhandled":
         conditions.append("r.handled_at IS NULL")
-    if view_filter == "negative":
-        conditions.append("r.emotion='negative'")
-    elif view_filter == "media_append":
-        conditions.append("(r.rate_type='append' OR json_array_length(r.media_json)>0)")
+    conditions.append(_REVIEW_FILTER_SQL[view_filter])
 
     scope = hashlib.sha256(_json([shop, item_id, view_filter, handled]).encode()).hexdigest()
     if "cursor" in fields:
@@ -985,21 +1205,12 @@ def list_reviews(db_path: Path, args: Mapping[str, list[str]]) -> dict:
             ORDER BY r.sort_at DESC, r.feed_id DESC, r.rate_type DESC
             LIMIT ?
         """, (*params, page_size + 1)).fetchall()
-        by_item = dict(conn.execute("""
-            SELECT w.item_id, COUNT(r.feed_id)
-            FROM watched_items w LEFT JOIN watched_reviews r
-              ON r.shop=w.shop AND r.item_id=w.item_id AND r.emotion='negative' AND r.handled_at IS NULL
-            WHERE w.shop=? AND w.enabled=1 GROUP BY w.item_id
-            ORDER BY w.item_id
-        """, (shop,)).fetchall())
+        counts = _review_counts(conn, shop)
         sync = _sync_view(conn, shop)
 
     next_cursor = None
     if len(rows) > page_size:
         last = rows[page_size - 1]
         next_cursor = _encode_cursor(scope, last["sort_at"], last["feed_id"], last["rate_type"])
-    total = sum(by_item.values())
-    counts = {"global_unhandled_negative": total, "unhandled_negative_by_item": by_item,
-              "unhandled_negative": total, "by_item": by_item}  # Frozen frontend aliases.
     return {"shop": shop, "items": [_api_item(row) for row in rows[:page_size]], "next_cursor": next_cursor,
             "sync": sync, "counts": counts}

@@ -633,6 +633,7 @@ def make_handler(
                         "scenes_meta": ai.AI_SCENES_META,
                         "default_runtime": ai.get_effective_runtime_info(db_path, scene_id=""),
                         "title_search_runtime": ai.get_effective_runtime_info(db_path),
+                        "review_sentiment_runtime": ai.get_review_sentiment_runtime(db_path),
                         "password_protected": bool(password),
                     })
                     return
@@ -913,7 +914,7 @@ def make_handler(
             parsed = urlparse(self.path)
             path = parsed.path
             try:
-                if path in ("/api/reviews/fetch", "/api/reviews/handle", "/api/reviews/config"):
+                if path in ("/api/reviews/fetch", "/api/reviews/handle", "/api/reviews/handle_all", "/api/reviews/config"):
                     if parsed.query or not 0 < int(self.headers.get("Content-Length") or "0") <= 131072:
                         raise ValueError("无效的评价请求")
                     body = self._read_json()
@@ -923,6 +924,8 @@ def make_handler(
                     elif path == "/api/reviews/handle":
                         fields = reviews.body_fields(body, {"shop", "feed_id", "rate_type", "handled"})
                         self._send_json(reviews.handle(db_path, **fields))
+                    elif path == "/api/reviews/handle_all":
+                        self._send_json(reviews.handle_all(db_path, body))
                     else:
                         fields = reviews.body_fields(body, {"shop", "enabled"})
                         self._send_json(reviews.set_config(db_path, **fields))
@@ -1147,11 +1150,16 @@ def make_handler(
                     ))
                 elif path == "/api/ai/config":
                     saved = ai.save_ai_config(db_path, body)
+                    review_runtime = ai.get_review_sentiment_runtime(db_path)
                     self._send_json({
                         "ok": True,
                         "config": saved,
                         "last_test": ai.get_last_ai_test(db_path),
+                        "review_sentiment_runtime": review_runtime,
                     })
+                    if review_runtime["ai_ready"]:
+                        threading.Thread(target=review_service.process_pending, daemon=True,
+                                         name="miao-review-ai-resume").start()
                 elif path == "/api/ai/test":
                     provider = str(body.get("provider") or "").strip() or None
                     overrides = body.get("overrides") if isinstance(body.get("overrides"), dict) else None

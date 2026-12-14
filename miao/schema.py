@@ -348,7 +348,35 @@ SELECT shop, tenant_id, instance_id FROM review_shop_bindings_v2;
 DROP TABLE review_shop_bindings_v2;
 """
 
-SCHEMA_VERSION = 3
+REVIEW_SENTIMENT_SCHEMA = """
+ALTER TABLE watched_reviews ADD COLUMN sentiment TEXT NOT NULL DEFAULT 'pending'
+    CHECK(sentiment IN ('positive', 'non_positive', 'pending', 'empty', 'not_applicable'));
+ALTER TABLE watched_reviews ADD COLUMN alert_reason TEXT
+    CHECK(alert_reason IN ('media', 'non_positive', 'media_and_non_positive'));
+ALTER TABLE watched_reviews ADD COLUMN review_version INTEGER NOT NULL DEFAULT 1 CHECK(review_version >= 1);
+ALTER TABLE watched_reviews ADD COLUMN ai_queued_at TEXT;
+ALTER TABLE watched_reviews ADD COLUMN ai_attempted_at TEXT;
+ALTER TABLE watched_reviews ADD COLUMN ai_classified_at TEXT;
+ALTER TABLE watched_reviews ADD COLUMN ai_model TEXT;
+ALTER TABLE watched_reviews ADD COLUMN ai_prompt_version TEXT;
+ALTER TABLE watched_reviews ADD COLUMN ai_error_code TEXT;
+ALTER TABLE watched_reviews ADD COLUMN notify_eligible_at TEXT;
+ALTER TABLE review_alert_events ADD COLUMN alert_reason TEXT
+    CHECK(alert_reason IN ('media', 'non_positive', 'media_and_non_positive'));
+UPDATE watched_reviews SET
+    sentiment=CASE WHEN json_array_length(media_json)>0 THEN 'not_applicable'
+                   WHEN TRIM(COALESCE(content, ''), ' ' || char(9, 10, 13, 12288))='' THEN 'empty'
+                   ELSE 'pending' END,
+    alert_reason=CASE WHEN json_array_length(media_json)>0 THEN 'media' END;
+UPDATE review_alert_events SET silent_reason='legacy_official' WHERE silent_reason IS NULL;
+DROP INDEX watched_reviews_unhandled_negative;
+CREATE INDEX watched_reviews_pending_ai ON watched_reviews(shop, ai_queued_at, feed_id, rate_type)
+    WHERE sentiment='pending' AND ai_attempted_at IS NULL AND handled_at IS NULL AND ai_queued_at IS NOT NULL;
+CREATE INDEX watched_reviews_unhandled ON watched_reviews(shop, item_id)
+    WHERE handled_at IS NULL;
+"""
+
+SCHEMA_VERSION = 4
 
 
 def _run_schema(conn: sqlite3.Connection, schema: str) -> None:
@@ -388,6 +416,10 @@ def ensure_miao_schema(conn: sqlite3.Connection) -> None:
         if version == 2:
             _run_schema(conn, REVIEW_BINDING_SCHEMA)
             conn.execute("PRAGMA user_version=3")
+            version = 3
+        if version == 3:
+            _run_schema(conn, REVIEW_SENTIMENT_SCHEMA)
+            conn.execute("PRAGMA user_version=4")
 
 
 def _migrate_initial(conn: sqlite3.Connection) -> None:
