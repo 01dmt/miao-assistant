@@ -10,16 +10,69 @@ const normal = {
 };
 const link = (item_id, rows) => ({ item_id, title: item_id, rows });
 
-function makeMockElement(id = "") {
+function decodeHtml(str) {
+  return String(str ?? "")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&");
+}
+
+function parseTagsFromHtml(html) {
+  const tags = [];
+  const tagRe = /<([a-zA-Z0-9-]+)((?:\s+[^<>]*?)?)\s*\/?>/g;
+  let m;
+  while ((m = tagRe.exec(String(html || "")))) {
+    const tagName = m[1].toLowerCase();
+    const attrStr = m[2] || "";
+    const attrs = {};
+    const attrRe = /([a-zA-Z0-9:-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'))?/g;
+    let a;
+    while ((a = attrRe.exec(attrStr))) {
+      const name = a[1].toLowerCase();
+      attrs[name] = a[2] !== undefined ? decodeHtml(a[2]) : (a[3] !== undefined ? decodeHtml(a[3]) : "");
+    }
+    const el = makeMockElement(attrs.id || "");
+    el.tagName = tagName.toUpperCase();
+    el.attrs = attrs;
+    el.value = attrs.value ?? "";
+    el.checked = Object.hasOwn(attrs, "checked");
+    el.disabled = Object.hasOwn(attrs, "disabled");
+    for (const [k, v] of Object.entries(attrs)) {
+      if (k.startsWith("data-")) {
+        const camel = k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+        el.dataset[camel] = v;
+      }
+    }
+    tags.push(el);
+  }
+  return tags;
+}
+
+function makeMockElement(id = "", { interactiveDom = false } = {}) {
   const listeners = new Map();
   const classes = new Set();
+  let _innerHTML = "";
+  let _parsed = null;
+  const getParsed = () => {
+    if (!interactiveDom) return [];
+    if (!_parsed) _parsed = parseTagsFromHtml(_innerHTML);
+    return _parsed;
+  };
   return {
     id,
-    innerHTML: "",
+    get innerHTML() { return _innerHTML; },
+    set innerHTML(val) {
+      _innerHTML = String(val ?? "");
+      _parsed = null;
+    },
     textContent: "",
     value: "",
+    checked: false,
     disabled: false,
     open: false,
+    style: {},
     dataset: {},
     handlers: {},
     children: [],
@@ -36,8 +89,22 @@ function makeMockElement(id = "") {
       contains: (c) => classes.has(c),
     },
     setAttribute() {},
-    querySelector: () => null,
-    querySelectorAll: () => [],
+    querySelector(sel) {
+      return this.querySelectorAll(sel)[0] || null;
+    },
+    querySelectorAll(sel) {
+      if (!interactiveDom) return [];
+      const m = String(sel || "").trim().match(/^([a-zA-Z0-9-]+)?\[([a-zA-Z0-9-]+)(?:="([^"]*)")?\](:checked)?$/);
+      if (!m) return [];
+      const [, tag, attr, val, checkedOnly] = m;
+      return getParsed().filter((el) => {
+        if (tag && el.tagName.toLowerCase() !== tag.toLowerCase()) return false;
+        if (!Object.hasOwn(el.attrs, attr)) return false;
+        if (val !== undefined && el.attrs[attr] !== val) return false;
+        if (checkedOnly && !el.checked) return false;
+        return true;
+      });
+    },
     addEventListener(event, handler) {
       this.handlers[event] = handler;
       if (!listeners.has(event)) listeners.set(event, []);
@@ -52,8 +119,13 @@ function makeMockElement(id = "") {
     },
     remove() {},
     focus() {},
+    select() {},
     showModal() { this.open = true; },
-    close() { this.open = false; },
+    close() {
+      const wasOpen = this.open;
+      this.open = false;
+      if (wasOpen) this.dispatch("close", {});
+    },
   };
 }
 
@@ -64,17 +136,24 @@ function app({
   jobs = [],
   watched = [],
   candidates = [],
+  reviews = null,
+  notifyConfig = null,
   fetchOverride = null,
+  interactiveDom = false,
+  clipboard = null,
+  execCommand = null,
 } = {}) {
   const nodes = new Map();
   const node = (id) => {
-    if (!nodes.has(id)) nodes.set(id, makeMockElement(id));
+    if (!nodes.has(id)) nodes.set(id, makeMockElement(id, { interactiveDom }));
     return nodes.get(id);
   };
   let download;
   let pendingBlob;
   const requests = [];
   const toasts = [];
+  const pendingTimers = [];
+  let nextTimerId = 1;
   const noOp = () => {};
   const fixtures = {
     "/api/watched_daily": { link_daily_board: daily, date_range: { max_date: "2026-11-26" } },
@@ -82,6 +161,8 @@ function app({
     "/api/watched": { shop: "测试店铺", items: watched, candidates },
     "/api/jobs": { jobs, capabilities: [], scheduler: { hourly_builtin_enabled: true } },
     "/api/sync/status": { runs: [] },
+    ...(reviews ? { "/api/reviews": reviews } : {}),
+    ...(notifyConfig ? { "/api/notify/config": notifyConfig } : {}),
   };
   const body = makeMockElement("body");
   const context = vm.createContext({
@@ -91,16 +172,26 @@ function app({
       createObjectURL(blob) { pendingBlob = blob; return "blob:report"; },
       revokeObjectURL: noOp,
     },
+    navigator: clipboard ? { clipboard } : {},
     confirm: () => true,
     alert: () => {},
-    clearTimeout: noOp,
+    clearTimeout(id) {
+      const idx = pendingTimers.findIndex((t) => t.id === id);
+      if (idx >= 0) pendingTimers.splice(idx, 1);
+    },
     clearInterval: noOp,
     setInterval: () => 1,
     setTimeout(fn, ms = 0) {
-      if (typeof fn === "function" && ms === 0) fn();
-      return 1;
+      const id = nextTimerId++;
+      if (typeof fn === "function" && ms === 0) {
+        fn();
+      } else if (typeof fn === "function") {
+        pendingTimers.push({ id, ms, fn });
+      }
+      return id;
     },
     document: {
+      execCommand: execCommand || (() => false),
       getElementById(id) {
         if (id === "miaoToastContainer" && !nodes.has(id)) return null;
         return node(id);
@@ -146,7 +237,17 @@ function app({
     "state",
     "renderWatchedDaily",
     "renderWatched",
+    "renderWatchedReviews",
     "renderSyncCenter",
+    "renderNotify",
+    "groupReviewsForDisplay",
+    "resolveReviewCounts",
+    "normalizeNotifyScenesMeta",
+    "copyTextToClipboard",
+    "triggerReviewsFetch",
+    "handleReviewToggle",
+    "loadMoreReviews",
+    "openReviewMediaDialog",
     "shiftIsoDate",
     "applyDatePreset",
     "calculateReportPaidMetrics",
@@ -166,6 +267,22 @@ function app({
     nodes,
     requests,
     toasts,
+    pendingTimers,
+    async flushNextTimer(targetMs = null) {
+      let idx = -1;
+      if (targetMs !== null) {
+        idx = pendingTimers.findIndex((t) => t.ms === targetMs);
+      } else if (pendingTimers.length > 0) {
+        idx = 0;
+        for (let i = 1; i < pendingTimers.length; i += 1) {
+          if (pendingTimers[i].ms < pendingTimers[idx].ms) idx = i;
+        }
+      }
+      if (idx < 0) return false;
+      const [next] = pendingTimers.splice(idx, 1);
+      await next.fn();
+      return true;
+    },
     html: () => node("viewRoot").innerHTML,
     async dailyCsv() {
       node("exportDailyTableBtn").handlers.click();
@@ -502,4 +619,601 @@ test("no undefined showUpdateBanner or hideUpdateBanner calls remain and red-up/
   assert.match(css, /\.delta-down\s*\{\s*color:\s*var\(--green\)/);
   assert.match(css, /\.ab-kpi-up\s*\{\s*color:\s*var\(--red\)/);
   assert.match(css, /\.ab-kpi-down\s*\{\s*color:\s*var\(--green\)/);
+});
+
+test("sidebar index.html places 评价 under 关注商品 after 投流 with count badge", () => {
+  const html = fs.readFileSync(path.join(__dirname, "../web/index.html"), "utf8");
+  const adsIdx = html.indexOf('data-tab="watched_ads"');
+  const revIdx = html.indexOf('data-tab="watched_reviews"');
+  const abIdx = html.indexOf('data-tab="ab_test"');
+  assert.ok(adsIdx > 0 && revIdx > adsIdx && abIdx > revIdx);
+  assert.match(html, /data-tab="watched_reviews"[\s\S]*?评价[\s\S]*?id="reviewsNavBadge"/);
+});
+
+test("watched reviews merges main+append by parent_feed_id, shows standalone append, badges, empty content, and native dialog lightbox", async () => {
+  const watched = [
+    { item_id: "1001", title: "2026新款宽松纯棉T恤", alias: "188主推", pict_url: "https://img.example.com/p1.jpg" },
+    { item_id: "1002", title: "夏季碎花连衣裙", alias: "连衣裙", pict_url: "https://img.example.com/p2.jpg" },
+  ];
+  const reviewItems = [
+    {
+      feed_id: "ap_1",
+      rate_type: "append",
+      parent_feed_id: "m_1",
+      item_id: "1001",
+      item_title: "2026新款宽松纯棉T恤",
+      emotion: "negative",
+      labels: ["起球"],
+      content: "穿了一次起球挺明显，联系客服还没回复",
+      media: [
+        { type: "video", thumbnail_url: "https://img.example.com/v1_thumb.jpg", url: "https://img.example.com/v1.mp4" },
+      ],
+      occurred_at: "2026-12-14 11:32:00",
+      append_days: 3,
+      buyer_masked: "t**",
+      main_order_id: "33000111222333",
+      order_id: "33000111222334",
+      copy_order_no: "33000111222333",
+      qianniu_order_url: "https://trade.taobao.com/trade/detail/trade_item_detail.htm?bizOrderId=33000111222333",
+      handled: false,
+      handled_at: null,
+      seller_replied: false,
+    },
+    {
+      feed_id: "m_1",
+      rate_type: "main",
+      parent_feed_id: null,
+      item_id: "1001",
+      item_title: "2026新款宽松纯棉T恤",
+      emotion: "negative",
+      labels: ["色差", "线头多"],
+      content: "衣服收到有点色差，袖口线头也比较多",
+      media: [
+        { type: "image", thumbnail_url: "https://img.example.com/img1_s.jpg", url: "https://img.example.com/img1_full.jpg" },
+      ],
+      occurred_at: "2026-12-11 09:15:00",
+      append_days: null,
+      buyer_masked: "t**",
+      main_order_id: "33000111222333",
+      order_id: "33000111222334",
+      copy_order_no: "33000111222333",
+      qianniu_order_url: "https://trade.taobao.com/trade/detail/trade_item_detail.htm?bizOrderId=33000111222333",
+      handled: false,
+      handled_at: null,
+      seller_replied: true,
+      reply_content: "亲非常抱歉，已为您安排售后补发",
+      reply_at: "2026-12-11 10:00:00",
+    },
+    {
+      feed_id: "ap_orphan",
+      rate_type: "append",
+      parent_feed_id: "m_not_in_page",
+      item_id: "1002",
+      item_title: "夏季碎花连衣裙",
+      emotion: "negative",
+      labels: [],
+      content: "洗了一次缩水严重",
+      media: [],
+      occurred_at: "2026-12-13 20:10:00",
+      append_days: 7,
+      buyer_masked: "m**",
+      main_order_id: "44000999888777",
+      order_id: "44000999888778",
+      copy_order_no: "",
+      qianniu_order_url: "https://trade.taobao.com/trade/detail/trade_item_detail.htm?bizOrderId=44000999888777",
+      handled: false,
+    },
+    {
+      feed_id: "m_pending",
+      rate_type: "main",
+      parent_feed_id: null,
+      item_id: "1002",
+      item_title: "夏季碎花连衣裙",
+      emotion: "pending",
+      labels: [],
+      content: "   ",
+      media: [],
+      occurred_at: "2026-12-13 18:00:00",
+      buyer_masked: "k**",
+      order_id: "55000111000222",
+      handled: true,
+      handled_at: "2026-12-13 19:00:00",
+    },
+  ];
+  const ui = app({
+    interactiveDom: true,
+    watched,
+    reviews: {
+      shop: "测试店铺",
+      items: reviewItems,
+      next_cursor: null,
+      sync: {
+        running: false,
+        last_sync_at: "2026-12-14 12:00:00",
+        coverage: "partial",
+        coverage_gap: "仅覆盖最近2页，第3页超时",
+      },
+      counts: {
+        recent_total: 18,
+        unhandled_negative: 2,
+        by_item: { "1001": 1, "1002": 1 },
+      },
+    },
+  });
+  ui.state.shop = "测试店铺";
+  ui.state.tab = "watched_reviews";
+
+  await ui.renderWatchedReviews();
+  const html = ui.html();
+
+  // Top switcher with 全部关注商品 + per-item badge + nav badge
+  assert.match(html, /全部关注商品/);
+  assert.match(html, /未处理负面 2/);
+  assert.match(html, /188主推/);
+  assert.equal(ui.node("reviewsNavBadge").textContent, "2");
+  assert.equal(ui.node("reviewsNavBadge").classList.contains("hidden"), false);
+
+  // Sync status + coverage gap
+  assert.match(html, /2026-12-14 12:00/);
+  assert.match(html, /覆盖缺口/);
+  assert.match(html, /仅覆盖最近2页，第3页超时/);
+
+  // 4 raw rows -> 3 cards (m_1 + ap_1 merged into 1 card, ap_orphan standalone, m_pending standalone)
+  const cardMatches = html.match(/<article class="review-card/g) || [];
+  assert.equal(cardMatches.length, 3);
+
+  // Merged card shows append highlight above main review content
+  const appendPos = html.indexOf("追评 · 收货 3 天后");
+  const mainPos = html.indexOf("衣服收到有点色差，袖口线头也比较多");
+  assert.ok(appendPos > 0 && mainPos > appendPos, "append highlight should appear above main body in merged card");
+  assert.match(html, /穿了一次起球挺明显，联系客服还没回复/);
+  assert.match(html, /亲非常抱歉，已为您安排售后补发/);
+  assert.match(html, /色差/);
+  assert.match(html, /线头多/);
+
+  // Standalone append card labeled 负面追评
+  assert.match(html, /负面追评 · 收货 7 天后/);
+  assert.match(html, /洗了一次缩水严重/);
+
+  // Pending + handled + empty content placeholder
+  assert.match(html, /情感识别中/);
+  assert.match(html, /✓ 已处理/);
+  assert.match(html, /买家未填写文字评价/);
+
+  // Order no fallback priority (copy_order_no > main_order_id > order_id) & Qianniu link attributes
+  assert.match(html, /33000111222333/);
+  assert.match(html, /44000999888777/);
+  assert.match(html, /55000111000222/);
+  assert.match(html, /target="_blank" rel="noopener noreferrer">去千牛处理 →<\/a>/);
+
+  // Clicking media thumbnail opens native <dialog> lightbox for image and video
+  const mediaBtns = ui.node("viewRoot").querySelectorAll("[data-review-media-url]");
+  assert.equal(mediaBtns.length, 2);
+  const videoBtn = mediaBtns.find((b) => b.dataset.reviewMediaType === "video");
+  const imageBtn = mediaBtns.find((b) => b.dataset.reviewMediaType === "image");
+  assert.ok(videoBtn && imageBtn);
+
+  imageBtn.handlers.click();
+  const dialog = ui.node("reviewMediaDialog");
+  assert.equal(dialog.open, true);
+  assert.match(ui.node("reviewMediaDialogBody").innerHTML, /https:\/\/img\.example\.com\/img1_full\.jpg/);
+
+  // Clicking backdrop closes dialog and clears media body
+  dialog.handlers.click({ target: dialog });
+  assert.equal(dialog.open, false);
+  assert.equal(ui.node("reviewMediaDialogBody").innerHTML, "");
+
+  videoBtn.handlers.click();
+  assert.equal(dialog.open, true);
+  assert.match(ui.node("reviewMediaDialogBody").innerHTML, /<video[\s\S]*https:\/\/img\.example\.com\/v1\.mp4/);
+  ui.node("reviewMediaDialogClose").handlers.click();
+  assert.equal(dialog.open, false);
+});
+
+test("watched reviews filter switching, product switcher, and next_cursor pagination", async () => {
+  const watched = [
+    { item_id: "1001", title: "商品A", alias: "A款" },
+    { item_id: "1002", title: "商品B", alias: "B款" },
+  ];
+  const ui = app({
+    interactiveDom: true,
+    watched,
+    fetchOverride: async ({ url, endpoint }) => {
+      if (endpoint !== "/api/reviews") return null;
+      const params = new URLSearchParams(url.split("?")[1] || "");
+      const cursor = params.get("cursor");
+      if (cursor === "cur_page_2") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            shop: "测试店铺",
+            items: [{ feed_id: "f_page2", rate_type: "main", item_id: "1001", emotion: "negative", content: "第二页差评内容", occurred_at: "2026-12-10 10:00", handled: false }],
+            next_cursor: null,
+            sync: { running: false, last_sync_at: "2026-12-14 12:00" },
+          }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          shop: "测试店铺",
+          items: [{ feed_id: "f_page1", rate_type: "main", item_id: params.get("item_id") || "1001", emotion: "negative", content: "第一页差评内容", occurred_at: "2026-12-14 10:00", handled: false }],
+          next_cursor: "cur_page_2",
+          sync: { running: false, last_sync_at: "2026-12-14 12:00" },
+        }),
+      };
+    },
+  });
+  ui.state.shop = "测试店铺";
+  ui.state.tab = "watched_reviews";
+
+  // Initial load: default negative + unhandled, no item_id
+  await ui.renderWatchedReviews();
+  const revReqs = () => ui.requests.filter((r) => r.endpoint === "/api/reviews");
+  assert.equal(revReqs().length, 1);
+  assert.match(revReqs()[0].url, /filter=negative/);
+  assert.match(revReqs()[0].url, /handled=unhandled/);
+  assert.match(revReqs()[0].url, /limit=20/);
+  assert.doesNotMatch(revReqs()[0].url, /item_id=/);
+  assert.match(ui.html(), /id="reviewsLoadMoreBtn"/);
+
+  // Load more pagination appends page 2 and hides button when next_cursor is null
+  await ui.loadMoreReviews();
+  assert.match(revReqs().at(-1).url, /cursor=cur_page_2/);
+  assert.match(ui.html(), /第一页差评内容/);
+  assert.match(ui.html(), /第二页差评内容/);
+  assert.doesNotMatch(ui.html(), /id="reviewsLoadMoreBtn"/);
+
+  // Switch filter -> all
+  const allFilterBtn = ui.node("viewRoot").querySelectorAll("[data-review-filter]").find((b) => b.dataset.reviewFilter === "all");
+  allFilterBtn.handlers.click();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(ui.state.reviewsFilter, "all");
+  assert.match(revReqs().at(-1).url, /filter=all/);
+
+  // Switch filter -> media_append
+  const mediaBtn = ui.node("viewRoot").querySelectorAll("[data-review-filter]").find((b) => b.dataset.reviewFilter === "media_append");
+  mediaBtn.handlers.click();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(ui.state.reviewsFilter, "media_append");
+  assert.match(revReqs().at(-1).url, /filter=media_append/);
+
+  // Switch handled -> all
+  const handledAllBtn = ui.node("viewRoot").querySelectorAll("[data-review-handled]").find((b) => b.dataset.reviewHandled === "all");
+  handledAllBtn.handlers.click();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(ui.state.reviewsHandled, "all");
+  assert.match(revReqs().at(-1).url, /handled=all/);
+
+  // Switch watched product card -> item_id=1002
+  const itemBtn = ui.node("viewRoot").querySelectorAll("[data-review-pick-item]").find((b) => b.dataset.reviewPickItem === "1002");
+  itemBtn.handlers.click();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(ui.state.reviewsItemId, "1002");
+  assert.match(revReqs().at(-1).url, /item_id=1002/);
+});
+
+test("watched reviews copy order no (clipboard + fallback), mark handled, manual fetch 202 polling, and 409 collection_busy toast", async () => {
+  const copied = [];
+  let pollStep = 0;
+  let fetchBusy = false;
+  const ui = app({
+    interactiveDom: true,
+    watched: [{ item_id: "1001", title: "商品A", alias: "A款" }],
+    clipboard: {
+      async writeText(val) { copied.push(val); },
+    },
+    fetchOverride: async ({ endpoint, method, body }) => {
+      if (endpoint === "/api/reviews" && method === "GET") {
+        if (pollStep === 1) {
+          pollStep = 2;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              shop: "测试店铺",
+              items: [],
+              next_cursor: null,
+              sync: { running: true, last_sync_at: "2026-12-14 12:00" },
+              counts: { unhandled_negative: 1, by_item: { "1001": 1 } },
+            }),
+          };
+        }
+        if (pollStep === 2) {
+          pollStep = 3;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              shop: "测试店铺",
+              items: [{
+                feed_id: "f_new",
+                rate_type: "main",
+                item_id: "1001",
+                emotion: "negative",
+                content: "刚刷新拉到的新差评",
+                occurred_at: "2026-12-14 12:30",
+                buyer_masked: "n**",
+                copy_order_no: "998877665544",
+                handled: false,
+              }],
+              next_cursor: null,
+              sync: { running: false, last_sync_at: "2026-12-14 12:31" },
+              counts: { unhandled_negative: 1, by_item: { "1001": 1 } },
+            }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            shop: "测试店铺",
+            items: [{
+              feed_id: "f_1",
+              rate_type: "main",
+              item_id: "1001",
+              emotion: "negative",
+              content: "包装破损了",
+              occurred_at: "2026-12-14 11:00",
+              buyer_masked: "a**",
+              copy_order_no: "123456789012345678",
+              handled: false,
+            }],
+            next_cursor: null,
+            sync: { running: false, last_sync_at: "2026-12-14 12:00" },
+            counts: { unhandled_negative: 1, by_item: { "1001": 1 } },
+          }),
+        };
+      }
+      if (endpoint === "/api/reviews/handle" && method === "POST") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ ok: true, feed_id: body.feed_id, handled: body.handled, handled_at: "2026-12-14 12:05" }),
+        };
+      }
+      if (endpoint === "/api/reviews/fetch" && method === "POST") {
+        if (fetchBusy) {
+          return {
+            ok: false,
+            status: 409,
+            json: async () => ({ code: "collection_busy", error: "collection in progress" }),
+          };
+        }
+        pollStep = 1;
+        return {
+          ok: true,
+          status: 202,
+          json: async () => ({ accepted: true, running: true }),
+        };
+      }
+      return null;
+    },
+  });
+  ui.state.shop = "测试店铺";
+  ui.state.tab = "watched_reviews";
+  await ui.renderWatchedReviews();
+
+  // Copy order no via clipboard API
+  const copyBtn = ui.node("viewRoot").querySelectorAll("[data-copy-order]")[0];
+  assert.ok(copyBtn);
+  await copyBtn.handlers.click();
+  assert.deepEqual(copied, ["123456789012345678"]);
+  assert.ok(ui.toasts.some((t) => t.className.includes("is-success") && t.html.includes("订单号已复制")));
+
+  // Copy fallback via document.execCommand when navigator.clipboard unavailable
+  let execCopied = false;
+  const fallbackUi = app({
+    execCommand(cmd) { execCopied = cmd === "copy"; return true; },
+  });
+  assert.equal(await fallbackUi.copyTextToClipboard("987654321"), true);
+  assert.equal(execCopied, true);
+
+  // Mark handled calls POST /api/reviews/handle and updates state, UI, counts & badge
+  const handleBtn = ui.node("viewRoot").querySelectorAll("[data-review-handle]")[0];
+  assert.ok(handleBtn);
+  await handleBtn.handlers.click();
+  const handleReq = ui.requests.find((r) => r.endpoint === "/api/reviews/handle" && r.method === "POST");
+  assert.deepEqual(handleReq.body, {
+    shop: "测试店铺",
+    feed_id: "f_1",
+    rate_type: "main",
+    handled: true,
+  });
+  assert.match(ui.html(), /✓ 已处理/);
+  assert.match(ui.html(), /撤销已处理/);
+  assert.equal(ui.node("reviewsNavBadge").classList.contains("hidden"), true);
+  assert.ok(ui.toasts.some((t) => t.className.includes("is-success") && t.html.includes("已标记为已处理")));
+
+  // Undo handled calls POST /api/reviews/handle with handled: false and restores count + badge
+  const undoBtn = ui.node("viewRoot").querySelectorAll("[data-review-handle]")[0];
+  await undoBtn.handlers.click();
+  const undoReq = ui.requests.filter((r) => r.endpoint === "/api/reviews/handle").at(-1);
+  assert.deepEqual(undoReq.body, {
+    shop: "测试店铺",
+    feed_id: "f_1",
+    rate_type: "main",
+    handled: false,
+  });
+  assert.equal(ui.node("reviewsNavBadge").textContent, "1");
+  assert.equal(ui.node("reviewsNavBadge").classList.contains("hidden"), false);
+
+  // Manual fetch -> 409 collection_busy shows friendly toast
+  fetchBusy = true;
+  await ui.triggerReviewsFetch();
+  assert.ok(ui.toasts.some((t) => t.className.includes("is-error") && t.html.includes("当前正在采集中，请稍后再试")));
+
+  // Manual fetch -> 202 accepted polls GET /api/reviews until sync.running === false
+  fetchBusy = false;
+  await ui.triggerReviewsFetch();
+  const fetchReq = ui.requests.filter((r) => r.endpoint === "/api/reviews/fetch").at(-1);
+  assert.deepEqual(fetchReq.body, { shop: "测试店铺" });
+  assert.equal(ui.state.reviewsFetching, true);
+
+  // First poll sees running: true -> schedules another poll
+  await ui.flushNextTimer(2000);
+  assert.equal(ui.state.reviewsFetching, true);
+  assert.match(ui.html(), /同步中\.\.\./);
+
+  // Second poll sees running: false -> stops polling & renders refreshed reviews
+  await ui.flushNextTimer(2000);
+  assert.equal(ui.state.reviewsFetching, false);
+  assert.match(ui.html(), /刚刷新拉到的新差评/);
+  assert.equal(ui.node("reviewsNavBadge").textContent, "1");
+  assert.ok(ui.toasts.some((t) => t.className.includes("is-success") && t.html.includes("最新评价已刷新")));
+});
+
+test("watched reviews empty and paused states show clear hints", async () => {
+  const ui = app({
+    watched: [{ item_id: "1001", title: "商品A", alias: "A款" }],
+    reviews: {
+      shop: "测试店铺",
+      items: [],
+      next_cursor: null,
+      sync: { running: false, last_sync_at: "2026-12-14 12:00", paused_reason: "登录态失效，请重新扫码" },
+      counts: { unhandled_negative: 0, by_item: { "1001": 0 } },
+    },
+  });
+  ui.state.shop = "测试店铺";
+  await ui.renderWatchedReviews();
+  assert.match(ui.html(), /已暂停/);
+  assert.match(ui.html(), /登录态失效，请重新扫码/);
+  assert.match(ui.html(), /暂无待处理的负面评价 🎉/);
+  assert.equal(ui.node("reviewsNavBadge").classList.contains("hidden"), true);
+});
+
+test("notify page dynamically reads scenes_meta, falls back for negative_review, subscribes on channels, and previews/tests negative_review", async () => {
+  const baseConfig = {
+    config: {
+      enabled: true,
+      hourly_report: { only_scheduled: false },
+      channel_instances: [
+        {
+          id: "bark_1",
+          name: "我的 iPhone",
+          type: "bark",
+          enabled: true,
+          scenes: ["hourly_report"],
+          config: { server_url: "https://api.day.app", device_key: "key123", group: "喵助理", level: "active" },
+        },
+      ],
+    },
+    // Intentionally omit negative_review to verify frontend fallback compatibility
+    scenes_meta: [
+      { id: "hourly_report", name: "小时简报", short: "整点增量与日累计", description: "每整点抓取成功后推送", tone: "blue" },
+    ],
+    last_result: null,
+  };
+
+  let savedPayload = null;
+  let testPayload = null;
+  const ui = app({
+    interactiveDom: true,
+    notifyConfig: baseConfig,
+    fetchOverride: async ({ url, endpoint, method, body }) => {
+      if (endpoint === "/api/notify/config" && method === "POST") {
+        savedPayload = body;
+        baseConfig.config.channel_instances = body.channel_instances;
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
+      if (endpoint === "/api/notify/preview" && url.includes("scene=negative_review")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            scene: "negative_review",
+            meta: { id: "negative_review", name: "关注商品新差评", description: "发现新差评即时推送", tone: "red" },
+            title: "⚠️ 关注商品新差评 · 188主推",
+            subtitle: "新负面评价（含追评）",
+            body: "衣服收到有点色差，袖口线头也比较多",
+            subscribers: [{ id: "bark_1", name: "我的 iPhone", type: "bark" }],
+          }),
+        };
+      }
+      if (endpoint === "/api/notify/test" && method === "POST") {
+        testPayload = body;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ ok: true, results: [{ ok: true, channel_name: "我的 iPhone" }] }),
+        };
+      }
+      return null;
+    },
+  });
+
+  await ui.renderNotify();
+  const notifyHtml = ui.html();
+  assert.match(notifyHtml, /关注商品新差评/);
+  assert.match(notifyHtml, /data-preview-scene="negative_review"/);
+
+  // Open channel edit modal for Bark and verify negative_review checkbox is rendered and saveable
+  const editCard = ui.node("viewRoot").querySelectorAll("div[data-edit-ch]")[0];
+  assert.ok(editCard);
+  editCard.handlers.click({ target: {} });
+  const modalRoot = ui.node("notifyModalRoot");
+  assert.match(modalRoot.innerHTML, /value="negative_review"/);
+  assert.match(modalRoot.innerHTML, /关注商品新差评/);
+
+  // Simulate user checking negative_review in modal and clicking Save
+  ui.node("mChName").value = "我的 iPhone";
+  ui.node("mChEnabled").checked = true;
+  ui.node("mBarkKey").value = "key123";
+  ui.node("mBarkServer").value = "https://api.day.app";
+  ui.node("mBarkGroup").value = "喵助理";
+  ui.node("mBarkLevel").value = "active";
+  ui.node("mBarkSound").value = "";
+  ui.node("mBarkUrl").value = "";
+  ui.node("mBarkIcon").value = "";
+  const negChk = modalRoot.querySelectorAll('input[name="mChScene"]').find((el) => el.value === "negative_review");
+  assert.ok(negChk);
+  negChk.checked = true;
+  await ui.node("mChSaveBtn").handlers.click();
+  assert.ok(savedPayload);
+  assert.deepEqual(savedPayload.channel_instances[0].scenes, ["hourly_report", "negative_review"]);
+
+  // Open realtime preview for negative_review and send test push
+  const previewBtn = ui.node("viewRoot").querySelectorAll("button[data-preview-scene]").find((b) => b.dataset.previewScene === "negative_review");
+  assert.ok(previewBtn);
+  await previewBtn.handlers.click();
+  assert.ok(ui.requests.some((r) => r.url === "/api/notify/preview?scene=negative_review"));
+  assert.match(modalRoot.innerHTML, /关注商品新差评 · 实时推送预览/);
+  assert.match(modalRoot.innerHTML, /衣服收到有点色差/);
+
+  await ui.node("mSceneSendBtn").handlers.click();
+  assert.deepEqual(testPayload, { scene: "negative_review" });
+
+  // Verify backend-provided negative_review metadata is preserved without duplication
+  const normalized = ui.normalizeNotifyScenesMeta([
+    { id: "hourly_report", name: "小时简报", short: "整点", description: "描述", tone: "blue" },
+    { id: "negative_review", name: "后端自定义差评名", short: "后端简述", description: "后端详细说明", tone: "red" },
+  ]);
+  assert.equal(normalized.filter((s) => s.id === "negative_review").length, 1);
+  assert.equal(normalized.find((s) => s.id === "negative_review").name, "后端自定义差评名");
+});
+
+test("watched reviews renders neutral/positive badges and standalone non-negative append cleanly", async () => {
+  const ui = app({
+    watched: [{ item_id: "1001", title: "商品A", alias: "A款" }],
+    reviews: {
+      shop: "测试店铺",
+      items: [
+        { feed_id: "p1", rate_type: "main", item_id: "1001", emotion: "positive", content: "质量很好非常满意", occurred_at: "2026-12-14 09:00", handled: false },
+        { feed_id: "n1", rate_type: "main", item_id: "1001", emotion: "neutral", content: "一般般吧", occurred_at: "2026-12-14 08:00", handled: false },
+        { feed_id: "ap_pos", rate_type: "append", parent_feed_id: "missing_main", item_id: "1001", emotion: "positive", append_days: 5, content: "洗后不褪色好评", occurred_at: "2026-12-14 10:00", handled: false },
+      ],
+      next_cursor: null,
+      sync: { running: false, last_sync_at: "2026-12-14 12:00" },
+      counts: { unhandled_negative: 0, by_item: { "1001": 0 } },
+    },
+  });
+  ui.state.reviewsFilter = "all";
+  await ui.renderWatchedReviews();
+  const html = ui.html();
+  assert.match(html, />正面<\/span>/);
+  assert.match(html, />中性<\/span>/);
+  assert.match(html, />追评 · 收货 5 天后<\/span>/);
+  assert.doesNotMatch(html, /负面追评/);
 });
