@@ -1,7 +1,7 @@
 """Read-only review collection and the review API's SQLite contracts.
 
-Live integration requires PR-A's exact-form, read-only BridgeSession context
-and per-request tenant evidence. See open_live_transport for the handoff.
+Live integration uses this repository's local Chrome bridge and requires
+per-request tenant evidence. See review_bridge.py for the transport contract.
 
 Coverage QA: a good first page establishes the baseline without backfill. An
 overlap with any previous shop-wide first-page key stops pagination, even if
@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import base64
 import binascii
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 import hashlib
@@ -50,7 +50,7 @@ RATE_TYPES = {"main", "append"}
 LOGIN_CODES = {"FAIL_SYS_SESSION_EXPIRED", "FAIL_SYS_USER_NOT_LOGIN", "FAIL_SYS_SESSION_NOT_EXIST"}
 RISK_CODES = {"FAIL_SYS_USER_VALIDATE", "FAIL_SYS_FLOWLIMIT", "FAIL_SYS_TRAFFIC_LIMIT",
               "FAIL_SYS_RGV587", "FAIL_SYS_EXCESSIVE_ACCESS"}
-FAILURE_CODES = {"binding_required", "binding_changed", "bridge_unavailable", "config_changed",
+FAILURE_CODES = {"binding_required", "binding_changed", "bridge_unavailable", "bridge_upgrade_required", "config_changed",
                  "fetch_failed", "identity_unverified", "login", "risk", "source_conflict"}
 LOG = logging.getLogger(__name__)
 
@@ -157,11 +157,6 @@ def _mapping(value: object) -> dict:
     return value if isinstance(value, dict) else {}
 
 
-def _identity(value: object) -> Identity:
-    evidence = _mapping(value)
-    return Identity(evidence.get("tenant_id"), evidence.get("instance_id"), evidence.get("operator_id"))
-
-
 def _verify_identity(identity: Identity, binding: ShopBinding, expected: Identity | None = None) -> None:
     if (not isinstance(identity, Identity)
             or not all(_valid_key(v) for v in (identity.tenant_id, identity.instance_id, identity.operator_id))
@@ -170,67 +165,10 @@ def _verify_identity(identity: Identity, binding: ShopBinding, expected: Identit
         raise ReviewFailure("identity_unverified")
 
 
-class _BridgeTransport:
-    def __init__(self, context):
-        self.context = context
+def open_live_transport(binding: ShopBinding) -> AbstractContextManager[ReviewTransport]:
+    from .review_bridge import open_transport
 
-    def identity(self) -> Identity:
-        return _identity(self.context.identity())
-
-    def page(self, current: int) -> PageReply:
-        # The PR-A context signs/sends the observed fixed-form mtop list via
-        # BridgeSession. It owns the exact URL whitelist and supplies identity
-        # captured around this very request, including both tenant IDs.
-        if type(current) is not int or not 1 <= current <= MAX_PAGES:
-            raise ValueError("无效的评价页码")
-        form = {"data": _json({"jsonBody": _json({
-            "pageType": "rateWait4PC", "pagination": {"current": current, "pageSize": PAGE_SIZE},
-        })})}
-        result = _mapping(self.context.read_review_page(form=form))
-        facts = {}
-        for raw in result.get("facts") or ():
-            fact = _mapping(raw)
-            key = (_source_id(fact.get("feed_id")), fact.get("rate_type"))
-            if key[0] and isinstance(key[1], str) and key[1] in RATE_TYPES:
-                facts[key] = ReviewFacts(fact.get("emotion"), fact.get("occurred_at"))
-        return PageReply(result.get("payload"), _identity(result.get("before")), _identity(result.get("after")), facts)
-
-
-@contextmanager
-def open_live_transport(binding: ShopBinding):
-    """Deployment gate and proposed PR-A provider API (importable on PYTHONPATH).
-
-    tb.platforms.qianniu.reviews.open_verified_review_context(instance_id=...,
-    env=..., switch_account=False) must expose identity() and read_review_page(
-    form=...). The latter returns payload, before/after identity dicts and optional
-    facts dicts in a list. Identity dicts contain tenant_id, instance_id and
-    operator_id. The tenant evidence must describe the current store on the
-    selected Chrome instance and span the list read. Account cookies or nick
-    alone are insufficient. Use no implicit instance election or account switch.
-
-    Only dispatch POST https://h5api.m.taobao.com/h5/mtop.rm.sellercenter.list.data.pc/1.0/
-    through PR-A's exact form whitelist. PR-A must provide the signing/context,
-    avoid logging raw responses, and surface login/risk without automatic retries.
-    The old Alimama-only BridgeSession cannot satisfy this API.
-    """
-    try:
-        from tb.platforms.qianniu.reviews import open_verified_review_context
-        from tb.core.errors import AccountChanged, LoginExpired, PluginChanged, Redirected, RiskStopped, ShopChanged
-    except ImportError:
-        raise ReviewFailure("bridge_unavailable") from None
-
-    env = dict(os.environ)
-    env.pop("TB_ACCOUNT", None)
-    env["TB_BROWSER"] = binding.instance_id
-    try:
-        with open_verified_review_context(instance_id=binding.instance_id, env=env, switch_account=False) as context:
-            yield _BridgeTransport(context)
-    except LoginExpired:
-        raise ReviewFailure("login") from None
-    except (Redirected, RiskStopped):
-        raise ReviewFailure("risk") from None
-    except (AccountChanged, PluginChanged, ShopChanged):
-        raise ReviewFailure("identity_unverified") from None
+    return open_transport(binding)
 
 
 def bind_shop(db_path: Path, *, shop: str, tenant_id: str, instance_id: str) -> None:

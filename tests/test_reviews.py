@@ -194,60 +194,19 @@ class ReviewTests(unittest.TestCase):
                 conn.close()
         return request
 
-    def test_live_form_and_mandatory_identity_hooks(self):
-        context = Mock()
-        evidence = {"instance_id": "chrome-a", "tenant_id": "tenant-a", "operator_id": "shared-operator"}
-        context.identity.return_value = evidence
-        context.read_review_page.return_value = {
-            "payload": envelope(1, [row("feed")]),
-            "before": evidence, "after": evidence,
-            "facts": [{"feed_id": "feed", "rate_type": "main", "emotion": "negative"}],
-        }
-        transport = reviews._BridgeTransport(context)
-        result = reviews._scan(transport, reviews.ShopBinding("tenant-a", "chrome-a"), set(), False)
-        self.assertEqual(result.coverage, "complete")
-        self.assertEqual(result.reviews[0].source["emotion"], "negative")
-        self.assertEqual(context.identity.call_count, 2)
-        form = context.read_review_page.call_args.kwargs["form"]
-        self.assertCountEqual(form, ["data"])
-        data = json.loads(form["data"])
-        self.assertCountEqual(data, ["jsonBody"])
-        self.assertEqual(json.loads(data["jsonBody"]), {
-            "pageType": "rateWait4PC", "pagination": {"current": 1, "pageSize": 20},
-        })
-        context.read_review_page.return_value.pop("after")
-        with self.assertRaisesRegex(reviews.ReviewFailure, "identity_unverified"):
-            reviews._scan(transport, reviews.ShopBinding("tenant-a", "chrome-a"), set(), False)
-
-    def test_local_binding_and_safe_live_dependency_errors(self):
+    def test_local_binding_and_safe_live_bridge_errors(self):
         with self.assertRaises(ValueError):
             reviews.bind_shop(self.path, shop="shop-a", tenant_id="tenant-b", instance_id="chrome-a")
         with self.assertRaises(ValueError):
             reviews.bind_shop(self.path, shop="alias", tenant_id="tenant-a", instance_id="chrome-a")
         reviews.bind_shop(self.path, shop="shop-a", tenant_id="tenant-a", instance_id="replacement")
-        with patch.dict(sys.modules, {"tb.platforms.qianniu.reviews": None}):
+        with patch("miao.review_bridge.try_acquire_file_lock", return_value=None) as lock:
             live = reviews.ReviewService(self.path)
             self.assertEqual(self.run_fetch("unbound", live)[1]["last_error"], "binding_required")
+            lock.assert_not_called()
             self.assertEqual(self.run_fetch("shop-a", live)[1]["last_error"], "bridge_unavailable")
+            lock.assert_called_once()
         self.assertEqual(self.events(), [])
-
-    def test_ambient_account_removed_from_live_context(self):
-        provider = Mock()
-        module = Mock(open_verified_review_context=provider)
-        provider.return_value = self.bridge.open(reviews.ShopBinding("tenant-a", "chrome-a"))
-        errors = Mock()
-        errors.AccountChanged = errors.LoginExpired = errors.PluginChanged = errors.Redirected = reviews.ReviewFailure
-        errors.RiskStopped = errors.ShopChanged = reviews.ReviewFailure
-        with patch.dict("os.environ", {"TB_ACCOUNT": "ambient-switch", "TB_BROWSER": "wrong"}), patch.dict(
-            sys.modules, {"tb.platforms.qianniu.reviews": module, "tb.core.errors": errors},
-        ):
-            with reviews.open_live_transport(reviews.ShopBinding("tenant-a", "chrome-a")):
-                pass
-        options = provider.call_args.kwargs
-        self.assertNotIn("TB_ACCOUNT", options["env"])
-        self.assertEqual(options["env"]["TB_BROWSER"], "chrome-a")
-        self.assertEqual(options["instance_id"], "chrome-a")
-        self.assertIs(options["switch_account"], False)
 
     def test_unknown_enum_is_nullable_and_only_recognized_fields_are_saved(self):
         self.bridge.load([[row("main", append=append("append", media=[

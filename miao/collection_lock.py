@@ -41,7 +41,11 @@ class CollectionLease:
 
 
 def try_acquire_collection_lock(db_path: Path | str) -> CollectionLease | None:
-    path = collection_lock_path(db_path)
+    return try_acquire_file_lock(collection_lock_path(db_path))
+
+
+def try_acquire_file_lock(path: Path) -> CollectionLease | None:
+    """Hold a specific OS lock file until the returned lease is closed."""
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     handle = open(path, "a+b", opener=lambda name, flags: os.open(name, flags, 0o600))
     try:
