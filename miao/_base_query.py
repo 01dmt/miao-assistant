@@ -1550,11 +1550,13 @@ def list_watched_items(conn: sqlite3.Connection, shop: str | None = None) -> dic
     watched: list[dict[str, Any]] = []
     try:
         columns = {row[1] for row in conn.execute("PRAGMA table_info(watched_items)")}
-        order = "w.sort_order, w.added_at, w.item_id" if "sort_order" in columns else "w.added_at, w.item_id"
+        has_sort = "sort_order" in columns
+        order = "w.sort_order, w.added_at, w.item_id" if has_sort else "w.added_at, w.item_id"
+        sort_column = "w.sort_order AS sort_order," if has_sort else ""
         rows = conn.execute(
             f"""
             SELECT w.item_id, w.alias, COALESCE(NULLIF(w.title, ''), c.title, w.item_id) AS title,
-                   w.pict_url, w.enabled, w.added_at, c.state AS qn_state
+                   w.pict_url, w.enabled, w.added_at, {sort_column} c.state AS qn_state
             FROM watched_items w
             LEFT JOIN latest_qn_catalog c ON c.shop = w.shop AND c.item_id = w.item_id
             WHERE w.shop = ? AND w.enabled = 1
@@ -1562,7 +1564,11 @@ def list_watched_items(conn: sqlite3.Connection, shop: str | None = None) -> dic
             """,
             (active_shop,),
         ).fetchall()
-        watched = [dict(r) for r in rows]
+        watched = []
+        for position, r in enumerate(rows):
+            item = dict(r)
+            item["sort_order"] = int(item["sort_order"]) if has_sort else position
+            watched.append(item)
     except sqlite3.OperationalError:
         watched = []
 
@@ -1971,7 +1977,8 @@ def get_hourly_live(
     try:
         for idx, r in enumerate(
             conn.execute(
-                "SELECT item_id, alias, title, pict_url FROM watched_items WHERE shop = ? AND enabled = 1 ORDER BY added_at ASC",
+                "SELECT item_id, alias, title, pict_url FROM watched_items WHERE shop = ? AND enabled = 1"
+                " ORDER BY sort_order ASC, added_at ASC, item_id ASC",
                 (active_shop,),
             )
         ):

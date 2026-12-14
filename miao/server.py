@@ -894,8 +894,19 @@ def make_handler(
                         collector.watch_update_alias(db_path, shop, iid, str(body.get("alias") or ""))
                         with sq_ro(db_path) as conn:
                             self._send_json(mq.list_watched_items(conn, shop))
+                    elif action == "reorder":
+                        target_shop = shop
+                        if target_shop is None:
+                            with sq_ro(db_path) as conn:
+                                target_shop = mq.list_watched_items(conn)["shop"]
+                        collector.watch_reorder(db_path, body.get("item_ids"), target_shop)
+                        with sq_ro(db_path) as conn:
+                            self._send_json(mq.list_watched_items(conn, target_shop))
                     else:
-                        self._send_json({"error": "action 仅支持 add / remove / update_alias"}, HTTPStatus.BAD_REQUEST)
+                        self._send_json(
+                            {"error": "action 仅支持 add / remove / update_alias / reorder"},
+                            HTTPStatus.BAD_REQUEST,
+                        )
                 elif path == "/api/ab_tests":
                     action = str(body.get("action") or "save").strip()
                     if action == "delete":
