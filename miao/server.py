@@ -31,7 +31,7 @@ from .collection_lock import (
     try_acquire_collection_lock, use_collection_lease,
 )
 from .db import initialize_journal, local_storage_confirmed, read_connection, write_connection
-from . import ab_test, ai, auth, backup, browser, collector, db, notify, query as mq, sysops, tray, updater
+from . import ab_test, ai, auth, backup, browser, collector, db, notify, query as mq, reviews, sysops, tray, updater
 from .config import ALIMAMA_ROOT, CN, DEFAULT_DB, ROOT
 from .schema import ensure_miao_schema
 
@@ -402,6 +402,15 @@ def _trigger_async_daily_backfill(
     return {"accepted": True, "running": True, "job_id": "daily_backfill", "message": "已开始补全往日日结，实时进度同步中..."}
 
 
+def _notify_review_sync_failure(db_path: Path, shop: str, run_id: str, reason: str) -> None:
+    """Review outage entry hook. Route to the existing scene independently of hourly sync."""
+    detail = {"login": "千牛登录已失效。", "risk": "千牛返回风控或拦截。"}[reason]
+    notify.dispatch_notification(
+        db_path, "评价采集已暂停", detail + "请确认千牛页面状态后手动采集。",
+        level="timeSensitive", event="sync_failure", scene="sync_failure",
+    )
+
+
 def make_handler(
     db_path: Path,
     web_dir: Path = WEB_DIR,
@@ -415,6 +424,7 @@ def make_handler(
     boot_id: str | None = None,
     running_version: str | None = None,
     get_restart_status: Callable[[], dict[str, Any]] | None = None,
+    review_service: reviews.ReviewService | None = None,
 ):
     data_dir = db_path.parent
     instance_boot_id = boot_id or uuid.uuid4().hex[:12]
@@ -424,10 +434,18 @@ def make_handler(
     with write_connection(db_path) as conn:
         initialize_journal(conn, local_storage=local_storage_confirmed(db_path))
         ensure_miao_schema(conn)
+    try:
+        with collection_lock(db_path):
+            pass  # Recover orphaned sync_runs without interfering with another collector.
+    except CollectionBusy:
+        pass
+    review_service = review_service or reviews.ReviewService(db_path, on_sync_failure=_notify_review_sync_failure)
 
     class MiaoHandler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args) -> None:
-            if args and str(args[1]).startswith(("4", "5")):
+            if getattr(self, "path", "").startswith("/api/reviews"):
+                return
+            if len(args) > 1 and str(args[1]).startswith(("4", "5")):
                 super().log_message(fmt, *args)
 
         def _check_basic_auth(self) -> bool:
@@ -508,6 +526,17 @@ def make_handler(
                 self._serve_static(path.lstrip("/") or "index.html")
                 return
             try:
+                if path in ("/api/reviews", "/api/reviews/config"):
+                    try:
+                        review_args = parse_qs(parsed.query, keep_blank_values=True, errors="strict", max_num_fields=6)
+                        if path == "/api/reviews/config":
+                            fields = reviews.query_fields(review_args, {"shop"})
+                            self._send_json(reviews.get_config(db_path, fields["shop"]))
+                        else:
+                            self._send_json(reviews.list_reviews(db_path, review_args))
+                    except ValueError as exc:
+                        self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                    return
                 if path == "/api/update/status":
                     rst = get_restart_status() if get_restart_status is not None else {}
                     if (_first(qs, "check") or "").lower() in ("1", "true", "yes"):
@@ -873,8 +902,23 @@ def make_handler(
         def do_POST(self) -> None:
             if not self._check_basic_auth():
                 return
-            path = urlparse(self.path).path
+            parsed = urlparse(self.path)
+            path = parsed.path
             try:
+                if path in ("/api/reviews/fetch", "/api/reviews/handle", "/api/reviews/config"):
+                    if parsed.query or not 0 < int(self.headers.get("Content-Length") or "0") <= 131072:
+                        raise ValueError("无效的评价请求")
+                    body = self._read_json()
+                    if path == "/api/reviews/fetch":
+                        fields = reviews.body_fields(body, {"shop"})
+                        self._send_json(review_service.start(fields["shop"]), HTTPStatus.ACCEPTED)
+                    elif path == "/api/reviews/handle":
+                        fields = reviews.body_fields(body, {"shop", "feed_id", "rate_type", "handled"})
+                        self._send_json(reviews.handle(db_path, **fields))
+                    else:
+                        fields = reviews.body_fields(body, {"shop", "enabled"})
+                        self._send_json(reviews.set_config(db_path, **fields))
+                    return
                 body = self._read_json()
                 if path == "/api/watched":
                     action = str(body.get("action") or "").strip()
@@ -1158,6 +1202,8 @@ def make_handler(
                         on_shutdown()
                 else:
                     self._send_json({"error": f"未知接口：{path}"}, HTTPStatus.NOT_FOUND)
+            except reviews.ReviewNotFound as exc:
+                self._send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
             except CollectionBusy as exc:
                 self._send_json({"error": str(exc), "code": "collection_busy"}, HTTPStatus.CONFLICT)
             except ValueError as exc:
@@ -1364,6 +1410,7 @@ def main(argv: list[str] | None = None) -> int:
 
     display_host = "127.0.0.1" if args.host in ("0.0.0.0", "") else args.host
     url = f"http://{display_host}:{args.port}/"
+    review_service = reviews.ReviewService(args.db, on_sync_failure=_notify_review_sync_failure)
     handler_cls = make_handler(
         args.db,
         on_restart=request_restart,
@@ -1373,6 +1420,7 @@ def main(argv: list[str] | None = None) -> int:
         boot_id=boot_id,
         running_version=running_version,
         get_restart_status=get_restart_status,
+        review_service=review_service,
     )
     server = None
     last_bind_err: OSError | None = None
@@ -1478,6 +1526,7 @@ def main(argv: list[str] | None = None) -> int:
             attempted_daily_slots=attempted_daily_slots,
             attempted_hourly_slots=attempted_hourly_slots,
         )
+        reviews.start_review_scheduler(review_service, scheduler_stop)
 
         threading.Thread(target=_safe_restart_watcher, name="miao-safe-restart", daemon=True).start()
 

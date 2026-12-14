@@ -267,7 +267,74 @@ DEFAULT_JOBS = [
 ]
 
 
-SCHEMA_VERSION = 1
+REVIEW_SCHEMA = """
+CREATE TABLE review_shop_bindings (
+    shop TEXT PRIMARY KEY,
+    tenant_id TEXT NOT NULL UNIQUE,
+    instance_id TEXT NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE review_sync_state (
+    shop TEXT PRIMARY KEY,
+    enabled INTEGER NOT NULL DEFAULT 0 CHECK(enabled IN (0, 1)),
+    enabled_at TEXT,
+    config_generation INTEGER NOT NULL DEFAULT 0,
+    baseline_at TEXT,
+    anchors_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(anchors_json)),
+    last_run_id TEXT,
+    last_sync_at TEXT,
+    coverage TEXT CHECK(coverage IN ('complete', 'partial', 'coverage_gap')),
+    paused_reason TEXT CHECK(paused_reason IN ('login', 'risk')),
+    paused_at TEXT,
+    last_scheduled_slot TEXT
+) WITHOUT ROWID;
+CREATE TABLE watched_reviews (
+    shop TEXT NOT NULL,
+    feed_id TEXT NOT NULL,
+    rate_type TEXT NOT NULL CHECK(rate_type IN ('main', 'append')),
+    item_id TEXT NOT NULL,
+    item_title TEXT,
+    parent_feed_id TEXT,
+    order_id TEXT,
+    main_order_id TEXT,
+    buyer_masked TEXT,
+    emotion TEXT CHECK(emotion IN ('negative', 'positive', 'neutral', 'pending')),
+    emotion_code TEXT,
+    labels_json TEXT NOT NULL CHECK(json_valid(labels_json)),
+    content TEXT,
+    media_json TEXT NOT NULL CHECK(json_valid(media_json)),
+    occurred_at TEXT,
+    append_days INTEGER,
+    first_seen_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    negative_first_seen_at TEXT,
+    handled_at TEXT,
+    sort_at TEXT NOT NULL,
+    seller_replied INTEGER CHECK(seller_replied IN (0, 1)),
+    reply_content TEXT,
+    reply_at TEXT,
+    append_absent_at TEXT,
+    append_new_at TEXT,
+    PRIMARY KEY (shop, feed_id, rate_type)
+) WITHOUT ROWID;
+CREATE INDEX watched_reviews_latest ON watched_reviews(shop, sort_at DESC, feed_id DESC, rate_type DESC);
+CREATE INDEX watched_reviews_item_latest ON watched_reviews(shop, item_id, sort_at DESC, feed_id DESC, rate_type DESC);
+CREATE INDEX watched_reviews_unhandled_negative ON watched_reviews(shop, item_id)
+    WHERE emotion='negative' AND handled_at IS NULL;
+CREATE TABLE review_alert_events (
+    shop TEXT NOT NULL,
+    feed_id TEXT NOT NULL,
+    rate_type TEXT NOT NULL,
+    detected_at TEXT NOT NULL,
+    silent_reason TEXT,
+    batch_key TEXT NOT NULL,
+    PRIMARY KEY (shop, feed_id, rate_type),
+    FOREIGN KEY (shop, feed_id, rate_type) REFERENCES watched_reviews(shop, feed_id, rate_type)
+) WITHOUT ROWID;
+CREATE INDEX review_alert_events_eligible ON review_alert_events(shop, batch_key, feed_id, rate_type)
+    WHERE silent_reason IS NULL;
+"""
+
+SCHEMA_VERSION = 2
 
 
 def _run_schema(conn: sqlite3.Connection, schema: str) -> None:
@@ -296,8 +363,13 @@ def ensure_miao_schema(conn: sqlite3.Connection) -> None:
             return
         if version > SCHEMA_VERSION:
             raise RuntimeError(f"数据库版本 {version} 高于当前支持的版本 {SCHEMA_VERSION}")
-        _migrate_initial(conn)
-        conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+        if version == 0:
+            _migrate_initial(conn)
+            conn.execute("PRAGMA user_version=1")
+            version = 1
+        if version == 1:
+            _run_schema(conn, REVIEW_SCHEMA)
+            conn.execute("PRAGMA user_version=2")
 
 
 def _migrate_initial(conn: sqlite3.Connection) -> None:
