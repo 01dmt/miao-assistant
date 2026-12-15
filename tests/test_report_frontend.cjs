@@ -67,7 +67,14 @@ function parseTagsFromHtml(html) {
     el.checked = Object.hasOwn(attrs, "checked");
     el.disabled = Object.hasOwn(attrs, "disabled");
     el._descendants = [];
-    el.querySelectorAll = (sel) => el._descendants.filter((child) => matchMockSelector(child, sel));
+    el._hasDynamicHtml = false;
+    el.querySelectorAll = (sel) => {
+      if (el._hasDynamicHtml) {
+        el._descendants = parseTagsFromHtml(el.innerHTML);
+        el._hasDynamicHtml = false;
+      }
+      return el._descendants.filter((child) => matchMockSelector(child, sel));
+    };
     el.querySelector = (sel) => el.querySelectorAll(sel)[0] || null;
     for (const [k, v] of Object.entries(attrs)) {
       if (k.startsWith("data-")) {
@@ -105,6 +112,7 @@ function makeMockElement(id = "", { interactiveDom = false } = {}) {
       _innerHTML = String(val ?? "");
       _parsed = null;
       _firstChild = null;
+      el._hasDynamicHtml = true;
     },
     get firstElementChild() {
       if (!interactiveDom || !_innerHTML.trim()) return null;
@@ -293,6 +301,12 @@ function app({
     "renderSyncCenter",
     "renderNotify",
     "renderAiConfig",
+    "normalizeProviderModels",
+    "buildSceneModelSelectModel",
+    "formatAiFallbackReason",
+    "reviewStatusMessage",
+    "openReviewBindDialog",
+    "startReviewsPolling",
     "groupReviewsForDisplay",
     "resolveReviewCounts",
     "renderReviewBadges",
@@ -1621,7 +1635,7 @@ test("AI config renders review_sentiment scene card, shows unbound hint, and sav
   // Re-rendered AI config page reflects ready review_sentiment_runtime and saved fields
   const afterHtml = ui.html();
   assert.match(afterHtml, /指定：DeepSeek 主力/);
-  assert.match(afterHtml, /覆盖模型：deepseek-v3-fast/);
+  assert.match(afterHtml, /独立指定：deepseek-v3-fast/);
   assert.match(afterHtml, /已填补充示例/);
   assert.match(afterHtml, /已就绪 · deepseek-v3-fast/);
 });
@@ -1825,4 +1839,572 @@ test("watched reviews top-right handle_all confirms in dialog, submits keys with
     appends: [],
   }));
   assert.equal(ui.collectVisibleUnhandledReviewKeys(manyGroups).length, 100);
+});
+
+test("AI V3.3 provider multi-model normalization, add/dedup/set-default, fetch import, and 409 model_in_use one-click reset", async () => {
+  const helperUi = app();
+  const plain = (v) => JSON.parse(JSON.stringify(v));
+  assert.deepEqual(plain(helperUi.normalizeProviderModels({ model: "deepseek-chat" })), {
+    models: ["deepseek-chat"],
+    defaultModel: "deepseek-chat",
+  });
+  assert.deepEqual(plain(helperUi.normalizeProviderModels({
+    model: "deepseek-v3",
+    models: [" deepseek-v3 ", "deepseek-r1", "deepseek-v3", ""],
+  })), {
+    models: ["deepseek-v3", "deepseek-r1"],
+    defaultModel: "deepseek-v3",
+  });
+  assert.deepEqual(plain(helperUi.normalizeProviderModels({
+    model: "legacy-m",
+    models: ["m1", "m2"],
+  })), {
+    models: ["legacy-m", "m1", "m2"],
+    defaultModel: "legacy-m",
+  });
+
+  const aiState = {
+    config: {
+      default_instance_id: "sf_1",
+      provider_instances: [
+        {
+          id: "sf_1",
+          name: "硅基流动",
+          type: "openai_compat",
+          enabled: true,
+          config: {
+            base_url: "https://api.siliconflow.cn/v1",
+            model: "deepseek-v3",
+            models: ["deepseek-v3", "qwen-2.5-7b"],
+            has_api_key: true,
+            api_key_masked: "sk-****8888",
+            timeout_sec: 30,
+          },
+        },
+      ],
+      scene_bindings: { title_search: "sf_1", review_sentiment: "sf_1" },
+      scene_models: { title_search: "", review_sentiment: "qwen-2.5-7b" },
+      prompts: {
+        title_search_data_sources: ["own_search_terms"],
+        title_search_system_prompt: "default",
+        title_search_brand_excludes: "",
+        review_sentiment_notes: "",
+      },
+    },
+    providers_meta: {
+      deepseek: { name: "DeepSeek 官方", description: "直连" },
+      openai_compat: { name: "OpenAI 兼容", description: "兼容网关" },
+    },
+    scenes_meta: {
+      title_search: { name: "标题与市场分析", short: "词根诊断", tone: "blue", data_sources: [] },
+      review_sentiment: { name: "评价情感判定", short: "严格语义判定", tone: "amber" },
+    },
+    default_runtime: { ai_ready: true, effective_instance_id: "sf_1", effective_instance_name: "硅基流动", effective_model: "deepseek-v3" },
+    title_search_runtime: { ai_ready: true, effective_instance_id: "sf_1", effective_instance_name: "硅基流动", effective_model: "deepseek-v3" },
+    review_sentiment_runtime: { ai_ready: true, effective_instance_id: "sf_1", effective_instance_name: "硅基流动", effective_model: "qwen-2.5-7b" },
+    last_test: null,
+    password_protected: true,
+  };
+
+  let fetchModelsShouldFail = false;
+  const savedPayloads = [];
+  const ui = app({
+    interactiveDom: true,
+    fetchOverride: async ({ endpoint, method, body }) => {
+      if (endpoint === "/api/ai/config" && method === "GET") {
+        return { ok: true, status: 200, json: async () => structuredClone(aiState) };
+      }
+      if (endpoint === "/api/ai/models" && method === "POST") {
+        if (fetchModelsShouldFail) {
+          return { ok: false, status: 502, json: async () => ({ error: "upstream timeout" }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ models: ["deepseek-v3", "deepseek-r1", "glm-4-flash"] }) };
+      }
+      if (endpoint === "/api/ai/config" && method === "POST") {
+        savedPayloads.push(structuredClone(body));
+        const sf = body.provider_instances?.find((x) => x.id === "sf_1");
+        const removedQwen = sf && !sf.config.models.includes("qwen-2.5-7b");
+        const reviewReset = body.scene_models && body.scene_models.review_sentiment === "";
+        if (removedQwen && !reviewReset) {
+          return {
+            ok: false,
+            status: 409,
+            json: async () => ({
+              code: "model_in_use",
+              error: "模型正在被业务场景使用",
+              conflicts: [
+                { scene: "review_sentiment", scene_name: "评价情感判定", instance_id: "sf_1", model: "qwen-2.5-7b" },
+              ],
+            }),
+          };
+        }
+        if (body.provider_instances) aiState.config.provider_instances = body.provider_instances;
+        if (body.scene_models) aiState.config.scene_models = { ...aiState.config.scene_models, ...body.scene_models };
+        aiState.review_sentiment_runtime.effective_model = aiState.config.scene_models.review_sentiment || sf.config.model;
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      }
+      return null;
+    },
+  });
+
+  ui.state.tab = "ai";
+  await ui.renderAiConfig();
+  const mainHtml = ui.html();
+
+  // Main page renders scenes section above provider list, shows default model & model pills
+  assert.ok(mainHtml.indexOf('id="aiPromptConfigCard"') < mainHtml.indexOf('id="aiConfigView"'));
+  assert.match(mainHtml, /跟随默认 \(deepseek-v3\)/);
+  assert.match(mainHtml, /独立指定：qwen-2\.5-7b/);
+  assert.match(mainHtml, /★ 默认 · deepseek-v3/);
+  assert.match(mainHtml, /已配模型 \(2\)/);
+  assert.match(mainHtml, /qwen-2\.5-7b/);
+
+  // Open provider editor modal
+  const card = ui.node("viewRoot").querySelectorAll("[data-ai-edit]")[0];
+  card.handlers.click({ target: card });
+  const modal = ui.node("aiModalRoot").firstElementChild;
+  assert.match(ui.node("aiModalRoot").innerHTML, /可用模型列表（至少 1 个，必有 1 个默认）/);
+
+  // Add model & dedup
+  const input = modal.querySelector("#mAiModelInput");
+  const addBtn = modal.querySelector("#mAiAddModelBtn");
+  input.value = "  deepseek-r1  ";
+  addBtn.handlers.click();
+  assert.match(modal.querySelector("#mAiModelList").innerHTML, /deepseek-r1/);
+
+  // Duplicate add does not duplicate
+  input.value = "deepseek-r1";
+  addBtn.handlers.click();
+  assert.match(modal.querySelector("#mAiModelHint").textContent, /已在列表中/);
+
+  // Fetch models failure keeps existing draft models intact
+  fetchModelsShouldFail = true;
+  await modal.querySelector("#mAiFetchModels").handlers.click({ currentTarget: modal.querySelector("#mAiFetchModels") });
+  assert.match(modal.querySelector("#mAiModelList").innerHTML, /deepseek-v3/);
+  assert.match(modal.querySelector("#mAiModelList").innerHTML, /deepseek-r1/);
+
+  // Fetch models success shows candidates and imports checked model into draft without saving yet
+  fetchModelsShouldFail = false;
+  await modal.querySelector("#mAiFetchModels").handlers.click({ currentTarget: modal.querySelector("#mAiFetchModels") });
+  const fetchedBox = modal.querySelector("#mAiFetchedModelsBox");
+  const glmChk = fetchedBox.querySelectorAll('input[name="aiFetchedModel"]').find((c) => c.value === "glm-4-flash");
+  assert.ok(glmChk);
+  glmChk.checked = true;
+  fetchedBox.querySelector("#mAiImportModelsBtn").handlers.click();
+  assert.match(modal.querySelector("#mAiModelList").innerHTML, /glm-4-flash/);
+  assert.equal(savedPayloads.length, 0);
+
+  // Set deepseek-r1 as default model
+  const setDefBtn = modal.querySelector("#mAiModelList").querySelectorAll('[data-ai-set-default="deepseek-r1"]')[0];
+  setDefBtn.handlers.click();
+  assert.match(modal.querySelector("#mAiModelHint").textContent, /deepseek-r1/);
+
+  // Attempting to remove default model opens replacement prompt instead of silently deleting it
+  const rmDefBtn = modal.querySelector("#mAiModelList").querySelectorAll('[data-ai-remove-model="deepseek-r1"]')[0];
+  rmDefBtn.handlers.click();
+  assert.match(modal.querySelector("#mAiDefaultRemoveBox").innerHTML, /不能直接移除当前默认模型/);
+  modal.querySelector("#mAiDefaultRemoveBox").querySelector("#mAiCancelReplaceDefault").handlers.click();
+
+  // Remove qwen-2.5-7b (in use by review_sentiment), click Save -> receives 409 model_in_use
+  const rmQwenBtn = modal.querySelector("#mAiModelList").querySelectorAll('[data-ai-remove-model="qwen-2.5-7b"]')[0];
+  rmQwenBtn.handlers.click();
+  await modal.querySelector("#mAiSave").handlers.click({ currentTarget: modal.querySelector("#mAiSave") });
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(savedPayloads.length, 1);
+  assert.equal(savedPayloads[0].provider_instances[0].config.model, "deepseek-r1");
+  assert.deepEqual(plain(savedPayloads[0].provider_instances[0].config.models), ["deepseek-v3", "deepseek-r1", "glm-4-flash"]);
+
+  // Conflict box displays affected scene + model and offers one-click reset to channel default
+  const conflictBox = modal.querySelector("#mAiConflictBox");
+  assert.match(conflictBox.innerHTML, /评价情感判定/);
+  assert.match(conflictBox.innerHTML, /qwen-2\.5-7b/);
+  assert.match(conflictBox.innerHTML, /将受影响场景切回「跟随渠道默认」并保存/);
+
+  await conflictBox.querySelector("#mAiConflictResolveBtn").handlers.click({
+    currentTarget: conflictBox.querySelector("#mAiConflictResolveBtn"),
+  });
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(savedPayloads.length, 2);
+  assert.equal(savedPayloads[1].scene_models.review_sentiment, "");
+  assert.match(ui.html(), /跟随默认 \(deepseek-r1\)/);
+});
+
+test("AI V3.3 scene modal dropdown linkage, channel-switch reset, legacy custom model, scene test, fallback_reason, and maxlength=2000", async () => {
+  const aiState = {
+    config: {
+      default_instance_id: "sf_1",
+      provider_instances: [
+        {
+          id: "sf_1",
+          name: "硅基流动",
+          type: "openai_compat",
+          enabled: true,
+          config: {
+            base_url: "https://api.siliconflow.cn/v1",
+            model: "deepseek-v3",
+            models: ["deepseek-v3", "deepseek-r1", "qwen-2.5-7b"],
+            has_api_key: true,
+            api_key_masked: "sk-****1111",
+            timeout_sec: 30,
+          },
+        },
+        {
+          id: "oai_2",
+          name: "OpenAI 官方",
+          type: "openai_compat",
+          enabled: true,
+          config: {
+            base_url: "https://api.openai.com/v1",
+            model: "gpt-4o-mini",
+            models: ["gpt-4o-mini", "gpt-4o"],
+            has_api_key: true,
+            api_key_masked: "sk-****2222",
+            timeout_sec: 30,
+          },
+        },
+      ],
+      scene_bindings: { title_search: "sf_1", review_sentiment: "sf_1" },
+      scene_models: { title_search: "legacy-custom-v1", review_sentiment: "qwen-2.5-7b" },
+      prompts: {
+        title_search_data_sources: ["own_search_terms"],
+        title_search_system_prompt: "prompt",
+        title_search_brand_excludes: "",
+        review_sentiment_notes: "有线头判非正面",
+      },
+    },
+    providers_meta: {
+      deepseek: { name: "DeepSeek 官方", description: "直连" },
+      openai_compat: { name: "OpenAI 兼容", description: "兼容网关" },
+    },
+    scenes_meta: {
+      title_search: { name: "标题与市场分析", short: "词根诊断", tone: "blue", data_sources: [] },
+      review_sentiment: { name: "评价情感判定", short: "严格语义判定", tone: "amber" },
+    },
+    default_runtime: { ai_ready: true, effective_instance_id: "sf_1", effective_instance_name: "硅基流动", effective_model: "deepseek-v3" },
+    title_search_runtime: {
+      ai_ready: true,
+      effective_instance_id: "sf_1",
+      effective_instance_name: "硅基流动",
+      effective_model: "deepseek-v3",
+      fallback_reason: "model_not_in_provider",
+    },
+    review_sentiment_runtime: {
+      ai_ready: true,
+      effective_instance_id: "sf_1",
+      effective_instance_name: "硅基流动",
+      effective_model: "qwen-2.5-7b",
+    },
+    last_test: null,
+    password_protected: true,
+  };
+
+  const testPayloads = [];
+  const ui = app({
+    interactiveDom: true,
+    fetchOverride: async ({ endpoint, method, body }) => {
+      if (endpoint === "/api/ai/config" && method === "GET") {
+        return { ok: true, status: 200, json: async () => structuredClone(aiState) };
+      }
+      if (endpoint === "/api/ai/test" && method === "POST") {
+        testPayloads.push(body);
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            instance_name: body.instance_id === "oai_2" ? "OpenAI 官方" : "硅基流动",
+            effective_model: body.model || (body.instance_id === "oai_2" ? "gpt-4o-mini" : "deepseek-v3"),
+            model: body.model || (body.instance_id === "oai_2" ? "gpt-4o-mini" : "deepseek-v3"),
+            latency_ms: 215,
+            reply_preview: "OK",
+            tested_at: "2026-12-15 12:00:00",
+          }),
+        };
+      }
+      return null;
+    },
+  });
+
+  ui.state.tab = "ai";
+  await ui.renderAiConfig();
+  assert.match(ui.html(), /回退默认 \(deepseek-v3\)/);
+  assert.match(ui.html(), /原指定模型已不在渠道模型列表中，已自动回退至渠道默认模型/);
+
+  // Open title_search modal: preserves legacy custom model & shows channel-default first option
+  ui.node("aiEditScene").handlers.click({ currentTarget: ui.node("aiEditScene") });
+  let modal = ui.node("aiModalRoot").firstElementChild;
+  const titleBinding = modal.querySelector("#mAiSceneBinding");
+  const titleModel = modal.querySelector("#mAiSceneModel");
+  assert.match(titleModel.innerHTML, /<option value="">跟随渠道默认（当前为 deepseek-v3）<\/option>/);
+  assert.match(titleModel.innerHTML, /deepseek-v3 \(渠道默认\)/);
+  assert.match(titleModel.innerHTML, /legacy-custom-v1（历史自定义 · 建议切换）/);
+  assert.equal(titleModel.value, "legacy-custom-v1");
+
+  // Switch channel to oai_2 -> model resets to "" (follow new channel default gpt-4o-mini)
+  titleBinding.value = "oai_2";
+  titleBinding.dispatch("change");
+  assert.equal(titleModel.value, "");
+  assert.match(titleModel.innerHTML, /跟随渠道默认（当前为 gpt-4o-mini）/);
+  assert.match(titleModel.innerHTML, /gpt-4o-mini \(渠道默认\)/);
+
+  // Scene-level connection test sends { scene_id, instance_id, model: "" } and echoes instance + default model
+  await modal.querySelector("#mAiTestScene").handlers.click();
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(testPayloads[0], { scene_id: "title_search", instance_id: "oai_2", model: "" });
+  assert.match(modal.querySelector("#mAiSceneResult").textContent, /已连通 · OpenAI 官方 \/ gpt-4o-mini（渠道默认）/);
+
+  // Open review_sentiment modal: verify maxlength="2000", dropdown linkage, and channel switch reset
+  ui.node("aiEditReviewScene").handlers.click({ currentTarget: ui.node("aiEditReviewScene") });
+  modal = ui.node("aiModalRoot").firstElementChild;
+  const reviewNotesEl = modal.querySelector("#mAiReviewNotes");
+  assert.equal(reviewNotesEl.attrs.maxlength, "2000");
+  assert.match(ui.node("aiModalRoot").innerHTML, /上限 2000 字/);
+  const reviewBinding = modal.querySelector("#mAiReviewBinding");
+  const reviewModel = modal.querySelector("#mAiReviewModel");
+  assert.equal(reviewModel.value, "qwen-2.5-7b");
+  assert.match(reviewModel.innerHTML, /跟随渠道默认（当前为 deepseek-v3）/);
+
+  // Switching review channel to oai_2 resets model override from qwen-2.5-7b to ""
+  reviewBinding.value = "oai_2";
+  reviewBinding.dispatch("change");
+  assert.equal(reviewModel.value, "");
+  assert.match(reviewModel.innerHTML, /跟随渠道默认（当前为 gpt-4o-mini）/);
+});
+
+test("watched reviews unbound banner, one-click bind dialog (probe/bind/auto-fetch), 409 binding_required, and empty-card primary button", async () => {
+  let bound = false;
+  let probeMatched = false;
+  let fetchMode = "ok";
+  const ui = app({
+    interactiveDom: true,
+    watched: [{ item_id: "1001", title: "主推商品A", alias: "A款" }],
+    fetchOverride: async ({ endpoint, method, body }) => {
+      if (endpoint === "/api/reviews" && method === "GET") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            shop: "测试店铺",
+            items: [],
+            next_cursor: null,
+            sync: {
+              enabled: false,
+              running: false,
+              last_sync_at: null,
+              bound,
+              binding: bound ? { uid_masked: "22…5579", shop_name: "测试店铺" } : null,
+            },
+            counts: { unhandled_actionable: 0, by_item: { "1001": 0 } },
+          }),
+        };
+      }
+      if (endpoint === "/api/reviews/config" && method === "GET") {
+        return { ok: true, status: 200, json: async () => ({ shop: "测试店铺", enabled: false, bound }) };
+      }
+      if (endpoint === "/api/reviews/bind/probe" && method === "POST") {
+        assert.deepEqual(body, { shop: "测试店铺" });
+        if (!probeMatched) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              matched: false,
+              code: "shop_mismatch",
+              bridge_version: "1.2.0",
+              detected_shop: "其他测试店",
+              uid_masked: "99…0001",
+            }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            matched: true,
+            bridge_version: "1.2.0",
+            detected_shop: "测试店铺",
+            uid_masked: "22…5579",
+          }),
+        };
+      }
+      if (endpoint === "/api/reviews/bind" && method === "POST") {
+        assert.deepEqual(body, { shop: "测试店铺" });
+        bound = true;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ ok: true, bound: true, binding: { uid_masked: "22…5579", shop_name: "测试店铺" } }),
+        };
+      }
+      if (endpoint === "/api/reviews/fetch" && method === "POST") {
+        if (fetchMode === "binding_required") {
+          return {
+            ok: false,
+            status: 409,
+            json: async () => ({ code: "binding_required", error: "binding_required" }),
+          };
+        }
+        return {
+          ok: true,
+          status: 202,
+          json: async () => ({ accepted: true, running: true, run_id: "run_after_bind" }),
+        };
+      }
+      return null;
+    },
+  });
+
+  ui.state.shop = "测试店铺";
+  ui.state.tab = "watched_reviews";
+  await ui.renderWatchedReviews();
+
+  // Unbound state shows guide banner and empty-card bind button (never "右上角")
+  const unboundHtml = ui.html();
+  assert.match(unboundHtml, /id="reviewsBindBanner"/);
+  assert.match(unboundHtml, /🔗 连接并绑定当前千牛店铺/);
+  assert.match(unboundHtml, /🔗 先绑定千牛店铺/);
+  assert.doesNotMatch(unboundHtml, /右上角/);
+
+  // Clicking banner button opens bind dialog, probes, and shows Chinese troubleshooting on mismatch
+  await ui.node("reviewsBindBannerBtn").handlers.click();
+  assert.equal(ui.node("reviewBindDialog").open, true);
+  assert.match(ui.node("reviewBindDialogBody").innerHTML, /1\.2\.0/);
+  assert.match(ui.node("reviewBindDialogBody").innerHTML, /其他测试店/);
+  assert.match(ui.node("reviewBindDialogBody").innerHTML, /与看板店铺不一致/);
+  assert.doesNotMatch(ui.node("reviewBindDialogBody").innerHTML, /shop_mismatch/);
+  assert.equal(ui.node("reviewBindConfirmBtn").disabled, true);
+
+  // Re-probe after switching Qianniu shop -> matched: true enables confirm button
+  probeMatched = true;
+  await ui.node("reviewBindReprobeBtn").handlers.click();
+  assert.match(ui.node("reviewBindDialogBody").innerHTML, /22…5579/);
+  assert.match(ui.node("reviewBindDialogBody").innerHTML, /校验通过/);
+  assert.equal(ui.node("reviewBindConfirmBtn").disabled, false);
+
+  // Confirm binding -> calls /api/reviews/bind, updates status bar with masked UID, and auto-triggers /api/reviews/fetch
+  await ui.node("reviewBindConfirmBtn").handlers.click();
+  assert.equal(ui.node("reviewBindDialog").open, false);
+  assert.match(ui.html(), /已绑定 <strong>22…5579<\/strong>/);
+  assert.ok(ui.requests.some((r) => r.endpoint === "/api/reviews/bind" && r.method === "POST"));
+  assert.ok(ui.requests.some((r) => r.endpoint === "/api/reviews/fetch" && r.method === "POST"));
+  assert.ok(ui.toasts.some((t) => t.className.includes("is-success") && t.html.includes("绑定成功")));
+
+  // Bound empty card has primary refresh button that calls POST /api/reviews/fetch
+  ui.state.reviewsFetching = false;
+  ui.state.reviewsSync = { ...ui.state.reviewsSync, running: false, bound: true, binding: { uid_masked: "22…5579" } };
+  await ui.renderWatchedReviews();
+  assert.match(ui.html(), /id="reviewsEmptyActionBtn"[\s\S]*?↻ 立即刷新评价/);
+  assert.doesNotMatch(ui.html(), /右上角/);
+  const fetchCountBefore = ui.requests.filter((r) => r.endpoint === "/api/reviews/fetch").length;
+  fetchMode = "binding_required";
+  await ui.node("reviewsEmptyActionBtn").handlers.click();
+
+  // Synchronous 409 binding_required opens bind dialog directly without polling and without raw English error code
+  assert.equal(ui.requests.filter((r) => r.endpoint === "/api/reviews/fetch").length, fetchCountBefore + 1);
+  assert.equal(ui.state.reviewsFetching, false);
+  assert.equal(ui.node("reviewBindDialog").open, true);
+  assert.ok(ui.toasts.some((t) => t.className.includes("is-error") && t.html.includes("尚未绑定千牛取数账号")));
+  assert.ok(!ui.toasts.some((t) => t.html.includes("binding_required")));
+});
+
+test("reviewStatusMessage translates all error codes without raw English leakage and run_id polling converges accurately", async () => {
+  const helperUi = app();
+  const requiredCodes = [
+    "binding_required",
+    "bridge_unavailable",
+    "bridge_upgrade_required",
+    "not_logged_in",
+    "shop_mismatch",
+    "probe_failed",
+    "fetch_failed",
+    "collection_busy",
+    "timeout",
+  ];
+  for (const code of requiredCodes) {
+    const translated = helperUi.reviewStatusMessage(code);
+    assert.ok(translated && translated !== code, `Expected Chinese translation for ${code}, got ${translated}`);
+    assert.doesNotMatch(translated, new RegExp(`\\b${code}\\b`));
+  }
+
+  // run_id polling: ignores stale run_1 running=false, converges only on last_run_id === run_2 && !running
+  let pollIndex = 0;
+  const pollResponses = [
+    { items: [], sync: { running: false, last_run_id: "run_1", last_sync_at: "2026-12-15 10:00", bound: true } },
+    { items: [], sync: { running: true, last_run_id: "run_2", last_sync_at: "2026-12-15 10:00", bound: true } },
+    {
+      items: [{ feed_id: "f_new", rate_type: "main", item_id: "1001", alert_reason: "non_positive", sentiment: "non_positive", content: "精准轮询到的新评价", occurred_at: "2026-12-15 12:00", handled: false }],
+      sync: { running: false, last_run_id: "run_2", last_sync_at: "2026-12-15 12:01", bound: true },
+    },
+  ];
+  const ui = app({
+    interactiveDom: true,
+    watched: [{ item_id: "1001", title: "商品A", alias: "A款" }],
+    fetchOverride: async ({ endpoint, method }) => {
+      if (endpoint === "/api/reviews/fetch" && method === "POST") {
+        return { ok: true, status: 202, json: async () => ({ accepted: true, running: true, run_id: "run_2" }) };
+      }
+      if (endpoint === "/api/reviews" && method === "GET") {
+        const res = pollResponses[Math.min(pollIndex, pollResponses.length - 1)];
+        pollIndex += 1;
+        return { ok: true, status: 200, json: async () => ({ shop: "测试店铺", next_cursor: null, counts: { unhandled_actionable: res.items.length }, ...res }) };
+      }
+      if (endpoint === "/api/reviews/config" && method === "GET") {
+        return { ok: true, status: 200, json: async () => ({ shop: "测试店铺", enabled: false, bound: true }) };
+      }
+      return null;
+    },
+  });
+
+  ui.state.shop = "测试店铺";
+  ui.state.tab = "watched_reviews";
+  await ui.renderWatchedReviews();
+  pollIndex = 0;
+
+  await ui.triggerReviewsFetch();
+  assert.equal(ui.state.reviewsFetching, true);
+  assert.equal(ui.state.reviewsActiveRunId, "run_2");
+
+  // Poll 1: stale run_1 with running=false must NOT finish polling
+  await ui.flushNextTimer(2000);
+  assert.equal(ui.state.reviewsFetching, true);
+
+  // Poll 2: run_2 still running
+  await ui.flushNextTimer(2000);
+  assert.equal(ui.state.reviewsFetching, true);
+
+  // Poll 3: run_2 finished -> stops polling, updates list, shows success toast
+  await ui.flushNextTimer(2000);
+  assert.equal(ui.state.reviewsFetching, false);
+  assert.match(ui.html(), /精准轮询到的新评价/);
+  assert.ok(ui.toasts.some((t) => t.className.includes("is-success") && t.html.includes("最新评价已刷新")));
+
+  // Failure convergence maps error code to Chinese and stops polling
+  pollIndex = 0;
+  pollResponses.splice(0, pollResponses.length, {
+    items: [],
+    sync: { running: false, last_run_id: "run_err", last_error: "bridge_unavailable", bound: true },
+  });
+  ui.state.reviewsFetching = true;
+  ui.startReviewsPolling(true, "run_err");
+  await ui.flushNextTimer(2000);
+  assert.equal(ui.state.reviewsFetching, false);
+  assert.ok(ui.toasts.some((t) => t.className.includes("is-error") && t.html.includes("未检测到 Chrome 千牛取数桥连接")));
+  assert.ok(!ui.toasts.some((t) => t.html.includes("bridge_unavailable")));
+
+  // Timeout convergence shows Chinese timeout toast and restores refresh button clickable
+  pollIndex = 0;
+  pollResponses.splice(0, pollResponses.length, {
+    items: [],
+    sync: { running: true, last_run_id: "run_slow", bound: true },
+  });
+  ui.state.reviewsFetching = true;
+  ui.startReviewsPolling(true, "run_slow", { maxAttempts: 2 });
+  await ui.flushNextTimer(2000);
+  assert.equal(ui.state.reviewsFetching, true);
+  await ui.flushNextTimer(2000);
+  assert.equal(ui.state.reviewsFetching, false);
+  assert.equal(ui.node("reviewsRefreshBtn").disabled, false);
+  assert.ok(ui.toasts.some((t) => t.className.includes("is-error") && t.html.includes("评价同步超时")));
 });
