@@ -86,6 +86,10 @@
     reviewsWatchedItems: [],
     reviewsLoadingMore: false,
     reviewsFetching: false,
+    reviewsActiveRunId: "",
+    reviewsBindProbing: false,
+    reviewsBindingSaving: false,
+    reviewsBindProbeData: null,
     reviewsHandlingAll: false,
     reviewsPollTimer: null,
     reviewsLastKnownUnhandledNeg: null,
@@ -5066,6 +5070,75 @@
     });
   }
 
+  function normalizeProviderModels(config = {}) {
+    const rawList = Array.isArray(config?.models) ? config.models : [];
+    const seen = new Set();
+    const models = [];
+    for (const item of rawList) {
+      const m = String(item ?? "").trim();
+      if (!m || seen.has(m)) continue;
+      seen.add(m);
+      models.push(m);
+    }
+    const rawDefault = String(config?.model ?? "").trim();
+    if (rawDefault && !seen.has(rawDefault)) {
+      models.unshift(rawDefault);
+      seen.add(rawDefault);
+    }
+    const defaultModel = rawDefault || models[0] || "";
+    return { models, defaultModel };
+  }
+
+  function formatAiFallbackReason(reason) {
+    const raw = String(reason ?? "").trim();
+    if (!raw) return "";
+    const map = {
+      model_not_in_provider: "原指定模型已不在渠道模型列表中，已自动回退至渠道默认模型",
+      model_removed: "原指定模型已被移除，已自动回退至渠道默认模型",
+      model_unavailable: "原指定模型当前不可用，已自动回退至渠道默认模型",
+      override_not_found: "原指定模型不存在，已自动回退至渠道默认模型",
+      invalid_model: "原指定模型无效，已自动回退至渠道默认模型",
+    };
+    return map[raw.toLowerCase()] || raw;
+  }
+
+  function buildSceneModelSelectModel({ channel, currentModel = "", isReviewScene = false }) {
+    if (!channel) {
+      return {
+        disabled: true,
+        options: [{ value: "", label: isReviewScene ? "请先选择 AI 渠道" : "暂未配置可用渠道" }],
+        selectedValue: "",
+        isLegacyCustom: false,
+        defaultModel: "",
+      };
+    }
+    const { models, defaultModel } = normalizeProviderModels(channel.config || {});
+    const options = [
+      { value: "", label: `跟随渠道默认（当前为 ${defaultModel || "未配置"}）` },
+      ...models.map((m) => ({
+        value: m,
+        label: m === defaultModel ? `${m} (渠道默认)` : m,
+      })),
+    ];
+    const trimmed = String(currentModel || "").trim();
+    let isLegacyCustom = false;
+    if (trimmed && !models.includes(trimmed)) {
+      options.push({
+        value: trimmed,
+        label: `${trimmed}（历史自定义 · 建议切换）`,
+        legacy: true,
+      });
+      isLegacyCustom = true;
+    }
+    return {
+      disabled: false,
+      options,
+      selectedValue: trimmed,
+      isLegacyCustom,
+      defaultModel,
+    };
+  }
+
   let dismissAiModal = null;
 
   async function renderAiConfig() {
@@ -5102,23 +5175,39 @@
     const sources = scene.data_sources || [];
     let systemPromptCustomized = info.system_prompt_customized ?? cfg.system_prompt_customized;
     const defaultRuntime = info.default_runtime || { ai_ready: false, effective_instance_id: "", effective_instance_name: "", effective_model: "" };
-    const selectedDefault = instances.find((inst) => inst.id === (defaultRuntime.effective_instance_id || cfg.default_instance_id));
+    const selectedDefault = instances.find((inst) => inst.id === (defaultRuntime.effective_instance_id || cfg.default_instance_id)) || instances[0] || null;
     const defaultActive = Boolean(selectedDefault?.enabled && defaultRuntime.ai_ready);
+    const defaultName = defaultRuntime.ai_ready ? (defaultRuntime.effective_instance_name || selectedDefault?.name || "未配置") : "未配置";
+    const isConfigured = ({ config }) => {
+      const { defaultModel } = normalizeProviderModels(config);
+      return Boolean(config?.has_api_key && config?.base_url && defaultModel);
+    };
+
+    // Title search scene state
+    const titleBindingId = String((cfg.scene_bindings || {}).title_search || "").trim();
+    const sceneBinding = instances.find((inst) => inst.id === titleBindingId) || null;
+    const titleModelOverride = String((cfg.scene_models || {}).title_search || "").trim();
     const sceneRuntime = info.title_search_runtime || defaultRuntime;
-    const defaultName = defaultRuntime.ai_ready ? defaultRuntime.effective_instance_name : "未配置";
-    const sceneBinding = instances.find((inst) => inst.id === (cfg.scene_bindings || {}).title_search);
-    const isConfigured = ({ config }) => Boolean(config.has_api_key && config.base_url && config.model);
+    const titleEffectiveInst = instances.find((inst) => inst.id === (sceneRuntime.effective_instance_id || sceneBinding?.id || selectedDefault?.id)) || sceneBinding || selectedDefault || null;
+    const titleEffectiveInstance = sceneRuntime.effective_instance_name || titleEffectiveInst?.name || "";
+    const titleChannelDefaultModel = normalizeProviderModels(titleEffectiveInst?.config).defaultModel;
+    const titleEffectiveModel = sceneRuntime.effective_model || titleModelOverride || titleChannelDefaultModel || "";
+    const titleFallbackReason = formatAiFallbackReason(sceneRuntime.fallback_reason);
+
+    // Review sentiment scene state
     const reviewBindingId = String((cfg.scene_bindings || {}).review_sentiment || "").trim();
     const reviewBinding = instances.find((inst) => inst.id === reviewBindingId) || null;
     const reviewModelOverride = String((cfg.scene_models || {}).review_sentiment || "").trim();
+    const reviewChannelDefaultModel = normalizeProviderModels(reviewBinding?.config).defaultModel;
     const reviewRuntime = info.review_sentiment_runtime || {
       ai_ready: Boolean(reviewBinding && reviewBinding.enabled && isConfigured(reviewBinding)),
       effective_instance_id: reviewBinding?.id || "",
       effective_instance_name: reviewBinding?.name || "",
-      effective_model: reviewModelOverride || reviewBinding?.config?.model || "",
+      effective_model: reviewModelOverride || reviewChannelDefaultModel || "",
     };
     const reviewEffectiveInstance = reviewRuntime.effective_instance_name || reviewBinding?.name || "";
-    const reviewEffectiveModel = reviewRuntime.effective_model || reviewModelOverride || reviewBinding?.config?.model || "";
+    const reviewEffectiveModel = reviewRuntime.effective_model || reviewModelOverride || reviewChannelDefaultModel || "";
+    const reviewFallbackReason = formatAiFallbackReason(reviewRuntime.fallback_reason);
     const reviewNotes = String(prompt.review_sentiment_notes || "");
     const check = (value) => value ? "checked" : "";
 
@@ -5128,19 +5217,33 @@
       title_search: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="10.5" cy="10.5" r="5.5"/><path d="m15 15 4 4"/></svg>',
       review_sentiment: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1.1-4.8A8 8 0 1 1 21 12Z"/><path d="m9 12 2 2 4-4"/></svg>',
     };
-    const providerIcon = (type) => '<span class="notify-ch-icon ' + esc(type) + '">' + icons[type] + '</span>';
+    const providerIcon = (type) => '<span class="notify-ch-icon ' + esc(type) + '">' + (icons[type] || icons.openai_compat) + '</span>';
     const field = (label, input, note = "") => '<label class="ai-modal-field"><span>' + label + '</span>' + input
       + (note ? '<span class="card-sub">' + note + '</span>' : '') + '</label>';
 
     const root = $("viewRoot");
-    const lastLabel = (result) => result.instance_name || providers[result.provider]?.name || result.provider || "—";
+    const lastLabel = (result) => result?.instance_name || providers[result?.provider]?.name || result?.provider || "—";
+    const formatTestSuccess = (res, { fallbackInstanceName = "", requestedModel = "" } = {}) => {
+      const instName = res?.instance_name || fallbackInstanceName || lastLabel(res);
+      const effModel = res?.effective_model || res?.model || "";
+      const usedDefault = !String(requestedModel || "").trim() || Boolean(res?.used_default_model || res?.model_source === "channel_default");
+      const modelDisplay = effModel ? `${effModel}${usedDefault ? "（渠道默认）" : ""}` : "";
+      const target = [instName, modelDisplay].filter(Boolean).join(" / ");
+      return [
+        "已连通",
+        target,
+        isNum(res?.latency_ms) ? `${res.latency_ms} ms` : "",
+        res?.reply_preview || "",
+      ].filter(Boolean).join(" · ");
+    };
     const renderLastTest = (last) => {
       const details = $("aiLastTest");
       if (!details) return;
       const badge = last
         ? (last.ok ? '<span class="badge green">连通正常</span>' : '<span class="badge red">测试失败</span>')
         : '<span class="badge">尚未测试</span>';
-      const summary = last ? [shortTs(last.tested_at), lastLabel(last), last.model, last.latency_ms + " ms"].filter(Boolean).join(" · ") : "";
+      const effModel = last?.effective_model || last?.model || "";
+      const summary = last ? [shortTs(last.tested_at), lastLabel(last), effModel, isNum(last.latency_ms) ? last.latency_ms + " ms" : ""].filter(Boolean).join(" · ") : "";
       details.innerHTML = `
         <summary class="ai-details-summary">
           <span class="ai-details-arrow" aria-hidden="true">›</span>
@@ -5152,41 +5255,84 @@
         </summary>
         <div class="ai-details-body card-sub">
           ${last ? `
-            <div>实例／接入商：${esc(lastLabel(last))} · 模型：${esc(last.model || "—")}</div>
+            <div>实例／接入商：${esc(lastLabel(last))} · 模型：${esc(effModel || "—")}</div>
             <div>测试时间：${esc(shortTs(last.tested_at))} · 耗时：${esc(last.latency_ms)} ms</div>
             <div>${last.ok ? "回复预览" : "错误"}：${esc(last.reply_preview || last.error || "—")}</div>
           ` : "暂无记录"}
         </div>`;
     };
 
+    const formatChannelOptionLabel = (inst) => {
+      const { models, defaultModel } = normalizeProviderModels(inst.config || {});
+      const meta = defaultModel
+        ? `默认：${defaultModel}，共 ${models.length} 个模型`
+        : (models.length ? `共 ${models.length} 个模型` : "未配模型");
+      return `${inst.name}（${meta}）`
+        + (inst.enabled ? "" : "（已停用）")
+        + (inst.config?.has_api_key ? "" : "（未填密钥）");
+    };
+
+    const renderModelBadgeText = ({ bound, effectiveModel, modelOverride, fallbackReason }) => {
+      if (!bound) return "";
+      if (fallbackReason) {
+        return `<span class="badge amber">回退默认 (${esc(effectiveModel || "未配置")})</span>`;
+      }
+      if (modelOverride) {
+        return `<span class="badge green">独立指定：${esc(effectiveModel || modelOverride)}</span>`;
+      }
+      if (effectiveModel) {
+        return `<span class="badge">跟随默认 (${esc(effectiveModel)})</span>`;
+      }
+      return `<span class="badge amber">待配置模型</span>`;
+    };
+
     const card = (inst, index) => {
-      const c = inst.config;
+      const c = inst.config || {};
+      const { models, defaultModel } = normalizeProviderModels(c);
       const isDefault = inst === selectedDefault;
       let host = "";
       if (c.base_url) {
         try { host = new URL(c.base_url).host; } catch { host = "地址待检查"; }
       }
       const detail = inst.type === "deepseek"
-        ? (c.thinking_mode === "disabled" ? "非思考" : "思考(" + c.reasoning_effort + ")")
+        ? (c.thinking_mode === "disabled" ? "非思考" : "思考(" + (c.reasoning_effort || "high") + ")")
         : host;
       const ready = isConfigured(inst);
       const active = isDefault && inst.enabled && ready;
       const fallback = isDefault && !inst.enabled && ready;
+      const modelPills = models.length
+        ? models.map((m) => `
+            <span class="ai-model-pill${m === defaultModel ? " is-default" : ""}" title="${esc(m)}">
+              ${m === defaultModel ? "★ " : ""}${esc(m)}
+            </span>`).join("")
+        : `<span class="badge amber">暂未配置模型</span>`;
       return `
         <div class="notify-ch-card ai-ch-card${active ? " ai-ch-card-default" : ""}" data-ai-edit="${esc(inst.id)}" draggable="true">
           <div class="notify-ch-top">
             ${providerIcon(inst.type)}
             <div class="notify-ch-meta">
               <button type="button" class="ai-ch-edit notify-ch-name" title="${esc(inst.name)}">${esc(inst.name)}</button>
-              <div class="notify-ch-type">${esc([c.model || "未填模型", detail].filter(Boolean).join(" · "))}</div>
+              <div class="notify-ch-type">${esc([providers[inst.type]?.name || inst.type, detail].filter(Boolean).join(" · "))}</div>
             </div>
             <div class="ai-ch-actions">
               ${index > 0 ? `<button type="button" class="ai-ch-pin" aria-label="置顶 ${esc(inst.name)}">置顶</button>` : ""}
               <button type="button" class="notify-ch-del" aria-label="删除 ${esc(inst.name)}">×</button>
             </div>
           </div>
+          <div class="ai-ch-models-block">
+            <div class="ai-ch-default-line">
+              <span class="ai-ch-models-label">默认模型</span>
+              ${defaultModel
+                ? `<span class="badge ai-default-pill">★ 默认 · ${esc(defaultModel)}</span>`
+                : '<span class="badge amber">未指定默认</span>'}
+            </div>
+            <div class="ai-ch-models-list">
+              <span class="ai-ch-models-label">已配模型 (${models.length})</span>
+              <div class="ai-model-pills">${modelPills}</div>
+            </div>
+          </div>
           <div class="ai-ch-tags">
-            <span class="badge${active ? " ai-default-pill" : ""}">第 ${index + 1} 顺位</span>
+            <span class="badge${active ? " ai-default-pill" : ""}">${active ? "全局默认渠道" : `第 ${index + 1} 顺位`}</span>
             ${c.has_api_key
               ? `<span class="badge ai-key-mask">${esc(c.api_key_masked)}</span>`
               : '<span class="badge amber">未填密钥</span>'}
@@ -5196,33 +5342,55 @@
               <i></i>${inst.enabled ? (ready ? "已启用" : "待完善") : "已停用"}
             </span>
             <span class="ai-ch-controls">
-              ${active ? '<span class="badge ai-default-pill">默认优先</span>' : `
-                ${fallback ? '<span class="badge amber">兜底</span>' : ""}
-                <button type="button" class="ai-ch-config" aria-label="配置 ${esc(inst.name)}">配置 <span aria-hidden="true">›</span></button>`}
+              ${fallback ? '<span class="badge amber">兜底</span>' : ""}
+              <button type="button" class="ai-ch-config" aria-label="配置 ${esc(inst.name)}">编辑模型/密钥 <span aria-hidden="true">›</span></button>
             </span>
           </div>
         </div>`;
     };
-    const sceneRoute = sceneBinding ? "指定：" + sceneBinding.name : "跟随默认：" + defaultName;
+
+    const sceneRoute = sceneBinding
+      ? `指定：${sceneBinding.name}`
+      : (titleEffectiveInstance ? `跟随全局默认：${titleEffectiveInstance}` : `跟随默认：${defaultName}`);
     const sceneIcon = '<span class="notify-scene-icon ' + esc(scene.tone) + '">' + icons.title_search + '</span>';
     const reviewSceneIcon = '<span class="notify-scene-icon ' + esc(reviewScene.tone || "amber") + '">' + icons.review_sentiment + '</span>';
+    const titleBoundEffective = Boolean(sceneBinding || titleEffectiveInst);
     const sceneTags = () => {
       const count = prompt.title_search_data_sources?.length || 0;
       return `
         <span class="badge ai-scene-route">${esc(sceneRoute)}</span>
+        ${renderModelBadgeText({
+          bound: titleBoundEffective,
+          effectiveModel: titleEffectiveModel,
+          modelOverride: titleModelOverride,
+          fallbackReason: titleFallbackReason,
+        })}
         ${count ? `<span class="badge green">已选 ${count} 项数据</span>` : '<span class="badge">仅基础商品信息</span>'}
         <span class="badge">${systemPromptCustomized ? "已自定义提示词" : "默认提示词"}</span>
         ${prompt.title_search_brand_excludes ? '<span class="badge">已设品牌过滤</span>' : ""}`;
     };
+    const titleFallbackHtml = titleFallbackReason
+      ? `<div class="ai-scene-fallback-note"><span class="badge amber">模型回退</span><span>${esc(titleFallbackReason)}</span></div>`
+      : "";
+    const titleSceneStatusText = sceneRuntime.ai_ready
+      ? `已就绪${titleEffectiveModel ? " · " + titleEffectiveModel : ""}`
+      : "待配置模型";
+
     const reviewSceneBound = Boolean(reviewRuntime.effective_instance_id || reviewBinding);
     const reviewSceneTags = () => `
       ${reviewSceneBound
         ? `<span class="badge ai-scene-route">指定：${esc(reviewEffectiveInstance || reviewBinding?.name || "已绑定")}</span>`
         : '<span class="badge">暂不绑定（评价留待识别）</span>'}
-      ${reviewSceneBound && reviewEffectiveModel
-        ? `<span class="badge${reviewModelOverride ? " green" : ""}">${esc(reviewModelOverride ? "覆盖模型：" + reviewEffectiveModel : "模型：" + reviewEffectiveModel)}</span>`
-        : ""}
+      ${renderModelBadgeText({
+        bound: reviewSceneBound,
+        effectiveModel: reviewEffectiveModel,
+        modelOverride: reviewModelOverride,
+        fallbackReason: reviewFallbackReason,
+      })}
       <span class="badge${reviewNotes.trim() ? " green" : ""}">${reviewNotes.trim() ? "已填补充示例" : "系统锁死严格规则"}</span>`;
+    const reviewFallbackHtml = reviewFallbackReason
+      ? `<div class="ai-scene-fallback-note"><span class="badge amber">模型回退</span><span>${esc(reviewFallbackReason)}</span></div>`
+      : "";
     const reviewSceneStatusText = reviewRuntime.ai_ready
       ? `已就绪${reviewEffectiveModel ? " · " + reviewEffectiveModel : ""}`
       : (reviewBinding ? "绑定实例未就绪" : "未绑定模型");
@@ -5231,73 +5399,84 @@
           ? `绑定实例「${esc(reviewBinding.name)}」尚未启用或未配置完整密钥，新纯文案评价将留在『待识别』供人工扫一眼通过`
           : "未绑定模型，新纯文案评价将留在『待识别』供人工扫一眼通过"}</span>`
       : "";
+
     root.innerHTML = `
+      <div class="card ai-section" id="aiPromptConfigCard">
+        <div class="card-header">
+          <div>
+            <div class="card-title">业务场景绑定</div>
+            <div class="card-sub">按业务场景选择 AI 渠道与使用模型，不选模型则自动跟随该渠道默认模型</div>
+          </div>
+        </div>
+        <div class="ai-scene-grid">
+          <div class="notify-ch-card ai-ch-card ai-scene-card" data-ai-scene-card="title_search">
+            <div class="notify-ch-top">
+              ${sceneIcon}
+              <div class="notify-ch-meta">
+                <div class="notify-ch-name">${esc(scene.name)}</div>
+                <div class="notify-ch-type">${esc(scene.short)}</div>
+              </div>
+              <button type="button" class="btn ai-small-button ai-scene-config-btn" id="aiEditScene" data-ai-scene="title_search">配置</button>
+            </div>
+            <div class="ai-ch-tags" id="aiTitleSceneTags">${sceneTags()}</div>
+            ${titleFallbackHtml}
+            <div class="notify-ch-foot">
+              <span class="notify-status-dot ${sceneRuntime.ai_ready ? "on" : "pending"}">
+                <i></i>${esc(titleSceneStatusText)}
+              </span>
+              <span class="card-sub">title_search</span>
+            </div>
+          </div>
+          <div class="notify-ch-card ai-ch-card ai-scene-card" data-ai-scene-card="review_sentiment">
+            <div class="notify-ch-top">
+              ${reviewSceneIcon}
+              <div class="notify-ch-meta">
+                <div class="notify-ch-name">${esc(reviewScene.name)}</div>
+                <div class="notify-ch-type">${esc(reviewScene.short)}</div>
+              </div>
+              <button type="button" class="btn ai-small-button ai-scene-config-btn" id="aiEditReviewScene" data-ai-scene="review_sentiment">配置</button>
+            </div>
+            <div class="ai-ch-tags" id="aiReviewSceneTags">${reviewSceneTags()}</div>
+            ${reviewFallbackHtml}
+            ${reviewSceneSoftNote}
+            <div class="notify-ch-foot">
+              <span class="notify-status-dot ${reviewRuntime.ai_ready ? "on" : "pending"}">
+                <i></i>${esc(reviewSceneStatusText)}
+              </span>
+              <span class="card-sub">review_sentiment</span>
+            </div>
+          </div>
+        </div>
+      </div>
       <div class="card ai-section" id="aiConfigView">
         <div class="card-header">
-          <div class="card-title">AI 模型接入 <span class="badge green">本地加密存储</span></div>
-          <span class="badge ai-engine-status ${defaultActive ? "green" : "amber"}">
-            ${defaultActive
-              ? "当前优先：" + esc(defaultName + " · " + defaultRuntime.effective_model)
-              : selectedDefault && defaultRuntime.ai_ready
-                ? "已停用（兜底：" + esc(selectedDefault.name) + "）"
-                : "未配置可用模型"}
-          </span>
+          <div>
+            <div class="card-title">AI 渠道列表 <span class="badge green">本地加密存储</span></div>
+            <div class="card-sub">每个渠道可维护多个可用模型并指定 1 个默认模型；拖拽卡片可调整全局优先级</div>
+          </div>
+          <div class="toolbar">
+            <span class="badge ai-engine-status ${defaultActive ? "green" : "amber"}">
+              ${defaultActive
+                ? "当前全局默认：" + esc(defaultName + " · ★ " + (defaultRuntime.effective_model || normalizeProviderModels(selectedDefault?.config).defaultModel))
+                : selectedDefault && defaultRuntime.ai_ready
+                  ? "已停用（兜底：" + esc(selectedDefault.name) + "）"
+                  : "未配置可用渠道"}
+            </span>
+            <button type="button" class="btn btn-primary ai-small-button" data-ai-add>+ 新增渠道</button>
+          </div>
         </div>
         <div class="ai-instance-grid">
           ${instances.map(card).join("")}
-          <button type="button" class="ai-add-card" data-ai-add><span aria-hidden="true">+</span> 添加模型接入</button>
+          <button type="button" class="ai-add-card" data-ai-add><span aria-hidden="true">+</span> 添加 AI 渠道</button>
         </div>
         <div class="toolbar ai-card-actions">
           <div class="toolbar">
             <button type="button" class="btn btn-primary" id="aiDefaultTest" ${defaultRuntime.ai_ready ? "" : "disabled"}>测试默认连通</button>
-            <button type="button" class="btn notify-add-btn" data-ai-add aria-label="添加 AI 模型接入">+</button>
+            <button type="button" class="btn notify-add-btn" data-ai-add aria-label="添加 AI 渠道">+</button>
           </div>
-          <span class="card-sub">拖拽卡片可调顺位，默认自动按顺序回退可用模型</span>
+          <span class="card-sub">拖拽卡片可调顺位，默认自动按顺序回退可用渠道</span>
         </div>
         <div id="aiDefaultTestResult" class="ai-test-result hidden" role="status"></div>
-      </div>
-      <div class="card ai-section" id="aiPromptConfigCard">
-        <div class="card-header">
-          <div>
-            <div class="card-title">AI 分析场景与提示词</div>
-            <div class="card-sub">按业务场景指定模型、投喂数据维度与分析规则（生成参数由系统自动匹配）</div>
-          </div>
-        </div>
-        <div class="ai-scene-grid">
-          <button type="button" class="notify-ch-card ai-ch-card ai-scene-card" id="aiEditScene" data-ai-scene="title_search">
-            <span class="notify-ch-top">
-              ${sceneIcon}
-              <span class="notify-ch-meta">
-                <span class="notify-ch-name">${esc(scene.name)}</span>
-                <span class="notify-ch-type">${esc(scene.short)}</span>
-              </span>
-            </span>
-            <span class="ai-ch-tags">${sceneTags()}</span>
-            <span class="notify-ch-foot">
-              <span class="notify-status-dot ${sceneRuntime.ai_ready ? "on" : "pending"}">
-                <i></i>${sceneRuntime.ai_ready ? "已就绪" : "待配置模型"}
-              </span>
-              <span class="ai-ch-config">配置场景 <span aria-hidden="true">›</span></span>
-            </span>
-          </button>
-          <button type="button" class="notify-ch-card ai-ch-card ai-scene-card" id="aiEditReviewScene" data-ai-scene="review_sentiment">
-            <span class="notify-ch-top">
-              ${reviewSceneIcon}
-              <span class="notify-ch-meta">
-                <span class="notify-ch-name">${esc(reviewScene.name)}</span>
-                <span class="notify-ch-type">${esc(reviewScene.short)}</span>
-              </span>
-            </span>
-            <span class="ai-ch-tags">${reviewSceneTags()}</span>
-            ${reviewSceneSoftNote}
-            <span class="notify-ch-foot">
-              <span class="notify-status-dot ${reviewRuntime.ai_ready ? "on" : "pending"}">
-                <i></i>${esc(reviewSceneStatusText)}
-              </span>
-              <span class="ai-ch-config">配置场景 <span aria-hidden="true">›</span></span>
-            </span>
-          </button>
-        </div>
       </div>
       <details class="card ai-details-card" id="aiLastTest"></details>
       <details class="card ai-details-card">
@@ -5365,7 +5544,13 @@
       dismissAiModal = dismiss;
       document.addEventListener("keydown", onKey);
       modal.addEventListener("click", (event) => {
-        if (event.target === modal || event.target.closest("[data-ai-close]")) dismiss();
+        if (event.target === modal || event.target.closest?.("[data-ai-close]")) dismiss();
+      });
+      modal.querySelectorAll("[data-ai-close]").forEach((btn) => {
+        btn.addEventListener("click", (event) => {
+          event.stopPropagation?.();
+          dismiss();
+        });
       });
       (modal.querySelector(".notify-modal-body input, .notify-modal-body select, .notify-modal-body button")
         || modal.querySelector("[data-ai-close]"))?.focus();
@@ -5373,13 +5558,14 @@
     };
 
     const showResult = (element, ok, message) => {
+      if (!element) return;
       element.textContent = message;
       element.className = "ai-test-result " + (ok ? "ok" : "error");
     };
-    const checkConnection = async (payload, result) => {
+    const checkConnection = async (payload, result, opts = {}) => {
       try {
         const res = await postJson("/api/ai/test", payload);
-        showResult(result, true, "连通正常 · " + res.model + " · " + res.latency_ms + " ms · " + (res.reply_preview || "OK"));
+        showResult(result, true, formatTestSuccess(res, opts));
         if (modalRoot.isConnected) renderLastTest(res);
       } catch (err) {
         showResult(result, false, "测试失败 · " + err.message);
@@ -5390,9 +5576,9 @@
       }
     };
     const runButton = async (button, operation) => {
-      button.disabled = true;
+      if (button) button.disabled = true;
       try { await operation(); }
-      finally { button.disabled = false; }
+      finally { if (button) button.disabled = false; }
     };
     let savingInstances = false;
     const saveConfig = async (payload, modal = null) => {
@@ -5409,25 +5595,104 @@
       }
     };
 
+    const sceneNameById = (sceneId) => {
+      if (sceneId === "title_search") return scene.name || "标题与市场分析";
+      if (sceneId === "review_sentiment") return reviewScene.name || "评价情感严格判定";
+      return info.scenes_meta?.[sceneId]?.name || sceneId;
+    };
+
+    const buildConflictResetPayload = (nextInstances, conflicts) => {
+      const nextSceneModels = { ...(cfg.scene_models || {}) };
+      for (const conflict of (Array.isArray(conflicts) ? conflicts : [])) {
+        const sid = String(conflict?.scene || conflict?.scene_id || "").trim();
+        if (sid) nextSceneModels[sid] = "";
+      }
+      return {
+        provider_instances: nextInstances,
+        scene_models: nextSceneModels,
+      };
+    };
+
+    const renderConflictItemsHtml = (conflicts) => (Array.isArray(conflicts) ? conflicts : []).map((conflict) => {
+      const sid = String(conflict?.scene || conflict?.scene_id || "").trim();
+      const sName = conflict?.scene_name || sceneNameById(sid);
+      const modelName = conflict?.model || conflict?.requested_model || "";
+      return `<li><strong>${esc(sName)}</strong>${modelName ? `：正在独立指定 <code>${esc(modelName)}</code>` : "：正在使用待移除模型"}</li>`;
+    }).join("");
+
+    const openModelInUseConflictModal = ({ conflicts, nextInstances, trigger }) => {
+      const modal = openModal({
+        title: "存在业务场景正在使用该模型",
+        size: "ai-modal-compact",
+        trigger,
+        body: `
+          <div class="ai-conflict-box">
+            <div class="ai-conflict-title">以下业务场景正在独立指定待移除的模型，直接保存会导致模型失效：</div>
+            <ul class="ai-conflict-list">${renderConflictItemsHtml(conflicts)}</ul>
+            <div class="card-sub">可一键将受影响场景切回「跟随渠道默认」后自动保存，或取消本次操作。</div>
+          </div>
+          <div id="mAiConflictModalResult" class="ai-test-result hidden" role="status"></div>`,
+        foot: '<button type="button" class="btn btn-ghost" data-ai-close>取消</button>'
+          + '<button type="button" class="btn btn-primary" id="mAiConflictModalResolve">将受影响场景切回「跟随渠道默认」并保存</button>',
+      });
+      const resolveBtn = modal.querySelector("#mAiConflictModalResolve");
+      const resultEl = modal.querySelector("#mAiConflictModalResult");
+      resolveBtn?.addEventListener("click", () => {
+        runButton(resolveBtn, async () => {
+          try {
+            await saveConfig(buildConflictResetPayload(nextInstances, conflicts), modal);
+          } catch (err) {
+            showResult(resultEl, false, "保存失败 · " + err.message);
+          }
+        });
+      });
+    };
+
+    const getSceneUsageMapForInstance = (instId) => {
+      const usage = new Map();
+      const addUsage = (modelName, label) => {
+        const m = String(modelName || "").trim();
+        if (!m) return;
+        if (!usage.has(m)) usage.set(m, []);
+        if (!usage.get(m).includes(label)) usage.get(m).push(label);
+      };
+      const effectiveTitleInstId = sceneBinding?.id || selectedDefault?.id || "";
+      if (effectiveTitleInstId === instId && titleModelOverride) {
+        addUsage(titleModelOverride, "标题分析在用");
+      }
+      if (reviewBindingId === instId && reviewModelOverride) {
+        addUsage(reviewModelOverride, "评价在用");
+      }
+      return usage;
+    };
+
     function openInstanceEditor(inst, trigger, isNew = false) {
-      const c = inst.config;
+      const c = inst.config || {};
       const kind = inst.type;
       const deepseek = kind === "deepseek";
-      const presets = deepseek ? (info.deepseek_models || []) : [];
+      const initialNorm = normalizeProviderModels(c);
+      let draftModels = [...initialNorm.models];
+      let draftDefaultModel = initialNorm.defaultModel;
+      let fetchedCandidates = [];
+      let pendingRemoveDefault = false;
+      let pendingConflict = null;
+      const sceneUsageMap = getSceneUsageMapForInstance(inst.id);
+
       const modal = openModal({
-        title: (isNew ? "新建" : "配置") + " " + providers[kind].name,
+        title: (isNew ? "新建" : "配置") + " " + (providers[kind]?.name || kind),
         icon: providerIcon(kind),
+        note: `接口协议：${providers[kind]?.name || kind} · 可配置多个模型并指定 1 个渠道默认模型`,
         trigger,
         body: `
           <div class="ai-instance-basics">
-            ${field("实例显示名称", '<input class="input" id="mAiName" maxlength="60" value="' + esc(inst.name) + '" />')}
+            ${field("渠道显示名称", '<input class="input" id="mAiName" maxlength="60" value="' + esc(inst.name) + '" />')}
             <div class="toolbar">
-              <label class="toggle-chip"><input type="checkbox" id="mAiEnabled" ${check(inst.enabled)} /> 启用此接入</label>
-              <label class="toggle-chip"><input type="checkbox" id="mAiDefault" ${check(inst === instances[0] || !instances.length)} /> 排在首位（优先使用）</label>
+              <label class="toggle-chip"><input type="checkbox" id="mAiEnabled" ${check(inst.enabled)} /> 启用此渠道</label>
+              <label class="toggle-chip"><input type="checkbox" id="mAiDefault" ${check(inst === instances[0] || !instances.length)} /> 设为全局默认渠道</label>
             </div>
           </div>
           ${field("API Base URL",
-            '<input class="input" id="mAiUrl" type="url" value="' + esc(c.base_url || '') + '" ' + (deepseek ? 'readonly' : 'placeholder="https://网关地址/v1"') + ' />',
+            '<input class="input" id="mAiUrl" type="url" value="' + esc(c.base_url || "") + '" ' + (deepseek ? 'readonly' : 'placeholder="https://网关地址/v1"') + ' />',
             deepseek ? "" : "公网强制 HTTPS，本机／局域网私有 IP 允许 HTTP。")}
           <div class="ai-modal-field">
             <div class="ai-field-toolbar">
@@ -5439,119 +5704,382 @@
             </div>
             <input class="input" id="mAiKey" type="password" autocomplete="new-password" placeholder="${c.has_api_key ? '留空沿用已保存密钥' : '请输入 API Key'}" />
           </div>
-          <div class="ai-modal-field">
+          <section class="ai-models-manager" aria-labelledby="mAiModelsHeading">
             <div class="ai-field-toolbar">
-              <label for="${deepseek ? "mAiModelSelect" : "mAiModel"}">${deepseek ? "官方模型" : "模型名称（Model ID）"}</label>
-              <button type="button" class="btn btn-ghost ai-small-button" id="mAiFetchModels">拉取模型列表</button>
+              <strong id="mAiModelsHeading">可用模型列表（至少 1 个，必有 1 个默认）</strong>
+              <span class="badge" id="mAiModelsCount">共 ${draftModels.length} 个</span>
             </div>
-            <select class="input" id="mAiModelSelect" aria-label="模型速选" ${deepseek ? "" : "hidden"}></select>
-            <input class="input" id="mAiModel" aria-label="自定义模型 ID" maxlength="120" placeholder="输入模型 ID" value="${esc(c.model || "")}" />
-          </div>
+            <div class="ai-model-add-bar">
+              <input class="input" id="mAiModelInput" aria-label="输入模型 ID" maxlength="120" placeholder="输入模型 ID，回车或点 + 添加" />
+              <button type="button" class="btn" id="mAiAddModelBtn">+ 添加</button>
+              <button type="button" class="btn btn-ghost" id="mAiFetchModels">拉取接口模型</button>
+            </div>
+            <div id="mAiModelHint" class="card-sub ai-model-hint hidden" role="status"></div>
+            <div id="mAiFetchedModelsBox" class="ai-fetched-box hidden"></div>
+            <div id="mAiModelList" class="ai-model-list"></div>
+            <div id="mAiDefaultRemoveBox" class="ai-default-remove-box hidden"></div>
+          </section>
           <div class="ai-modal-columns${deepseek ? "" : " ai-modal-columns-single"}">
             ${deepseek ? field("思考模式", '<select class="input" id="mAiThinking"><option value="enabled">开启</option><option value="disabled">关闭</option></select>') : ""}
             ${deepseek ? field("思考强度", '<select class="input" id="mAiEffort"><option>low</option><option>high</option><option>max</option></select>') : ""}
-            ${field("超时时间（秒）", '<input class="input" id="mAiTimeout" type="number" min="5" max="120" step="1" required value="' + esc(c.timeout_sec) + '" />')}
+            ${field("超时时间（秒）", '<input class="input" id="mAiTimeout" type="number" min="5" max="120" step="1" required value="' + esc(c.timeout_sec ?? 30) + '" />')}
           </div>
+          <div id="mAiConflictBox" class="ai-conflict-box hidden" role="alert"></div>
           <div id="mAiTestResult" class="ai-test-result hidden" role="status"></div>`,
-        foot: '<button type="button" class="btn btn-ghost" id="mAiTest">测试连通</button><button type="button" class="btn btn-primary" id="mAiSave">保存</button>',
+        foot: '<button type="button" class="btn btn-ghost" id="mAiTest">测试默认模型连通</button>'
+          + '<button type="button" class="btn btn-ghost" data-ai-close>取消</button>'
+          + '<button type="button" class="btn btn-primary" id="mAiSave">保存渠道</button>',
       });
       const get = (id) => modal.querySelector("#" + id);
       const key = get("mAiKey");
-      const select = get("mAiModelSelect");
-      const model = get("mAiModel");
+      const modelInput = get("mAiModelInput");
+      const addModelBtn = get("mAiAddModelBtn");
+      const modelHintEl = get("mAiModelHint");
+      const modelListEl = get("mAiModelList");
+      const modelsCountEl = get("mAiModelsCount");
+      const fetchedBoxEl = get("mAiFetchedModelsBox");
+      const defaultRemoveBoxEl = get("mAiDefaultRemoveBox");
+      const conflictBoxEl = get("mAiConflictBox");
       const result = get("mAiTestResult");
       const timeout = get("mAiTimeout");
+      const checkTimeoutValid = () => (typeof timeout?.reportValidity === "function" ? timeout.reportValidity() : true);
+
       [get("mAiEnabled"), get("mAiDefault")].forEach((checkbox) => {
-        const chip = checkbox.closest(".toggle-chip");
-        const syncCheckedState = () => chip.classList.toggle("active", checkbox.checked);
-        checkbox.addEventListener("change", syncCheckedState);
+        const chip = checkbox?.closest?.(".toggle-chip");
+        const syncCheckedState = () => chip?.classList?.toggle("active", checkbox.checked);
+        checkbox?.addEventListener("change", syncCheckedState);
         syncCheckedState();
       });
+
       let clear = false;
-      const syncModelSelection = () => {
-        const modelId = model.value.trim();
-        const matchesOption = Array.from(select.options).some((option) => option.value === modelId);
-        select.value = matchesOption ? modelId : "";
+      const showModelHint = (msg = "", tone = "") => {
+        if (!modelHintEl) return;
+        if (!msg) {
+          modelHintEl.textContent = "";
+          modelHintEl.className = "card-sub ai-model-hint hidden";
+          return;
+        }
+        modelHintEl.textContent = msg;
+        modelHintEl.className = "card-sub ai-model-hint" + (tone ? " " + tone : "");
       };
-      const updateModelOptions = (live = []) => {
-        const options = new Map(presets.map(({ id, label }) => [id, label]));
-        live.forEach((id) => { if (!options.has(id)) options.set(id, id); });
-        select.replaceChildren(
-          new Option(deepseek ? "自定义模型 ID" : "从已拉取的模型中选择", ""),
-          ...Array.from(options, ([id, label]) => new Option(label, id)),
-        );
-        syncModelSelection();
-        select.hidden = !deepseek && !options.size;
-        model.hidden = deepseek && Boolean(select.value);
+
+      const clearConflictBox = () => {
+        pendingConflict = null;
+        if (conflictBoxEl) {
+          conflictBoxEl.innerHTML = "";
+          conflictBoxEl.className = "ai-conflict-box hidden";
+        }
       };
-      updateModelOptions();
-      select.addEventListener("change", () => {
-        if (select.value) model.value = select.value;
-        model.hidden = deepseek && Boolean(select.value);
-        if (!select.value) model.focus();
+
+      const renderDefaultRemovePrompt = () => {
+        if (!defaultRemoveBoxEl) return;
+        const candidates = draftModels.filter((m) => m !== draftDefaultModel);
+        if (!pendingRemoveDefault || !candidates.length) {
+          pendingRemoveDefault = false;
+          defaultRemoveBoxEl.innerHTML = "";
+          defaultRemoveBoxEl.className = "ai-default-remove-box hidden";
+          return;
+        }
+        defaultRemoveBoxEl.className = "ai-default-remove-box";
+        defaultRemoveBoxEl.innerHTML = `
+          <div class="ai-default-remove-text">
+            不能直接移除当前默认模型 <strong>${esc(draftDefaultModel)}</strong>，请先指定新的默认模型：
+          </div>
+          <div class="ai-default-remove-controls">
+            <select class="input" id="mAiReplacementDefaultSelect" aria-label="选择新的默认模型">
+              ${candidates.map((m) => `<option value="${esc(m)}">${esc(m)}</option>`).join("")}
+            </select>
+            <button type="button" class="btn btn-primary ai-small-button" id="mAiConfirmReplaceDefault">设为默认并移除</button>
+            <button type="button" class="btn btn-ghost ai-small-button" id="mAiCancelReplaceDefault">取消</button>
+          </div>`;
+        defaultRemoveBoxEl.querySelector("#mAiConfirmReplaceDefault")?.addEventListener("click", () => {
+          const replacement = defaultRemoveBoxEl.querySelector("#mAiReplacementDefaultSelect")?.value || candidates[0];
+          const oldDefault = draftDefaultModel;
+          draftModels = draftModels.filter((m) => m !== oldDefault);
+          draftDefaultModel = replacement;
+          pendingRemoveDefault = false;
+          clearConflictBox();
+          showModelHint(`已将「${replacement}」设为默认并移除「${oldDefault}」`, "ok");
+          renderDraftModels();
+        });
+        defaultRemoveBoxEl.querySelector("#mAiCancelReplaceDefault")?.addEventListener("click", () => {
+          pendingRemoveDefault = false;
+          renderDefaultRemovePrompt();
+        });
+      };
+
+      const renderFetchedCandidates = () => {
+        if (!fetchedBoxEl) return;
+        if (!fetchedCandidates.length) {
+          fetchedBoxEl.innerHTML = "";
+          fetchedBoxEl.className = "ai-fetched-box hidden";
+          return;
+        }
+        const existingSet = new Set(draftModels);
+        const newCount = fetchedCandidates.filter((id) => !existingSet.has(id)).length;
+        fetchedBoxEl.className = "ai-fetched-box";
+        fetchedBoxEl.innerHTML = `
+          <div class="ai-fetched-head">
+            <span>接口返回模型候选（共 ${fetchedCandidates.length} 个，可导入 ${newCount} 个）</span>
+            <div class="toolbar">
+              <button type="button" class="btn btn-ghost ai-small-button" id="mAiSelectAllFetched">全选未导入</button>
+              <button type="button" class="btn btn-primary ai-small-button" id="mAiImportModelsBtn">导入所选模型</button>
+              <button type="button" class="btn btn-ghost ai-small-button" id="mAiCloseFetchedBtn">收起</button>
+            </div>
+          </div>
+          <div class="ai-fetched-list">
+            ${fetchedCandidates.map((id) => {
+              const alreadyAdded = existingSet.has(id);
+              return `
+                <label class="ai-fetched-item${alreadyAdded ? " is-added" : ""}">
+                  <input type="checkbox" name="aiFetchedModel" value="${esc(id)}" ${alreadyAdded ? "checked disabled" : ""} />
+                  <span class="ai-fetched-name">${esc(id)}</span>
+                  ${alreadyAdded ? '<span class="badge">已添加</span>' : ""}
+                </label>`;
+            }).join("")}
+          </div>`;
+        fetchedBoxEl.querySelector("#mAiSelectAllFetched")?.addEventListener("click", () => {
+          fetchedBoxEl.querySelectorAll('input[name="aiFetchedModel"]').forEach((chk) => {
+            if (!chk.disabled) chk.checked = true;
+          });
+        });
+        fetchedBoxEl.querySelector("#mAiImportModelsBtn")?.addEventListener("click", () => {
+          const picked = Array.from(fetchedBoxEl.querySelectorAll('input[name="aiFetchedModel"]'))
+            .filter((chk) => chk.checked && !chk.disabled)
+            .map((chk) => String(chk.value || "").trim())
+            .filter(Boolean);
+          if (!picked.length) {
+            showModelHint("请先勾选要导入的候选模型", "warn");
+            return;
+          }
+          let added = 0;
+          for (const id of picked) {
+            if (!draftModels.includes(id)) {
+              draftModels.push(id);
+              added += 1;
+            }
+          }
+          if (!draftDefaultModel && draftModels.length) draftDefaultModel = draftModels[0];
+          clearConflictBox();
+          showModelHint(`已导入 ${added} 个模型到草稿，点击「保存渠道」生效`, "ok");
+          renderDraftModels();
+          renderFetchedCandidates();
+        });
+        fetchedBoxEl.querySelector("#mAiCloseFetchedBtn")?.addEventListener("click", () => {
+          fetchedCandidates = [];
+          renderFetchedCandidates();
+        });
+      };
+
+      const renderDraftModels = () => {
+        if (modelsCountEl) modelsCountEl.textContent = `共 ${draftModels.length} 个`;
+        if (!modelListEl) return;
+        if (!draftModels.length) {
+          modelListEl.innerHTML = `<div class="ai-model-empty">暂未添加模型，请手动输入或拉取接口模型（至少保留 1 个）</div>`;
+          renderDefaultRemovePrompt();
+          return;
+        }
+        if (!draftDefaultModel || !draftModels.includes(draftDefaultModel)) {
+          draftDefaultModel = draftModels[0];
+        }
+        const canRemove = draftModels.length > 1;
+        modelListEl.innerHTML = draftModels.map((m) => {
+          const isDef = m === draftDefaultModel;
+          const usages = sceneUsageMap.get(m) || [];
+          return `
+            <div class="ai-model-row${isDef ? " is-default" : ""}" data-ai-model-row="${esc(m)}">
+              <div class="ai-model-row-main">
+                <button type="button" class="ai-model-star-btn${isDef ? " is-default" : ""}" data-ai-set-default="${esc(m)}"
+                  aria-pressed="${isDef ? "true" : "false"}" title="${isDef ? "当前默认模型" : "设为默认模型"}">
+                  ${isDef ? "● ★" : "○"}
+                </button>
+                <span class="ai-model-name">${esc(m)}</span>
+                ${isDef ? '<span class="badge ai-default-pill">默认模型</span>' : ""}
+                ${usages.map((u) => `<span class="badge amber">${esc(u)}</span>`).join("")}
+              </div>
+              <div class="ai-model-row-actions">
+                ${isDef ? "" : `<button type="button" class="btn btn-ghost ai-small-button" data-ai-set-default="${esc(m)}">设为默认</button>`}
+                <button type="button" class="btn btn-ghost ai-small-button ai-model-remove-btn" data-ai-remove-model="${esc(m)}"
+                  ${canRemove ? "" : 'disabled title="至少保留 1 个可用模型"'}>× 移除</button>
+              </div>
+            </div>`;
+        }).join("");
+
+        modelListEl.querySelectorAll("[data-ai-set-default]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const target = btn.dataset.aiSetDefault;
+            if (!target || target === draftDefaultModel) return;
+            draftDefaultModel = target;
+            pendingRemoveDefault = false;
+            showModelHint(`已将「${target}」设为渠道默认模型（点击保存生效）`, "ok");
+            renderDraftModels();
+          });
+        });
+
+        modelListEl.querySelectorAll("[data-ai-remove-model]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            if (draftModels.length <= 1) return;
+            const target = btn.dataset.aiRemoveModel;
+            if (!target) return;
+            if (target === draftDefaultModel) {
+              pendingRemoveDefault = true;
+              showModelHint("无法直接移除当前默认模型，请在下方指定新默认模型后再移除", "warn");
+              renderDefaultRemovePrompt();
+              return;
+            }
+            draftModels = draftModels.filter((m) => m !== target);
+            pendingRemoveDefault = false;
+            clearConflictBox();
+            showModelHint(`已从草稿移除「${target}」`, "");
+            renderDraftModels();
+            if (fetchedCandidates.length) renderFetchedCandidates();
+          });
+        });
+
+        renderDefaultRemovePrompt();
+      };
+
+      const addDraftModelFromInput = () => {
+        const val = String(modelInput?.value || "").trim();
+        if (!val) {
+          showModelHint("请输入模型 ID 后再添加", "warn");
+          return;
+        }
+        if (draftModels.includes(val)) {
+          showModelHint(`模型「${val}」已在列表中，无需重复添加`, "warn");
+          if (modelInput) modelInput.value = "";
+          return;
+        }
+        draftModels.push(val);
+        if (!draftDefaultModel) draftDefaultModel = val;
+        if (modelInput) modelInput.value = "";
+        clearConflictBox();
+        showModelHint(`已添加模型「${val}」到草稿`, "ok");
+        renderDraftModels();
+        if (fetchedCandidates.length) renderFetchedCandidates();
+      };
+
+      addModelBtn?.addEventListener("click", addDraftModelFromInput);
+      modelInput?.addEventListener("keydown", (event) => {
+        if (event.key === "Enter") {
+          event.preventDefault?.();
+          addDraftModelFromInput();
+        }
       });
-      if (!deepseek) model.addEventListener("input", syncModelSelection);
+
+      renderDraftModels();
+
       if (deepseek) {
         const thinking = get("mAiThinking");
         const effort = get("mAiEffort");
-        thinking.value = c.thinking_mode || "enabled";
-        effort.value = c.reasoning_effort || "high";
-        const updateThinking = () => { effort.disabled = thinking.value === "disabled"; };
-        thinking.addEventListener("change", updateThinking);
+        if (thinking) thinking.value = c.thinking_mode || "enabled";
+        if (effort) effort.value = c.reasoning_effort || "high";
+        const updateThinking = () => { if (effort && thinking) effort.disabled = thinking.value === "disabled"; };
+        thinking?.addEventListener("change", updateThinking);
         updateThinking();
       }
       get("mAiClearKey")?.addEventListener("click", (event) => {
         clear = !clear;
-        key.disabled = clear;
-        event.currentTarget.textContent = clear ? "撤销清除" : "清除密钥";
-        event.currentTarget.setAttribute("aria-pressed", String(clear));
+        if (key) key.disabled = clear;
+        if (event.currentTarget) {
+          event.currentTarget.textContent = clear ? "撤销清除" : "清除密钥";
+          event.currentTarget.setAttribute("aria-pressed", String(clear));
+        }
         const status = get("mAiKeyStatus");
-        status.textContent = clear ? "待清除" : c.api_key_masked;
-        status.classList.toggle("amber", clear);
-        status.classList.toggle("green", !clear);
+        if (status) {
+          status.textContent = clear ? "待清除" : c.api_key_masked;
+          status.classList.toggle("amber", clear);
+          status.classList.toggle("green", !clear);
+        }
       });
 
-      const readConfig = () => ({
-        base_url: get("mAiUrl").value.trim(),
-        model: model.value.trim(),
-        timeout_sec: Number(timeout.value),
-        ...(deepseek ? {
-          thinking_mode: get("mAiThinking").value,
-          reasoning_effort: get("mAiEffort").value,
-        } : {}),
-        ...(clear ? { clear_api_key: true } : { api_key: key.value.trim() }),
-      });
+      const readConfig = () => {
+        const normalized = normalizeProviderModels({ model: draftDefaultModel, models: draftModels });
+        return {
+          base_url: get("mAiUrl").value.trim(),
+          model: normalized.defaultModel,
+          models: normalized.models,
+          timeout_sec: Number(timeout.value),
+          ...(deepseek ? {
+            thinking_mode: get("mAiThinking").value,
+            reasoning_effort: get("mAiEffort").value,
+          } : {}),
+          ...(clear ? { clear_api_key: true } : { api_key: key.value.trim() }),
+        };
+      };
       const testPayload = () => ({
         provider: kind,
         instance_id: isNew ? "__new__" : inst.id,
         overrides: { ...readConfig(), ...(clear ? { ignore_saved_key: true } : {}) },
       });
 
+      const renderInlineConflictBox = (conflicts, nextInstances) => {
+        pendingConflict = { conflicts, nextInstances };
+        if (!conflictBoxEl) return;
+        conflictBoxEl.className = "ai-conflict-box";
+        conflictBoxEl.innerHTML = `
+          <div class="ai-conflict-title">⚠️ 以下业务场景正在独立指定待移除的模型，无法直接保存：</div>
+          <ul class="ai-conflict-list">${renderConflictItemsHtml(conflicts)}</ul>
+          <div class="ai-conflict-actions">
+            <button type="button" class="btn btn-primary ai-small-button" id="mAiConflictResolveBtn">将受影响场景切回「跟随渠道默认」并保存</button>
+            <button type="button" class="btn btn-ghost ai-small-button" id="mAiConflictCancelBtn">取消</button>
+          </div>`;
+        conflictBoxEl.querySelector("#mAiConflictResolveBtn")?.addEventListener("click", (ev) => runButton(ev.currentTarget, async () => {
+          try {
+            await saveConfig(buildConflictResetPayload(pendingConflict.nextInstances, pendingConflict.conflicts), modal);
+          } catch (err) {
+            showResult(result, false, "保存失败 · " + err.message);
+          }
+        }));
+        conflictBoxEl.querySelector("#mAiConflictCancelBtn")?.addEventListener("click", () => {
+          clearConflictBox();
+        });
+      };
+
       get("mAiTest").addEventListener("click", (event) => {
-        if (timeout.reportValidity()) runButton(event.currentTarget, () => checkConnection(testPayload(), result));
+        if (!checkTimeoutValid()) return;
+        if (!draftModels.length) {
+          showResult(result, false, "请先至少添加 1 个可用模型后再测试连通");
+          return;
+        }
+        runButton(event.currentTarget, () => checkConnection(testPayload(), result, {
+          fallbackInstanceName: get("mAiName").value.trim() || providers[kind]?.name || kind,
+          requestedModel: "",
+        }));
       });
       get("mAiFetchModels").addEventListener("click", (event) => {
-        if (!timeout.reportValidity()) return;
-        runButton(event.currentTarget, async () => {
+        if (!checkTimeoutValid()) return;
+        return runButton(event.currentTarget, async () => {
           try {
             const res = await postJson("/api/ai/models", testPayload());
-            updateModelOptions(res.models);
-            if (res.source === "preset") {
-              showResult(result, false, "未获取 DeepSeek 实时模型列表，已显示官方预设。");
+            const live = Array.isArray(res?.models)
+              ? Array.from(new Set(res.models.map((m) => String(m ?? "").trim()).filter(Boolean)))
+              : [];
+            fetchedCandidates = live;
+            renderFetchedCandidates();
+            if (res?.source === "preset") {
+              showResult(result, false, "未获取 DeepSeek 实时模型列表，已展示官方预设供勾选导入。");
+            } else if (live.length) {
+              showResult(result, true, `已拉取 ${live.length} 个候选模型，勾选后点「导入所选模型」加入草稿。`);
             } else {
-              showResult(result, true, res.models.length ? "已获取 " + res.models.length + " 个模型" : "接口未返回模型列表，可手动填写模型 ID。");
+              showResult(result, false, "接口未返回模型列表，现有草稿列表已保留，可手动输入模型 ID。");
             }
           } catch (err) {
-            showResult(result, false, "拉取模型列表失败 · " + err.message);
+            showResult(result, false, "拉取模型列表失败 · " + err.message + "（已有模型列表已保留）");
           }
         });
       });
       get("mAiSave").addEventListener("click", (event) => {
-        if (!timeout.reportValidity()) return;
-        runButton(event.currentTarget, async () => {
+        if (!checkTimeoutValid()) return;
+        clearConflictBox();
+        if (!draftModels.length) {
+          showResult(result, false, "保存失败 · 请至少添加 1 个可用模型");
+          return;
+        }
+        return runButton(event.currentTarget, async () => {
           const next = {
             ...inst,
-            name: get("mAiName").value.trim() || providers[kind].name,
+            name: get("mAiName").value.trim() || providers[kind]?.name || kind,
             enabled: get("mAiEnabled").checked,
             config: readConfig(),
           };
@@ -5561,7 +6089,13 @@
           try {
             await saveConfig({ provider_instances: nextInstances }, modal);
           } catch (err) {
-            showResult(result, false, "保存失败 · " + err.message);
+            if (err?.status === 409 && err?.code === "model_in_use") {
+              const conflicts = Array.isArray(err.data?.conflicts) ? err.data.conflicts : [];
+              renderInlineConflictBox(conflicts, nextInstances);
+              showResult(result, false, "有业务场景正在使用被移除的模型，请确认是否切回「跟随渠道默认」");
+            } else {
+              showResult(result, false, "保存失败 · " + err.message);
+            }
           }
         });
       });
@@ -5570,7 +6104,7 @@
     const chooseInstanceType = (event) => {
       const trigger = event.currentTarget;
       const modal = openModal({
-        title: "添加 AI 模型接入",
+        title: "添加 AI 渠道",
         size: "ai-modal-compact",
         trigger,
         body: Object.entries(providers).map(([kind, provider]) => `
@@ -5586,10 +6120,12 @@
       modal.querySelectorAll("[data-ai-type]").forEach((button) => {
         button.addEventListener("click", () => {
           const kind = button.dataset.aiType;
-          const suffix = crypto.getRandomValues(new Uint32Array(1))[0].toString(16).padStart(8, "0");
+          const suffix = (typeof crypto !== "undefined" && crypto.getRandomValues)
+            ? crypto.getRandomValues(new Uint32Array(1))[0].toString(16).padStart(8, "0")
+            : Math.random().toString(16).slice(2, 10).padStart(8, "0");
           const config = kind === "deepseek"
-            ? { base_url: "https://api.deepseek.com", model: "deepseek-flash", timeout_sec: 60 }
-            : { base_url: "", model: "", timeout_sec: 30 };
+            ? { base_url: "https://api.deepseek.com", model: "deepseek-flash", models: ["deepseek-flash"], timeout_sec: 60 }
+            : { base_url: "", model: "", models: [], timeout_sec: 30 };
           openInstanceEditor({ id: kind + "_" + suffix, name: providers[kind].name, type: kind, enabled: true, config }, trigger, true);
         });
       });
@@ -5617,17 +6153,17 @@
     root.querySelectorAll("[data-ai-edit]").forEach((element, index) => {
       const inst = instances[index];
       element.addEventListener("click", (event) => {
-        if (!event.target.closest(".ai-ch-actions") && !savingInstances) {
-          const trigger = event.target.closest("button") || element.querySelector(".ai-ch-edit");
+        if (!event.target?.closest?.(".ai-ch-actions") && !savingInstances) {
+          const trigger = event.target?.closest?.("button") || element.querySelector(".ai-ch-edit");
           openInstanceEditor(inst, trigger);
         }
       });
       element.querySelector(".ai-ch-pin")?.addEventListener("click", (event) => {
-        event.stopPropagation();
+        event.stopPropagation?.();
         if (!savingInstances) runButton(event.currentTarget, () => moveCard(inst, 0));
       });
       element.addEventListener("dragstart", (event) => {
-        if (savingInstances || instances.length < 2 || event.target.closest(".ai-ch-actions")) {
+        if (savingInstances || instances.length < 2 || event.target?.closest?.(".ai-ch-actions")) {
           event.preventDefault();
           return;
         }
@@ -5653,13 +6189,25 @@
         if (!savingInstances) moveCard(dragged, index);
       });
       element.addEventListener("dragend", endDrag);
-      element.querySelector(".notify-ch-del").addEventListener("click", (event) => {
+      element.querySelector(".notify-ch-del")?.addEventListener("click", (event) => {
+        event.stopPropagation?.();
         if (savingInstances) return;
         if (!confirm("删除「" + inst.name + "」？")) return;
+        const remaining = instances.filter((item) => item !== inst);
         runButton(event.currentTarget, async () => {
           try {
-            await saveConfig({ provider_instances: instances.filter((item) => item !== inst) });
-          } catch (err) { alert("删除失败 · " + err.message); }
+            await saveConfig({ provider_instances: remaining });
+          } catch (err) {
+            if (err?.status === 409 && err?.code === "model_in_use") {
+              openModelInUseConflictModal({
+                conflicts: Array.isArray(err.data?.conflicts) ? err.data.conflicts : [],
+                nextInstances: remaining,
+                trigger: event.currentTarget,
+              });
+            } else {
+              alert("删除失败 · " + err.message);
+            }
+          }
         });
       });
     });
@@ -5667,27 +6215,101 @@
       runButton(event.currentTarget, () => checkConnection(
         { instance_id: defaultRuntime.effective_instance_id, provider: defaultRuntime.effective_provider },
         $("aiDefaultTestResult"),
+        { fallbackInstanceName: defaultName, requestedModel: "" },
       ));
     });
 
-    $("aiEditScene").addEventListener("click", (event) => {
-      const optionLabel = (inst) => inst.name
-        + (inst.enabled ? "" : "（已停用）")
-        + (inst.config.has_api_key ? "" : "（未填密钥）");
+    const wireSceneModelSelect = ({
+      bindingSelect,
+      modelSelect,
+      modelHintEl,
+      testBtn,
+      isReviewScene,
+      initialModel,
+    }) => {
+      const resolveChannel = () => {
+        const pickedId = String(bindingSelect?.value || "").trim();
+        if (pickedId) return instances.find((inst) => inst.id === pickedId) || null;
+        return isReviewScene ? null : selectedDefault;
+      };
+      const syncOptions = (candidateModel, { resetIfMissing = false } = {}) => {
+        const channel = resolveChannel();
+        let nextModel = String(candidateModel || "").trim();
+        if (resetIfMissing) {
+          if (!channel) {
+            nextModel = "";
+          } else {
+            const { models } = normalizeProviderModels(channel.config || {});
+            if (nextModel && !models.includes(nextModel)) nextModel = "";
+          }
+        }
+        const vmModel = buildSceneModelSelectModel({
+          channel,
+          currentModel: nextModel,
+          isReviewScene,
+        });
+        if (modelSelect) {
+          modelSelect.innerHTML = vmModel.options
+            .map((opt) => `<option value="${esc(opt.value)}"${opt.value === vmModel.selectedValue ? " selected" : ""}>${esc(opt.label)}</option>`)
+            .join("");
+          modelSelect.value = vmModel.selectedValue;
+          modelSelect.disabled = vmModel.disabled;
+        }
+        if (modelHintEl) {
+          if (vmModel.isLegacyCustom) {
+            modelHintEl.textContent = "当前保存的是历史自定义模型，不在该渠道已配列表中，建议切换为「跟随渠道默认」或列表内模型";
+            modelHintEl.className = "card-sub ai-model-hint warn";
+          } else if (!channel && isReviewScene) {
+            modelHintEl.textContent = "未选择渠道时无需指定模型，新纯文案评价将留在『待识别』";
+            modelHintEl.className = "card-sub ai-model-hint";
+          } else {
+            modelHintEl.textContent = "不选时默认走「跟随渠道默认」，渠道切换默认模型后本场景自动生效";
+            modelHintEl.className = "card-sub ai-model-hint";
+          }
+        }
+        if (testBtn && isReviewScene) {
+          testBtn.disabled = !channel;
+        }
+      };
+
+      syncOptions(initialModel, { resetIfMissing: false });
+      bindingSelect?.addEventListener("change", () => {
+        syncOptions(modelSelect?.value || "", { resetIfMissing: true });
+      });
+      modelSelect?.addEventListener("change", () => {
+        const channel = resolveChannel();
+        if (!channel || !modelHintEl) return;
+        const { models } = normalizeProviderModels(channel.config || {});
+        const cur = String(modelSelect.value || "").trim();
+        if (cur && !models.includes(cur)) {
+          modelHintEl.textContent = "当前保存的是历史自定义模型，不在该渠道已配列表中，建议切换为「跟随渠道默认」或列表内模型";
+          modelHintEl.className = "card-sub ai-model-hint warn";
+        } else {
+          modelHintEl.textContent = "不选时默认走「跟随渠道默认」，渠道切换默认模型后本场景自动生效";
+          modelHintEl.className = "card-sub ai-model-hint";
+        }
+      });
+      return { resolveChannel, syncOptions };
+    };
+
+    const openTitleSceneModal = (trigger) => {
       const modal = openModal({
         title: scene.name + " · 场景配置",
         icon: sceneIcon,
-        note: "选择模型、勾选要喂给 AI 的数据维度与分析规则",
+        note: "选择 AI 渠道、使用模型、投喂数据维度与分析规则",
         size: "ai-modal-wide",
-        trigger: event.currentTarget,
+        trigger,
         body: `
           <div class="ai-modal-columns ai-modal-columns-2">
-            ${field("本场景使用的 AI 模型",
-              '<select class="input" id="mAiSceneBinding"><option value="">跟随默认引擎（当前：' + esc(defaultName) + '）</option>'
-                + instances.map((inst) => '<option value="' + esc(inst.id) + '">' + esc(optionLabel(inst)) + '</option>').join("")
+            ${field("选择 AI 渠道",
+              '<select class="input" id="mAiSceneBinding"><option value="">跟随全局默认渠道（当前：' + esc(defaultName) + '）</option>'
+                + instances.map((inst) => '<option value="' + esc(inst.id) + '">' + esc(formatChannelOptionLabel(inst)) + '</option>').join("")
                 + '</select>')}
-            ${field("额外竞品品牌过滤词（可选）", '<input class="input" id="mAiBrands" maxlength="2000" placeholder="逗号或空格分隔，避免生成竞品品牌" />')}
+            ${field("使用模型",
+              '<select class="input" id="mAiSceneModel"></select>',
+              '<span id="mAiSceneModelHint">不选时默认走「跟随渠道默认」</span>')}
           </div>
+          ${field("额外竞品品牌过滤词（可选）", '<input class="input" id="mAiBrands" maxlength="2000" placeholder="逗号或空格分隔，避免生成竞品品牌" />')}
           <section class="ai-source-section" aria-labelledby="mAiSourceTitle">
             <div class="ai-field-toolbar">
               <strong id="mAiSourceTitle">投喂给 AI 的数据维度</strong>
@@ -5709,17 +6331,22 @@
             '生成参数（Temperature / 最大输出 Token）由系统自动匹配最佳值，无需手动调整。')}
           <div id="mAiSceneResult" class="ai-test-result hidden" role="status"></div>`,
         foot: '<button type="button" class="btn btn-ghost ai-reset-prompts" id="mAiReset">恢复默认设置</button>'
-          + '<button type="button" class="btn btn-ghost" data-ai-close>关闭</button><button type="button" class="btn btn-primary" id="mAiSaveScene">保存配置</button>',
+          + '<button type="button" class="btn btn-ghost" id="mAiTestScene">测试连通</button>'
+          + '<button type="button" class="btn btn-ghost" data-ai-close>关闭</button>'
+          + '<button type="button" class="btn btn-primary" id="mAiSaveScene">保存配置</button>',
       });
       const get = (id) => modal.querySelector("#" + id);
       const binding = get("mAiSceneBinding");
+      const modelSelect = get("mAiSceneModel");
+      const modelHintEl = get("mAiSceneModelHint");
+      const testBtn = get("mAiTestScene");
       const result = get("mAiSceneResult");
       const brands = get("mAiBrands");
       const systemPrompt = get("mAiSystemPrompt");
       const sourceInputs = Array.from(modal.querySelectorAll('input[name="aiDataSource"]'));
       const selectedSources = () => sourceInputs.filter((input) => input.checked).map((input) => input.value);
-      const countPrompt = () => { get("mAiSystemCount").textContent = fmtInt(systemPrompt.value.length) + " 字"; };
-      const countSources = () => { get("mAiSourceCount").textContent = `已选 ${selectedSources().length} / ${sources.length} 项`; };
+      const countPrompt = () => { if (get("mAiSystemCount")) get("mAiSystemCount").textContent = fmtInt(systemPrompt.value.length) + " 字"; };
+      const countSources = () => { if (get("mAiSourceCount")) get("mAiSourceCount").textContent = `已选 ${selectedSources().length} / ${sources.length} 项`; };
       const fill = (values) => {
         brands.value = values.title_search_brand_excludes || "";
         systemPrompt.value = values.title_search_system_prompt || "";
@@ -5729,11 +6356,28 @@
         countSources();
       };
       binding.value = sceneBinding?.id || "";
+      const { resolveChannel } = wireSceneModelSelect({
+        bindingSelect: binding,
+        modelSelect,
+        modelHintEl,
+        testBtn,
+        isReviewScene: false,
+        initialModel: titleModelOverride,
+      });
       fill(prompt);
       systemPrompt.addEventListener("input", countPrompt);
       sourceInputs.forEach((input) => input.addEventListener("change", countSources));
       const resetButton = get("mAiReset");
       const saveButton = get("mAiSaveScene");
+      testBtn?.addEventListener("click", () => {
+        const ch = resolveChannel();
+        const reqModel = String(modelSelect.value || "").trim();
+        runButton(testBtn, () => checkConnection(
+          { scene_id: "title_search", instance_id: binding.value, model: reqModel },
+          result,
+          { fallbackInstanceName: ch?.name || defaultName, requestedModel: reqModel },
+        ));
+      });
       resetButton.addEventListener("click", () => {
         if (!confirm("恢复默认提示词与默认投喂数据选项？")) return;
         runButton(resetButton, async () => {
@@ -5743,7 +6387,7 @@
             state.titleAiReportKey = null;
             Object.assign(prompt, res.config.prompts);
             systemPromptCustomized = res.config.system_prompt_customized;
-            if (modalRoot.isConnected) $("aiEditScene").querySelector(".ai-ch-tags").innerHTML = sceneTags();
+            if (modalRoot.isConnected && $("aiTitleSceneTags")) $("aiTitleSceneTags").innerHTML = sceneTags();
             fill(prompt);
             showResult(result, true, "已恢复默认提示词与默认投喂数据选项。");
           } catch (err) { showResult(result, false, "恢复失败 · " + err.message); }
@@ -5759,24 +6403,24 @@
               title_search_system_prompt: systemPrompt.value.trim(),
               title_search_data_sources: selectedSources(),
             };
-            await saveConfig({ scene_bindings: { ...(cfg.scene_bindings || {}), title_search: binding.value }, prompts }, modal);
+            await saveConfig({
+              scene_bindings: { ...(cfg.scene_bindings || {}), title_search: binding.value },
+              scene_models: { ...(cfg.scene_models || {}), title_search: String(modelSelect.value || "").trim() },
+              prompts,
+            }, modal);
           } catch (err) { showResult(result, false, "保存失败 · " + err.message); }
           finally { resetButton.disabled = false; }
         });
       });
-    });
+    };
 
-    $("aiEditReviewScene").addEventListener("click", (event) => {
+    const openReviewSceneModal = (trigger) => {
       const selectableInstances = instances.filter((inst) => inst.enabled || inst.id === reviewBinding?.id);
-      const optionLabel = (inst) => inst.name
-        + (inst.config?.model ? " · " + inst.config.model : "")
-        + (inst.enabled ? "" : "（已停用）")
-        + (inst.config?.has_api_key ? "" : "（未填密钥）");
       const runtimeBannerClass = reviewRuntime.ai_ready
         ? "is-ready"
         : (reviewBinding ? "is-warn" : "is-unbound");
       const runtimeBannerText = reviewRuntime.ai_ready
-        ? `当前已就绪：${reviewEffectiveInstance || "已绑定实例"}${reviewEffectiveModel ? " · 模型：" + reviewEffectiveModel : ""}`
+        ? `当前已就绪：${reviewEffectiveInstance || "已绑定渠道"}${reviewEffectiveModel ? " · 模型：" + reviewEffectiveModel : ""}`
         : (reviewBinding
             ? `已绑定「${reviewBinding.name}」，但当前未就绪；未就绪前新纯文案评价将留在『待识别』供人工扫一眼通过`
             : "未绑定模型，新纯文案评价将留在『待识别』供人工扫一眼通过");
@@ -5785,50 +6429,73 @@
         icon: reviewSceneIcon,
         note: "仅用于纯文案评价严格情感判定（带图评价一律直接推送，空白评价跳过不调 AI）",
         size: "ai-modal-wide",
-        trigger: event.currentTarget,
+        trigger,
         body: `
           <div class="ai-runtime-banner ${runtimeBannerClass}" id="mAiReviewRuntimeStatus">
             <span class="badge ${reviewRuntime.ai_ready ? "green" : (reviewBinding ? "amber" : "blue")}">${reviewRuntime.ai_ready ? "已就绪" : (reviewBinding ? "待完善" : "未绑定")}</span>
             <span>${esc(runtimeBannerText)}</span>
           </div>
           <div class="ai-modal-columns ai-modal-columns-2">
-            ${field("绑定模型实例",
+            ${field("选择 AI 渠道",
               '<select class="input" id="mAiReviewBinding"><option value="">暂不绑定（评价留待识别）</option>'
-                + selectableInstances.map((inst) => '<option value="' + esc(inst.id) + '">' + esc(optionLabel(inst)) + '</option>').join("")
+                + selectableInstances.map((inst) => '<option value="' + esc(inst.id) + '">' + esc(formatChannelOptionLabel(inst)) + '</option>').join("")
                 + '</select>',
-              selectableInstances.length ? "仅列出已启用的 DeepSeek / OpenAI 兼容模型实例" : "当前暂无已启用模型实例，请先在上方添加并启用")}
-            ${field("覆盖模型（可选）",
-              '<input class="input" id="mAiReviewModel" maxlength="120" placeholder="留空则沿用绑定实例默认模型" />',
-              "留空则沿用绑定实例默认模型，可按需指定更轻快的模型")}
+              selectableInstances.length ? "仅列出已启用的 AI 渠道，保留「暂不绑定」选项" : "当前暂无已启用 AI 渠道，请先在下方添加并启用")}
+            ${field("使用模型",
+              '<select class="input" id="mAiReviewModel"></select>',
+              '<span id="mAiReviewModelHint">不选时默认走「跟随渠道默认」</span>')}
           </div>
-          ${field('补充示例 / 行业用语（可选） <span class="badge" id="mAiReviewNotesCount"></span>',
-            '<textarea class="input ai-prompt-textarea" id="mAiReviewNotes" rows="6" maxlength="4000" spellcheck="false" placeholder="例如：本店主营女装，买家提到『略透』『偏小』『线头』等任何瑕疵均视为非正面"></textarea>',
-            '核心硬规则与输出格式由系统锁死：只有 100% 纯正向无转折才算正面；此处仅用于补充本店行业用语或反例')}
+          ${field('补充示例 / 行业用语（可选，上限 2000 字） <span class="badge" id="mAiReviewNotesCount"></span>',
+            '<textarea class="input ai-prompt-textarea" id="mAiReviewNotes" rows="6" maxlength="2000" spellcheck="false" placeholder="例如：本店主营女装，买家提到『略透』『偏小』『线头』等任何瑕疵均视为非正面"></textarea>',
+            '核心硬规则与输出格式由系统锁死：只有 100% 纯正向无转折才算正面；此处仅用于补充本店行业用语或反例（上限 2000 字）')}
           <div id="mAiReviewSceneResult" class="ai-test-result hidden" role="status"></div>`,
-        foot: '<button type="button" class="btn btn-ghost" data-ai-close>关闭</button>'
+        foot: '<button type="button" class="btn btn-ghost" id="mAiTestReviewScene">测试连通</button>'
+          + '<button type="button" class="btn btn-ghost" data-ai-close>关闭</button>'
           + '<button type="button" class="btn btn-primary" id="mAiSaveReviewScene">保存配置</button>',
       });
       const get = (id) => modal.querySelector("#" + id);
       const binding = get("mAiReviewBinding");
-      const modelOverride = get("mAiReviewModel");
+      const modelSelect = get("mAiReviewModel");
+      const modelHintEl = get("mAiReviewModelHint");
+      const testBtn = get("mAiTestReviewScene");
       const notes = get("mAiReviewNotes");
       const result = get("mAiReviewSceneResult");
       const saveButton = get("mAiSaveReviewScene");
       const countNotes = () => {
         const counter = get("mAiReviewNotesCount");
-        if (counter) counter.textContent = fmtInt(notes.value.length) + " 字";
+        if (counter) counter.textContent = `${fmtInt(notes.value.length)} / 2,000 字`;
       };
       binding.value = reviewBinding?.id || "";
-      modelOverride.value = reviewModelOverride;
+      const { resolveChannel } = wireSceneModelSelect({
+        bindingSelect: binding,
+        modelSelect,
+        modelHintEl,
+        testBtn,
+        isReviewScene: true,
+        initialModel: reviewModelOverride,
+      });
       notes.value = reviewNotes;
       countNotes();
       notes.addEventListener("input", countNotes);
+      testBtn?.addEventListener("click", () => {
+        if (!binding.value) {
+          showResult(result, false, "请先选择 AI 渠道后再测试连通");
+          return;
+        }
+        const ch = resolveChannel();
+        const reqModel = String(modelSelect.value || "").trim();
+        runButton(testBtn, () => checkConnection(
+          { scene_id: "review_sentiment", instance_id: binding.value, model: reqModel },
+          result,
+          { fallbackInstanceName: ch?.name || "", requestedModel: reqModel },
+        ));
+      });
       saveButton.addEventListener("click", () => {
         runButton(saveButton, async () => {
           try {
             await saveConfig({
               scene_bindings: { ...(cfg.scene_bindings || {}), review_sentiment: binding.value },
-              scene_models: { ...(cfg.scene_models || {}), review_sentiment: modelOverride.value.trim() },
+              scene_models: { ...(cfg.scene_models || {}), review_sentiment: binding.value ? String(modelSelect.value || "").trim() : "" },
               prompts: { review_sentiment_notes: notes.value.trim() },
             }, modal);
           } catch (err) {
@@ -5836,6 +6503,15 @@
           }
         });
       });
+    };
+
+    $("aiEditScene").addEventListener("click", (event) => {
+      event.stopPropagation?.();
+      openTitleSceneModal(event.currentTarget);
+    });
+    $("aiEditReviewScene").addEventListener("click", (event) => {
+      event.stopPropagation?.();
+      openReviewSceneModal(event.currentTarget);
     });
   }
 
@@ -8353,13 +9029,37 @@
     }
   }
 
-  function reviewStatusMessage(reason) {
-    switch (reason) {
-      case "login": return "千牛登录已失效，请重新登录后手动刷新";
-      case "risk": return "千牛触发风控，请确认页面状态后重试";
-      case "identity_unverified": return "店铺身份未核验，请确认账号绑定后重试";
-      default: return reason;
+  const REVIEW_STATUS_MESSAGES = {
+    login: "千牛登录已失效，请重新登录后手动刷新",
+    risk: "千牛触发风控，请确认页面状态后重试",
+    identity_unverified: "店铺身份未核验，请确认账号绑定后重试",
+    binding_required: "当前店铺尚未绑定千牛取数账号，请先完成绑定后再刷新评价",
+    bridge_unavailable: "未检测到 Chrome 千牛取数桥连接，请确认浏览器已打开并启用喵助理取数扩展",
+    bridge_upgrade_required: "当前 Chrome 千牛取数扩展版本过低，请更新至最新版本后重新检测",
+    not_logged_in: "千牛卖家后台尚未登录，请先在 Chrome 中登录千牛后再重试",
+    shop_mismatch: "当前 Chrome 登录的千牛店铺与看板店铺不一致，请切换至目标店铺账号后重试",
+    probe_failed: "检测千牛店铺绑定状态失败，请确认 Chrome 取数扩展运行正常后重试",
+    fetch_failed: "拉取千牛评价失败，请确认千牛页面与网络状态后重试",
+    collection_busy: "当前正在采集中，请稍后再试",
+    timeout: "评价同步超时，请确认千牛取数扩展与网络状态后重试",
+  };
+
+  function reviewStatusMessage(reason, fallback = "评价同步异常，请稍后重试") {
+    const raw = String(reason ?? "").trim();
+    if (!raw) return fallback;
+    const lower = raw.toLowerCase();
+    if (Object.hasOwn(REVIEW_STATUS_MESSAGES, lower)) {
+      return REVIEW_STATUS_MESSAGES[lower];
     }
+    for (const [code, msg] of Object.entries(REVIEW_STATUS_MESSAGES)) {
+      if (lower.startsWith(`${code}:`) || lower.includes(`(${code})`)) {
+        return msg;
+      }
+    }
+    if (/^[a-z0-9_.-]+$/.test(raw)) {
+      return fallback;
+    }
+    return raw;
   }
 
   function buildReviewQueryParams(cursor = "", shopOverride = "") {
@@ -8417,12 +9117,152 @@
     }
   }
 
-  function startReviewsPolling(notifyOnDone = false) {
+  function closeReviewBindDialog() {
+    const dialog = $("reviewBindDialog");
+    if (!dialog) return;
+    if (typeof dialog.close === "function") dialog.close();
+    else dialog.open = false;
+  }
+
+  function renderReviewBindDialogContent({ loading = false, probe = null, errorCode = "", errorMessage = "" } = {}) {
+    const bodyEl = $("reviewBindDialogBody");
+    const confirmBtn = $("reviewBindConfirmBtn");
+    const reprobeBtn = $("reviewBindReprobeBtn");
+    const shop = resolveReviewsShop();
+    if (reprobeBtn) reprobeBtn.disabled = Boolean(loading || state.reviewsBindingSaving);
+    if (!bodyEl) return;
+
+    if (loading) {
+      if (confirmBtn) {
+        confirmBtn.disabled = true;
+        confirmBtn.textContent = "确认绑定并立即刷新";
+      }
+      bodyEl.innerHTML = `
+        <div class="review-bind-status-box is-loading">
+          <span class="badge blue">检测中</span>
+          <span>正在连接 Chrome 千牛取数桥并核验店铺「${esc(shop || "当前店铺")}」的登录状态...</span>
+        </div>`;
+      return;
+    }
+
+    const version = probe?.bridge_version || probe?.extension_version || probe?.version || "";
+    const detectedShop = probe?.detected_shop || probe?.shop_name || probe?.qianniu_shop || probe?.login_shop || probe?.binding?.shop_name || "";
+    const uidMasked = probe?.uid_masked || probe?.account_masked || probe?.binding?.uid_masked || "";
+    const matched = Boolean(probe?.matched);
+
+    let guideText = "";
+    if (!matched) {
+      const code = String(errorCode || probe?.code || probe?.reason || "").trim();
+      const rawMsg = String(errorMessage || probe?.message || probe?.error || "").trim();
+      const translatedCode = code ? reviewStatusMessage(code, "") : "";
+      const translatedRaw = rawMsg ? reviewStatusMessage(rawMsg, "") : "";
+      if (translatedCode && translatedRaw && translatedRaw !== translatedCode && !/^[a-z0-9_.-]+$/i.test(rawMsg)) {
+        guideText = `${translatedCode}（${translatedRaw}）`;
+      } else {
+        guideText = translatedCode || translatedRaw || reviewStatusMessage("probe_failed");
+      }
+    }
+
+    if (confirmBtn) {
+      confirmBtn.disabled = !matched || Boolean(state.reviewsBindingSaving);
+      confirmBtn.textContent = state.reviewsBindingSaving ? "绑定中..." : "确认绑定并立即刷新";
+    }
+
+    bodyEl.innerHTML = `
+      <div class="review-bind-kv">
+        <div class="review-bind-kv-row"><span>看板目标店铺</span><strong>${esc(shop || "—")}</strong></div>
+        <div class="review-bind-kv-row"><span>取数桥扩展版本</span><strong>${esc(version || "未检测到")}</strong></div>
+        <div class="review-bind-kv-row"><span>检测到登录店铺</span><strong>${esc(detectedShop || "未检测到")}</strong></div>
+        <div class="review-bind-kv-row"><span>脱敏账号</span><strong>${esc(uidMasked || "—")}</strong></div>
+      </div>
+      ${matched
+        ? `<div class="review-bind-status-box is-matched">
+             <span class="badge green">校验通过</span>
+             <span>已匹配当前店铺「${esc(detectedShop || shop || "目标店铺")}」，点击下方按钮确认绑定并立即拉取最新评价。</span>
+           </div>`
+        : `<div class="review-bind-status-box is-error">
+             <span class="badge red">未就绪</span>
+             <span>${esc(guideText)}</span>
+           </div>`}`;
+  }
+
+  async function probeReviewBinding() {
+    if (state.reviewsBindProbing) return;
+    state.reviewsBindProbing = true;
+    state.reviewsBindProbeData = null;
+    renderReviewBindDialogContent({ loading: true });
+    try {
+      const res = await postJson("/api/reviews/bind/probe", { shop: resolveReviewsShop() });
+      state.reviewsBindProbeData = res || {};
+      renderReviewBindDialogContent({ probe: state.reviewsBindProbeData });
+    } catch (err) {
+      const fallbackProbe = err?.data && typeof err.data === "object" ? err.data : {};
+      state.reviewsBindProbeData = { ...fallbackProbe, matched: false };
+      renderReviewBindDialogContent({
+        probe: state.reviewsBindProbeData,
+        errorCode: err?.code || fallbackProbe.code || fallbackProbe.reason || "probe_failed",
+        errorMessage: fallbackProbe.message || fallbackProbe.error || err?.message || "",
+      });
+    } finally {
+      state.reviewsBindProbing = false;
+      const reprobeBtn = $("reviewBindReprobeBtn");
+      if (reprobeBtn) reprobeBtn.disabled = Boolean(state.reviewsBindingSaving);
+    }
+  }
+
+  async function openReviewBindDialog() {
+    const dialog = $("reviewBindDialog");
+    if (dialog) {
+      if (typeof dialog.showModal === "function") {
+        if (!dialog.open) dialog.showModal();
+      } else {
+        dialog.open = true;
+      }
+    }
+    await probeReviewBinding();
+  }
+
+  async function confirmReviewBinding() {
+    if (state.reviewsBindingSaving) return;
+    state.reviewsBindingSaving = true;
+    renderReviewBindDialogContent({ probe: state.reviewsBindProbeData || { matched: true } });
+    try {
+      const res = await postJson("/api/reviews/bind", { shop: resolveReviewsShop() });
+      const probe = state.reviewsBindProbeData || {};
+      const nextBinding = res?.binding || res?.sync?.binding || {
+        uid_masked: res?.uid_masked || probe.uid_masked || "",
+        shop_name: res?.shop_name || probe.detected_shop || probe.shop_name || resolveReviewsShop(),
+      };
+      state.reviewsSync = {
+        ...(state.reviewsSync || {}),
+        ...(res?.sync || {}),
+        bound: true,
+        binding: nextBinding,
+      };
+      state.reviewsBindingSaving = false;
+      closeReviewBindDialog();
+      renderWatchedReviewsDom();
+      showToast("千牛店铺绑定成功，正在刷新最新评价...", "success");
+      await triggerReviewsFetch();
+    } catch (err) {
+      state.reviewsBindingSaving = false;
+      const code = err?.code || err?.data?.code || "probe_failed";
+      const msg = reviewStatusMessage(code, reviewStatusMessage(err?.data?.error || err?.message || "", "绑定失败，请稍后重试"));
+      renderReviewBindDialogContent({
+        probe: { ...(state.reviewsBindProbeData || {}), matched: false },
+        errorCode: code,
+        errorMessage: err?.data?.message || err?.data?.error || "",
+      });
+      showToast("绑定千牛店铺失败：" + msg, "error");
+    }
+  }
+
+  function startReviewsPolling(notifyOnDone = false, expectedRunId = "", { maxAttempts = 60 } = {}) {
     stopReviewsPolling();
     const myPollSeq = reviewsPollSeq;
+    const targetRunId = String(expectedRunId || "").trim();
     let attempts = 0;
     let consecutiveErrors = 0;
-    const maxAttempts = 60;
 
     const pollOnce = async () => {
       if (myPollSeq !== reviewsPollSeq) return;
@@ -8434,20 +9274,37 @@
         state.reviewsSync = { ...(state.reviewsSync || {}), ...(data.sync || {}) };
         if (data.counts !== undefined) state.reviewsCounts = data.counts;
         const stillRunning = Boolean(data.sync?.running);
-        if (!stillRunning || attempts >= maxAttempts) {
+        const runConverged = targetRunId
+          ? (String(data.sync?.last_run_id || "") === targetRunId && !stillRunning)
+          : !stillRunning;
+        if (runConverged) {
           stopReviewsPolling();
           state.reviewsFetching = false;
+          state.reviewsActiveRunId = "";
           state.reviewsItems = Array.isArray(data.items) ? data.items : [];
           state.reviewsNextCursor = data.next_cursor || null;
           renderWatchedReviewsDom();
           if (notifyOnDone) {
-            if (data.sync?.last_error) {
-              showToast(`评价同步失败：${reviewStatusMessage(data.sync.last_error)}`, "error");
-            } else if (!stillRunning) {
-              showToast("最新评价已刷新", "success");
+            const failedReason = data.sync?.last_error
+              || (data.sync?.last_status === "failed" || data.sync?.status === "failed" ? "fetch_failed" : "");
+            if (failedReason) {
+              showToast(`评价同步失败：${reviewStatusMessage(failedReason)}`, "error");
             } else {
-              showToast("后台仍在同步评价，请稍后手动刷新查看", "info");
+              showToast("最新评价已刷新", "success");
             }
+          }
+          return;
+        }
+        if (attempts >= maxAttempts) {
+          stopReviewsPolling();
+          state.reviewsFetching = false;
+          state.reviewsActiveRunId = "";
+          state.reviewsSync = { ...(state.reviewsSync || {}), running: false };
+          state.reviewsItems = Array.isArray(data.items) ? data.items : state.reviewsItems;
+          state.reviewsNextCursor = data.next_cursor || null;
+          renderWatchedReviewsDom();
+          if (notifyOnDone) {
+            showToast(reviewStatusMessage("timeout"), "error");
           }
           return;
         }
@@ -8459,8 +9316,13 @@
         if (consecutiveErrors >= 3) {
           stopReviewsPolling();
           state.reviewsFetching = false;
+          state.reviewsActiveRunId = "";
+          state.reviewsSync = { ...(state.reviewsSync || {}), running: false };
           renderWatchedReviewsDom();
-          if (notifyOnDone) showToast("轮询评价状态失败：" + formatApiError(err), "error");
+          if (notifyOnDone) {
+            const msg = err?.code ? reviewStatusMessage(err.code, formatApiError(err)) : reviewStatusMessage(formatApiError(err));
+            showToast("轮询评价状态失败：" + msg, "error");
+          }
           return;
         }
         state.reviewsPollTimer = setTimeout(pollOnce, 2000);
@@ -8477,16 +9339,27 @@
     try {
       const res = await postJson("/api/reviews/fetch", { shop: resolveReviewsShop() });
       if (res?.sync) state.reviewsSync = { ...(state.reviewsSync || {}), ...res.sync };
+      const runId = String(res?.run_id || res?.sync?.run_id || "").trim();
+      state.reviewsActiveRunId = runId;
       showToast("已开始刷新最新评价...", "info");
       renderWatchedReviewsDom();
-      startReviewsPolling(true);
+      startReviewsPolling(true, runId);
     } catch (err) {
       state.reviewsFetching = false;
+      state.reviewsActiveRunId = "";
+      if (err?.code === "binding_required") {
+        state.reviewsSync = { ...(state.reviewsSync || {}), bound: false, running: false };
+        renderWatchedReviewsDom();
+        showToast(reviewStatusMessage("binding_required"), "error");
+        await openReviewBindDialog();
+        return;
+      }
       renderWatchedReviewsDom();
       if (isCollectionBusyError(err)) {
         showToast("当前正在采集中，请稍后再试", "error");
       } else {
-        showToast("刷新评价失败：" + formatApiError(err), "error");
+        const msg = err?.code ? reviewStatusMessage(err.code, formatApiError(err)) : reviewStatusMessage(formatApiError(err));
+        showToast("刷新评价失败：" + msg, "error");
       }
     }
   }
@@ -8875,11 +9748,18 @@
         </article>`;
     }).join("");
 
+    const isUnbound = sync.bound === false;
+    const boundUidMasked = sync.bound === true && sync.binding?.uid_masked
+      ? String(sync.binding.uid_masked).trim()
+      : "";
+
     let emptyHint = "当前筛选条件下暂无最新评价";
     if (!watchedList.length) {
       emptyHint = "尚未配置关注商品，请先前往「采集中心」添加需要监控的关注商品";
+    } else if (isUnbound) {
+      emptyHint = "当前店铺尚未绑定千牛取数账号，请先完成绑定后再拉取最新评价";
     } else if (!sync.last_sync_at) {
-      emptyHint = "暂无评价记录，点击右上角「↻ 立即刷新评价」拉取最新评价";
+      emptyHint = "暂无评价记录，点击下方按钮立即拉取最新评价";
     } else if ((filter === "actionable" || filter === "negative") && handled === "unhandled") {
       emptyHint = "暂无待处理评价 🎉";
     } else if (filter === "pending" && handled === "unhandled") {
@@ -8888,9 +9768,25 @@
       emptyHint = "当前筛选下暂无带图/视频或追评评价";
     }
 
+    const emptyActionBtnHtml = watchedList.length
+      ? (isUnbound
+          ? `<button type="button" class="btn btn-primary reviews-empty-action-btn" id="reviewsEmptyActionBtn" data-reviews-empty-action="bind">🔗 先绑定千牛店铺</button>`
+          : `<button type="button" class="btn btn-primary reviews-empty-action-btn" id="reviewsEmptyActionBtn" data-reviews-empty-action="refresh" ${isSyncing ? "disabled" : ""}>${isSyncing ? "同步中..." : "↻ 立即刷新评价"}</button>`)
+      : "";
+
     const feedHtml = groups.length
       ? `<div class="reviews-feed" id="reviewsFeed">${cardsHtml}</div>`
-      : `<div class="card"><div class="empty-state" style="padding:36px 16px;">${esc(emptyHint)}</div></div>`;
+      : `<div class="card"><div class="empty-state reviews-empty-card"><div class="reviews-empty-text">${esc(emptyHint)}</div>${emptyActionBtnHtml}</div></div>`;
+
+    const bindBannerHtml = isUnbound
+      ? `<div class="reviews-bind-banner" id="reviewsBindBanner" role="region" aria-label="千牛店铺绑定引导">
+           <div class="reviews-bind-banner-copy">
+             <span class="badge amber">未绑定千牛</span>
+             <span>当前店铺尚未绑定千牛取数账号，绑定后即可一键拉取最新评价</span>
+           </div>
+           <button type="button" class="btn btn-primary" id="reviewsBindBannerBtn">🔗 连接并绑定当前千牛店铺</button>
+         </div>`
+      : "";
 
     const loadMoreHtml = state.reviewsNextCursor
       ? `<div class="reviews-load-more-wrap">
@@ -8922,6 +9818,9 @@
             </span>
             <span class="reviews-status-divider"></span>
             <span class="reviews-status-item">上次同步 <strong>${esc(sync.last_sync_at ? formatReviewTime(sync.last_sync_at) : "尚未同步")}</strong></span>
+            ${boundUidMasked
+              ? `<span class="reviews-status-divider"></span><span class="reviews-status-item reviews-binding-pill" id="reviewsBindingInfo" title="${esc(sync.binding?.shop_name ? `已绑定千牛店铺：${sync.binding.shop_name}` : "已绑定千牛取数账号")}">已绑定 <strong>${esc(boundUidMasked)}</strong></span>`
+              : ""}
             ${isSyncing ? `<span class="badge amber">同步中...</span>` : ""}
           </div>
           <div class="toolbar reviews-status-actions">
@@ -8936,6 +9835,8 @@
         </div>
         ${statusAlertsHtml}
       </div>
+
+      ${bindBannerHtml}
 
       <div class="reviews-filter-bar">
         <div class="reviews-filter-group">
@@ -8986,6 +9887,21 @@
           <button type="button" class="btn btn-ghost" id="reviewHandleAllCancelBtn">取消</button>
           <button type="button" class="btn btn-primary reviews-handle-all-confirm" id="reviewHandleAllConfirmBtn">确认全部通过</button>
         </div>
+      </dialog>
+
+      <dialog class="review-confirm-dialog review-bind-dialog" id="reviewBindDialog" aria-labelledby="reviewBindDialogTitle">
+        <div class="review-confirm-dialog-head">
+          <div class="review-confirm-dialog-title" id="reviewBindDialogTitle">连接并绑定当前千牛店铺</div>
+          <button type="button" class="btn btn-ghost" id="reviewBindCancelTop" aria-label="关闭">关闭</button>
+        </div>
+        <div class="review-confirm-dialog-body" id="reviewBindDialogBody">
+          <div class="review-bind-status-box is-loading">准备检测当前 Chrome 千牛取数桥状态...</div>
+        </div>
+        <div class="review-confirm-dialog-foot">
+          <button type="button" class="btn btn-ghost" id="reviewBindCancelBtn">取消</button>
+          <button type="button" class="btn" id="reviewBindReprobeBtn">重新检测</button>
+          <button type="button" class="btn btn-primary" id="reviewBindConfirmBtn" disabled>确认绑定并立即刷新</button>
+        </div>
       </dialog>`;
 
     const root = $("viewRoot");
@@ -9023,6 +9939,20 @@
     });
 
     $("reviewsRefreshBtn")?.addEventListener("click", () => triggerReviewsFetch());
+    $("reviewsBindBannerBtn")?.addEventListener("click", () => openReviewBindDialog());
+    $("reviewsEmptyActionBtn")?.addEventListener("click", () => {
+      if (isUnbound) return openReviewBindDialog();
+      return triggerReviewsFetch();
+    });
+
+    const bindDialog = $("reviewBindDialog");
+    $("reviewBindCancelBtn")?.addEventListener("click", closeReviewBindDialog);
+    $("reviewBindCancelTop")?.addEventListener("click", closeReviewBindDialog);
+    bindDialog?.addEventListener("click", (e) => {
+      if (e.target === bindDialog) closeReviewBindDialog();
+    });
+    $("reviewBindReprobeBtn")?.addEventListener("click", () => probeReviewBinding());
+    $("reviewBindConfirmBtn")?.addEventListener("click", () => confirmReviewBinding());
 
     let pendingBatchKeys = [];
     const confirmDialog = $("reviewHandleAllDialog");
@@ -9169,7 +10099,7 @@
     renderWatchedReviewsDom();
 
     if (state.reviewsSync.running) {
-      startReviewsPolling(false);
+      startReviewsPolling(false, state.reviewsSync.run_id || "");
     }
   }
 
