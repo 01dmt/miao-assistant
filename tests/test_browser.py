@@ -252,85 +252,136 @@ class TestManagedBrowser(unittest.TestCase):
             httpd.shutdown()
             httpd.server_close()
 
-    def test_cleanup_heavy_tabs_keeps_one_blank_tab(self) -> None:
-        from http.server import BaseHTTPRequestHandler
-
-        tabs = [
-            {"id": "tab-sycm", "type": "page", "url": "https://sycm.taobao.com/portal/home.htm"},
-            {"id": "tab-ali", "type": "page", "url": "https://one.alimama.com/index.html"},
-            {"id": "sw-1", "type": "service_worker", "url": "chrome-extension://gifden/background.js"},
-        ]
-        events: list[tuple[str, str]] = []
-
-        class DevToolsMock(BaseHTTPRequestHandler):
-            def log_message(self_h, fmt, *args):
-                pass
-
-            def do_GET(self_h):
-                events.append(("GET", self_h.path))
-                if self_h.path == "/json/list":
-                    body = json.dumps(tabs).encode("utf-8")
-                    self_h.send_response(200)
-                    self_h.send_header("Content-Length", str(len(body)))
-                    self_h.end_headers()
-                    self_h.wfile.write(body)
-                elif self_h.path.startswith("/json/close/"):
-                    tid = self_h.path.split("/json/close/", 1)[1]
-                    tabs[:] = [t for t in tabs if t["id"] != tid]
-                    body = b"Target is closing"
-                    self_h.send_response(200)
-                    self_h.send_header("Content-Length", str(len(body)))
-                    self_h.end_headers()
-                    self_h.wfile.write(body)
-                else:
-                    self_h.send_response(404)
-                    self_h.end_headers()
-
-            def do_PUT(self_h):
-                events.append(("PUT", self_h.path))
-                if self_h.path.startswith("/json/new"):
-                    new_tab = {"id": "tab-blank", "type": "page", "url": "about:blank"}
-                    tabs.append(new_tab)
-                    body = json.dumps(new_tab).encode("utf-8")
-                    self_h.send_response(200)
-                    self_h.send_header("Content-Length", str(len(body)))
-                    self_h.end_headers()
-                    self_h.wfile.write(body)
-                else:
-                    self_h.send_response(404)
-                    self_h.end_headers()
-
-        srv = ThreadingHTTPServer(("127.0.0.1", 0), DevToolsMock)
-        port = srv.server_address[1]
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
-        t.start()
-        try:
-            res = browser.cleanup_heavy_tabs(port)
-            self.assertTrue(res["ok"])
-            self.assertEqual(res["closed"], 2)
-            self.assertEqual(res["kept_blank"], 1)
-            # Only the new about:blank page + service_worker remain
-            remaining_pages = [x for x in tabs if x["type"] == "page"]
-            self.assertEqual(remaining_pages, [{"id": "tab-blank", "type": "page", "url": "about:blank"}])
-            # PUT /json/new happened BEFORE any /json/close/
-            put_idx = next(i for i, (m, p) in enumerate(events) if m == "PUT" and p.startswith("/json/new"))
-            first_close = next(i for i, (m, p) in enumerate(events) if p.startswith("/json/close/"))
-            self.assertLess(put_idx, first_close)
-
-            # Second call is a no-op
-            res2 = browser.cleanup_heavy_tabs(port)
-            self.assertTrue(res2["ok"])
-            self.assertEqual(res2["closed"], 0)
-        finally:
-            srv.shutdown()
-            srv.server_close()
-
-        # Verify build_launch_args binds remote-debugging strictly to 127.0.0.1
+    def test_launch_devtools_listens_only_on_loopback(self):
         args = browser.build_launch_args(
             r"C:\Edge\msedge.exe", browser.get_profile_dir(self.db), debug_port=19222
         )
         self.assertIn("--remote-debugging-port=19222", args)
         self.assertIn("--remote-debugging-address=127.0.0.1", args)
+
+    def _serve_devtools(self, tabs, *, before_list=None, fail_new=False):
+        from http.server import BaseHTTPRequestHandler
+
+        events = []
+
+        class DevToolsMock(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def reply(self, status, data):
+                body = json.dumps(data).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                events.append(("GET", self.path))
+                if self.path == "/json/list":
+                    if before_list:
+                        before_list(events)
+                    self.reply(200, tabs)
+                elif self.path.startswith("/json/close/"):
+                    target_id = self.path.rsplit("/", 1)[-1]
+                    tabs[:] = [tab for tab in tabs if tab["id"] != target_id]
+                    self.reply(200, "Target is closing")
+                else:
+                    self.reply(404, {})
+
+            def do_PUT(self):
+                events.append(("PUT", self.path))
+                if self.path.startswith("/json/new") and not fail_new:
+                    new_tab = {"id": "tab-blank", "type": "page", "url": "about:blank"}
+                    tabs.append(new_tab)
+                    self.reply(200, new_tab)
+                else:
+                    self.reply(500, {})
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), DevToolsMock)
+        self.addCleanup(srv.server_close)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        return srv.server_address[1], events
+
+    def test_windows_hide_keeps_business_and_other_tabs(self):
+        kept = [
+            ("tab-ali", "https://one.alimama.com/index.html#!/report/live"),
+            ("tab-sycm", "https://sycm.taobao.com/portal/home.htm"),
+            ("tab-qn", "https://qn.taobao.com/home.htm#/reviews"),
+            ("blank-1", "about:blank"),
+            ("blank-2", "about:blank"),
+            ("extensions", "chrome://extensions/"),
+            ("lookalike", "https://qn.taobao.com.example.invalid/robots.txt"),
+            ("path-lookalike", "https://sycm.taobao.com/report/robots.txt"),
+            ("query-lookalike", "https://one.alimama.com/index.html?path=/robots.txt"),
+        ]
+        auxiliary = [
+            ("launch-qn", "https://qn.taobao.com/robots.txt"),
+            ("launch-sycm", "https://sycm.taobao.com/robots.txt"),
+            ("launch-tmall", "https://detail.tmall.com/robots.txt"),
+            ("launch-ali", "https://one.alimama.com/robots.txt"),
+        ]
+        tabs = [{"id": ident, "type": "page", "url": url} for ident, url in kept + auxiliary]
+        tabs.append({"id": "sw-1", "type": "service_worker", "url": "chrome-extension://fixture/background.js"})
+        port, events = self._serve_devtools(tabs)
+        manager = browser.ManagedBrowserManager()
+        win_os = mock.Mock(wraps=browser.os)
+        win_os.name = "nt"
+        with (mock.patch.object(browser, "os", win_os),
+              mock.patch.object(browser, "_win_set_windows_visible", return_value=1) as hide_window,
+              mock.patch.object(manager, "_active_pids", return_value=[1234]),
+              mock.patch.object(manager, "_resolve_debug_port", return_value=port),
+              mock.patch.object(manager, "_save_persisted_state"),
+              mock.patch.object(manager, "get_status", return_value={"running": True})):
+            result = manager.hide(self.db, auto_bind=False)
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["closed_tabs"], len(auxiliary))
+            self.assertIn("清理 4 个辅助标签", result["message"])
+            self.assertIn("已保留你的业务网页", result["message"])
+            hide_window.assert_called_with({1234}, False)
+
+            again = manager.hide(self.db, auto_bind=False)
+            self.assertEqual(again["closed_tabs"], 0)
+            self.assertIn("你的业务网页保持打开", again["message"])
+
+        self.assertEqual([(tab["id"], tab["url"]) for tab in tabs if tab["type"] == "page"], kept)
+        self.assertEqual([path for _, path in events if path.startswith("/json/close/")],
+                         ["/json/close/" + ident for ident, _ in auxiliary])
+        self.assertFalse(any(path.startswith("/json/new") for _, path in events))
+
+    def test_cleanup_opens_blank_before_closing_only_launch_tabs(self):
+        tabs = [
+            {"id": "launch-qn", "type": "page", "url": "https://qn.taobao.com/robots.txt"},
+            {"id": "launch-sycm", "type": "page", "url": "https://sycm.taobao.com/robots.txt"},
+        ]
+        port, events = self._serve_devtools(tabs)
+        self.assertEqual(browser.cleanup_heavy_tabs(port), {"ok": True, "closed": 2, "kept_blank": 1})
+        self.assertEqual(tabs, [{"id": "tab-blank", "type": "page", "url": "about:blank"}])
+        put_index = next(i for i, (method, _) in enumerate(events) if method == "PUT")
+        first_close = next(i for i, (_, path) in enumerate(events) if path.startswith("/json/close/"))
+        self.assertLess(put_index, first_close)
+        self.assertEqual(browser.cleanup_heavy_tabs(port)["closed"], 0)
+
+    def test_cleanup_keeps_last_page_if_opening_blank_fails(self):
+        tabs = [{"id": "launch-qn", "type": "page", "url": "https://qn.taobao.com/robots.txt"}]
+        port, events = self._serve_devtools(tabs, fail_new=True)
+        self.assertEqual(browser.cleanup_heavy_tabs(port), {"ok": False, "closed": 0, "reason": "new_tab_http_500"})
+        self.assertTrue(tabs)
+        self.assertFalse(any(path.startswith("/json/close/") for _, path in events))
+
+    def test_cleanup_rechecks_targets_that_navigate_during_hide(self):
+        tabs = [
+            {"id": "keep", "type": "page", "url": "about:blank"},
+            {"id": "navigating", "type": "page", "url": "https://qn.taobao.com/robots.txt"},
+        ]
+
+        def navigate_on_second_list(events):
+            if len(events) == 2:
+                tabs[1]["url"] = "https://one.alimama.com/index.html#!/report/live"
+
+        port, events = self._serve_devtools(tabs, before_list=navigate_on_second_list)
+        self.assertEqual(browser.cleanup_heavy_tabs(port)["closed"], 0)
+        self.assertFalse(any(path.startswith("/json/close/") for _, path in events))
 
 
 if __name__ == "__main__":

@@ -256,7 +256,7 @@ class LocalBridgeProtocolTests(unittest.TestCase):
                 queued.result()
 
     def test_targeted_handshake_claim_and_result_with_no_requeue(self):
-        query = f"?i={BINDING.instance_id}&v=0.10.1"
+        query = f"?i={BINDING.instance_id}&v=0.10.2"
         self.assertEqual(self.request("/hello" + query, origin="https://example.invalid"), (403, None))
         self.assertEqual(self.request("/hello?i=other-browser&v=0.10.1"), (404, None))
         self.assertEqual(self.request("/hello" + query), (200, {"app": "qianniu-cli", "version": 1}))

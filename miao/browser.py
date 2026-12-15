@@ -32,7 +32,7 @@ import threading
 import time
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 from urllib.request import Request, urlopen
 
 from .collection_lock import session_operation
@@ -511,66 +511,80 @@ def _read_devtools_active_port(profile_dir: Path) -> int | None:
         return None
 
 
-def cleanup_heavy_tabs(debug_port: int, *, timeout: float = 2.5) -> dict[str, Any]:
-    """Close heavy webpage tabs (e.g. SYCM / Alimama / New Tab) and keep exactly 1 about:blank tab.
+def _is_bridge_launch_url(url: object) -> bool:
+    if not isinstance(url, str) or not url.endswith("/robots.txt"):
+        return False
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname or ""
+        return (parts.scheme == "https" and parts.port in (None, 443)
+                and parts.username is None and parts.path == "/robots.txt"
+                and not parts.query and not parts.fragment
+                and any(host == domain or host.endswith("." + domain)
+                        for domain in ("taobao.com", "tmall.com", "alimama.com")))
+    except ValueError:
+        return False
 
-    Uses Chromium's localhost-only DevTools HTTP endpoints (/json/list, PUT /json/new?about:blank,
-    GET /json/close/<id>). Always ensures at least 1 about:blank tab exists before closing anything
-    so the browser window and process stay alive.
-    """
+
+def cleanup_heavy_tabs(debug_port: int, *, timeout: float = 2.5) -> dict[str, Any]:
+    """Close only bridge launch pages while keeping all other tabs open."""
     if not debug_port or int(debug_port) <= 0:
         return {"ok": False, "closed": 0, "reason": "no_debug_port"}
     base = f"http://127.0.0.1:{int(debug_port)}"
-    try:
+
+    def list_pages() -> list[dict]:
         with urlopen(Request(f"{base}/json/list", method="GET"), timeout=timeout) as resp:
             targets = json.loads(resp.read().decode("utf-8", errors="ignore"))
-    except (URLError, HTTPError, OSError, ValueError) as exc:
+        if not isinstance(targets, list):
+            raise ValueError("invalid_targets")
+        return [tab for tab in targets if isinstance(tab, dict) and tab.get("type") == "page" and tab.get("id")]
+
+    try:
+        pages = list_pages()
+    except (URLError, OSError, ValueError) as exc:
         return {"ok": False, "closed": 0, "reason": str(exc)}
-
-    if not isinstance(targets, list):
-        return {"ok": False, "closed": 0, "reason": "invalid_targets"}
-
-    pages = [t for t in targets if isinstance(t, dict) and t.get("type") == "page" and t.get("id")]
-    if not pages:
-        return {"ok": True, "closed": 0, "kept_blank": 0}
-
-    blank_tabs = [t for t in pages if str(t.get("url") or "").strip().lower() == "about:blank"]
-    heavy_tabs = [t for t in pages if str(t.get("url") or "").strip().lower() != "about:blank"]
-    extra_blanks = blank_tabs[1:] if len(blank_tabs) > 1 else []
-    to_close = [*heavy_tabs, *extra_blanks]
+    kept_blank = sum(tab.get("url") == "about:blank" for tab in pages)
+    to_close = [str(tab["id"]) for tab in pages if _is_bridge_launch_url(tab.get("url"))]
     if not to_close:
-        return {"ok": True, "closed": 0, "kept_blank": len(blank_tabs)}
+        return {"ok": True, "closed": 0, "kept_blank": kept_blank}
 
-    # Guarantee 1 about:blank tab exists before closing any heavy tab
-    if not blank_tabs:
-        created_id = ""
+    if len(to_close) == len(pages):
+        # Open a replacement before touching the last launch-only window.
         for method in ("PUT", "GET"):
             try:
                 req = Request(f"{base}/json/new?{quote('about:blank', safe='')}", method=method)
                 with urlopen(req, timeout=timeout) as resp:
                     created = json.loads(resp.read().decode("utf-8", errors="ignore"))
                 if isinstance(created, dict) and created.get("id"):
-                    created_id = str(created["id"])
                     break
+                return {"ok": False, "closed": 0, "reason": "failed_to_open_blank"}
             except HTTPError as exc:
+                exc.close()
                 if exc.code in (400, 405) and method == "PUT":
                     continue
                 return {"ok": False, "closed": 0, "reason": f"new_tab_http_{exc.code}"}
             except (URLError, OSError, ValueError) as exc:
                 return {"ok": False, "closed": 0, "reason": str(exc)}
-        if not created_id:
-            return {"ok": False, "closed": 0, "reason": "failed_to_open_blank"}
 
     closed = 0
-    for tab in to_close:
-        tid = str(tab["id"])
+    for tid in to_close:
+        # The user or extension can navigate or close tabs while the browser is hiding.
+        try:
+            pages = list_pages()
+        except (URLError, OSError, ValueError) as exc:
+            return {"ok": False, "closed": closed, "reason": str(exc)}
+        kept_blank = sum(tab.get("url") == "about:blank" for tab in pages)
+        if not any(not _is_bridge_launch_url(tab.get("url")) for tab in pages):
+            break
+        if not any(str(tab["id"]) == tid and _is_bridge_launch_url(tab.get("url")) for tab in pages):
+            continue
         try:
             with urlopen(Request(f"{base}/json/close/{quote(tid, safe='')}", method="GET"), timeout=timeout) as resp:
                 resp.read()
             closed += 1
-        except (URLError, HTTPError, OSError):
+        except (URLError, OSError):
             continue
-    return {"ok": True, "closed": closed, "kept_blank": 1}
+    return {"ok": True, "closed": closed, "kept_blank": kept_blank}
 
 
 def _extensions_page_url(browser_id: str) -> str:
@@ -1122,10 +1136,10 @@ class ManagedBrowserManager:
             if auto_bind:
                 self._maybe_persist_instance_binding(db_path, profile_dir)
             if os.name == "nt":
-                tab_note = f"，已自动关闭 {closed_tabs} 个网页标签仅保留 1 个空白页省内存" if closed_tabs > 0 else ""
-                msg = f"专用浏览器已隐藏到后台继续运行（不占任务栏，不掉登录{tab_note}）"
+                msg = (f"已隐藏专用浏览器到后台并清理 {closed_tabs} 个辅助标签，已保留你的业务网页"
+                       if closed_tabs else "已隐藏专用浏览器到后台，你的业务网页保持打开")
             else:
-                msg = "已标记为后台模式（非 Windows 平台请手动最小化浏览器窗口）"
+                msg = "已标记为后台模式，你的业务网页保持打开（请手动最小化浏览器窗口）"
             return {
                 "ok": True,
                 "affected_windows": affected,
