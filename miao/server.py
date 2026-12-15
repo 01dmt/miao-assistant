@@ -1149,12 +1149,18 @@ def make_handler(
                         db_path, mode=mode, channel_id=channel_id, scene=scene, shop=shop,
                     ))
                 elif path == "/api/ai/config":
-                    saved = ai.save_ai_config(db_path, body)
+                    try:
+                        saved = ai.save_ai_config(db_path, body)
+                    except ai.ModelInUse as exc:
+                        self._send_json({"code": "model_in_use", "error": str(exc), "conflicts": exc.conflicts},
+                                        HTTPStatus.CONFLICT)
+                        return
                     review_runtime = ai.get_review_sentiment_runtime(db_path)
                     self._send_json({
                         "ok": True,
                         "config": saved,
                         "last_test": ai.get_last_ai_test(db_path),
+                        "title_search_runtime": ai.get_effective_runtime_info(db_path),
                         "review_sentiment_runtime": review_runtime,
                     })
                     if review_runtime["ai_ready"]:
@@ -1164,7 +1170,13 @@ def make_handler(
                     provider = str(body.get("provider") or "").strip() or None
                     overrides = body.get("overrides") if isinstance(body.get("overrides"), dict) else None
                     instance_id = str(body.get("instance_id") or "").strip() or None
-                    res = ai.test_ai_connection(db_path, provider=provider, overrides=overrides, instance_id=instance_id)
+                    scene_id = body.get("scene_id")
+                    if scene_id is not None and (not isinstance(scene_id, str) or scene_id not in ai.AI_SCENES_META):
+                        raise ValueError("未知的 AI 业务场景")
+                    res = ai.test_ai_connection(
+                        db_path, provider=provider, overrides=overrides, instance_id=instance_id,
+                        scene_id=scene_id, model=body.get("model"),
+                    )
                     self._send_json(res, HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST)
                 elif path == "/api/ai/models":
                     provider = str(body.get("provider") or "").strip() or None

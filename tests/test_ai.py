@@ -1,6 +1,7 @@
 """Security and functional tests for miao.ai (DeepSeek official + custom OpenAI-compatible)."""
 from __future__ import annotations
 
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
@@ -10,7 +11,7 @@ import stat
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -677,6 +678,7 @@ class TestMiaoAiSecurityAndConfig(unittest.TestCase):
                     "config": {
                         "base_url": f"http://127.0.0.1:{mock_port}/v1",
                         "model": "scene-specific-model",
+                        "models": ["scene-specific-model", "second-model"],
                         "api_key": "sk-scene-0001",
                     },
                 }
@@ -699,6 +701,16 @@ class TestMiaoAiSecurityAndConfig(unittest.TestCase):
                 report = post("/api/title/ai_analyze", analyze_args)
                 self.assertEqual(report["instance_id"], second["id"])
                 self.assertEqual(received_prompts[-1]["model"], second["config"]["model"])
+                post("/api/ai/config", {"scene_models": {"title_search": "second-model"}})
+                self.assertFalse(get(report_path)["has_report"])
+                other_model = post("/api/title/ai_analyze", {**analyze_args, "force": False})
+                self.assertFalse(other_model["cache_hit"])
+                self.assertEqual(other_model["effective_model"], "second-model")
+                self.assertEqual(received_prompts[-1]["model"], "second-model")
+                post("/api/ai/config", {"scene_models": {"title_search": ""}})
+                previous_model = post("/api/title/ai_analyze", {**analyze_args, "force": False})
+                self.assertTrue(previous_model["cache_hit"])
+                self.assertEqual(previous_model["effective_model"], "scene-specific-model")
                 explicit = post("/api/title/ai_analyze", {**analyze_args, "instance_id": default["id"]})
                 self.assertEqual(explicit["model"], "mock-deepseek")
                 self.assertEqual(explicit["instance_id"], default["id"])
@@ -871,7 +883,8 @@ class TestReviewSentiment(unittest.TestCase):
             db = Path(tmp) / "reviews.sqlite"
             ai.save_ai_config(db, {"provider_instances": [{
                 "id": "fixture-ai", "type": "deepseek", "enabled": True,
-                "config": {"api_key": "fixture-key", "model": "default-model", "timeout_sec": 55},
+                "config": {"api_key": "fixture-key", "model": "default-model", "timeout_sec": 55,
+                           "models": ["default-model", "review-model"]},
             }], "scene_bindings": {"title_search": "fixture-ai"}})
             self.assertFalse(ai.get_review_sentiment_runtime(db)["ai_ready"])
             saved = ai.save_ai_config(db, {
@@ -922,6 +935,163 @@ class TestReviewSentiment(unittest.TestCase):
         cleaned = ai.redact_review_text(original)
         for private in ("13800138000", "98765432112345", "示例路88号", "a@example.invalid"):
             self.assertNotIn(private, cleaned)
+
+
+class TestAIModelCatalog(unittest.TestCase):
+    def setUp(self):
+        self.db = Path(self.enterContext(tempfile.TemporaryDirectory())) / "miao.sqlite"
+
+    @staticmethod
+    def channel(instance_id="gateway", **config):
+        return {"id": instance_id, "type": "deepseek", "enabled": True,
+                "config": {"api_key": "fixture-token", **config}}
+
+    def rewrite_stored_config(self, edit):
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            raw = json.loads(conn.execute("SELECT value_json FROM miao_settings WHERE key='ai_config'").fetchone()[0])
+            edit(raw)
+            conn.execute("UPDATE miao_settings SET value_json=? WHERE key='ai_config'", (json.dumps(raw),))
+
+    def test_loads_single_model_and_preserves_legacy_overrides(self):
+        ai.save_ai_config(self.db, {"provider_instances": [self.channel(model="fast")],
+                                   "scene_bindings": {"review_sentiment": "gateway", "title_search": "gateway"}})
+
+        def old_config(config):
+            config["provider_instances"][0]["config"].pop("models")
+            config["scene_models"] = {"review_sentiment": "review-v1", "title_search": "writer-v1"}
+
+        self.rewrite_stored_config(old_config)
+        self.assertEqual(ai.get_ai_config(self.db)["provider_instances"][0]["config"]["models"],
+                         ["fast", "review-v1", "writer-v1"])
+        self.assertEqual(ai.get_review_sentiment_runtime(self.db)["effective_model"], "review-v1")
+        self.assertEqual(ai.get_effective_runtime_info(self.db)["effective_model"], "writer-v1")
+
+    def test_catalog_normalization_and_draft_validation(self):
+        config = ai.save_ai_config(self.db, {"provider_instances": [
+            self.channel(model="", models=[" fast ", "", "fast", "writer", "m" * 128]),
+        ]})
+        saved = config["provider_instances"][0]["config"]
+        self.assertEqual(saved["model"], "fast")
+        self.assertEqual(saved["models"], ["fast", "writer", "m" * 128])
+        for values in (["fast", 2], ["m" * 129], ["a\nb"], [str(i) for i in range(51)], "fast"):
+            with self.subTest(values=values), self.assertRaises(ValueError):
+                ai.save_ai_config(self.db, {"provider_instances": [self.channel(models=values)]})
+        self.assertEqual(ai.get_ai_config(self.db), config)
+        old_client = ai.save_ai_config(self.db, {"provider_instances": [self.channel(model="old-client")]})
+        self.assertEqual(old_client["provider_instances"][0]["config"]["models"], [*saved["models"], "old-client"])
+
+    def test_both_scenes_default_explicit_and_switch_channel(self):
+        config = ai.save_ai_config(self.db, {
+            "provider_instances": [self.channel(model="fast", models=["fast", "writer"]),
+                                   self.channel("other", model="alternate")],
+            "scene_bindings": {"title_search": "gateway", "review_sentiment": "gateway"},
+        })
+        self.assertEqual(config["scene_models"], {"title_search": "", "review_sentiment": ""})
+        for runtime in (ai.get_effective_runtime_info(self.db), ai.get_review_sentiment_runtime(self.db)):
+            self.assertTrue(runtime["configured"])
+            self.assertEqual((runtime["instance_id"], runtime["configured_model"], runtime["effective_model"]),
+                             ("gateway", "", "fast"))
+            self.assertTrue(runtime["using_default_model"])
+        ai.save_ai_config(self.db, {"scene_models": {"title_search": "writer", "review_sentiment": "writer"}})
+        self.assertFalse(ai.get_review_sentiment_runtime(self.db)["using_default_model"])
+        with self.assertRaisesRegex(ValueError, "所选模型不在"):
+            ai.save_ai_config(self.db, {"scene_bindings": {"review_sentiment": "other"},
+                                       "scene_models": {"review_sentiment": "writer"}})
+        config = ai.save_ai_config(self.db, {"scene_bindings": {"review_sentiment": "other"}})
+        self.assertEqual(config["scene_models"], {"title_search": "writer", "review_sentiment": ""})
+        self.assertEqual(ai.get_review_sentiment_runtime(self.db)["effective_model"], "alternate")
+        self.assertEqual(ai.get_effective_runtime_info(self.db)["effective_model"], "writer")
+        ai.save_ai_config(self.db, {"scene_bindings": {"review_sentiment": "", "title_search": ""}})
+        self.assertFalse(ai.get_review_sentiment_runtime(self.db)["configured"])
+        self.assertEqual(ai.get_effective_runtime_info(self.db)["instance_id"], "gateway")
+
+    def test_stale_saved_selection_falls_back_without_readding_it(self):
+        ai.save_ai_config(self.db, {"provider_instances": [self.channel(model="fast", models=["fast"])],
+                                   "scene_bindings": {"review_sentiment": "gateway"}})
+        self.rewrite_stored_config(lambda config: config["scene_models"].update(review_sentiment="obsolete"))
+        runtime = ai.get_review_sentiment_runtime(self.db)
+        self.assertEqual((runtime["configured_model"], runtime["effective_model"]), ("obsolete", "fast"))
+        self.assertTrue(runtime["using_default_model"])
+        self.assertIn("默认模型", runtime["fallback_reason"])
+        self.assertEqual(ai.get_ai_config(self.db)["provider_instances"][0]["config"]["models"], ["fast"])
+
+    def test_http_delete_guard_connectivity_and_read_only_discovery(self):
+        service = Mock()
+        server = HTTPServer(("127.0.0.1", 0), make_handler(self.db, review_service=service))
+        self.addCleanup(server.server_close)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+
+        def request(path, data=None):
+            req = Request(f"http://127.0.0.1:{server.server_port}/api/ai/{path}",
+                          data=json.dumps(data).encode() if data is not None else None,
+                          headers={"Content-Type": "application/json"})
+            try:
+                response = urlopen(req, timeout=5)
+            except HTTPError as exc:
+                response = exc
+            with response:
+                return response.code, json.load(response)
+
+        with patch.object(ai, "_http_json") as http:
+            http.return_value = {"choices": [{"message": {"content": "OK"}}]}
+            status, unavailable = request("test", {"scene_id": "review_sentiment"})
+            self.assertEqual(status, 400)
+            self.assertFalse(unavailable["ok"])
+            http.assert_not_called()
+
+            baseline = {
+                "provider_instances": [self.channel(model="fast", models=["fast", "writer"])],
+                "scene_bindings": {"title_search": "gateway", "review_sentiment": "gateway"},
+                "scene_models": {"title_search": "", "review_sentiment": "writer"},
+            }
+            status, saved = request("config", baseline)
+            self.assertEqual(status, 200)
+            self.assertEqual(saved["title_search_runtime"]["effective_model"], "fast")
+            self.assertEqual(saved["review_sentiment_runtime"]["configured_model"], "writer")
+            self.assertEqual(request("config")[1]["review_sentiment_runtime"], saved["review_sentiment_runtime"])
+
+            for data, model, is_default in [
+                ({"scene_id": "title_search"}, "fast", True),
+                ({"scene_id": "review_sentiment"}, "writer", False),
+                ({"scene_id": "review_sentiment", "instance_id": "gateway", "model": ""}, "fast", True),
+                ({"scene_id": "title_search", "instance_id": "gateway", "model": "draft"}, "draft", False),
+            ]:
+                status, test = request("test", data)
+                self.assertEqual(status, 200)
+                self.assertEqual(test["instance_id"], "gateway")
+                self.assertTrue(test["instance_name"])
+                self.assertEqual(test["effective_model"], model)
+                self.assertEqual(test["using_default_model"], is_default)
+                self.assertEqual(http.call_args.kwargs["body"]["model"], model)
+
+            invalid = {"provider_instances": [self.channel(models=["writer"])]}
+            status, error = request("config", invalid)
+            self.assertEqual(status, 400)
+            self.assertIn("默认模型", error["error"])
+            deletion = {"provider_instances": [self.channel(model="fast", models=["fast"])]}
+            status, error = request("config", deletion)
+            self.assertEqual(status, 409)
+            self.assertEqual(error["code"], "model_in_use")
+            self.assertEqual(error["conflicts"], [{
+                "scene": "review_sentiment", "scene_label": "评价情感判定",
+                "instance_id": "gateway", "model": "writer",
+            }])
+            self.assertEqual(request("config")[1]["config"], saved["config"])
+            status, replaced = request("config", {**deletion, "scene_models": {"review_sentiment": ""}})
+            self.assertEqual(status, 200)
+            self.assertEqual(replaced["review_sentiment_runtime"]["effective_model"], "fast")
+            status, replaced_default = request("config", {
+                "provider_instances": [self.channel(model="writer", models=["writer"])],
+            })
+            self.assertEqual(status, 200)
+            self.assertEqual(replaced_default["review_sentiment_runtime"]["effective_model"], "writer")
+            http.side_effect = RuntimeError("模型目录不可用")
+            status, listed = request("models", {"instance_id": "gateway"})
+            self.assertEqual(status, 200)  # DeepSeek falls back to its built-in suggestions.
+            self.assertEqual(listed["source"], "preset")
+            self.assertEqual(request("config")[1]["config"], replaced_default["config"])
 
 
 if __name__ == "__main__":

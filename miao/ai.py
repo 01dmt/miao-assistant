@@ -78,6 +78,8 @@ AI_SCENES_META = {
 
 _ENC_PREFIX = "enc:v1:"
 _MAX_RESPONSE_BYTES = 256 * 1024
+_MAX_MODEL_LENGTH = 128
+_MAX_MODELS = 50
 _BLOCKED_HOSTNAMES = {
     "metadata.google.internal",
     "metadata.goog",
@@ -447,7 +449,7 @@ def _merge_legacy_config(raw: dict[str, Any] | None, *, migrate_model: bool = Tr
             if "enabled" in ds_in:
                 ds["enabled"] = bool(ds_in["enabled"])
             if ds_in.get("model"):
-                ds["model"] = str(ds_in["model"]).strip()[:120]
+                ds["model"] = str(ds_in["model"]).strip()[:_MAX_MODEL_LENGTH]
             if ds_in.get("thinking_mode") in DEEPSEEK_THINKING_MODES:
                 ds["thinking_mode"] = str(ds_in["thinking_mode"])
             if ds_in.get("reasoning_effort") in DEEPSEEK_REASONING_EFFORTS:
@@ -475,7 +477,7 @@ def _merge_legacy_config(raw: dict[str, Any] | None, *, migrate_model: bool = Tr
             if "base_url" in oc_in and oc_in["base_url"] is not None:
                 oc["base_url"] = str(oc_in["base_url"]).strip()
             if "model" in oc_in and oc_in["model"] is not None:
-                oc["model"] = str(oc_in["model"]).strip()[:120]
+                oc["model"] = str(oc_in["model"]).strip()[:_MAX_MODEL_LENGTH]
             if oc_in.get("api_key_enc"):
                 oc["api_key_enc"] = str(oc_in["api_key_enc"]).strip()
             if oc_in.get("timeout_sec") is not None:
@@ -508,10 +510,40 @@ def _merge_legacy_config(raw: dict[str, Any] | None, *, migrate_model: bool = Tr
     return cfg
 
 
+def _model_id(value: Any) -> str:
+    if not isinstance(value, str):
+        raise ValueError("模型名称必须为字符串")
+    model = value.strip()
+    if len(model) > _MAX_MODEL_LENGTH or re.search(r"[\x00-\x1f\x7f-\x9f]", model):
+        raise ValueError(f"模型名称不得超过 {_MAX_MODEL_LENGTH} 字符或包含控制字符")
+    return model
+
+
+def _model_ids(values: Any) -> list[str]:
+    if not isinstance(values, list):
+        raise ValueError("models 必须为模型名称列表")
+    models = list(dict.fromkeys(model for value in values if (model := _model_id(value))))
+    if len(models) > _MAX_MODELS:
+        raise ValueError(f"每个渠道最多配置 {_MAX_MODELS} 个模型")
+    return models
+
+
+def _load_models(config: dict[str, Any], default: str) -> dict[str, Any]:
+    try:
+        model = _model_id(config.get("model", default))
+        models = _model_ids(config.get("models", []))
+    except ValueError:
+        model, models = default, []
+    if model and model not in models:
+        models = [model, *models[:_MAX_MODELS - 1]]
+    return {"model": model or (models[0] if models else ""), "models": models}
+
+
 def _instance_from_provider(key: str, provider: dict[str, Any]) -> dict[str, Any]:
     config = dict(provider)
     enabled = config.pop("enabled")
     name = config.pop("provider_name", AI_PROVIDERS_META[key]["name"])
+    config.update(_load_models(config, config["model"]))
     return {"id": f"{key}_default", "name": name, "type": key, "enabled": enabled, "config": config}
 
 
@@ -556,6 +588,7 @@ def _merge_raw_config(raw: dict[str, Any] | None, db_path: Path = DEFAULT_DB) ->
     raw = raw if isinstance(raw, dict) else {}
     raw_instances = raw.get("provider_instances")
     instances = []
+    legacy_model_ids = set()
     if isinstance(raw_instances, list):
         for item in raw_instances:
             if not isinstance(item, dict):
@@ -571,19 +604,32 @@ def _merge_raw_config(raw: dict[str, Any] | None, db_path: Path = DEFAULT_DB) ->
             instance = _instance_from_provider(kind, normalized["providers"][kind])
             name = str(item.get("name") or instance["name"])
             instance.update(id=instance_id, name=_openai_compat_name(name) if kind == "openai_compat" else name[:60])
+            instance["config"].update(_load_models(config, instance["config"]["model"]))
+            if "models" not in config:
+                legacy_model_ids.add(instance_id)
             instances.append(instance)
     else:
         for key, provider in cfg["providers"].items():
             if provider["api_key_enc"] or provider["enabled"] or (key == "openai_compat" and provider["base_url"]):
                 instances.append(_instance_from_provider(key, provider))
         _move_instance_to_front(instances, f'{cfg["active_provider"]}_default')
+        legacy_model_ids.update(instance["id"] for instance in instances)
     default = _select_ranked_instance(db_path, instances)
     cfg["provider_instances"] = instances
     cfg["default_instance_id"] = default["id"] if default else ""
     cfg["scene_bindings"] = _normalize_bindings(raw.get("scene_bindings"), instances)
-    models = raw.get("scene_models")
-    model = models.get("review_sentiment") if isinstance(models, dict) else None
-    cfg["scene_models"] = {"review_sentiment": model.strip()[:120] if isinstance(model, str) else ""}
+    overrides = raw.get("scene_models")
+    cfg["scene_models"] = {}
+    for scene, bound_id in cfg["scene_bindings"].items():
+        try:
+            model = _model_id(overrides.get(scene, "") if isinstance(overrides, dict) else "")
+        except ValueError:
+            model = ""
+        cfg["scene_models"][scene] = model
+        if model and bound_id in legacy_model_ids:
+            models = _find_instance(instances, bound_id)["config"]["models"]
+            if model not in models:
+                models.append(model)
     if isinstance(raw_instances, list):
         _sync_legacy_providers(cfg)
     return cfg
@@ -612,7 +658,7 @@ def _sanitize_provider(db_path: Path, kind: str, src: dict[str, Any]) -> dict[st
     plain = decrypt_secret(db_path, src["api_key_enc"])
     item = {
         "base_url": src["base_url"],
-        "model": src["model"] or ("deepseek-flash" if kind == "deepseek" else ""),
+        **_load_models(src, src["model"]),
         "timeout_sec": src["timeout_sec"],
         "has_api_key": bool(plain),
         "api_key_masked": mask_api_key(plain),
@@ -708,10 +754,7 @@ def _update_provider(
 ) -> dict[str, Any]:
     target = dict(saved)
     if updates.get("model") is not None:
-        model = str(updates["model"])
-        if any(ord(char) < 0x20 or 0x7f <= ord(char) <= 0x9f for char in model):
-            raise ValueError("模型名称包含非法字符")
-        target["model"] = model.strip()[:120]
+        target["model"] = _model_id(updates["model"])
     if updates.get("timeout_sec") is not None:
         try:
             timeout = int(updates["timeout_sec"])
@@ -783,6 +826,24 @@ def _move_instance_to_front(instances: list[dict[str, Any]], instance_id: str | 
         instances.insert(0, instance)
 
 
+def _update_channel(db_path: Path, kind: str, saved: dict[str, Any], updates: dict[str, Any], *,
+                    existing: bool, strict: bool = False) -> dict[str, Any]:
+    target = _update_provider(db_path, kind, saved, updates, strict=strict)
+    if "models" not in updates:
+        model = _model_id(updates["model"]) if updates.get("model") is not None else target["model"]
+        previous_models = saved.get("models", []) if existing else []
+        models = _model_ids([*previous_models, model])
+        model = model or (models[0] if models else target["model"])
+        return {**target, "model": model, "models": models or ([model] if model else [])}
+    models = _model_ids(updates["models"])
+    submitted_default = _model_id(updates.get("model", saved["model"] if existing else ""))
+    if existing and saved["model"] and saved["model"] not in models and submitted_default not in models:
+        raise ValueError("移除当前默认模型前，请同时选择列表中的新默认模型")
+    if submitted_default and submitted_default not in models:
+        raise ValueError("默认模型必须在渠道模型列表中")
+    return {**target, "model": submitted_default or (models[0] if models else ""), "models": models}
+
+
 def _save_instances(db_path: Path, existing: list[dict[str, Any]], items: Any) -> list[dict[str, Any]]:
     if not isinstance(items, list):
         raise ValueError("provider_instances 必须为列表")
@@ -811,13 +872,51 @@ def _save_instances(db_path: Path, existing: list[dict[str, Any]], items: Any) -
             "name": _openai_compat_name(name) if kind == "openai_compat" else name[:60],
             "type": kind,
             "enabled": bool(item.get("enabled", saved["enabled"] if saved else True)),
-            "config": _update_provider(db_path, kind, template["config"], config, strict=True),
+            "config": _update_channel(db_path, kind, template["config"], config, existing=saved is not None, strict=True),
         })
     return instances
 
 
+class ModelInUse(ValueError):
+    def __init__(self, conflicts: list[dict[str, str]]) -> None:
+        super().__init__("以下场景正在使用被移除的模型，请先改选或切回跟随渠道默认")
+        self.conflicts = conflicts
+
+
+def _update_scene_models(db_path: Path, cfg: dict[str, Any], old_channels: dict[str, tuple],
+                         updates: Any) -> None:
+    if not isinstance(updates, dict):
+        raise ValueError("scene_models 必须为对象")
+    conflicts = []
+    invalid_scenes = []
+    for scene, meta in AI_SCENES_META.items():
+        old_model = cfg["scene_models"][scene]
+        new_model = _model_id(updates.get(scene, old_model))
+        old_id, old_models = old_channels[scene]
+        channel = _select_scene_instance(db_path, cfg, scene)
+        new_id = channel["id"] if channel else ""
+        available = channel["config"]["models"] if channel else []
+        if new_model and new_model not in available:
+            if scene not in updates and new_id != old_id:
+                new_model = ""
+            elif new_model == old_model and new_id == old_id and new_model in old_models:
+                conflicts.append({"scene": scene, "scene_label": meta["name"], "instance_id": new_id,
+                                  "model": new_model})
+            elif new_model != old_model or new_id != old_id:
+                invalid_scenes.append(meta["name"])
+        cfg["scene_models"][scene] = new_model
+    if conflicts:
+        raise ModelInUse(conflicts)
+    if invalid_scenes:
+        raise ValueError(f"{'、'.join(invalid_scenes)}所选模型不在当前渠道的模型列表中")
+
+
 def _merge_ai_update(db_path: Path, merged: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
     instances = merged["provider_instances"]
+    old_channels = {}
+    for scene in AI_SCENES_META:
+        instance = _select_scene_instance(db_path, merged, scene)
+        old_channels[scene] = (instance["id"], tuple(instance["config"]["models"])) if instance else ("", ())
     preferred_id = payload.get("default_instance_id")
     if "provider_instances" in payload:
         instances = _save_instances(db_path, instances, payload["provider_instances"])
@@ -834,10 +933,11 @@ def _merge_ai_update(db_path: Path, merged: dict[str, Any], payload: dict[str, A
                 if not isinstance(updates, dict):
                     continue
                 instance = _preferred_instance(merged, kind)
+                existing = instance is not None
                 if instance is None:
                     instance = _instance_from_provider(kind, merged["providers"][kind])
                     instances.append(instance)
-                instance["config"] = _update_provider(db_path, kind, instance["config"], updates)
+                instance["config"] = _update_channel(db_path, kind, instance["config"], updates, existing=existing)
                 if "enabled" in updates:
                     instance["enabled"] = bool(updates["enabled"])
                 if kind == "openai_compat" and updates.get("provider_name") is not None:
@@ -862,15 +962,7 @@ def _merge_ai_update(db_path: Path, merged: dict[str, Any], payload: dict[str, A
     if not isinstance(bindings, dict):
         raise ValueError("scene_bindings 必须为对象")
     merged["scene_bindings"] = _normalize_bindings({**merged["scene_bindings"], **bindings}, instances)
-    if "scene_models" in payload:
-        models = payload["scene_models"]
-        if not isinstance(models, dict):
-            raise ValueError("scene_models 必须为对象")
-        if "review_sentiment" in models:
-            model = models["review_sentiment"]
-            if not isinstance(model, str) or len(model.strip()) > 120:
-                raise ValueError("评价情感模型名称无效")
-            merged["scene_models"]["review_sentiment"] = model.strip()
+    _update_scene_models(db_path, merged, old_channels, payload.get("scene_models", {}))
     _sync_legacy_providers(merged)
 
     if payload.get("reset_prompts"):
@@ -1117,20 +1209,45 @@ def test_ai_connection(
     provider: str | None = None,
     overrides: dict[str, Any] | None = None,
     instance_id: str | None = None,
+    *,
+    scene_id: str | None = None,
+    model: str | None = None,
 ) -> dict[str, Any]:
     now = datetime.now(CN).isoformat(timespec="seconds")
     t0 = time.monotonic()
     prov_label = provider if provider in AI_PROVIDERS_META else ""
     selected = None
     source = {}
-    ov = overrides if isinstance(overrides, dict) else {}
+    ov = dict(overrides) if isinstance(overrides, dict) else {}
+    effective_model = None
+    using_default = False
     try:
-        prov_label, source, selected = _runtime_source(_get_raw_ai_config(db_path), provider, instance_id)
+        raw = _get_raw_ai_config(db_path)
+        if scene_id is not None and scene_id not in AI_SCENES_META:
+            raise ValueError("未知的 AI 业务场景")
+        draft = model if model is not None else ov.pop("model", None)
+        if draft is not None:
+            draft = _model_id(draft)
+        ov.pop("model", None)
+        if scene_id and instance_id != "__new__":
+            runtime = _scene_runtime(db_path, raw, scene_id, provider, instance_id,
+                                     "" if instance_id and draft is None else draft)
+            if not runtime["configured"]:
+                raise ValueError(runtime["status_text"])
+            instance_id = runtime["instance_id"]
+            effective_model = runtime["effective_model"]
+            using_default = runtime["using_default_model"]
+        prov_label, source, selected = _runtime_source(raw, provider, instance_id)
+        if not scene_id or instance_id == "__new__":
+            effective_model = draft or source.get("model") or None
+            using_default = draft in (None, "") and effective_model is not None
+        if effective_model:
+            ov["model"] = effective_model
         res = chat_completion(
             db_path,
             [{"role": "user", "content": "请回复 OK"}],
-            provider=provider,
-            overrides=overrides,
+            provider=prov_label,
+            overrides=ov,
             temperature=0.0,
             max_tokens=32,
             thinking_override="disabled" if prov_label == "deepseek" else None,
@@ -1163,6 +1280,9 @@ def test_ai_connection(
     for field in ("model", "error", "instance_name", "instance_id"):
         out[field] = _redact_secrets(out[field], secrets)
     out["error"] = out["error"][:300]
+    out["effective_model"] = _redact_secrets(effective_model, secrets) if effective_model else None
+    out["using_default_model"] = using_default
+    out["message"] = "连通正常" if out["ok"] else out["error"]
     _save_last_ai_test(db_path, out)
     return out
 
@@ -2143,6 +2263,11 @@ def _title_ai_report_key(shop: str, item_id: str, start_date: str, end_date: str
     return f"ai_title_report:{str(shop or '').strip()}:{str(item_id or '').strip()}:{str(start_date or '').strip()}_{str(end_date or '').strip()}"
 
 
+def _title_model_cache_key(key: str, instance_id: str, model: str) -> str:
+    identity = json.dumps([instance_id, model], ensure_ascii=False).encode("utf-8")
+    return f"{key}:{hashlib.sha256(identity).hexdigest()}"
+
+
 def _enrich_report_structured_fields(report: dict[str, Any]) -> dict[str, Any]:
     """Ensure cached or fresh reports always include root_actions and per-candidate added/deleted/tried roots."""
     content = str(report.get("content") or "")
@@ -2174,17 +2299,25 @@ def get_cached_title_ai_report(
     item_id: str,
     start_date: str,
     end_date: str,
+    *,
+    runtime: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     if not db_path.exists() or not item_id:
+        return None
+    runtime = runtime if runtime is not None else get_effective_runtime_info(db_path)
+    instance_id, model = runtime["effective_instance_id"], runtime["effective_model"]
+    if not instance_id or not model:
         return None
     key = _title_ai_report_key(shop, item_id, start_date, end_date)
     try:
         with read_connection(db_path) as conn:
-            row = conn.execute("SELECT value_json FROM miao_settings WHERE key = ?", (key,)).fetchone()
-            if row and row[0]:
-                data = json.loads(row[0])
-                if isinstance(data, dict):
-                    return _enrich_report_structured_fields(data)
+            for cache_key in (_title_model_cache_key(key, instance_id, model), key):
+                row = conn.execute("SELECT value_json FROM miao_settings WHERE key = ?", (cache_key,)).fetchone()
+                if row and row[0]:
+                    data = json.loads(row[0])
+                    if (isinstance(data, dict) and data.get("instance_id") == instance_id
+                            and data.get("effective_model", data.get("model")) == model):
+                        return _enrich_report_structured_fields(data)
     except (sqlite3.OperationalError, ValueError, TypeError):
         pass
     return None
@@ -2199,6 +2332,9 @@ def _save_title_ai_report(
     report: dict[str, Any],
 ) -> None:
     key = _title_ai_report_key(shop, item_id, start_date, end_date)
+    instance_id, model = report.get("instance_id"), report.get("effective_model", report.get("model"))
+    if instance_id and model:
+        key = _title_model_cache_key(key, instance_id, model)
     now = datetime.now(CN).isoformat(timespec="seconds")
     with write_connection(db_path) as conn:
         ensure_miao_schema(conn)
@@ -2210,50 +2346,72 @@ def _save_title_ai_report(
             )
 
 
+def _select_scene_instance(
+    db_path: Path, raw: dict[str, Any], scene_id: str,
+    provider: str | None = None, instance_id: str | None = None,
+) -> dict[str, Any] | None:
+    instances = raw["provider_instances"]
+    bound = _find_instance(instances, raw["scene_bindings"].get(scene_id))
+    if instance_id:
+        return _find_instance(instances, instance_id)
+    if scene_id == "review_sentiment":
+        return bound
+    if provider in AI_PROVIDERS_META:
+        return _select_ranked_instance(db_path, [item for item in instances if item["type"] == provider])
+    if bound:
+        return _select_ranked_instance(db_path, [bound, *(item for item in instances if item is not bound)])
+    return _find_instance(instances, raw["default_instance_id"])
+
+
+def _scene_runtime(
+    db_path: Path, raw: dict[str, Any], scene_id: str,
+    provider: str | None = None, instance_id: str | None = None, draft_model: str | None = None,
+) -> dict[str, Any]:
+    selected = _select_scene_instance(db_path, raw, scene_id, provider, instance_id)
+    configured_model = raw["scene_models"].get(scene_id, "") if draft_model is None else draft_model
+    config = selected["config"] if selected else {}
+    default_model = config.get("model")
+    use_override = bool(configured_model and (draft_model is not None or configured_model in config.get("models", [])))
+    model = (configured_model if use_override else default_model) if selected else None
+    fallback = "已配置模型不在当前渠道列表中，已改用渠道默认模型" if configured_model and default_model and not use_override else None
+    review_scene = scene_id == "review_sentiment"
+    ready = bool(selected and model and (selected["enabled"] or not review_scene)
+                 and _has_usable_config(db_path, {**selected, "config": {**config, "model": model}}))
+    ident = selected["id"] if selected else None
+    name = selected["name"] if selected else None
+    status = (fallback or ("跟随渠道默认模型" if not use_override else "使用场景指定模型")) if ready else (
+        "当前渠道不可用，请检查模型配置" if selected else "尚未配置可用渠道"
+    )
+    return {
+        "configured": ready,
+        "instance_id": ident,
+        "instance_name": name,
+        "configured_model": configured_model,
+        "effective_model": model or None,
+        "using_default_model": bool(model and not use_override),
+        "fallback_reason": fallback,
+        "status_text": status,
+        "ai_ready": ready,
+        "effective_provider": selected["type"] if selected else ("" if review_scene else provider or raw["active_provider"]),
+        "effective_instance_id": ident or "",
+        "effective_instance_name": name or "",
+    }
+
+
 def get_effective_runtime_info(
     db_path: Path,
     scene_id: str = "title_search",
     explicit_provider: str | None = None,
     explicit_instance_id: str | None = None,
 ) -> dict[str, Any]:
-    raw = _get_raw_ai_config(db_path)
-    instances = raw["provider_instances"]
-    provider = explicit_provider if explicit_provider in AI_PROVIDERS_META else None
-    bound = _find_instance(instances, raw["scene_bindings"].get(scene_id))
-    if explicit_instance_id:
-        selected = _find_instance(instances, explicit_instance_id)
-    elif provider:
-        candidates = [item for item in instances if item["type"] == provider]
-        selected = _select_ranked_instance(db_path, candidates)
-    elif bound:
-        candidates = [bound, *(item for item in instances if item is not bound)]
-        selected = _select_ranked_instance(db_path, candidates)
-    else:
-        selected = _find_instance(instances, raw["default_instance_id"])
-    kind = selected["type"] if selected else provider or raw["active_provider"]
-    return {
-        "ai_ready": bool(selected and _has_usable_config(db_path, selected)),
-        "effective_provider": kind,
-        "effective_instance_id": selected["id"] if selected else "",
-        "effective_instance_name": selected["name"] if selected else "",
-        "effective_model": selected["config"]["model"] if selected else raw["providers"].get(kind, {}).get("model", ""),
-    }
+    return _scene_runtime(db_path, _get_raw_ai_config(db_path), scene_id, explicit_provider, explicit_instance_id)
 
 
 def _review_sentiment_settings(db_path: Path) -> tuple[dict[str, Any], str, int]:
     raw = _get_raw_ai_config(db_path)
-    bound = _find_instance(raw["provider_instances"], raw["scene_bindings"]["review_sentiment"])
-    model = raw["scene_models"]["review_sentiment"] or (bound["config"]["model"] if bound else "")
-    usable = bool(bound and bound["enabled"] and _has_usable_config(db_path, {
-        **bound, "config": {**bound["config"], "model": model},
-    }))
-    return ({
-        "ai_ready": usable,
-        "effective_instance_id": bound["id"] if bound else "",
-        "effective_instance_name": bound["name"] if bound else "",
-        "effective_provider": bound["type"] if bound else "",
-        "effective_model": model,
-    }, raw["prompts"]["review_sentiment_notes"], min(15, bound["config"]["timeout_sec"]) if bound else 15)
+    runtime = _scene_runtime(db_path, raw, "review_sentiment")
+    bound = _find_instance(raw["provider_instances"], runtime["instance_id"])
+    return runtime, raw["prompts"]["review_sentiment_notes"], min(15, bound["config"]["timeout_sec"]) if bound else 15
 
 
 def get_review_sentiment_runtime(db_path: Path) -> dict[str, Any]:
@@ -2361,16 +2519,11 @@ def analyze_title_search(
     runtime = get_effective_runtime_info(db_path, explicit_provider=provider, explicit_instance_id=instance_id)
     chosen_provider = runtime["effective_provider"]
     chosen_instance_id = runtime["effective_instance_id"] or instance_id
+    model_override = {"model": runtime["effective_model"]} if runtime["effective_model"] else None
     if not force:
-        cached = get_cached_title_ai_report(db_path, active_shop, item_id, s_date, e_date)
+        cached = get_cached_title_ai_report(db_path, active_shop, item_id, s_date, e_date, runtime=runtime)
         if cached and cached.get("data_sources", DEFAULT_TITLE_SEARCH_DATA_SOURCES) == selected_sources:
-            cached_id = cached.get("instance_id")
-            if cached_id == chosen_instance_id or (
-                not cached_id and not instance_id
-                and cached.get("provider") == chosen_provider
-                and cached.get("model") == runtime["effective_model"]
-            ):
-                return {**cached, "cache_hit": True, "data_sources": selected_sources}
+            return {**cached, "cache_hit": True, "data_sources": selected_sources}
 
     public_payload = {k: v for k, v in full_payload.items() if k != "_meta_internal"}
     payload_json = json.dumps(public_payload, ensure_ascii=False, separators=(",", ":"))
@@ -2395,6 +2548,7 @@ def analyze_title_search(
         messages,
         provider=chosen_provider,
         instance_id=chosen_instance_id,
+        overrides=model_override,
         temperature=temperature,
         max_tokens=max_tokens,
         timeout_override=120,
@@ -2407,6 +2561,7 @@ def analyze_title_search(
             messages,
             provider=chosen_provider,
             instance_id=chosen_instance_id,
+            overrides=model_override,
             temperature=temperature,
             max_tokens=min(32768, max(max_tokens * 2, 24000)),
             timeout_override=150,
@@ -2434,6 +2589,7 @@ def analyze_title_search(
         "provider": res.get("provider") or chosen_provider,
         "instance_id": chosen_instance_id or "",
         "instance_name": runtime["effective_instance_name"],
+        "effective_model": runtime["effective_model"] or res.get("model") or "",
         "model": res.get("model") or "",
         "latency_ms": elapsed_ms,
         "usage": res.get("usage"),
