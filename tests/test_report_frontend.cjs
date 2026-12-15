@@ -1933,7 +1933,7 @@ test("AI V3.3 provider multi-model normalization, add/dedup/set-default, fetch i
               code: "model_in_use",
               error: "模型正在被业务场景使用",
               conflicts: [
-                { scene: "review_sentiment", scene_name: "评价情感判定", instance_id: "sf_1", model: "qwen-2.5-7b" },
+                { scene: "review_sentiment", scene_label: "评价情感判定（服务器标签）", instance_id: "sf_1", model: "qwen-2.5-7b" },
               ],
             }),
           };
@@ -2017,7 +2017,7 @@ test("AI V3.3 provider multi-model normalization, add/dedup/set-default, fetch i
 
   // Conflict box displays affected scene + model and offers one-click reset to channel default
   const conflictBox = modal.querySelector("#mAiConflictBox");
-  assert.match(conflictBox.innerHTML, /评价情感判定/);
+  assert.match(conflictBox.innerHTML, /评价情感判定（服务器标签）/);
   assert.match(conflictBox.innerHTML, /qwen-2\.5-7b/);
   assert.match(conflictBox.innerHTML, /将受影响场景切回「跟随渠道默认」并保存/);
 
@@ -2116,6 +2116,7 @@ test("AI V3.3 scene modal dropdown linkage, channel-switch reset, legacy custom 
             ok: true,
             instance_name: body.instance_id === "oai_2" ? "OpenAI 官方" : "硅基流动",
             effective_model: body.model || (body.instance_id === "oai_2" ? "gpt-4o-mini" : "deepseek-v3"),
+            using_default_model: body.scene_id === "title_search",
             model: body.model || (body.instance_id === "oai_2" ? "gpt-4o-mini" : "deepseek-v3"),
             latency_ms: 215,
             reply_preview: "OK",
@@ -2171,12 +2172,21 @@ test("AI V3.3 scene modal dropdown linkage, channel-switch reset, legacy custom 
   reviewBinding.dispatch("change");
   assert.equal(reviewModel.value, "");
   assert.match(reviewModel.innerHTML, /跟随渠道默认（当前为 gpt-4o-mini）/);
+  await modal.querySelector("#mAiTestReviewScene").handlers.click();
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(testPayloads[1], { scene_id: "review_sentiment", instance_id: "oai_2", model: "" });
+  assert.doesNotMatch(modal.querySelector("#mAiReviewSceneResult").textContent, /（渠道默认）/);
 });
 
 test("watched reviews unbound banner, one-click bind dialog (probe/bind/auto-fetch), 409 binding_required, and empty-card primary button", async () => {
   let bound = false;
   let probeMatched = false;
+  let bridgeBusy = false;
+  let bindConflict = false;
+  let releaseFirstProbe;
+  const firstProbe = new Promise((resolve) => { releaseFirstProbe = resolve; });
   let fetchMode = "ok";
+  const binding = { shop: "测试店铺", uid_masked: "22…5579", bound_at: "2026-12-15T12:30:00+08:00" };
   const ui = app({
     interactiveDom: true,
     watched: [{ item_id: "1001", title: "主推商品A", alias: "A款" }],
@@ -2194,17 +2204,23 @@ test("watched reviews unbound banner, one-click bind dialog (probe/bind/auto-fet
               running: false,
               last_sync_at: null,
               bound,
-              binding: bound ? { uid_masked: "22…5579", shop_name: "测试店铺" } : null,
+              binding: bound ? binding : null,
             },
             counts: { unhandled_actionable: 0, by_item: { "1001": 0 } },
           }),
         };
       }
       if (endpoint === "/api/reviews/config" && method === "GET") {
-        return { ok: true, status: 200, json: async () => ({ shop: "测试店铺", enabled: false, bound }) };
+        return { ok: true, status: 200, json: async () => ({
+          shop: "测试店铺", enabled: false, bound, binding: bound ? binding : null,
+        }) };
       }
       if (endpoint === "/api/reviews/bind/probe" && method === "POST") {
         assert.deepEqual(body, { shop: "测试店铺" });
+        await firstProbe;
+        if (bridgeBusy) {
+          return { ok: true, status: 200, json: async () => ({ matched: false, code: "bridge_busy" }) };
+        }
         if (!probeMatched) {
           return {
             ok: true,
@@ -2214,6 +2230,7 @@ test("watched reviews unbound banner, one-click bind dialog (probe/bind/auto-fet
               code: "shop_mismatch",
               bridge_version: "1.2.0",
               detected_shop: "其他测试店",
+              detected_account: "其他测试店",
               uid_masked: "99…0001",
             }),
           };
@@ -2225,17 +2242,23 @@ test("watched reviews unbound banner, one-click bind dialog (probe/bind/auto-fet
             matched: true,
             bridge_version: "1.2.0",
             detected_shop: "测试店铺",
+            detected_account: "测试店铺:十月",
             uid_masked: "22…5579",
           }),
         };
       }
       if (endpoint === "/api/reviews/bind" && method === "POST") {
         assert.deepEqual(body, { shop: "测试店铺" });
+        if (bindConflict) {
+          return { ok: false, status: 409, json: async () => ({
+            code: "binding_conflict", detected_shop: "测试店铺", detected_account: "测试店铺:新账号",
+          }) };
+        }
         bound = true;
         return {
           ok: true,
           status: 200,
-          json: async () => ({ ok: true, bound: true, binding: { uid_masked: "22…5579", shop_name: "测试店铺" } }),
+          json: async () => ({ ok: true, bound: true, binding }),
         };
       }
       if (endpoint === "/api/reviews/fetch" && method === "POST") {
@@ -2268,25 +2291,50 @@ test("watched reviews unbound banner, one-click bind dialog (probe/bind/auto-fet
   assert.doesNotMatch(unboundHtml, /右上角/);
 
   // Clicking banner button opens bind dialog, probes, and shows Chinese troubleshooting on mismatch
-  await ui.node("reviewsBindBannerBtn").handlers.click();
+  const timersBefore = ui.pendingTimers.length;
+  const probing = ui.node("reviewsBindBannerBtn").handlers.click();
+  assert.match(ui.node("reviewBindDialogBody").innerHTML, /正在检测取数桥（最长约 30 秒）/);
+  assert.equal(ui.node("reviewBindConfirmBtn").disabled, true);
+  assert.equal(ui.pendingTimers.length, timersBefore);
+  releaseFirstProbe();
+  await probing;
   assert.equal(ui.node("reviewBindDialog").open, true);
   assert.match(ui.node("reviewBindDialogBody").innerHTML, /1\.2\.0/);
   assert.match(ui.node("reviewBindDialogBody").innerHTML, /其他测试店/);
+  assert.doesNotMatch(ui.node("reviewBindDialogBody").innerHTML, /检测到登录账号/);
   assert.match(ui.node("reviewBindDialogBody").innerHTML, /与看板店铺不一致/);
   assert.doesNotMatch(ui.node("reviewBindDialogBody").innerHTML, /shop_mismatch/);
   assert.equal(ui.node("reviewBindConfirmBtn").disabled, true);
+
+  bridgeBusy = true;
+  await ui.node("reviewBindReprobeBtn").handlers.click();
+  assert.match(ui.node("reviewBindDialogBody").innerHTML, /取数桥正被其他采集任务占用/);
+  assert.doesNotMatch(ui.node("reviewBindDialogBody").innerHTML, /bridge_busy/);
+  bridgeBusy = false;
 
   // Re-probe after switching Qianniu shop -> matched: true enables confirm button
   probeMatched = true;
   await ui.node("reviewBindReprobeBtn").handlers.click();
   assert.match(ui.node("reviewBindDialogBody").innerHTML, /22…5579/);
+  assert.match(ui.node("reviewBindDialogBody").innerHTML, /检测到登录账号[\s\S]*测试店铺:十月/);
   assert.match(ui.node("reviewBindDialogBody").innerHTML, /校验通过/);
   assert.equal(ui.node("reviewBindConfirmBtn").disabled, false);
 
+  bindConflict = true;
+  await ui.node("reviewBindConfirmBtn").handlers.click();
+  assert.match(ui.node("reviewBindDialogBody").innerHTML, /与现有店铺配置冲突/);
+  assert.match(ui.node("reviewBindDialogBody").innerHTML, /测试店铺:新账号/);
+  assert.doesNotMatch(ui.node("reviewBindDialogBody").innerHTML, /binding_conflict|测试店铺:十月/);
+  assert.equal(ui.node("reviewBindConfirmBtn").disabled, true);
+  assert.ok(!ui.requests.some((r) => r.endpoint === "/api/reviews/fetch"));
+
   // Confirm binding -> calls /api/reviews/bind, updates status bar with masked UID, and auto-triggers /api/reviews/fetch
+  bindConflict = false;
+  await ui.node("reviewBindReprobeBtn").handlers.click();
   await ui.node("reviewBindConfirmBtn").handlers.click();
   assert.equal(ui.node("reviewBindDialog").open, false);
   assert.match(ui.html(), /已绑定 <strong>22…5579<\/strong>/);
+  assert.match(ui.html(), /title="已绑定千牛店铺：测试店铺 · 绑定时间 2026-12-15 12:30"/);
   assert.ok(ui.requests.some((r) => r.endpoint === "/api/reviews/bind" && r.method === "POST"));
   assert.ok(ui.requests.some((r) => r.endpoint === "/api/reviews/fetch" && r.method === "POST"));
   assert.ok(ui.toasts.some((t) => t.className.includes("is-success") && t.html.includes("绑定成功")));
@@ -2314,6 +2362,8 @@ test("reviewStatusMessage translates all error codes without raw English leakage
   const requiredCodes = [
     "binding_required",
     "bridge_unavailable",
+    "bridge_busy",
+    "binding_conflict",
     "bridge_upgrade_required",
     "not_logged_in",
     "shop_mismatch",

@@ -5226,7 +5226,8 @@
     const formatTestSuccess = (res, { fallbackInstanceName = "", requestedModel = "" } = {}) => {
       const instName = res?.instance_name || fallbackInstanceName || lastLabel(res);
       const effModel = res?.effective_model || res?.model || "";
-      const usedDefault = !String(requestedModel || "").trim() || Boolean(res?.used_default_model || res?.model_source === "channel_default");
+      const usedDefault = res?.using_default_model
+        ?? (!String(requestedModel || "").trim() || Boolean(res?.used_default_model || res?.model_source === "channel_default"));
       const modelDisplay = effModel ? `${effModel}${usedDefault ? "（渠道默认）" : ""}` : "";
       const target = [instName, modelDisplay].filter(Boolean).join(" / ");
       return [
@@ -5615,7 +5616,7 @@
 
     const renderConflictItemsHtml = (conflicts) => (Array.isArray(conflicts) ? conflicts : []).map((conflict) => {
       const sid = String(conflict?.scene || conflict?.scene_id || "").trim();
-      const sName = conflict?.scene_name || sceneNameById(sid);
+      const sName = conflict?.scene_label || conflict?.scene_name || sceneNameById(sid);
       const modelName = conflict?.model || conflict?.requested_model || "";
       return `<li><strong>${esc(sName)}</strong>${modelName ? `：正在独立指定 <code>${esc(modelName)}</code>` : "：正在使用待移除模型"}</li>`;
     }).join("");
@@ -5710,7 +5711,7 @@
               <span class="badge" id="mAiModelsCount">共 ${draftModels.length} 个</span>
             </div>
             <div class="ai-model-add-bar">
-              <input class="input" id="mAiModelInput" aria-label="输入模型 ID" maxlength="120" placeholder="输入模型 ID，回车或点 + 添加" />
+              <input class="input" id="mAiModelInput" aria-label="输入模型 ID" maxlength="128" placeholder="输入模型 ID，回车或点 + 添加" />
               <button type="button" class="btn" id="mAiAddModelBtn">+ 添加</button>
               <button type="button" class="btn btn-ghost" id="mAiFetchModels">拉取接口模型</button>
             </div>
@@ -9034,6 +9035,8 @@
     risk: "千牛触发风控，请确认页面状态后重试",
     identity_unverified: "店铺身份未核验，请确认账号绑定后重试",
     binding_required: "当前店铺尚未绑定千牛取数账号，请先完成绑定后再刷新评价",
+    binding_conflict: "千牛绑定与现有店铺配置冲突，请核对当前店铺和已有绑定后重试",
+    bridge_busy: "本机取数桥正被其他采集任务占用，请稍后再试",
     bridge_unavailable: "未检测到 Chrome 千牛取数桥连接，请确认浏览器已打开并启用喵助理取数扩展",
     bridge_upgrade_required: "当前 Chrome 千牛取数扩展版本过低，请更新至最新版本后重新检测",
     not_logged_in: "千牛卖家后台尚未登录，请先在 Chrome 中登录千牛后再重试",
@@ -9140,13 +9143,14 @@
       bodyEl.innerHTML = `
         <div class="review-bind-status-box is-loading">
           <span class="badge blue">检测中</span>
-          <span>正在连接 Chrome 千牛取数桥并核验店铺「${esc(shop || "当前店铺")}」的登录状态...</span>
+          <span>正在检测取数桥（最长约 30 秒），核验店铺「${esc(shop || "当前店铺")}」的千牛登录状态。</span>
         </div>`;
       return;
     }
 
     const version = probe?.bridge_version || probe?.extension_version || probe?.version || "";
     const detectedShop = probe?.detected_shop || probe?.shop_name || probe?.qianniu_shop || probe?.login_shop || probe?.binding?.shop_name || "";
+    const detectedAccount = String(probe?.detected_account || "").trim();
     const uidMasked = probe?.uid_masked || probe?.account_masked || probe?.binding?.uid_masked || "";
     const matched = Boolean(probe?.matched);
 
@@ -9173,6 +9177,9 @@
         <div class="review-bind-kv-row"><span>看板目标店铺</span><strong>${esc(shop || "—")}</strong></div>
         <div class="review-bind-kv-row"><span>取数桥扩展版本</span><strong>${esc(version || "未检测到")}</strong></div>
         <div class="review-bind-kv-row"><span>检测到登录店铺</span><strong>${esc(detectedShop || "未检测到")}</strong></div>
+        ${detectedAccount && detectedAccount !== detectedShop
+          ? `<div class="review-bind-kv-row"><span>检测到登录账号</span><strong>${esc(detectedAccount)}</strong></div>`
+          : ""}
         <div class="review-bind-kv-row"><span>脱敏账号</span><strong>${esc(uidMasked || "—")}</strong></div>
       </div>
       ${matched
@@ -9223,9 +9230,9 @@
   }
 
   async function confirmReviewBinding() {
-    if (state.reviewsBindingSaving) return;
+    if (state.reviewsBindingSaving || !state.reviewsBindProbeData?.matched) return;
     state.reviewsBindingSaving = true;
-    renderReviewBindDialogContent({ probe: state.reviewsBindProbeData || { matched: true } });
+    renderReviewBindDialogContent({ probe: state.reviewsBindProbeData });
     try {
       const res = await postJson("/api/reviews/bind", { shop: resolveReviewsShop() });
       const probe = state.reviewsBindProbeData || {};
@@ -9248,8 +9255,9 @@
       state.reviewsBindingSaving = false;
       const code = err?.code || err?.data?.code || "probe_failed";
       const msg = reviewStatusMessage(code, reviewStatusMessage(err?.data?.error || err?.message || "", "绑定失败，请稍后重试"));
+      state.reviewsBindProbeData = { ...state.reviewsBindProbeData, ...err?.data, matched: false };
       renderReviewBindDialogContent({
-        probe: { ...(state.reviewsBindProbeData || {}), matched: false },
+        probe: state.reviewsBindProbeData,
         errorCode: code,
         errorMessage: err?.data?.message || err?.data?.error || "",
       });
@@ -9752,6 +9760,11 @@
     const boundUidMasked = sync.bound === true && sync.binding?.uid_masked
       ? String(sync.binding.uid_masked).trim()
       : "";
+    const boundShop = sync.binding?.shop || sync.binding?.shop_name || "";
+    const boundTitle = [
+      boundShop ? `已绑定千牛店铺：${boundShop}` : "已绑定千牛取数账号",
+      sync.binding?.bound_at ? `绑定时间 ${formatReviewTime(sync.binding.bound_at)}` : "",
+    ].filter(Boolean).join(" · ");
 
     let emptyHint = "当前筛选条件下暂无最新评价";
     if (!watchedList.length) {
@@ -9818,8 +9831,8 @@
             </span>
             <span class="reviews-status-divider"></span>
             <span class="reviews-status-item">上次同步 <strong>${esc(sync.last_sync_at ? formatReviewTime(sync.last_sync_at) : "尚未同步")}</strong></span>
-            ${boundUidMasked
-              ? `<span class="reviews-status-divider"></span><span class="reviews-status-item reviews-binding-pill" id="reviewsBindingInfo" title="${esc(sync.binding?.shop_name ? `已绑定千牛店铺：${sync.binding.shop_name}` : "已绑定千牛取数账号")}">已绑定 <strong>${esc(boundUidMasked)}</strong></span>`
+            ${sync.bound === true
+              ? `<span class="reviews-status-divider"></span><span class="reviews-status-item reviews-binding-pill" id="reviewsBindingInfo" title="${esc(boundTitle)}">已绑定${boundUidMasked ? ` <strong>${esc(boundUidMasked)}</strong>` : ""}</span>`
               : ""}
             ${isSyncing ? `<span class="badge amber">同步中...</span>` : ""}
           </div>
@@ -10099,7 +10112,7 @@
     renderWatchedReviewsDom();
 
     if (state.reviewsSync.running) {
-      startReviewsPolling(false, state.reviewsSync.run_id || "");
+      startReviewsPolling(false, state.reviewsSync.last_run_id || state.reviewsSync.run_id || "");
     }
   }
 
