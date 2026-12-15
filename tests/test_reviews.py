@@ -12,10 +12,11 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import Mock, patch
 from urllib.parse import urlencode
 
-from miao import ai, reviews, schema, server
+from miao import ai, review_bridge, reviews, schema, server
 from miao.collection_lock import collection_is_busy, collection_lock
 from miao.config import CN
 from miao.db import immediate_transaction, read_connection, write_connection
@@ -285,7 +286,12 @@ class ReviewTests(unittest.TestCase):
         reviews.bind_shop(self.path, shop="shop-a", tenant_id="tenant-a", instance_id="replacement")
         with patch("miao.review_bridge.try_acquire_file_lock", return_value=None) as lock:
             live = reviews.ReviewService(self.path)
-            self.assertEqual(self.run_fetch("unbound", live)[1]["last_error"], "binding_required")
+            # 未绑定不再先回 202 再后台静默失败：start() 同步拒绝，不建 run、不碰取数桥
+            with self.assertRaises(reviews.BindingRequired) as refused:
+                live.start("unbound")
+            self.assertEqual(refused.exception.shop, "unbound")
+            self.assertEqual(refused.exception.code, "binding_required")
+            self.assertEqual(self.sql("SELECT * FROM sync_runs"), [])
             lock.assert_not_called()
             self.assertEqual(self.run_fetch("shop-a", live)[1]["last_error"], "bridge_unavailable")
             lock.assert_called_once()
@@ -918,6 +924,384 @@ class ReviewTests(unittest.TestCase):
             self.wait_idle()
         self.assertEqual(self.bridge.calls, [1])
         self.assertEqual(self.sql("SELECT trigger,status FROM sync_runs"), [("manual", "ok")])
+
+
+    # ---- v1.0.40：绑定态、同步 409 预检、一键检测与绑定 ----
+
+    def single_shop_db(self, *, keep_shop="shop-a"):
+        """单店库：一键绑定走 UID 单店模式，要求没有其他店铺配置（keep_shop=None 则清掉全部）。"""
+        with write_connection(self.path) as conn, immediate_transaction(conn):
+            conn.execute("DELETE FROM review_shop_bindings")
+            if keep_shop is None:
+                conn.execute("DELETE FROM watched_items")
+            else:
+                conn.execute("DELETE FROM watched_items WHERE shop<>?", (keep_shop,))
+        return self.path
+
+    def probe_facts(self, **overrides):
+        facts = {"version": "0.10.1", "instance": "inst-1", "uid": "2200000000005579",
+                 "nick": "shop-a", "logged_in": True}
+        facts.update(overrides)
+        return facts
+
+    def binding_rows(self):
+        return self.sql("SELECT shop, tenant_id, instance_id, uid FROM review_shop_bindings ORDER BY shop")
+
+    def test_config_and_list_expose_masked_binding_state(self):
+        http = self.start_http()
+        config = http("/api/reviews/config?shop=shop-a")[1]
+        self.assertTrue(config["bound"])
+        self.assertEqual(config["binding"]["shop"], "shop-a")
+        self.assertIsNotNone(config["binding"]["bound_at"])
+        self.assertEqual(http("/api/reviews?shop=shop-a")[1]["sync"]["binding"], config["binding"])
+        # 未绑定店铺：bound=false、binding=null，两边一致
+        for path in ("/api/reviews/config?shop=unbound", "/api/reviews?shop=unbound"):
+            sync = http(path)[1]["sync"] if "/api/reviews?" in path else http(path)[1]
+            self.assertFalse(sync["bound"])
+            self.assertIsNone(sync["binding"])
+        # UID 单店绑定：只暴露脱敏编号，完整 uid 不出现在任何响应里
+        self.single_shop_db()
+        reviews.bind_shop(self.path, shop="shop-a", uid="2200000000005579", single_shop=True, instance_id="inst-1")
+        for path in ("/api/reviews/config?shop=shop-a", "/api/reviews?shop=shop-a"):
+            status, payload = http(path)
+            self.assertEqual(status, 200)
+            sync = payload["sync"] if "sync" in payload else payload
+            self.assertTrue(sync["bound"])
+            self.assertEqual(sync["binding"]["uid_masked"], "22…5579")
+            self.assertNotIn("2200000000005579", json.dumps(payload))
+
+    def test_mask_uid_shapes_never_reveal_the_full_uid(self):
+        self.assertEqual(reviews._mask_uid("2200000000005579"), "22…5579")
+        self.assertEqual(reviews._mask_uid("1234567"), "12…4567")
+        self.assertEqual(reviews._mask_uid("abc"), "…bc")
+        self.assertEqual(reviews._mask_uid("ab"), "…")
+        self.assertEqual(reviews._mask_uid(""), "")
+        for raw in ("2200000000005579", "1234567", "abc"):
+            self.assertNotEqual(reviews._mask_uid(raw), raw)
+
+    def test_fetch_without_binding_returns_sync_409_before_any_run(self):
+        http = self.start_http()
+        status, payload = http("/api/reviews/fetch", {"shop": "unbound"})
+        self.assertEqual(status, 409)
+        self.assertEqual(payload, {"error": "当前店铺尚未绑定千牛账号，请先完成绑定",
+                                   "code": "binding_required", "shop": "unbound"})
+        self.assertEqual(self.sql("SELECT * FROM sync_runs"), [])
+        self.assertEqual(self.bridge.opens, [])
+        # 绑定校验在采集锁之前：锁被占着也应先报 binding_required
+        with patch("miao.reviews.try_acquire_collection_lock", return_value=None):
+            self.assertEqual(http("/api/reviews/fetch", {"shop": "unbound"})[1]["code"], "binding_required")
+
+    def test_bind_probe_reports_match_and_each_failure_code(self):
+        http = self.start_http()
+        with patch("miao.review_bridge.probe_bridge", return_value=self.probe_facts()) as probe:
+            status, payload = http("/api/reviews/bind/probe", {"shop": "shop-a"})
+        self.assertEqual(status, 200)
+        self.assertEqual(payload, {
+            "ok": True, "shop": "shop-a", "matched": True, "bridge_version": "0.10.1",
+            "detected_shop": "shop-a", "detected_account": "shop-a", "uid_masked": "22…5579", "code": None,
+            "message": "已检测到取数桥 0.10.1，当前登录店铺「shop-a」与目标一致，可确认绑定。",
+        })
+        self.assertNotIn("2200000000005579", json.dumps(payload))
+        probe.assert_called_once()
+
+        cases = [
+            (review_bridge.BridgeProbeError("bridge_unavailable"), "bridge_unavailable", "未检测到取数桥连接"),
+            (review_bridge.BridgeProbeError("bridge_busy"), "bridge_busy", "占用"),
+            (review_bridge.BridgeProbeError("bridge_upgrade_required", "0.10.0"), "bridge_upgrade_required",
+             "当前版本 0.10.0，需要 >= 0.10.1"),
+            (review_bridge.BridgeProbeError("probe_failed"), "probe_failed", "探测失败"),
+        ]
+        for error, code, message in cases:
+            with self.subTest(code=code), patch("miao.review_bridge.probe_bridge", side_effect=error):
+                status, payload = http("/api/reviews/bind/probe", {"shop": "shop-a"})
+                self.assertEqual(status, 200)
+                self.assertFalse(payload["ok"])
+                self.assertFalse(payload["matched"])
+                self.assertEqual(payload["code"], code)
+                self.assertIn(message, payload["message"])
+                self.assertIsNone(payload["uid_masked"])
+        with patch("miao.review_bridge.probe_bridge", side_effect=review_bridge.BridgeProbeError(
+                "bridge_upgrade_required", "0.10.0")):
+            self.assertEqual(http("/api/reviews/bind/probe", {"shop": "shop-a"})[1]["bridge_version"], "0.10.0")
+
+        with patch("miao.review_bridge.probe_bridge",
+                   return_value=self.probe_facts(logged_in=False, uid="", nick="")):
+            payload = http("/api/reviews/bind/probe", {"shop": "shop-a"})[1]
+        self.assertEqual((payload["code"], payload["matched"]), ("not_logged_in", False))
+        self.assertIn("请先在浏览器登录千牛", payload["message"])
+        with patch("miao.review_bridge.probe_bridge", return_value=self.probe_facts(nick="别的旗舰店")):
+            payload = http("/api/reviews/bind/probe", {"shop": "shop-a"})[1]
+        self.assertEqual(payload["code"], "shop_mismatch")
+        self.assertEqual(payload["detected_shop"], "别的旗舰店")
+        self.assertIn("当前浏览器登录的是「别的旗舰店」，与目标店铺「shop-a」不一致", payload["message"])
+        # 探测不写库
+        self.assertEqual(self.binding_rows(), [("shop-a", "tenant-a", "chrome-a", None),
+                                               ("shop-b", "tenant-b", "chrome-b", None)])
+
+    def test_qianniu_sub_account_matches_its_main_shop_and_similar_shops_are_refused(self):
+        """现场证据：千牛登录子账号「索利诺旗舰店:十月」时，主账号仍是「索利诺旗舰店」。"""
+        shop = "索利诺旗舰店"
+        self.assertEqual(reviews._account_parts("索利诺旗舰店:十月"), (shop, "十月"))
+        self.assertEqual(reviews._account_parts("索利诺旗舰店：十月"), (shop, "十月"))
+        self.assertEqual(reviews._account_parts(shop), (shop, None))
+        for nick in (shop, f"{shop}:十月", f"{shop}：十月", f"{shop} "):
+            with self.subTest(match=nick):
+                self.assertTrue(reviews._shop_matches(shop, nick))
+        for nick in (f"{shop}2:十月", f"{shop}二店:十月", "他店:十月", f"{shop}:", f"{shop}旗舰店", "", None,
+                     f" {shop}:"):
+            with self.subTest(refuse=nick):
+                self.assertFalse(reviews._shop_matches(shop, nick))
+
+        http = self.start_http()
+        self.single_shop_db(keep_shop=None)     # 该店名还没有关注商品，只留单店环境
+        with patch("miao.review_bridge.probe_bridge", return_value=self.probe_facts(
+                nick=f"{shop}:十月", uid="2200000000001694")):
+            status, payload = http("/api/reviews/bind/probe", {"shop": shop})
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["ok"])
+        self.assertTrue(payload["matched"])
+        self.assertEqual(payload["detected_shop"], shop)                  # 主店铺名
+        self.assertEqual(payload["detected_account"], f"{shop}:十月")      # 登录账号全名
+        self.assertEqual(payload["uid_masked"], "22…1694")
+        self.assertEqual(payload["message"],
+                         f"已检测到取数桥 0.10.1，当前登录店铺「{shop}」（登录账号「{shop}:十月」）与目标一致，可确认绑定。")
+        self.assertNotIn("2200000000001694", json.dumps(payload))
+
+        # 前缀相似的其他店铺必须拒绝，且不写库
+        for nick in (f"{shop}2:十月", f"{shop}二店:十月", "他店:十月"):
+            with self.subTest(probe_refuse=nick), patch("miao.review_bridge.probe_bridge",
+                                                        return_value=self.probe_facts(nick=nick)):
+                status, payload = http("/api/reviews/bind/probe", {"shop": shop})
+                self.assertEqual(status, 200)
+                self.assertFalse(payload["ok"])
+                self.assertEqual(payload["code"], "shop_mismatch")
+                self.assertEqual(payload["detected_account"], nick)
+                self.assertEqual(payload["detected_shop"], nick.split(":")[0])
+                self.assertIn(f"当前浏览器登录的是「{nick}」，与目标店铺「{shop}」不一致", payload["message"])
+                status, refused = http("/api/reviews/bind", {"shop": shop})
+                self.assertEqual(status, 409)
+                self.assertEqual(refused["code"], "shop_mismatch")
+                self.assertEqual(refused["detected_account"], nick)
+                self.assertEqual(self.binding_rows(), [])
+
+        # 子账号可以完成绑定，之后 config 显示脱敏编号
+        with patch("miao.review_bridge.probe_bridge", return_value=self.probe_facts(
+                nick=f"{shop}:十月", uid="2200000000001694")):
+            status, bound = http("/api/reviews/bind", {"shop": shop})
+        self.assertEqual(status, 200)
+        self.assertTrue(bound["bound"])
+        self.assertEqual(bound["binding"]["uid_masked"], "22…1694")
+        self.assertEqual(self.binding_rows(), [(shop, None, "inst-1", "2200000000001694")])
+
+    def test_bind_endpoint_writes_masked_binding_and_clears_binding_error(self):
+        http = self.start_http()
+        self.single_shop_db()
+        with write_connection(self.path) as conn, immediate_transaction(conn):
+            conn.execute("INSERT INTO review_sync_state(shop, enabled) VALUES('shop-a', 1)")
+            conn.execute("INSERT INTO sync_runs(run_id, job_id, trigger, started_at, status, summary) "
+                         "VALUES('old-run', 'review', 'manual', ?, 'error', 'binding_required')", (self.time(),))
+            conn.execute("UPDATE review_sync_state SET last_run_id='old-run' WHERE shop='shop-a'")
+        self.assertEqual(http("/api/reviews/config?shop=shop-a")[1]["last_error"], "binding_required")
+
+        with patch("miao.review_bridge.probe_bridge", return_value=self.probe_facts()) as probe:
+            status, payload = http("/api/reviews/bind", {"shop": "shop-a"})
+        self.assertEqual(status, 200)
+        probe.assert_called_once()
+        self.assertEqual(payload["ok"], True)
+        self.assertEqual(payload["shop"], "shop-a")
+        self.assertTrue(payload["bound"])
+        self.assertEqual(payload["binding"]["shop"], "shop-a")
+        self.assertEqual(payload["binding"]["uid_masked"], "22…5579")
+        self.assertIsNotNone(payload["binding"]["bound_at"])
+        self.assertEqual(payload["message"], "已完成「shop-a」千牛店铺绑定")
+        self.assertNotIn("2200000000005579", json.dumps(payload))
+        self.assertEqual(self.binding_rows(), [("shop-a", None, "inst-1", "2200000000005579")])
+        after = http("/api/reviews/config?shop=shop-a")[1]
+        self.assertTrue(after["bound"])
+        self.assertEqual(after["binding"]["uid_masked"], "22…5579")
+        self.assertIsNone(after["last_error"])
+        self.assertEqual(http("/api/reviews?shop=shop-a")[1]["sync"]["bound"], True)
+
+    def test_bind_then_fetch_is_accepted_and_collects(self):
+        http = self.start_http()
+        self.single_shop_db()
+        self.bridge.load([[row("fresh")]])
+        with patch("miao.review_bridge.probe_bridge", return_value=self.probe_facts(
+                uid="shared-operator", instance="chrome-a")):
+            self.assertEqual(http("/api/reviews/bind", {"shop": "shop-a"})[0], 200)
+        status, accepted = http("/api/reviews/fetch", {"shop": "shop-a"})
+        self.assertEqual(status, 202)
+        self.assertEqual(accepted["accepted"], True)
+        self.assertEqual(accepted["shop"], "shop-a")
+        self.wait_idle()
+        self.assertEqual(self.sql("SELECT status FROM sync_runs WHERE run_id=?", (accepted["run_id"],)), [("ok",)])
+        self.assertEqual(self.sql("SELECT feed_id FROM watched_reviews"), [("fresh",)])
+
+    def test_bind_refuses_mismatch_low_version_not_logged_in_and_conflicts(self):
+        http = self.start_http()
+        self.single_shop_db()
+        cases = [
+            ("shop_mismatch", self.probe_facts(nick="别的旗舰店"), "shop_mismatch", "不一致"),
+            ("not_logged_in", self.probe_facts(logged_in=False, uid="", nick=""), "not_logged_in", "登录千牛"),
+        ]
+        for label, facts, code, message in cases:
+            with self.subTest(case=label), patch("miao.review_bridge.probe_bridge", return_value=facts):
+                status, payload = http("/api/reviews/bind", {"shop": "shop-a"})
+                self.assertEqual(status, 409)
+                self.assertFalse(payload["ok"])
+                self.assertEqual(payload["code"], code)
+                self.assertEqual(payload["error"], payload["message"])
+                self.assertIn(message, payload["message"])
+                self.assertIn("bridge_version", payload)
+                self.assertIn("detected_shop", payload)
+                self.assertIn("uid_masked", payload)
+                self.assertEqual(self.binding_rows(), [])
+        with patch("miao.review_bridge.probe_bridge", side_effect=review_bridge.BridgeProbeError(
+                "bridge_upgrade_required", "0.10.0")):
+            status, payload = http("/api/reviews/bind", {"shop": "shop-a"})
+        self.assertEqual((status, payload["code"], payload["bridge_version"]), (409, "bridge_upgrade_required", "0.10.0"))
+        self.assertIn("当前版本 0.10.0，需要 >= 0.10.1", payload["message"])
+        self.assertEqual(self.binding_rows(), [])
+
+        # 已有别的店铺配置时，UID 单店绑定被拒（单店防串店红线）
+        with write_connection(self.path) as conn, immediate_transaction(conn):
+            conn.execute("INSERT INTO watched_items(shop, item_id, enabled, added_at) VALUES('shop-b', 'item-a', 1, ?)",
+                         (self.time(),))
+        with patch("miao.review_bridge.probe_bridge", return_value=self.probe_facts()):
+            status, payload = http("/api/reviews/bind", {"shop": "shop-a"})
+        self.assertEqual(status, 409)
+        self.assertEqual(payload["code"], "binding_conflict")
+        self.assertIn("存在其他店铺", payload["message"])
+        self.assertEqual(self.binding_rows(), [])
+        # 已绑定同一 uid 的店铺可以重新绑定（幂等），换一个 uid 则拒绝
+        with write_connection(self.path) as conn, immediate_transaction(conn):
+            conn.execute("DELETE FROM watched_items WHERE shop='shop-b'")
+        with patch("miao.review_bridge.probe_bridge", return_value=self.probe_facts()):
+            self.assertEqual(http("/api/reviews/bind", {"shop": "shop-a"})[0], 200)
+        with patch("miao.review_bridge.probe_bridge", return_value=self.probe_facts(uid="2299999999999999")):
+            status, payload = http("/api/reviews/bind", {"shop": "shop-a"})
+        self.assertEqual((status, payload["code"]), (409, "binding_conflict"))
+        self.assertEqual(self.binding_rows(), [("shop-a", None, "inst-1", "2200000000005579")])
+
+    def test_bind_endpoints_reject_unknown_fields_and_bad_shop(self):
+        http = self.start_http()
+        for path in ("/api/reviews/bind", "/api/reviews/bind/probe"):
+            with self.subTest(path=path):
+                self.assertEqual(http(path, {"shop": "shop-a", "uid": "forged-uid"})[0], 400)
+                self.assertEqual(http(path, {})[0], 400)
+                self.assertEqual(http(path, {"shop": "shop-a\n"})[0], 400)
+                self.assertEqual(http(path + "?shop=shop-a", {"shop": "shop-a"})[0], 400)
+                self.assertEqual(http(path, raw=b"{broken")[0], 400)
+        self.assertEqual(self.bridge.opens, [])
+
+
+class ReviewBridgeProbeTests(unittest.TestCase):
+    """取数桥只读探测：走真实本机 HTTP 协议，但插件是离线替身，不联网、不开页面。"""
+
+    EXTENSION = "gifdenhgccikkfbodclkdbohicghfhco"
+
+    def setUp(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.lock_path = Path(tmp) / "bridge.lock"
+        self.addCleanup(patch.stopall)
+        patch.object(review_bridge, "_lock_path", return_value=self.lock_path).start()
+
+    def isolate_ports(self, captured=None):
+        """把探测监听绑到临时端口：既不用 47831-47840，也不让本机真实的浏览器扩展接进来。"""
+        real_init = review_bridge._BridgeServer.__init__
+
+        def init(server, instance_id, ports=review_bridge._PORTS, *, probe=False):
+            real_init(server, instance_id, ports=(0,), probe=probe)
+            if captured is not None:
+                captured["server"] = server
+
+        patch.object(review_bridge._BridgeServer, "__init__", init).start()
+
+    def start_probe(self, timeout=10):
+        captured = {}
+        self.isolate_ports(captured)
+        pool = ThreadPoolExecutor(max_workers=1)
+        self.addCleanup(pool.shutdown)
+        return pool.submit(review_bridge.probe_bridge, timeout=timeout), captured
+
+    def extension_request(self, port, path, *, data=None, extension=None):
+        conn = HTTPConnection("127.0.0.1", port, timeout=3)
+        try:
+            headers = {"X-Dmp-Bridge": extension or self.EXTENSION}
+            conn.request("GET" if data is None else "POST", path,
+                         body=None if data is None else json.dumps(data), headers=headers)
+            response = conn.getresponse()
+            raw = response.read()
+            return response.status, json.loads(raw) if raw else None
+        finally:
+            conn.close()
+
+    def wait_port(self, captured):
+        for _ in range(500):
+            server = captured.get("server")
+            if server is not None and server.server_port:
+                return server.server_port
+            time.sleep(0.01)
+        self.fail("probe bridge never started")
+
+    def answer_probe(self, captured, *, version="0.10.1", instance="inst-9", account=None, reply_version=None):
+        port = self.wait_port(captured)
+        query = f"?v={version}&i={instance}"
+        status, hello = self.extension_request(port, "/hello" + query)
+        if status != 200:
+            return port, status, None
+        status, job = self.extension_request(port, "/next" + query + "&wait=5")
+        self.assertEqual(status, 200)
+        payload = {"id": job["id"], "instance": instance, "version": reply_version or version, "journal": [],
+                   "accounts": {}, "browser": "Chrome 131",
+                   "current": {"taobao": account if account is not None else {
+                       "label": "淘宝/天猫", "nick": "shop-a", "uid": "2200000000005579", "loggedIn": True}}}
+        self.assertEqual(self.extension_request(port, "/result", data=payload), (200, {}))
+        return port, status, job
+
+    def test_probe_reads_version_and_logged_in_account_from_hello_and_journal(self):
+        queued, captured = self.start_probe()
+        port, _, job = self.answer_probe(captured)
+        self.assertEqual(job, {"journal": True, "id": job["id"], "to": "inst-9"})
+        self.assertEqual(queued.result(timeout=5), {
+            "version": "0.10.1", "instance": "inst-9", "uid": "2200000000005579",
+            "nick": "shop-a", "logged_in": True,
+        })
+        self.assertEqual(captured["server"].instance_id, "inst-9")
+
+    def test_probe_reports_not_logged_in_without_any_uid(self):
+        queued, captured = self.start_probe()
+        self.answer_probe(captured, account={"label": "淘宝/天猫", "nick": "", "uid": "", "loggedIn": False})
+        facts = queued.result(timeout=5)
+        self.assertEqual((facts["uid"], facts["nick"], facts["logged_in"]), ("", "", False))
+
+    def test_probe_rejects_old_extension_and_reports_its_version(self):
+        queued, captured = self.start_probe()
+        port = self.wait_port(captured)
+        status, _ = self.extension_request(port, "/hello?v=0.10.0&i=inst-9")
+        self.assertEqual(status, 426)
+        with self.assertRaises(review_bridge.BridgeProbeError) as caught:
+            queued.result(timeout=5)
+        self.assertEqual((caught.exception.code, caught.exception.version), ("bridge_upgrade_required", "0.10.0"))
+        self.assertEqual(captured["server"].rejected_version, "0.10.0")
+
+    def test_probe_without_extension_and_while_bridge_is_busy(self):
+        self.isolate_ports()      # 不让本机真实扩展接进来，这条用例要的就是「没人应答」
+        with self.assertRaises(review_bridge.BridgeProbeError) as caught:
+            review_bridge.probe_bridge(timeout=0.3)
+        self.assertEqual(caught.exception.code, "bridge_unavailable")
+        lease = review_bridge.try_acquire_file_lock(self.lock_path)
+        self.addCleanup(lease.close)
+        with self.assertRaises(review_bridge.BridgeProbeError) as caught:
+            review_bridge.probe_bridge(timeout=0.3)
+        self.assertEqual(caught.exception.code, "bridge_busy")
+
+    def test_probe_never_opens_a_page_or_asks_for_a_cookie(self):
+        # 探测只发 journal 任务：不带 launch / cookie / url，插件不会打开任何页面或请求千牛接口
+        queued, captured = self.start_probe()
+        _, _, job = self.answer_probe(captured)
+        self.assertEqual(set(job) - {"id", "to"}, {"journal"})
+        queued.result(timeout=5)
 
 
 if __name__ == "__main__":
