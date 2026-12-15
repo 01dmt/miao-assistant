@@ -914,13 +914,20 @@ def make_handler(
             parsed = urlparse(self.path)
             path = parsed.path
             try:
-                if path in ("/api/reviews/fetch", "/api/reviews/handle", "/api/reviews/handle_all", "/api/reviews/config"):
+                if path in ("/api/reviews/fetch", "/api/reviews/handle", "/api/reviews/handle_all", "/api/reviews/config",
+                            "/api/reviews/bind", "/api/reviews/bind/probe"):
                     if parsed.query or not 0 < int(self.headers.get("Content-Length") or "0") <= 131072:
                         raise ValueError("无效的评价请求")
                     body = self._read_json()
                     if path == "/api/reviews/fetch":
                         fields = reviews.body_fields(body, {"shop"})
                         self._send_json(review_service.start(fields["shop"]), HTTPStatus.ACCEPTED)
+                    elif path == "/api/reviews/bind/probe":
+                        fields = reviews.body_fields(body, {"shop"})
+                        self._send_json(reviews.probe_binding(fields["shop"]))
+                    elif path == "/api/reviews/bind":
+                        fields = reviews.body_fields(body, {"shop"})
+                        self._send_json(reviews.bind_shop_from_bridge(db_path, fields["shop"]))
                     elif path == "/api/reviews/handle":
                         fields = reviews.body_fields(body, {"shop", "feed_id", "rate_type", "handled"})
                         self._send_json(reviews.handle(db_path, **fields))
@@ -1223,6 +1230,10 @@ def make_handler(
                     self._send_json({"error": f"未知接口：{path}"}, HTTPStatus.NOT_FOUND)
             except reviews.ReviewNotFound as exc:
                 self._send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+            except reviews.BindingRequired as exc:
+                self._send_json({"error": str(exc), "code": exc.code, "shop": exc.shop}, HTTPStatus.CONFLICT)
+            except reviews.BindingRefused as exc:
+                self._send_json(exc.payload, HTTPStatus.CONFLICT)
             except CollectionBusy as exc:
                 self._send_json({"error": str(exc), "code": "collection_busy"}, HTTPStatus.CONFLICT)
             except ValueError as exc:

@@ -30,6 +30,7 @@ from .reviews import (
 )
 
 _MIN_VERSION = (0, 10, 1)
+MIN_VERSION_TEXT = ".".join(map(str, _MIN_VERSION))
 _PORTS = range(47831, 47841)
 _EXTENSION_IDS = {"gifdenhgccikkfbodclkdbohicghfhco", "ecahndljpkaakkjofejgcjnikikcemni"}
 _QN = "https://qn.taobao.com/robots.txt"
@@ -42,6 +43,17 @@ _TOKEN_CODES = {"FAIL_SYS_TOKEN_EMPTY", "FAIL_SYS_TOKEN_EXPIRED", "FAIL_SYS_TOKE
 _RISK_CODES = RISK_CODES | {"FAIL_SYS_ILLEGAL_ACCESS", "FAIL_SYS_USER_VALIDATE2"}
 _REQUEST_TIMEOUT = 60
 _MAX_RESULT_BYTES = 8 * 1024 * 1024
+# 探测要等插件自己找上门：插件空闲 10 分钟后改成 30 秒闹钟，所以至少留一个闹钟周期
+_PROBE_TIMEOUT = 30.0
+
+
+class BridgeProbeError(RuntimeError):
+    """探测失败原因码；只带固定代码和版本号，不带原始 token / cookie / 内部细节。"""
+
+    def __init__(self, code: str, version: str | None = None):
+        self.code = code
+        self.version = version
+        super().__init__(code)
 
 
 def _json(value: object) -> str:
@@ -150,13 +162,20 @@ class _BridgeHandler(BaseHTTPRequestHandler):
         if url.path not in {"/hello", "/next"}:
             return self._reply(404)
         query = parse_qs(url.query)
-        if query.get("i") != [self.server.instance_id]:
+        announced = query.get("i", [""])[0]
+        if self.server.instance_id is None:
+            # 探测模式：还没绑定，不知道该认哪个实例编号，第一次 hello 报上来的就认它
+            if url.path != "/hello" or not _valid_key(announced):
+                return self._reply(404)
+            self.server.adopt(announced)
+        if announced != self.server.instance_id:
             return self._reply(404)
-        if not _supported(query.get("v", [""])[0]):
-            self.server.reject_version(extension)
+        version = query.get("v", [""])[0]
+        if not _supported(version):
+            self.server.reject_version(extension, version)
             return self._reply(426)
         if url.path == "/hello":
-            if not self.server.handshake(extension):
+            if not self.server.handshake(extension, version):
                 return self._reply(409)
             return self._reply(200, {"app": "qianniu-cli", "version": 1})
         if extension != self.server.extension:
@@ -198,8 +217,11 @@ class _BridgeServer(ThreadingHTTPServer):
 
     daemon_threads = True
 
-    def __init__(self, instance_id: str, ports=_PORTS):
+    def __init__(self, instance_id: str | None, ports=_PORTS, *, probe: bool = False):
         self.instance_id = instance_id
+        self.probe = probe
+        self.version: str | None = None
+        self.rejected_version: str | None = None
         self.extension: str | None = None
         self._cv = threading.Condition()
         self._job: dict | None = None
@@ -216,17 +238,25 @@ class _BridgeServer(ThreadingHTTPServer):
         else:
             raise ReviewFailure("bridge_unavailable")
 
-    def handshake(self, extension: str) -> bool:
+    def adopt(self, instance_id: str) -> None:
+        """探测模式：认下第一个来敲门的插件实例编号（绑定后按这个编号定向取数）。"""
+        with self._cv:
+            if self.instance_id is None:
+                self.instance_id = instance_id
+
+    def handshake(self, extension: str, version: str | None = None) -> bool:
         with self._cv:
             if self._bad_version or self._closing or self.extension not in (None, extension):
                 return False
             self.extension = extension
+            self.version = version or self.version
             return True
 
-    def reject_version(self, extension: str) -> None:
+    def reject_version(self, extension: str, version: str | None = None) -> None:
         with self._cv:
             if self.extension in (None, extension):
                 self._bad_version = True
+                self.rejected_version = version or self.rejected_version
                 self._cv.notify_all()
 
     def submit(self, job: dict, timeout: float = _REQUEST_TIMEOUT) -> dict:
@@ -253,7 +283,8 @@ class _BridgeServer(ThreadingHTTPServer):
             if self._job is None or self._claimed or self._bad_version or self._closing:
                 return None
             self._claimed = True
-            return self._job
+            # 探测模式在 submit 时还不知道实例编号：交给插件时补上，协议里始终带明确目标
+            return self._job if self._job.get("to") is not None else {**self._job, "to": self.instance_id}
 
     def deliver(self, result: dict) -> bool:
         with self._cv:
@@ -345,6 +376,67 @@ def _lock_path() -> Path:
         base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
         return (Path(base) if base else Path.home() / "AppData" / "Local") / "taobao-cli" / "bridge.lock"
     return Path.home() / ".taobao-cli" / "bridge.lock"
+
+
+def _journal_facts(reply: dict) -> dict:
+    """只从插件的 journal 回包里取需要的字段：版本、实例编号、当前淘宝账号的编号与昵称。
+
+    这条握手不打开页面、不发任何千牛接口请求，也不回传 cookie。
+    """
+    current = reply.get("current")
+    account = current.get("taobao") if isinstance(current, dict) else None
+    if not isinstance(account, dict):
+        raise BridgeProbeError("probe_failed")
+    uid, nick = account.get("uid"), account.get("nick")
+    version, instance = reply.get("version"), reply.get("instance")
+    return {
+        "version": version if isinstance(version, str) else None,
+        "instance": instance if isinstance(instance, str) and _valid_key(instance) else None,
+        "uid": uid if isinstance(uid, str) and _valid_key(uid) else "",
+        "nick": nick if isinstance(nick, str) and _valid_key(nick) else "",
+        "logged_in": bool(account.get("loggedIn")) and bool(uid),
+    }
+
+
+def probe_bridge(*, timeout: float = _PROBE_TIMEOUT) -> dict:
+    """只读握手探测：认出本机取数桥的版本、实例编号和当前登录的卖家账号。
+
+    成功返回 {"version", "instance", "uid", "nick", "logged_in"}；
+    失败抛 BridgeProbeError（bridge_unavailable / bridge_busy / bridge_upgrade_required / probe_failed）。
+    """
+    try:
+        lease = try_acquire_file_lock(_lock_path())
+    except OSError:
+        raise BridgeProbeError("bridge_unavailable") from None
+    if lease is None:
+        raise BridgeProbeError("bridge_busy")
+    try:
+        bridge: _BridgeServer | None = None
+        try:
+            with _BridgeServer(None, probe=True) as bridge:
+                thread = threading.Thread(target=bridge.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+                thread.start()
+                try:
+                    reply = bridge.submit({"journal": True}, timeout=timeout)
+                finally:
+                    bridge.stop()
+                    thread.join()
+        except ReviewFailure as exc:
+            if exc.code == "bridge_upgrade_required":
+                raise BridgeProbeError("bridge_upgrade_required",
+                                       bridge.rejected_version if bridge else None) from None
+            raise BridgeProbeError("bridge_unavailable") from None
+        except OSError:
+            raise BridgeProbeError("bridge_unavailable") from None
+        facts = _journal_facts(reply)
+        facts["version"] = facts["version"] or (bridge.version if bridge else None)
+        if not facts["version"] or not _supported(facts["version"]):
+            raise BridgeProbeError("bridge_upgrade_required", facts["version"])
+        if not facts["instance"]:
+            raise BridgeProbeError("probe_failed")
+        return facts
+    finally:
+        lease.close()
 
 
 @contextmanager

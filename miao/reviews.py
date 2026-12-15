@@ -77,6 +77,74 @@ class InvalidPage(ValueError):
     pass
 
 
+class BindingRequired(RuntimeError):
+    """该店铺还没有可用的千牛账号绑定：同步拒绝受理，不写 run_id、不排采集任务。"""
+
+    code = "binding_required"
+
+    def __init__(self, shop: str):
+        self.shop = shop
+        super().__init__("当前店铺尚未绑定千牛账号，请先完成绑定")
+
+
+class BindingRefused(RuntimeError):
+    """绑定核验未通过：直接携带给前端的 409 响应体。"""
+
+    def __init__(self, payload: dict):
+        self.payload = payload
+        super().__init__(str(payload.get("message") or "绑定未通过"))
+
+
+_BINDING_META_KEY = "review_binding_meta"
+_PROBE_MESSAGES = {
+    "bridge_busy": "本机取数桥正被其他采集任务占用，请稍后再试",
+    "bridge_unavailable": "未检测到取数桥连接（请确认浏览器已打开并启用 taobao-cli 取数桥扩展）",
+    "not_logged_in": "取数桥尚未检测到已登录的淘宝/千牛卖家账号（请先在浏览器登录千牛）",
+    "probe_failed": "取数桥探测失败，请确认浏览器已打开后重试",
+}
+
+
+def _mask_uid(uid: object) -> str:
+    """账号编号脱敏：前 2 后 4、中间省略；短编号只留末 2 位，绝不外泄完整编号。"""
+    value = str(uid or "")
+    if len(value) > 6:
+        return f"{value[:2]}…{value[-4:]}"
+    if len(value) > 2:
+        return f"…{value[-2:]}"
+    return "…" if value else ""
+
+
+def _binding_meta(conn: sqlite3.Connection) -> dict:
+    row = conn.execute("SELECT value_json FROM miao_settings WHERE key=?", (_BINDING_META_KEY,)).fetchone()
+    if not row:
+        return {}
+    try:
+        value = json.loads(row[0])
+    except ValueError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _bound_at(conn: sqlite3.Connection, shop: str) -> str | None:
+    """绑定时间：绑定当时记下的时间；老绑定退回到开启评价监控的时间，都没有就是 None。"""
+    entry = _binding_meta(conn).get(shop)
+    if isinstance(entry, dict) and isinstance(entry.get("bound_at"), str):
+        return entry["bound_at"]
+    state = _state(conn, shop)
+    return state["enabled_at"] if state else None
+
+
+def _record_bound_at(conn: sqlite3.Connection, shop: str, at: str) -> None:
+    meta = _binding_meta(conn)
+    current = meta.get(shop)
+    meta[shop] = {**(current if isinstance(current, dict) else {}), "bound_at": at}
+    conn.execute(
+        "INSERT INTO miao_settings(key, value_json, updated_at) VALUES(?, ?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at",
+        (_BINDING_META_KEY, _json(meta), at),
+    )
+
+
 @dataclass(frozen=True)
 class ShopBinding:
     tenant_id: str | None
@@ -253,11 +321,21 @@ def bind_shop(db_path: Path, *, shop: str, instance_id: str, tenant_id: str | No
                 ON CONFLICT(shop) DO UPDATE SET tenant_id=excluded.tenant_id,
                     instance_id=excluded.instance_id, uid=excluded.uid
             """, (shop, binding.tenant_id, binding.instance_id, binding.uid))
+            _record_bound_at(conn, shop, _stamp(datetime.now(CN)))
 
 
 def _read_binding(conn: sqlite3.Connection, shop: str) -> ShopBinding | None:
     row = conn.execute("SELECT tenant_id, instance_id, uid FROM review_shop_bindings WHERE shop=?", (shop,)).fetchone()
     return ShopBinding(*row) if row else None
+
+
+def _binding_view(conn: sqlite3.Connection, shop: str) -> dict | None:
+    """给前端的脱敏绑定态：只有店铺名、脱敏编号和绑定时间，绝不带原始 uid / tenant_id。"""
+    binding = _read_binding(conn, shop)
+    if (binding is None or not _valid_key(binding.instance_id)
+            or not _valid_key(binding.tenant_id or binding.uid)):
+        return None
+    return {"shop": shop, "uid_masked": _mask_uid(binding.uid), "bound_at": _bound_at(conn, shop)}
 
 
 @dataclass
@@ -693,9 +771,18 @@ class ReviewService:
         self.clock = clock or (lambda: datetime.now(CN))
         self._sentiment_lock = threading.Lock()
 
+    def _require_binding(self, shop: str) -> None:
+        """未绑定就直接拒绝受理（同步 409），不再先回 202 再在后台静默失败。"""
+        with read_connection(self.db_path) as conn:
+            binding = _read_binding(conn, shop)
+        if (binding is None or not _valid_key(binding.instance_id)
+                or not _valid_key(binding.tenant_id or binding.uid)):
+            raise BindingRequired(shop)
+
     def start(self, shop: str, *, slot: str | None = None) -> dict | None:
         """Acquire the DB-wide process lease before persisting/accepting a review run."""
         shop = _key(shop, "shop")
+        self._require_binding(shop)
         lease = try_acquire_collection_lock(self.db_path)
         if lease is None:
             raise CollectionBusy()
@@ -905,6 +992,9 @@ class ReviewService:
             try:
                 if self.start(shop, slot=slot):
                     return
+            except BindingRequired:
+                # 绑定在查询与受理之间被删掉：跳过这家店，别打断其他店的调度。
+                continue
             except CollectionBusy:
                 # Leave the shop due inside this slot, without recording acceptance.
                 return
@@ -943,10 +1033,11 @@ def _sync_view(conn: sqlite3.Connection, shop: str) -> dict:
         FROM review_sync_state s LEFT JOIN sync_runs r ON r.run_id=s.last_run_id
         WHERE s.shop=?
     """, (shop,)).fetchone()
+    binding = _binding_view(conn, shop)
     if row is None:
         return {"status": "idle", "running": False, "last_run_id": None, "last_sync_at": None,
                 "coverage": None, "coverage_gap": None, "paused_reason": None, "enabled": False,
-                "last_error": None}
+                "last_error": None, "bound": binding is not None, "binding": binding}
 
     running = row["run_status"] == "running"
     if running:
@@ -964,7 +1055,8 @@ def _sync_view(conn: sqlite3.Connection, shop: str) -> dict:
     gap = "本次评价与上次确认的评价未能接上" if row["coverage"] == "coverage_gap" else None
     return {"status": status, "running": running, "last_run_id": row["last_run_id"],
             "last_sync_at": row["last_sync_at"], "coverage": row["coverage"], "coverage_gap": gap,
-            "paused_reason": row["paused_reason"], "enabled": bool(row["enabled"]), "last_error": error}
+            "paused_reason": row["paused_reason"], "enabled": bool(row["enabled"]), "last_error": error,
+            "bound": binding is not None, "binding": binding}
 
 
 def _config_view(conn: sqlite3.Connection, shop: str) -> dict:
@@ -1007,6 +1099,118 @@ def set_config(db_path: Path, shop: str, enabled: bool) -> dict:
             WHERE shop=? AND enabled<>?
         """, (enabled, _stamp(datetime.now(CN)) if enabled else None, shop, enabled))
         return _config_view(conn, shop)
+
+
+def _account_parts(nick: object) -> tuple[str, str | None]:
+    """千牛昵称拆成（主账号, 子账号）：子账号是「主账号:子账号」，中英文冒号都认。
+
+    没有冒号时返回 (昵称, None)：主账号登录。
+    """
+    text = str(nick or "").strip()
+    for separator in (":", "："):
+        if separator in text:
+            head, _, tail = text.partition(separator)
+            return head.strip(), tail.strip()
+    return text, None
+
+
+def _shop_matches(shop: str, nick: object) -> bool:
+    """主账号昵称等于店铺名，或子账号的主账号严格等于店铺名（子账号名非空）才算同一店铺。
+
+    前缀相似的其他店铺（「索利诺旗舰店2」「索利诺旗舰店二店:十月」「他店:十月」）一律不算。
+    """
+    head, sub = _account_parts(nick)
+    if not head or head != shop.strip():
+        return False
+    return sub is None or bool(sub)
+
+
+def _probe_message(shop: str, code: str, version: str | None, detected: str | None) -> str:
+    if code == "bridge_upgrade_required":
+        from .review_bridge import MIN_VERSION_TEXT
+
+        return (f"取数桥扩展版本过低（当前版本 {version or '未知'}，"
+                f"需要 >= {MIN_VERSION_TEXT}，请在扩展页点击刷新）")
+    if code == "shop_mismatch":
+        return (f"当前浏览器登录的是「{detected or '未知店铺'}」，与目标店铺「{shop}」不一致"
+                "（为防串店拒绝绑定，请先切回正确店铺）")
+    return _PROBE_MESSAGES.get(code, _PROBE_MESSAGES["probe_failed"])
+
+
+def _probe_bridge(shop: str) -> tuple[dict | None, dict]:
+    """跑一次只读握手探测，返回（探测结果，给前端的字段）。不写库、不发千牛评价请求。"""
+    from . import review_bridge
+
+    try:
+        facts = review_bridge.probe_bridge()
+    except review_bridge.BridgeProbeError as exc:
+        return None, {"ok": False, "shop": shop, "matched": False, "bridge_version": exc.version,
+                      "detected_shop": None, "detected_account": None, "uid_masked": None,
+                      "code": exc.code, "message": _probe_message(shop, exc.code, exc.version, None)}
+    version, account = facts["version"], facts["nick"] or None
+    head, sub = _account_parts(account)
+    detected = head or None                      # 主店铺名：子账号登录时也回主账号名
+    uid_masked = _mask_uid(facts["uid"]) if facts["uid"] else None
+    code = None
+    if not facts["logged_in"]:
+        code = "not_logged_in"
+    elif not _shop_matches(shop, account):
+        code = "shop_mismatch"
+    if code is None:
+        suffix = f"（登录账号「{account}」）" if sub else ""
+        message = f"已检测到取数桥 {version}，当前登录店铺「{detected}」{suffix}与目标一致，可确认绑定。"
+    else:
+        message = _probe_message(shop, code, version, account)
+    payload = {
+        "ok": code is None, "shop": shop, "matched": code is None, "bridge_version": version,
+        "detected_shop": detected, "detected_account": account, "uid_masked": uid_masked,
+        "code": code, "message": message,
+    }
+    return (facts if code is None else None), payload
+
+
+def probe_binding(shop: str) -> dict:
+    """页面一键检测：只读握手探测当前浏览器里的取数桥与登录店铺，不写库。"""
+    return _probe_bridge(_key(shop, "shop"))[1]
+
+
+def _clear_binding_error(conn: sqlite3.Connection, shop: str) -> None:
+    """绑定成功后清掉残留的 binding_required 错误态；其他失败原因（掉登录、风控）保留。"""
+    row = conn.execute("""
+        SELECT r.status AS status, r.summary AS summary
+        FROM review_sync_state s JOIN sync_runs r ON r.run_id=s.last_run_id
+        WHERE s.shop=?
+    """, (shop,)).fetchone()
+    if row and row["status"] == "error" and row["summary"] == "binding_required":
+        conn.execute("UPDATE review_sync_state SET last_run_id=NULL WHERE shop=?", (shop,))
+
+
+def bind_shop_from_bridge(db_path: Path, shop: str) -> dict:
+    """页面一键绑定：后端亲自再探测一次，核验版本 / 登录 / 店铺一致后才写入绑定。
+
+    前端传来的 uid 一律不采信；探测不通过就抛 BindingRefused（409），绝不写库。
+    """
+    shop = _key(shop, "shop")
+    facts, payload = _probe_bridge(shop)
+    if facts is None:
+        raise BindingRefused({
+            "ok": False, "code": payload["code"], "error": payload["message"], "message": payload["message"],
+            "bridge_version": payload["bridge_version"], "detected_shop": payload["detected_shop"],
+            "detected_account": payload["detected_account"], "uid_masked": payload["uid_masked"],
+        })
+    try:
+        bind_shop(db_path, shop=shop, uid=facts["uid"], single_shop=True, instance_id=facts["instance"])
+    except ValueError as exc:
+        raise BindingRefused({
+            "ok": False, "code": "binding_conflict", "error": str(exc), "message": str(exc),
+            "bridge_version": facts["version"], "detected_shop": _account_parts(facts["nick"])[0] or None,
+            "detected_account": facts["nick"] or None, "uid_masked": _mask_uid(facts["uid"]),
+        }) from None
+    with write_connection(db_path, row_factory=sqlite3.Row) as conn, immediate_transaction(conn):
+        _clear_binding_error(conn, shop)
+        binding = _binding_view(conn, shop)
+    return {"ok": True, "shop": shop, "bound": True, "binding": binding,
+            "message": f"已完成「{shop}」千牛店铺绑定"}
 
 
 def handle(db_path: Path, shop: str, feed_id: str, rate_type: str, handled: bool) -> dict:
