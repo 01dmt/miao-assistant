@@ -915,7 +915,7 @@ def make_handler(
             path = parsed.path
             try:
                 if path in ("/api/reviews/fetch", "/api/reviews/handle", "/api/reviews/handle_all", "/api/reviews/config",
-                            "/api/reviews/bind", "/api/reviews/bind/probe"):
+                            "/api/reviews/bind", "/api/reviews/bind/probe", "/api/reviews/reclassify"):
                     if parsed.query or not 0 < int(self.headers.get("Content-Length") or "0") <= 131072:
                         raise ValueError("无效的评价请求")
                     body = self._read_json()
@@ -933,6 +933,8 @@ def make_handler(
                         self._send_json(reviews.handle(db_path, **fields))
                     elif path == "/api/reviews/handle_all":
                         self._send_json(reviews.handle_all(db_path, body))
+                    elif path == "/api/reviews/reclassify":
+                        self._send_json(review_service.reclassify(body))
                     else:
                         fields = reviews.body_fields(body, {"shop", "enabled"})
                         self._send_json(reviews.set_config(db_path, **fields))
@@ -1246,6 +1248,8 @@ def make_handler(
                 self._send_json({"error": str(exc), "code": exc.code, "shop": exc.shop}, HTTPStatus.CONFLICT)
             except reviews.BindingRefused as exc:
                 self._send_json(exc.payload, HTTPStatus.CONFLICT)
+            except reviews.ReclassifyRefused as exc:
+                self._send_json({"code": exc.code, "error": str(exc)}, HTTPStatus.CONFLICT)
             except CollectionBusy as exc:
                 self._send_json({"error": str(exc), "code": "collection_busy"}, HTTPStatus.CONFLICT)
             except ValueError as exc:

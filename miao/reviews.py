@@ -31,6 +31,7 @@ import threading
 from typing import Callable, Mapping, Protocol
 from urllib.parse import urlsplit
 import uuid
+import weakref
 
 from . import ai
 from .collection_lock import (
@@ -63,6 +64,16 @@ RISK_CODES = {"FAIL_SYS_USER_VALIDATE", "FAIL_SYS_FLOWLIMIT", "FAIL_SYS_TRAFFIC_
 FAILURE_CODES = {"binding_required", "binding_changed", "bridge_unavailable", "bridge_upgrade_required", "config_changed",
                  "fetch_failed", "identity_unverified", "login", "risk", "source_conflict"}
 LOG = logging.getLogger(__name__)
+_SENTIMENT_LOCKS: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
+_SENTIMENT_LOCKS_GUARD = threading.Lock()
+_SENTIMENT_FIELDS = """r.feed_id, r.rate_type, r.content, r.order_id, r.main_order_id, r.buyer_masked,
+                      r.ai_attempted_at, r.ai_model, r.ai_prompt_version"""
+
+
+def _sentiment_lock(db_path: Path, shop: str):
+    key = (db_path.resolve(), shop)
+    with _SENTIMENT_LOCKS_GUARD:
+        return _SENTIMENT_LOCKS.setdefault(key, threading.Lock())
 
 
 class ReviewFailure(RuntimeError):
@@ -75,6 +86,12 @@ class ReviewFailure(RuntimeError):
 
 class InvalidPage(ValueError):
     pass
+
+
+class ReclassifyRefused(RuntimeError):
+    def __init__(self, code: str, error: str):
+        self.code = code
+        super().__init__(error)
 
 
 class BindingRequired(RuntimeError):
@@ -572,12 +589,12 @@ def _alert_reason(sentiment: str, has_media: bool) -> str | None:
 
 
 def _record_alert(conn: sqlite3.Connection, shop: str, feed_id: str, rate_type: str, batch_key: str,
-                  alert_reason: str, detected_at: str, silent_reason: str | None) -> None:
-    conn.execute("""
+                  alert_reason: str, detected_at: str, silent_reason: str | None) -> bool:
+    return bool(conn.execute("""
         INSERT OR IGNORE INTO review_alert_events
             (shop, feed_id, rate_type, detected_at, silent_reason, batch_key, alert_reason)
         VALUES (?, ?, ?, ?, ?, ?, ?)
-    """, (shop, feed_id, rate_type, detected_at, silent_reason, batch_key, alert_reason))
+    """, (shop, feed_id, rate_type, detected_at, silent_reason, batch_key, alert_reason)).rowcount)
 
 
 def _media_silence(state: sqlite3.Row, scan: Scan, previous: sqlite3.Row | None,
@@ -676,13 +693,42 @@ def eligible_alert_events(conn: sqlite3.Connection, shop: str, batch_key: str) -
     """, (shop, batch_key)).fetchall()
 
 
+def _reserve_sentiment(conn: sqlite3.Connection, shop: str, rows: list[sqlite3.Row],
+                       model: str, at: datetime) -> tuple[list[tuple[sqlite3.Row, str]], int]:
+    claimed = []
+    byte_count = consumed = 0
+    for row in rows:
+        text = ai.redact_review_text(row["content"] or "", (row["order_id"], row["main_order_id"], row["buyer_masked"]))
+        size = len(_json(text).encode("utf-8"))
+        key = (shop, row["feed_id"], row["rate_type"])
+        if size > ai.REVIEW_BATCH_BYTES:
+            conn.execute("""
+                UPDATE watched_reviews SET ai_error_code='text_too_long'
+                WHERE shop=? AND feed_id=? AND rate_type=? AND sentiment='pending'
+                  AND handled_at IS NULL AND content IS ? AND ai_attempted_at IS ?
+            """, (*key, row["content"], row["ai_attempted_at"]))
+            consumed += 1
+            continue
+        if byte_count + size > ai.REVIEW_BATCH_BYTES:
+            break
+        reserved = conn.execute("""
+            UPDATE watched_reviews AS r SET ai_attempted_at=?, ai_model=?, ai_prompt_version=?
+            WHERE shop=? AND feed_id=? AND rate_type=? AND sentiment='pending'
+              AND handled_at IS NULL AND content IS ? AND ai_attempted_at IS ?
+              AND EXISTS (SELECT 1 FROM watched_items w WHERE w.shop=r.shop AND w.item_id=r.item_id AND w.enabled=1)
+        """, (_stamp(at), model, ai.REVIEW_SENTIMENT_PROMPT_VERSION, *key, row["content"], row["ai_attempted_at"]))
+        consumed += 1
+        if reserved.rowcount:
+            claimed.append((row, text))
+            byte_count += size
+    return claimed, consumed
+
+
 def _claim_sentiment(db_path: Path, shop: str, model: str, at: datetime) -> list[tuple[sqlite3.Row, str]]:
     cutoff = _stamp(at - FRESH_WINDOW)
-    claimed = []
-    byte_count = 0
     with write_connection(db_path, background=True, row_factory=sqlite3.Row) as conn, immediate_transaction(conn):
-        rows = conn.execute("""
-            SELECT r.feed_id, r.rate_type, r.content, r.order_id, r.main_order_id, r.buyer_masked
+        rows = conn.execute(f"""
+            SELECT {_SENTIMENT_FIELDS}
             FROM watched_reviews r
             JOIN watched_items w USING (shop, item_id)
             JOIN review_sync_state s USING (shop)
@@ -691,36 +737,22 @@ def _claim_sentiment(db_path: Path, shop: str, model: str, at: datetime) -> list
               AND r.ai_error_code IS NULL AND r.ai_queued_at>=? AND r.ai_queued_at>=s.baseline_at
             ORDER BY r.ai_queued_at, r.feed_id, r.rate_type LIMIT ?
         """, (shop, cutoff, ai.REVIEW_BATCH_SIZE)).fetchall()
-        for row in rows:
-            text = ai.redact_review_text(row["content"] or "", (row["order_id"], row["main_order_id"], row["buyer_masked"]))
-            size = len(_json(text).encode("utf-8"))
-            if size > ai.REVIEW_BATCH_BYTES:
-                conn.execute("""
-                    UPDATE watched_reviews SET ai_error_code='text_too_long'
-                    WHERE shop=? AND feed_id=? AND rate_type=?
-                """, (shop, row["feed_id"], row["rate_type"]))
-                continue
-            if byte_count + size > ai.REVIEW_BATCH_BYTES:
-                break
-            conn.execute("""
-                UPDATE watched_reviews SET ai_attempted_at=?, ai_model=?, ai_prompt_version=?
-                WHERE shop=? AND feed_id=? AND rate_type=?
-            """, (_stamp(at), model, ai.REVIEW_SENTIMENT_PROMPT_VERSION, shop, row["feed_id"], row["rate_type"]))
-            claimed.append((row, text))
-            byte_count += size
-    return claimed
+        return _reserve_sentiment(conn, shop, rows, model, at)[0]
 
 
 def _store_sentiment(db_path: Path, shop: str, batch_key: str, claimed: list[tuple[sqlite3.Row, str]],
-                     labels: dict[int, str], error: str | None, at: datetime) -> None:
+                     labels: dict[int, str], error: str | None, at: datetime, claimed_at: datetime, *,
+                     manual: bool = False) -> dict[str, int]:
+    counts = {"positive": 0, "non_positive": 0, "notified": 0}
     now = _stamp(at)
+    claim = _stamp(claimed_at)
     cutoff = _stamp(at - DELIVERY_WINDOW)
     with write_connection(db_path, background=True, row_factory=sqlite3.Row) as conn, immediate_transaction(conn):
         state = _state(conn, shop)
         for index, (original, _) in enumerate(claimed):
             key = (shop, original["feed_id"], original["rate_type"])
             row = _review_row(conn, *key)
-            if row is None:
+            if row is None or row["ai_attempted_at"] != claim:
                 continue
             label = labels.get(index)
             if label not in ("positive", "non_positive") or row["content"] != original["content"]:
@@ -735,14 +767,17 @@ def _store_sentiment(db_path: Path, shop: str, batch_key: str, claimed: list[tup
                     review_version=review_version+1
                 WHERE shop=? AND feed_id=? AND rate_type=?
             """, (label, reason, now, *key))
+            counts[label] += 1
             eligible_at = row["notify_eligible_at"]
             if reason and not row["handled_at"] and state and state["enabled"] and state["baseline_at"] and eligible_at:
                 allowed = max(state["baseline_at"], state["enabled_at"] or "") <= eligible_at and cutoff < eligible_at <= now
                 watched = conn.execute("SELECT enabled FROM watched_items WHERE shop=? AND item_id=?",
                                        (shop, row["item_id"])).fetchone()
-                if watched and watched["enabled"]:
+                if watched and watched["enabled"] and (not manual or (allowed and row["ai_queued_at"])):
                     silence = None if allowed else "review_expired"
-                    _record_alert(conn, *key, batch_key, reason, eligible_at, silence)
+                    if _record_alert(conn, *key, batch_key, reason, eligible_at, silence) and allowed:
+                        counts["notified"] += 1
+    return counts
 
 
 def _ensure_state(conn: sqlite3.Connection, shop: str) -> None:
@@ -769,7 +804,6 @@ class ReviewService:
         self.on_sync_failure = on_sync_failure
         self.on_run_complete = on_run_complete
         self.clock = clock or (lambda: datetime.now(CN))
-        self._sentiment_lock = threading.Lock()
 
     def _require_binding(self, shop: str) -> None:
         """未绑定就直接拒绝受理（同步 409），不再先回 202 再在后台静默失败。"""
@@ -883,13 +917,13 @@ class ReviewService:
     def process_pending(self, shop: str | None = None, *, delivered_batch: str | None = None) -> None:
         """Drain new committed reviews, never retaining the browser or SQLite write lock."""
         try:
-            with self._sentiment_lock:
-                if shop is None:
-                    with read_connection(self.db_path) as conn:
-                        shops = [name for (name,) in conn.execute("SELECT shop FROM review_sync_state")]
-                else:
-                    shops = [shop]
-                for name in shops:
+            if shop is None:
+                with read_connection(self.db_path) as conn:
+                    shops = [name for (name,) in conn.execute("SELECT shop FROM review_sync_state")]
+            else:
+                shops = [shop]
+            for name in shops:
+                with _sentiment_lock(self.db_path, name):
                     self._recover_unqueued_alerts(name, delivered_batch)
                     self._classify_pending(name)
         except Exception:
@@ -904,24 +938,111 @@ class ReviewService:
                 return
             claimed_at = self.clock()
             claimed = _claim_sentiment(self.db_path, shop, runtime["effective_model"], claimed_at)
-            if not claimed:
+            if not claimed or self._classify_batch(shop, claimed, runtime, claimed_at) is None:
                 return
-            error = None
-            try:
-                labels = ai.classify_review_sentiment(self.db_path, [text for _, text in claimed], runtime)
-            except ai.ReviewSentimentConfigChanged:
-                with write_connection(self.db_path, background=True) as conn, immediate_transaction(conn):
-                    conn.executemany("""
-                        UPDATE watched_reviews SET ai_attempted_at=NULL, ai_model=NULL, ai_prompt_version=NULL
-                        WHERE shop=? AND feed_id=? AND rate_type=? AND ai_attempted_at=?
-                    """, [(shop, row["feed_id"], row["rate_type"], _stamp(claimed_at)) for row, _ in claimed])
-                return
-            except Exception:
-                labels, error = {}, "ai_request_failed"
-            batch_key = "review-ai-" + uuid.uuid4().hex
-            _store_sentiment(self.db_path, shop, batch_key, claimed, labels, error, self.clock())
-            if labels:
-                self._notify_batch(shop, batch_key, "complete")
+
+    def _classify_batch(self, shop: str, claimed: list[tuple[sqlite3.Row, str]],
+                        runtime: dict, claimed_at: datetime, *, manual: bool = False) -> dict[str, int] | None:
+        error = None
+        try:
+            labels = ai.classify_review_sentiment(self.db_path, [text for _, text in claimed], runtime)
+        except ai.ReviewSentimentConfigChanged:
+            with write_connection(self.db_path, background=True) as conn, immediate_transaction(conn):
+                conn.executemany("""
+                    UPDATE watched_reviews SET ai_attempted_at=?, ai_model=?, ai_prompt_version=?
+                    WHERE shop=? AND feed_id=? AND rate_type=? AND ai_attempted_at=?
+                """, [(row["ai_attempted_at"], row["ai_model"], row["ai_prompt_version"],
+                       shop, row["feed_id"], row["rate_type"], _stamp(claimed_at)) for row, _ in claimed])
+            return None
+        except Exception:
+            labels, error = {}, "ai_request_failed"
+        batch_key = "review-ai-" + uuid.uuid4().hex
+        counts = _store_sentiment(self.db_path, shop, batch_key, claimed, labels, error,
+                                  self.clock(), claimed_at, manual=manual)
+        if counts["notified"] or (labels and not manual):
+            self._notify_batch(shop, batch_key, "complete")
+        return counts
+
+    def reclassify(self, body: object) -> dict:
+        if not isinstance(body, dict) or set(body) - {"shop", "item_id", "limit"}:
+            raise ValueError("无效的评价补识别请求字段")
+        shop = _key(body.get("shop"), "shop")
+        raw_item_id = body.get("item_id", "")
+        item_id = _key(raw_item_id, "item_id") if raw_item_id != "" else ""
+        limit = body.get("limit", 50)
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError("limit 必须为 1 至 100 的整数")
+        with read_connection(self.db_path) as conn:
+            known_shop = conn.execute("""
+                SELECT 1 FROM watched_items WHERE shop=?1
+                UNION ALL SELECT 1 FROM review_sync_state WHERE shop=?1
+                UNION ALL SELECT 1 FROM review_shop_bindings WHERE shop=?1
+                UNION ALL SELECT 1 FROM warehouse_batch WHERE shop=?1
+                UNION ALL SELECT 1 FROM live_item_batch WHERE shop_name=?1
+                LIMIT 1
+            """, (shop,)).fetchone()
+        if known_shop is None:
+            raise ValueError("无效的 shop")
+        runtime = ai.get_review_sentiment_runtime(self.db_path)
+        if not runtime["ai_ready"]:
+            raise ReclassifyRefused("ai_not_configured", "尚未配置「评价情感判定」AI 模型，请先到 AI 配置页绑定模型")
+        lock = _sentiment_lock(self.db_path, shop)
+        if not lock.acquire(blocking=False):
+            raise ReclassifyRefused("reclassify_busy", "AI 补识别正在进行中，请稍候")
+        try:
+            return self._reclassify_pending(shop, item_id, limit, runtime)
+        finally:
+            lock.release()
+
+    def _reclassify_pending(self, shop: str, item_id: str, limit: int, runtime: dict) -> dict:
+        scope = """
+            FROM watched_reviews r JOIN watched_items w USING (shop, item_id)
+            WHERE r.shop=? AND w.enabled=1 AND (?='' OR r.item_id=?)
+              AND r.sentiment='pending' AND r.handled_at IS NULL
+              AND TRIM(r.content, ' ' || char(9, 10, 11, 12, 13, 160, 12288))<>''
+        """
+        params = (shop, item_id, item_id)
+        with read_connection(self.db_path, row_factory=sqlite3.Row) as conn:
+            rows = conn.execute(f"""
+                SELECT {_SENTIMENT_FIELDS} {scope}
+                ORDER BY r.sort_at DESC, r.feed_id DESC, r.rate_type DESC LIMIT ?
+            """, (*params, limit)).fetchall()
+
+        totals = {"positive": 0, "non_positive": 0, "notified": 0}
+        offset = 0
+        while offset < len(rows):
+            claimed_at = self.clock()
+            with write_connection(self.db_path, background=True) as conn, immediate_transaction(conn):
+                claimed, consumed = _reserve_sentiment(
+                    conn, shop, rows[offset:offset + ai.REVIEW_BATCH_SIZE], runtime["effective_model"], claimed_at,
+                )
+            offset += consumed
+            if claimed:
+                result = self._classify_batch(shop, claimed, runtime, claimed_at, manual=True)
+                if result is None:
+                    break
+                for key, count in result.items():
+                    totals[key] += count
+
+        with read_connection(self.db_path) as conn:
+            conn.execute("BEGIN")
+            remaining_pending = conn.execute(f"SELECT COUNT(*) {scope}", params).fetchone()[0]
+            if rows:
+                placeholders = ", ".join("(?, ?)" for _ in rows)
+                keys = [value for row in rows for value in (row["feed_id"], row["rate_type"])]
+                still_pending = conn.execute(f"""
+                    SELECT COUNT(*) {scope} AND (r.feed_id, r.rate_type) IN (VALUES {placeholders})
+                """, (*params, *keys)).fetchone()[0]
+            else:
+                still_pending = 0
+        classified = totals["positive"] + totals["non_positive"]
+        message = "当前没有需要 AI 补识别的待识别评价"
+        if rows:
+            message = f"AI 补识别完成：处理 {classified} 条（非正面 {totals['non_positive']} 条，纯好评 {totals['positive']} 条）"
+            if still_pending:
+                message += f"，另有 {still_pending} 条识别失败留在待识别"
+        return {"ok": True, "shop": shop, "scanned": len(rows), "classified": classified, **totals,
+                "still_pending": still_pending, "remaining_pending": remaining_pending, "message": message}
 
     def _collect(self, shop: str, run_id: str, start_state: sqlite3.Row) -> str:
         with read_connection(self.db_path) as conn:

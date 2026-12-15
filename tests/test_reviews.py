@@ -549,6 +549,164 @@ class ReviewTests(unittest.TestCase):
                          [("non_positive", 1)])
         self.assertEqual(self.events(), [])
 
+    def seed_pending(self, feed, *, shop="shop-a", item="item-a", at=None, queued=None, eligible=None,
+                     attempted=None, error=None, handled=None, content="合成文字评价"):
+        at = at or self.time()
+        with write_connection(self.path) as conn, immediate_transaction(conn):
+            conn.execute("""
+                INSERT INTO watched_reviews (
+                    shop, feed_id, rate_type, item_id, labels_json, media_json, content, sort_at,
+                    first_seen_at, last_seen_at, ai_queued_at, notify_eligible_at, ai_attempted_at,
+                    ai_error_code, handled_at
+                ) VALUES (?, ?, 'main', ?, '[]', '[]', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (shop, feed, item, content, at, at, at, queued, eligible, attempted, error, handled))
+
+    def test_reclassify_preflight_errors_do_not_write_or_call_ai(self):
+        self.seed_pending("base")
+        http = self.start_http()
+        path = "/api/reviews/reclassify"
+        with patch.object(ai, "classify_review_sentiment") as classify:
+            for body in ({}, {"shop": ""}, {"shop": "unknown-shop"}, {"shop": "shop-a", "limit": True},
+                         {"shop": "shop-a", "limit": "5"}, {"shop": "shop-a", "limit": 0},
+                         {"shop": "shop-a", "limit": 101}, {"shop": "shop-a", "limit": 1.2},
+                         {"shop": "shop-a", "force": True}, {"shop": "shop-a", "item_id": None}):
+                with self.subTest(body=body):
+                    self.assertEqual(http(path, body)[0], 400)
+            self.assertEqual(http(path, {"shop": "shop-a"}), (409, {
+                "code": "ai_not_configured",
+                "error": "尚未配置「评价情感判定」AI 模型，请先到 AI 配置页绑定模型",
+            }))
+            classify.assert_not_called()
+        self.assertEqual(self.sql("SELECT ai_attempted_at, ai_error_code, review_version FROM watched_reviews"),
+                         [(None, None, 1)])
+        self.assertEqual(self.events(), [])
+
+    def test_reclassify_baseline_and_expired_reviews_are_silent(self):
+        self.configure_review_ai()
+        self.enable()
+        with write_connection(self.path) as conn, immediate_transaction(conn):
+            conn.execute("UPDATE review_sync_state SET baseline_at=?, enabled_at=? WHERE shop='shop-a'",
+                         (self.time(hours=-4), self.time(hours=-4)))
+        expired = self.time(minutes=-90)
+        fresh = self.time(minutes=-30)
+        self.seed_pending("base", at=self.time(hours=-5), content="基线旧评")
+        self.seed_pending("baseline-good", at=self.time(hours=-5), content="基线好评")
+        self.seed_pending("expired", at=expired, queued=expired, eligible=expired)
+        self.seed_pending("fresh", at=fresh, queued=fresh, eligible=fresh)
+        self.seed_pending("silent", at=fresh, queued=fresh, eligible=fresh)
+        with write_connection(self.path) as conn, immediate_transaction(conn):
+            reviews._record_alert(conn, "shop-a", "silent", "main", "old", "non_positive", fresh, "baseline")
+        sent = self.service.on_run_complete = Mock()
+        http = self.start_http()
+
+        def classify(_db, texts, _runtime):
+            # An unrelated write can complete while the model call is in progress.
+            with write_connection(self.path) as conn, immediate_transaction(conn):
+                conn.execute("UPDATE watched_items SET enabled=enabled WHERE shop='shop-b'")
+            return {i: "positive" if text == "基线好评" else "non_positive" for i, text in enumerate(texts)}
+
+        with (collection_lock(self.path), patch.object(ai, "classify_review_sentiment", side_effect=classify),
+              patch.object(reviews, "try_acquire_collection_lock", side_effect=AssertionError("unexpected collection")),
+              patch.object(review_bridge, "open_transport", side_effect=AssertionError("unexpected bridge"))):
+            status, result = http("/api/reviews/reclassify", {"shop": "shop-a"})
+        self.assertEqual(status, 200)
+        self.assertEqual(result, {
+            "ok": True, "shop": "shop-a", "scanned": 5, "classified": 5, "positive": 1, "non_positive": 4,
+            "still_pending": 0, "remaining_pending": 0, "notified": 1,
+            "message": "AI 补识别完成：处理 5 条（非正面 4 条，纯好评 1 条）",
+        })
+        self.assertEqual(self.sql("SELECT feed_id, silent_reason FROM review_alert_events ORDER BY feed_id"),
+                         [("fresh", None), ("silent", "baseline")])
+        self.assertEqual(self.sql("SELECT feed_id,sentiment,alert_reason,review_version FROM watched_reviews ORDER BY feed_id"), [
+            ("base", "non_positive", "non_positive", 2), ("baseline-good", "positive", None, 2),
+            ("expired", "non_positive", "non_positive", 2), ("fresh", "non_positive", "non_positive", 2),
+            ("silent", "non_positive", "non_positive", 2),
+        ])
+        sent.assert_called_once()
+        self.assertEqual(self.bridge.opens, [])
+        self.assertEqual(self.sql("SELECT COUNT(*) FROM sync_runs"), [(0,)])
+        status, empty = http("/api/reviews/reclassify", {"shop": "shop-a", "item_id": ""})
+        self.assertEqual(status, 200)
+        self.assertEqual(empty, {
+            "ok": True, "shop": "shop-a", "scanned": 0, "classified": 0, "positive": 0, "non_positive": 0,
+            "still_pending": 0, "remaining_pending": 0, "notified": 0,
+            "message": "当前没有需要 AI 补识别的待识别评价",
+        })
+
+    def test_reclassify_retries_failed_rows_with_item_scope_and_latest_limit(self):
+        self.configure_review_ai()
+        self.seed_pending("newest", attempted=self.time(minutes=-1), error="ai_request_failed")
+        self.seed_pending("middle", at=self.time(minutes=-2))
+        self.seed_pending("old", at=self.time(minutes=-3))
+        self.seed_pending("other-item", item="item-b")
+        self.seed_pending("other-shop", shop="shop-b")
+        self.seed_pending("disabled-item", item="item-disabled")
+        self.seed_pending("handled", handled=self.time())
+        self.seed_pending("blank", content=" \t\r\n　")
+        http = self.start_http()
+        with patch.object(ai, "classify_review_sentiment", return_value={0: "positive"}) as classify:
+            status, result = http("/api/reviews/reclassify", {"shop": "shop-a", "item_id": "item-a", "limit": 2})
+        classify.assert_called_once()
+        self.assertEqual(status, 200)
+        self.assertEqual([result[k] for k in ("scanned", "classified", "still_pending", "remaining_pending", "notified")],
+                         [2, 1, 1, 2, 0])
+        self.assertIn("另有 1 条识别失败留在待识别", result["message"])
+        self.assertEqual(self.sql("SELECT feed_id,sentiment,ai_error_code FROM watched_reviews WHERE ai_attempted_at IS NOT NULL ORDER BY feed_id"),
+                         [("middle", "pending", "invalid_model_output"), ("newest", "positive", None)])
+
+    def test_reclassify_same_shop_busy_and_other_shop_independent(self):
+        self.configure_review_ai()
+        self.seed_pending("a", content="一号店")
+        self.seed_pending("b", shop="shop-b", content="二号店")
+        http = self.start_http()
+        other_http = self.start_http(reviews.ReviewService(self.path, clock=lambda: self.now))
+        entered, release = threading.Event(), threading.Event()
+
+        def classify(_db, texts, _runtime):
+            if texts == ["一号店"]:
+                entered.set()
+                if not release.wait(2):
+                    raise TimeoutError("test did not release classifier")
+            return {0: "positive"}
+
+        path = "/api/reviews/reclassify"
+        with patch.object(ai, "classify_review_sentiment", side_effect=classify), ThreadPoolExecutor() as pool:
+            pending = pool.submit(http, path, {"shop": "shop-a"})
+            try:
+                self.assertTrue(entered.wait(2))
+                self.assertEqual(other_http(path, {"shop": "shop-a"}), (409, {
+                    "code": "reclassify_busy", "error": "AI 补识别正在进行中，请稍候",
+                }))
+                self.assertEqual(other_http(path, {"shop": "shop-b"})[1]["classified"], 1)
+            finally:
+                release.set()
+            self.assertEqual(pending.result()[1]["classified"], 1)
+
+    def test_reclassify_uses_default_limit_and_existing_batch_size(self):
+        self.configure_review_ai()
+        for index in range(51):
+            self.seed_pending(f"review-{index:02}")
+        http = self.start_http()
+        with patch.object(ai, "classify_review_sentiment",
+                          side_effect=lambda _db, texts, _runtime: dict.fromkeys(range(len(texts)), "positive")) as classify:
+            status, result = http("/api/reviews/reclassify", {"shop": "shop-a"})
+        self.assertEqual(status, 200)
+        self.assertEqual((result["scanned"], result["classified"], result["remaining_pending"]), (50, 50, 1))
+        self.assertEqual([len(call.args[1]) for call in classify.call_args_list], [16, 16, 16, 2])
+        self.assertEqual(self.sql("SELECT feed_id FROM watched_reviews WHERE sentiment='pending'"), [("review-00",)])
+
+    def test_reclassify_model_config_change_preserves_prior_failure(self):
+        self.configure_review_ai()
+        attempt = self.time(minutes=-30)
+        self.seed_pending("failed", attempted=attempt, error="ai_request_failed")
+        http = self.start_http()
+        with patch.object(ai, "classify_review_sentiment", side_effect=ai.ReviewSentimentConfigChanged):
+            status, result = http("/api/reviews/reclassify", {"shop": "shop-a"})
+        self.assertEqual(status, 200)
+        self.assertEqual((result["classified"], result["still_pending"], result["notified"]), (0, 1, 0))
+        self.assertEqual(self.sql("SELECT ai_attempted_at,ai_error_code FROM watched_reviews"),
+                         [(attempt, "ai_request_failed")])
+
     def test_disabled_preview_is_silent_and_enable_starts_new_baseline(self):
         self.bridge.load([[with_image(row("preview"))]])
         preview_run, before = self.run_fetch()
