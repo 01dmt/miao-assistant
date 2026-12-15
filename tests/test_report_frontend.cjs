@@ -309,9 +309,11 @@ function app({
     "startReviewsPolling",
     "groupReviewsForDisplay",
     "resolveReviewCounts",
+    "resolveScopedPendingCount",
     "renderReviewBadges",
     "collectVisibleUnhandledReviewKeys",
     "handleAllVisibleReviews",
+    "triggerReviewsReclassify",
     "normalizeNotifyScenesMeta",
     "copyTextToClipboard",
     "triggerReviewsFetch",
@@ -2457,4 +2459,340 @@ test("reviewStatusMessage translates all error codes without raw English leakage
   assert.equal(ui.state.reviewsFetching, false);
   assert.equal(ui.node("reviewsRefreshBtn").disabled, false);
   assert.ok(ui.toasts.some((t) => t.className.includes("is-error") && t.html.includes("评价同步超时")));
+});
+
+test("watched reviews AI reclassify button visibility across shop/item scopes, pending tab fallback, and zero-pending hiding", async () => {
+  let currentItems = [
+    { feed_id: "p_1", rate_type: "main", item_id: "1001", alert_reason: "pending", sentiment: "pending", content: "刚收到还没试穿", occurred_at: "2026-12-15 10:00", handled: false, review_version: 1 },
+    { feed_id: "p_2", rate_type: "main", item_id: "1001", alert_reason: "pending", sentiment: "pending", content: "物流挺快周末再看", occurred_at: "2026-12-15 10:05", handled: false, review_version: 1 },
+    { feed_id: "n_1", rate_type: "main", item_id: "1002", alert_reason: "non_positive", sentiment: "non_positive", content: "码数偏小", occurred_at: "2026-12-15 09:30", handled: false, review_version: 1 },
+  ];
+  let currentCounts = {
+    unhandled_actionable: 3,
+    unhandled_pending: 2,
+    unhandled_media: 0,
+    unhandled_non_positive: 1,
+    by_item: {
+      "1001": { unhandled_actionable: 2, unhandled_pending: 2, unhandled_media: 0, unhandled_non_positive: 0 },
+      "1002": { unhandled_actionable: 1, unhandled_pending: 0, unhandled_media: 0, unhandled_non_positive: 1 },
+    },
+  };
+
+  const ui = app({
+    interactiveDom: true,
+    watched: [
+      { item_id: "1001", title: "纯棉长袖T恤", alias: "长袖T" },
+      { item_id: "1002", title: "加绒卫衣", alias: "加绒卫衣" },
+    ],
+    fetchOverride: async ({ url, endpoint, method }) => {
+      if (endpoint === "/api/reviews" && method === "GET") {
+        const params = new URL(url, "http://localhost").searchParams;
+        const itemId = params.get("item_id");
+        const filter = params.get("filter");
+        const filtered = currentItems.filter((row) => {
+          if (itemId && String(row.item_id) !== itemId) return false;
+          if (filter === "pending") return row.sentiment === "pending";
+          return true;
+        });
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            shop: "测试店铺",
+            items: filtered.map((r) => ({ ...r })),
+            next_cursor: null,
+            sync: { enabled: true, running: false, last_sync_at: "2026-12-15 10:10", bound: true },
+            counts: structuredClone(currentCounts),
+          }),
+        };
+      }
+      if (endpoint === "/api/reviews/config" && method === "GET") {
+        return { ok: true, status: 200, json: async () => ({ shop: "测试店铺", enabled: true, bound: true }) };
+      }
+      return null;
+    },
+  });
+
+  ui.state.shop = "测试店铺";
+  ui.state.tab = "watched_reviews";
+  await ui.renderWatchedReviews();
+
+  // Shop-wide ("all"): shows counts.unhandled_pending = 2
+  assert.match(ui.html(), /id="reviewsReclassifyBtn"[\s\S]*?✨ AI 补识别 \(2\)/);
+  assert.ok(ui.node("viewRoot").querySelector("#reviewsReclassifyBtn"));
+
+  // Switch to item 1001 (unhandled_pending = 2): still shows 2
+  const pick1001 = ui.node("viewRoot").querySelectorAll("[data-review-pick-item]").find((b) => b.dataset.reviewPickItem === "1001");
+  pick1001.handlers.click();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(ui.state.reviewsItemId, "1001");
+  assert.match(ui.html(), /id="reviewsReclassifyBtn"[\s\S]*?✨ AI 补识别 \(2\)/);
+
+  // Switch to item 1002 (unhandled_pending = 0): button hidden
+  const pick1002 = ui.node("viewRoot").querySelectorAll("[data-review-pick-item]").find((b) => b.dataset.reviewPickItem === "1002");
+  pick1002.handlers.click();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(ui.state.reviewsItemId, "1002");
+  assert.doesNotMatch(ui.html(), /id="reviewsReclassifyBtn"/);
+  assert.equal(ui.node("viewRoot").querySelector("#reviewsReclassifyBtn"), null);
+
+  // Legacy numeric by_item on pending tab with visible pending row still shows button with visible count
+  currentCounts = { unhandled_actionable: 1, unhandled_pending: 1, by_item: { "1002": 1 } };
+  currentItems = [
+    { feed_id: "p_legacy", rate_type: "main", item_id: "1002", alert_reason: "pending", sentiment: "pending", content: "待识别", occurred_at: "2026-12-15 10:20", handled: false, review_version: 1 },
+  ];
+  ui.state.reviewsFilter = "pending";
+  await ui.renderWatchedReviews();
+  assert.match(ui.html(), /id="reviewsReclassifyBtn"[\s\S]*?✨ AI 补识别 \(1\)/);
+
+  // Zero pending across shop hides button even on pending tab
+  ui.state.reviewsItemId = "all";
+  currentItems = [];
+  currentCounts = {
+    unhandled_actionable: 0,
+    unhandled_pending: 0,
+    unhandled_media: 0,
+    unhandled_non_positive: 0,
+    by_item: {
+      "1001": { unhandled_actionable: 0, unhandled_pending: 0 },
+      "1002": { unhandled_actionable: 0, unhandled_pending: 0 },
+    },
+  };
+  await ui.renderWatchedReviews();
+  assert.doesNotMatch(ui.html(), /id="reviewsReclassifyBtn"/);
+});
+
+test("watched reviews AI reclassify submits shop/item_id, disables while busy, refreshes list/badges, shows remaining_pending toast, and handles 409 errors", async () => {
+  let currentItems = [
+    { feed_id: "p_1", rate_type: "main", item_id: "1001", alert_reason: "pending", sentiment: "pending", content: "线头有点多", occurred_at: "2026-12-15 11:00", handled: false, review_version: 1 },
+    { feed_id: "p_2", rate_type: "main", item_id: "1002", alert_reason: "pending", sentiment: "pending", content: "穿两天看看", occurred_at: "2026-12-15 11:05", handled: false, review_version: 1 },
+  ];
+  let currentCounts = {
+    unhandled_actionable: 2,
+    unhandled_pending: 3,
+    unhandled_media: 0,
+    unhandled_non_positive: 0,
+    by_item: {
+      "1001": { unhandled_actionable: 1, unhandled_pending: 1, unhandled_media: 0, unhandled_non_positive: 0 },
+      "1002": { unhandled_actionable: 1, unhandled_pending: 2, unhandled_media: 0, unhandled_non_positive: 0 },
+    },
+  };
+
+  let reclassifyMode = "partial_remaining";
+  let releasePendingPost = null;
+  const reclassifyPayloads = [];
+
+  const ui = app({
+    interactiveDom: true,
+    watched: [
+      { item_id: "1001", title: "纯棉长袖T恤", alias: "长袖T" },
+      { item_id: "1002", title: "加绒卫衣", alias: "加绒卫衣" },
+    ],
+    fetchOverride: async ({ url, endpoint, method, body }) => {
+      if (endpoint === "/api/reviews" && method === "GET") {
+        const params = new URL(url, "http://localhost").searchParams;
+        const itemId = params.get("item_id");
+        const filtered = itemId
+          ? currentItems.filter((r) => String(r.item_id) === itemId)
+          : currentItems;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            shop: "测试店铺",
+            items: filtered.map((r) => ({ ...r })),
+            next_cursor: null,
+            sync: { enabled: true, running: false, last_sync_at: "2026-12-15 11:10", bound: true },
+            counts: structuredClone(currentCounts),
+          }),
+        };
+      }
+      if (endpoint === "/api/reviews/config" && method === "GET") {
+        return { ok: true, status: 200, json: async () => ({ shop: "测试店铺", enabled: true, bound: true }) };
+      }
+      if (endpoint === "/api/reviews/reclassify" && method === "POST") {
+        reclassifyPayloads.push(structuredClone(body));
+        if (releasePendingPost) {
+          await releasePendingPost;
+          releasePendingPost = null;
+        }
+        if (reclassifyMode === "partial_remaining") {
+          currentItems = [
+            { feed_id: "p_1", rate_type: "main", item_id: "1001", alert_reason: "non_positive", sentiment: "non_positive", content: "线头有点多", occurred_at: "2026-12-15 11:00", handled: false, review_version: 2 },
+            { feed_id: "p_2", rate_type: "main", item_id: "1002", alert_reason: "pending", sentiment: "pending", content: "穿两天看看", occurred_at: "2026-12-15 11:05", handled: false, review_version: 1 },
+          ];
+          currentCounts = {
+            unhandled_actionable: 2,
+            unhandled_pending: 2,
+            unhandled_media: 0,
+            unhandled_non_positive: 1,
+            by_item: {
+              "1001": { unhandled_actionable: 1, unhandled_pending: 0, unhandled_media: 0, unhandled_non_positive: 1 },
+              "1002": { unhandled_actionable: 1, unhandled_pending: 2, unhandled_media: 0, unhandled_non_positive: 0 },
+            },
+          };
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              message: "本次补识别 1 条评价（非正面 1 条）",
+              reclassified: 1,
+              remaining_pending: 2,
+            }),
+          };
+        }
+        if (reclassifyMode === "partial_already_mentioned") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              message: "本次补识别 50 条评价，剩余 2 条待识别",
+              reclassified: 50,
+              remaining_pending: 2,
+            }),
+          };
+        }
+        if (reclassifyMode === "item_complete") {
+          currentItems = [
+            { feed_id: "p_1", rate_type: "main", item_id: "1001", alert_reason: "non_positive", sentiment: "non_positive", content: "线头有点多", occurred_at: "2026-12-15 11:00", handled: false, review_version: 2 },
+          ];
+          currentCounts = {
+            unhandled_actionable: 1,
+            unhandled_pending: 0,
+            unhandled_media: 0,
+            unhandled_non_positive: 1,
+            by_item: {
+              "1001": { unhandled_actionable: 1, unhandled_pending: 0, unhandled_media: 0, unhandled_non_positive: 1 },
+              "1002": { unhandled_actionable: 0, unhandled_pending: 0, unhandled_media: 0, unhandled_non_positive: 0 },
+            },
+          };
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              message: "已补识别 2 条评价（纯好评 2 条）",
+              reclassified: 2,
+              remaining_pending: 0,
+            }),
+          };
+        }
+        if (reclassifyMode === "ai_not_configured") {
+          return {
+            ok: false,
+            status: 409,
+            json: async () => ({ code: "ai_not_configured", error: "ai_not_configured" }),
+          };
+        }
+        if (reclassifyMode === "reclassify_busy") {
+          return {
+            ok: false,
+            status: 409,
+            json: async () => ({ code: "reclassify_busy", error: "已有补识别任务正在执行，请稍后再试" }),
+          };
+        }
+        return {
+          ok: false,
+          status: 500,
+          json: async () => ({ code: "internal_error", error: "upstream timeout" }),
+        };
+      }
+      return null;
+    },
+  });
+
+  ui.state.shop = "测试店铺";
+  ui.state.tab = "watched_reviews";
+  await ui.renderWatchedReviews();
+
+  // 1. Shop-wide reclassify: sends { shop } without item_id, enters loading state, blocks duplicate click, refreshes list & appends remaining_pending hint
+  let resolvePost;
+  releasePendingPost = new Promise((resolve) => { resolvePost = resolve; });
+  const reviewsGetBefore = ui.requests.filter((r) => r.endpoint === "/api/reviews" && r.method === "GET").length;
+  const inflight = ui.node("reviewsReclassifyBtn").handlers.click();
+
+  assert.equal(ui.state.reviewsReclassifying, true);
+  assert.equal(ui.node("reviewsReclassifyBtn").disabled, true);
+  assert.equal(ui.node("viewRoot").querySelector("#reviewsReclassifyBtn").disabled, true);
+  assert.match(ui.html(), /id="reviewsReclassifyBtn"[\s\S]*?AI 识别中\.\.\./);
+
+  // Duplicate click while loading is ignored
+  await ui.node("reviewsReclassifyBtn").handlers.click();
+  assert.equal(reclassifyPayloads.length, 1);
+  assert.deepEqual(reclassifyPayloads[0], { shop: "测试店铺" });
+  assert.equal(Object.hasOwn(reclassifyPayloads[0], "item_id"), false);
+
+  resolvePost();
+  await inflight;
+
+  assert.equal(ui.state.reviewsReclassifying, false);
+  assert.ok(ui.requests.filter((r) => r.endpoint === "/api/reviews" && r.method === "GET").length > reviewsGetBefore);
+  assert.match(ui.html(), /AI判定 · 非正面/);
+  assert.match(ui.html(), /id="reviewsReclassifyBtn"[\s\S]*?✨ AI 补识别 \(2\)/);
+  assert.equal(ui.node("reviewsReclassifyBtn").disabled, false);
+  assert.ok(ui.toasts.some((t) => (
+    t.className.includes("is-success")
+    && t.html.includes("本次补识别 1 条评价（非正面 1 条），还有 2 条可再次点击补识别")
+  )));
+
+  // 2. Switch to single item 1002 and test 409 ai_not_configured -> shows clear Chinese config toast & restores button clickable
+  ui.state.reviewsItemId = "1002";
+  await ui.renderWatchedReviews();
+  assert.match(ui.html(), /id="reviewsReclassifyBtn"[\s\S]*?✨ AI 补识别 \(2\)/);
+
+  reclassifyMode = "ai_not_configured";
+  await ui.node("reviewsReclassifyBtn").handlers.click();
+  assert.deepEqual(reclassifyPayloads[1], { shop: "测试店铺", item_id: "1002" });
+  assert.equal(ui.state.reviewsReclassifying, false);
+  assert.equal(ui.node("reviewsReclassifyBtn").disabled, false);
+  assert.equal(ui.node("viewRoot").querySelector("#reviewsReclassifyBtn").disabled, false);
+  assert.match(ui.html(), /id="reviewsReclassifyBtn"[\s\S]*?✨ AI 补识别 \(2\)/);
+  assert.ok(ui.toasts.some((t) => (
+    t.className.includes("is-error")
+    && t.html.includes("尚未配置「评价情感判定」AI 模型，请先到 AI 配置页绑定模型")
+  )));
+  assert.ok(!ui.toasts.some((t) => t.html.includes("ai_not_configured")));
+
+  // 3. Test 409 reclassify_busy -> prefers backend Chinese data.error, no raw code leak
+  reclassifyMode = "reclassify_busy";
+  await ui.node("reviewsReclassifyBtn").handlers.click();
+  assert.equal(ui.state.reviewsReclassifying, false);
+  assert.equal(ui.node("reviewsReclassifyBtn").disabled, false);
+  assert.ok(ui.toasts.some((t) => (
+    t.className.includes("is-error")
+    && t.html.includes("已有补识别任务正在执行，请稍后再试")
+  )));
+  assert.ok(!ui.toasts.some((t) => t.html.includes("reclassify_busy")));
+
+  // 4. Test generic 500 with raw English error -> never leaks English error code/text
+  reclassifyMode = "server_error";
+  await ui.node("reviewsReclassifyBtn").handlers.click();
+  assert.equal(ui.state.reviewsReclassifying, false);
+  assert.equal(ui.node("reviewsReclassifyBtn").disabled, false);
+  assert.ok(ui.toasts.some((t) => (
+    t.className.includes("is-error")
+    && t.html.includes("AI 补识别失败，请稍后重试")
+  )));
+  assert.ok(!ui.toasts.some((t) => t.html.includes("internal_error") || t.html.includes("upstream timeout")));
+
+  // 5. When backend message already mentions remaining_pending, do not duplicate suffix
+  reclassifyMode = "partial_already_mentioned";
+  await ui.node("reviewsReclassifyBtn").handlers.click();
+  assert.ok(ui.toasts.some((t) => (
+    t.className.includes("is-success")
+    && t.html.includes("本次补识别 50 条评价，剩余 2 条待识别")
+    && !t.html.includes("还有 2 条可再次点击补识别")
+  )));
+
+  // 6. Single-item reclassify 200 completes remaining pending -> sends { shop, item_id }, updates nav/item badge, hides button
+  reclassifyMode = "item_complete";
+  await ui.node("reviewsReclassifyBtn").handlers.click();
+  assert.deepEqual(reclassifyPayloads.at(-1), { shop: "测试店铺", item_id: "1002" });
+  assert.equal(ui.state.reviewsReclassifying, false);
+  assert.equal(ui.node("reviewsNavBadge").textContent, "1");
+  assert.doesNotMatch(ui.html(), /id="reviewsReclassifyBtn"/);
+  assert.ok(ui.toasts.some((t) => (
+    t.className.includes("is-success")
+    && t.html.includes("已补识别 2 条评价（纯好评 2 条）")
+    && !t.html.includes("可再次点击补识别")
+  )));
 });
