@@ -9571,13 +9571,8 @@
       : 0;
     let baseMsg = String(data?.message || "").trim();
     if (!baseMsg) {
-      const doneCount = isNum(data?.reclassified)
-        ? Number(data.reclassified)
-        : (isNum(data?.processed)
-            ? Number(data.processed)
-            : (isNum(data?.updated) ? Number(data.updated) : null));
-      baseMsg = doneCount !== null
-        ? `已完成 ${Math.max(0, Math.round(doneCount))} 条评价 AI 补识别`
+      baseMsg = isNum(data?.classified)
+        ? `已完成 ${Math.max(0, Math.round(Number(data.classified)))} 条评价 AI 补识别`
         : "AI 补识别完成";
     }
     if (remaining > 0) {
@@ -9621,9 +9616,7 @@
     try {
       const data = await postJson("/api/reviews/reclassify", payload);
       if (resolveReviewsShop() !== shop || state.tab !== tab) return;
-      if (data?.counts !== undefined) {
-        state.reviewsCounts = data.counts;
-      }
+      if (data?.ok !== true) throw new Error("AI 补识别失败，请稍后重试");
       try {
         await renderWatchedReviews();
       } catch (_) {}

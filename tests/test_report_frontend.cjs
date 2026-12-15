@@ -2635,9 +2635,10 @@ test("watched reviews AI reclassify submits shop/item_id, disables while busy, r
             ok: true,
             status: 200,
             json: async () => ({
-              message: "本次补识别 1 条评价（非正面 1 条）",
-              reclassified: 1,
+              ok: true, shop: "测试店铺", scanned: 2, classified: 1, positive: 0, non_positive: 1,
+              still_pending: 1, notified: 0,
               remaining_pending: 2,
+              message: "AI 补识别完成：处理 1 条（非正面 1 条，纯好评 0 条），另有 1 条识别失败留在待识别",
             }),
           };
         }
@@ -2646,9 +2647,10 @@ test("watched reviews AI reclassify submits shop/item_id, disables while busy, r
             ok: true,
             status: 200,
             json: async () => ({
-              message: "本次补识别 50 条评价，剩余 2 条待识别",
-              reclassified: 50,
+              ok: true, shop: "测试店铺", scanned: 50, classified: 48, positive: 48, non_positive: 0,
+              still_pending: 2, notified: 0,
               remaining_pending: 2,
+              message: "AI 补识别完成：处理 48 条（非正面 0 条，纯好评 48 条），另有 2 条识别失败留在待识别",
             }),
           };
         }
@@ -2670,9 +2672,10 @@ test("watched reviews AI reclassify submits shop/item_id, disables while busy, r
             ok: true,
             status: 200,
             json: async () => ({
-              message: "已补识别 2 条评价（纯好评 2 条）",
-              reclassified: 2,
+              ok: true, shop: "测试店铺", scanned: 2, classified: 2, positive: 2, non_positive: 0,
+              still_pending: 0, notified: 0,
               remaining_pending: 0,
+              message: "AI 补识别完成：处理 2 条（非正面 0 条，纯好评 2 条）",
             }),
           };
         }
@@ -2680,14 +2683,16 @@ test("watched reviews AI reclassify submits shop/item_id, disables while busy, r
           return {
             ok: false,
             status: 409,
-            json: async () => ({ code: "ai_not_configured", error: "ai_not_configured" }),
+            json: async () => ({
+              code: "ai_not_configured", error: "尚未配置「评价情感判定」AI 模型，请先到 AI 配置页绑定模型",
+            }),
           };
         }
         if (reclassifyMode === "reclassify_busy") {
           return {
             ok: false,
             status: 409,
-            json: async () => ({ code: "reclassify_busy", error: "已有补识别任务正在执行，请稍后再试" }),
+            json: async () => ({ code: "reclassify_busy", error: "AI 补识别正在进行中，请稍候" }),
           };
         }
         return {
@@ -2731,7 +2736,7 @@ test("watched reviews AI reclassify submits shop/item_id, disables while busy, r
   assert.equal(ui.node("reviewsReclassifyBtn").disabled, false);
   assert.ok(ui.toasts.some((t) => (
     t.className.includes("is-success")
-    && t.html.includes("本次补识别 1 条评价（非正面 1 条），还有 2 条可再次点击补识别")
+    && t.html.includes("另有 1 条识别失败留在待识别，还有 2 条可再次点击补识别")
   )));
 
   // 2. Switch to single item 1002 and test 409 ai_not_configured -> shows clear Chinese config toast & restores button clickable
@@ -2759,7 +2764,7 @@ test("watched reviews AI reclassify submits shop/item_id, disables while busy, r
   assert.equal(ui.node("reviewsReclassifyBtn").disabled, false);
   assert.ok(ui.toasts.some((t) => (
     t.className.includes("is-error")
-    && t.html.includes("已有补识别任务正在执行，请稍后再试")
+    && t.html.includes("AI 补识别正在进行中，请稍候")
   )));
   assert.ok(!ui.toasts.some((t) => t.html.includes("reclassify_busy")));
 
@@ -2779,7 +2784,7 @@ test("watched reviews AI reclassify submits shop/item_id, disables while busy, r
   await ui.node("reviewsReclassifyBtn").handlers.click();
   assert.ok(ui.toasts.some((t) => (
     t.className.includes("is-success")
-    && t.html.includes("本次补识别 50 条评价，剩余 2 条待识别")
+    && t.html.includes("另有 2 条识别失败留在待识别")
     && !t.html.includes("还有 2 条可再次点击补识别")
   )));
 
@@ -2792,7 +2797,7 @@ test("watched reviews AI reclassify submits shop/item_id, disables while busy, r
   assert.doesNotMatch(ui.html(), /id="reviewsReclassifyBtn"/);
   assert.ok(ui.toasts.some((t) => (
     t.className.includes("is-success")
-    && t.html.includes("已补识别 2 条评价（纯好评 2 条）")
+    && t.html.includes("AI 补识别完成：处理 2 条（非正面 0 条，纯好评 2 条）")
     && !t.html.includes("可再次点击补识别")
   )));
 });
