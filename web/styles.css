@@ -2398,6 +2398,30 @@ ol.ai-details-body { padding-inline-start: 36px; }
   gap: 8px;
   flex-wrap: wrap;
 }
+.reviews-reclassify-btn {
+  background: var(--blue-soft);
+  border-color: rgba(37, 99, 235, 0.28);
+  color: var(--accent-2);
+  font-variant-numeric: tabular-nums;
+}
+.reviews-reclassify-btn:hover:not(:disabled) {
+  background: rgba(37, 99, 235, 0.16);
+  border-color: rgba(37, 99, 235, 0.42);
+}
+[data-theme="dark"] .reviews-reclassify-btn {
+  background: var(--blue-soft);
+  border-color: rgba(96, 165, 250, 0.32);
+  color: var(--accent-2);
+}
+[data-theme="dark"] .reviews-reclassify-btn:hover:not(:disabled) {
+  background: rgba(96, 165, 250, 0.22);
+  border-color: rgba(96, 165, 250, 0.48);
+}
+.reviews-reclassify-btn:disabled,
+.reviews-reclassify-btn.is-busy {
+  opacity: 0.68;
+  cursor: progress;
+}
 .reviews-handle-all-btn {
   background: var(--green);
   border-color: var(--green);

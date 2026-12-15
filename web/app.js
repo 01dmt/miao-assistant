@@ -91,6 +91,7 @@
     reviewsBindingSaving: false,
     reviewsBindProbeData: null,
     reviewsHandlingAll: false,
+    reviewsReclassifying: false,
     reviewsPollTimer: null,
     reviewsLastKnownUnhandledNeg: null,
     showWatchManager: false,
@@ -8940,6 +8941,47 @@
     };
   }
 
+  function resolveScopedPendingCount(counts, items, activeItemId, filter) {
+    const rows = Array.isArray(items) ? items : [];
+    const isSingleItem = Boolean(activeItemId && activeItemId !== "all");
+    const targetId = isSingleItem ? String(activeItemId) : "";
+
+    let count = null;
+    if (!isSingleItem) {
+      if (isNum(counts?.unhandled_pending)) {
+        count = Math.max(0, Math.round(Number(counts.unhandled_pending)));
+      }
+    } else {
+      const rawByItem = counts?.by_item ?? counts?.unhandled_negative_by_item ?? counts?.items;
+      let itemEntry = null;
+      if (Array.isArray(rawByItem)) {
+        itemEntry = rawByItem.find((entry) => String(entry?.item_id || "") === targetId) || null;
+      } else if (rawByItem && typeof rawByItem === "object" && Object.hasOwn(rawByItem, targetId)) {
+        itemEntry = rawByItem[targetId];
+      }
+      if (itemEntry && typeof itemEntry === "object" && isNum(itemEntry.unhandled_pending)) {
+        count = Math.max(0, Math.round(Number(itemEntry.unhandled_pending)));
+      }
+    }
+
+    const visiblePending = rows.filter((row) => {
+      if (!row || row.handled || !isReviewPending(row)) return false;
+      if (isSingleItem && String(row.item_id || "") !== targetId) return false;
+      return true;
+    }).length;
+
+    if (count !== null) {
+      if (count === 0 && filter === "pending" && visiblePending > 0) {
+        return visiblePending;
+      }
+      return count;
+    }
+    if (filter === "pending" && visiblePending > 0) {
+      return visiblePending;
+    }
+    return 0;
+  }
+
   function adjustLocalReviewCounts(row, nextHandled) {
     if (!row) return;
     const actionable = isReviewActionable(row);
@@ -8974,7 +9016,7 @@
     if (nonPositive && isNum(counts.unhandled_non_positive)) {
       counts.unhandled_non_positive = clamp(counts.unhandled_non_positive);
     }
-    if (!actionable) return;
+    if (!actionable && !pending) return;
     const iid = String(row.item_id || "");
     const byItemContainers = new Set([counts.by_item, counts.unhandled_negative_by_item, counts.items].filter(Boolean));
     if (!iid || !byItemContainers.size) return;
@@ -8982,17 +9024,27 @@
       if (Array.isArray(rawByItem)) {
         const hit = rawByItem.find((x) => String(x?.item_id || "") === iid);
         if (hit) {
-          for (const key of ["unhandled_actionable", "unhandled_negative", "negative_unhandled", "unhandled", "count"]) {
-            if (isNum(hit[key])) hit[key] = clamp(hit[key]);
+          if (actionable) {
+            for (const key of ["unhandled_actionable", "unhandled_negative", "negative_unhandled", "unhandled", "count"]) {
+              if (isNum(hit[key])) hit[key] = clamp(hit[key]);
+            }
+          }
+          if (pending && isNum(hit.unhandled_pending)) {
+            hit.unhandled_pending = clamp(hit.unhandled_pending);
           }
         }
       } else if (typeof rawByItem === "object" && Object.hasOwn(rawByItem, iid)) {
         const cur = rawByItem[iid];
         if (isNum(cur)) {
-          rawByItem[iid] = clamp(cur);
+          if (actionable) rawByItem[iid] = clamp(cur);
         } else if (cur && typeof cur === "object") {
-          for (const key of ["unhandled_actionable", "unhandled_negative", "negative_unhandled", "unhandled", "count"]) {
-            if (isNum(cur[key])) cur[key] = clamp(cur[key]);
+          if (actionable) {
+            for (const key of ["unhandled_actionable", "unhandled_negative", "negative_unhandled", "unhandled", "count"]) {
+              if (isNum(cur[key])) cur[key] = clamp(cur[key]);
+            }
+          }
+          if (pending && isNum(cur.unhandled_pending)) {
+            cur.unhandled_pending = clamp(cur.unhandled_pending);
           }
         }
       }
@@ -9045,6 +9097,8 @@
     fetch_failed: "拉取千牛评价失败，请确认千牛页面与网络状态后重试",
     collection_busy: "当前正在采集中，请稍后再试",
     timeout: "评价同步超时，请确认千牛取数扩展与网络状态后重试",
+    ai_not_configured: "尚未配置「评价情感判定」AI 模型，请先到 AI 配置页绑定模型",
+    reclassify_busy: "AI 补识别正在进行中，请稍候片刻再试",
   };
 
   function reviewStatusMessage(reason, fallback = "评价同步异常，请稍后重试") {
@@ -9511,6 +9565,82 @@
     }
   }
 
+  function formatReclassifySuccessMessage(data) {
+    const remaining = isNum(data?.remaining_pending)
+      ? Math.max(0, Math.round(Number(data.remaining_pending)))
+      : 0;
+    let baseMsg = String(data?.message || "").trim();
+    if (!baseMsg) {
+      const doneCount = isNum(data?.reclassified)
+        ? Number(data.reclassified)
+        : (isNum(data?.processed)
+            ? Number(data.processed)
+            : (isNum(data?.updated) ? Number(data.updated) : null));
+      baseMsg = doneCount !== null
+        ? `已完成 ${Math.max(0, Math.round(doneCount))} 条评价 AI 补识别`
+        : "AI 补识别完成";
+    }
+    if (remaining > 0) {
+      const mentionsRemaining = new RegExp(
+        `(?:剩余|还有|仍有|尚有|余下)\\s*${remaining}|${remaining}\\s*条[^，。；]*?(?:待识别|补识别|未识别)`,
+      ).test(baseMsg);
+      if (!mentionsRemaining) {
+        baseMsg = `${baseMsg.replace(/[。；，]+$/, "")}，还有 ${remaining} 条可再次点击补识别`;
+      }
+    }
+    return baseMsg;
+  }
+
+  function formatReclassifyError(err) {
+    const code = String(err?.code || err?.data?.code || "").trim().toLowerCase();
+    const rawError = String(err?.data?.error || err?.data?.message || "").trim();
+    const hasChinese = (text) => /[\u4e00-\u9fff]/.test(String(text || ""));
+    if (code === "ai_not_configured") {
+      return hasChinese(rawError) ? rawError : REVIEW_STATUS_MESSAGES.ai_not_configured;
+    }
+    if (code === "reclassify_busy") {
+      return hasChinese(rawError) ? rawError : REVIEW_STATUS_MESSAGES.reclassify_busy;
+    }
+    if (hasChinese(rawError)) return rawError;
+    if (code && Object.hasOwn(REVIEW_STATUS_MESSAGES, code)) {
+      return REVIEW_STATUS_MESSAGES[code];
+    }
+    if (isCollectionBusyError(err)) return COLLECTION_BUSY_MSG;
+    if (hasChinese(err?.message)) return String(err.message).trim();
+    return "AI 补识别失败，请稍后重试";
+  }
+
+  async function triggerReviewsReclassify() {
+    if (state.reviewsReclassifying) return;
+    const shop = resolveReviewsShop();
+    const tab = state.tab;
+    const itemId = state.reviewsItemId && state.reviewsItemId !== "all" ? String(state.reviewsItemId) : "";
+    const payload = itemId ? { shop, item_id: itemId } : { shop };
+    state.reviewsReclassifying = true;
+    renderWatchedReviewsDom();
+    try {
+      const data = await postJson("/api/reviews/reclassify", payload);
+      if (resolveReviewsShop() !== shop || state.tab !== tab) return;
+      if (data?.counts !== undefined) {
+        state.reviewsCounts = data.counts;
+      }
+      try {
+        await renderWatchedReviews();
+      } catch (_) {}
+      if (resolveReviewsShop() === shop && state.tab === tab) {
+        const remaining = isNum(data?.remaining_pending) ? Math.max(0, Math.round(Number(data.remaining_pending))) : 0;
+        showToast(formatReclassifySuccessMessage(data), "success", remaining > 0 ? 4800 : 3600);
+      }
+    } catch (err) {
+      if (resolveReviewsShop() === shop && state.tab === tab) {
+        showToast(formatReclassifyError(err), "error", 4800);
+      }
+    } finally {
+      state.reviewsReclassifying = false;
+      if (state.tab === tab) renderWatchedReviewsDom();
+    }
+  }
+
   async function loadMoreReviews() {
     if (state.reviewsLoadingMore || !state.reviewsNextCursor) return;
     state.reviewsLoadingMore = true;
@@ -9644,6 +9774,8 @@
     const visibleUnhandledKeys = collectVisibleUnhandledReviewKeys(groups, 100);
     const batchCount = visibleUnhandledKeys.length;
     const canHandleAll = batchCount > 0 && !state.reviewsHandlingAll;
+    const pendingCount = resolveScopedPendingCount(state.reviewsCounts, items, activeItemId, filter);
+    const showReclassifyBtn = pendingCount > 0 || state.reviewsReclassifying;
 
     const cardsHtml = groups.map((g, index) => {
       const row = g.row;
@@ -9840,6 +9972,11 @@
             <button type="button" class="btn" id="reviewsRefreshBtn" ${isSyncing ? "disabled" : ""}>
               ${isSyncing ? "同步中..." : "↻ 立即刷新评价"}
             </button>
+            ${showReclassifyBtn
+              ? `<button type="button" class="btn reviews-reclassify-btn ${state.reviewsReclassifying ? "is-busy" : ""}" id="reviewsReclassifyBtn" ${state.reviewsReclassifying ? "disabled" : ""}>
+                  ${state.reviewsReclassifying ? "AI 识别中..." : `✨ AI 补识别 (${pendingCount})`}
+                </button>`
+              : ""}
             <button type="button" class="btn btn-primary reviews-handle-all-btn ${canHandleAll ? "" : "is-empty"}"
               id="reviewsHandleAllBtn" ${canHandleAll ? "" : "disabled"}>
               ${state.reviewsHandlingAll ? "处理中..." : `✓ 全部通过 (${batchCount})`}
@@ -9952,6 +10089,13 @@
     });
 
     $("reviewsRefreshBtn")?.addEventListener("click", () => triggerReviewsFetch());
+    if (showReclassifyBtn) {
+      const reclassifyBtn = $("reviewsReclassifyBtn");
+      if (reclassifyBtn) {
+        reclassifyBtn.disabled = Boolean(state.reviewsReclassifying);
+        reclassifyBtn.addEventListener("click", () => triggerReviewsReclassify());
+      }
+    }
     $("reviewsBindBannerBtn")?.addEventListener("click", () => openReviewBindDialog());
     $("reviewsEmptyActionBtn")?.addEventListener("click", () => {
       if (isUnbound) return openReviewBindDialog();
