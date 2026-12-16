@@ -27,8 +27,10 @@
   const clearWaiting = action(waiting.root, "confirm-clear");
   const clearConfirmed = action(confirm, "clear-queue");
   const clearCompleted = action(recent.root, "clear-completed");
+  const dismissFailures = action(recent.root, "dismiss-failures");
   const sources = { ui: "手动", schedule: "定时", retry: "重试", auto: "自动", http: "单品请求", history: "历史" };
   const outcomes = { done: "完成", failed: "失败", partial: "部分失败", cancelled: "已取消", skipped: "已跳过" };
+  const isFailure = (task) => task.state === "failed" || task.state === "partial";
   let lastSnapshot;
   let confirmation;
   let trigger;
@@ -146,6 +148,7 @@
     row.reason = node(row.root, "div", "task-hint");
     const actions = node(row.root, "div", "task-actions");
     row.retry = button(actions, "重试", "retry", task.id);
+    row.dismiss = button(actions, "忽略", "dismiss", task.id);
     row.hint = node(actions, "span", "task-hint");
     return row;
   }
@@ -244,7 +247,10 @@
     set(clearConfirmed, "disabled", queueLocked);
     if (confirmation) text(clearConfirmed, `确认移除 ${confirmation.count} 项`);
     else if (confirmHadFocus) (clearWaiting.disabled ? heading : clearWaiting).focus({ preventScroll: true });
-    set(clearCompleted, "disabled", locked || !d?.recent.some((task) => task.resolved || !["failed", "partial"].includes(task.state)));
+    const hasUnresolvedFailure = d?.recent.some((task) => isFailure(task) && !task.resolved);
+    set(dismissFailures, "hidden", !hasUnresolvedFailure);
+    set(dismissFailures, "disabled", locked || !hasUnresolvedFailure);
+    set(clearCompleted, "disabled", locked || !d?.recent.some((task) => task.resolved || !isFailure(task)));
 
     optional(note, snapshot.offline ? "连接中断，正在重试" : !d ? "正在读取任务详情..." :
       d.blocked === "collection_busy" ? "等待采集锁" : "");
@@ -280,7 +286,8 @@
       set(row.remove, "disabled", queueLocked);
     });
     reconcile(recent, d?.recent || [], recentRow, (row, task) => {
-      const failure = ["failed", "partial"].includes(task.state);
+      const failure = isFailure(task);
+      const unresolved = failure && !task.resolved;
       text(row.name, task.name);
       text(row.outcome, outcomes[task.state] || "已结束");
       attr(row.outcome, "data-outcome", task.state);
@@ -288,8 +295,10 @@
       text(row.time, `${time} · ${duration(task.elapsed_ms)}`);
       optional(row.summary, task.summary);
       optional(row.reason, task.reason !== task.summary ? task.reason : "");
-      set(row.retry, "hidden", !failure);
-      set(row.retry, "disabled", locked || !task.retryable || Boolean(task.retry_id) || task.resolved);
+      set(row.retry, "hidden", !unresolved);
+      set(row.retry, "disabled", locked || !unresolved || !task.retryable || Boolean(task.retry_id));
+      set(row.dismiss, "hidden", !unresolved);
+      set(row.dismiss, "disabled", locked || !unresolved);
       optional(row.hint, !failure ? "" : task.resolved ? "已解决" : task.retry_id ? "已提交重试" :
         !task.retryable ? "无法重试，请从原入口重新提交" : "");
     });
@@ -363,7 +372,7 @@
       payload.queue_rev = command === "clear-queue" ? confirmation?.queueRev : detail?.queue_rev;
       if (payload.queue_rev === undefined) return;
     }
-    if (command === "clear-completed") payload.through_seq = detail.terminal_seq;
+    if (command === "clear-completed" || command === "dismiss-failures") payload.through_seq = detail.terminal_seq;
     if (command === "clear-queue") confirmation = null;
     store.clearError();
     try {

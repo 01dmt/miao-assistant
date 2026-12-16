@@ -6,6 +6,7 @@ import tempfile
 import threading
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -815,6 +816,52 @@ class QueueBatchTest(unittest.TestCase):
         self.assertEqual(fresh.detail()["recent"], [])
         self.assertEqual(fresh.summary()["failed_count"], 0)
         self.assertEqual(fresh.detail()["terminal_seq"], 0)
+
+    def test_history_names_summaries_and_24_hour_failure_cutoff(self):
+        now = datetime(2026, 12, 16, 12, tzinfo=timezone.utc)
+        recent = (now - timedelta(hours=23)).isoformat()
+        boundary = (now - timedelta(hours=24)).isoformat()
+        old = (now - timedelta(hours=24, seconds=1)).isoformat()
+        summary = "日结补全：成功 0/5 项（完整补齐 0/1 天）；失败: 数据\x00暂不可用 cookie=private"
+        self.seed_runs([
+            ("old", "daily_backfill", "ui", old, old, "error", summary),
+            ("recent", "watched_hourly", "ui", recent, recent, "partial", "失败(9): 数据延迟 token=private"),
+            ("boundary", "configured", "ui", boundary, boundary, "error", "失" * 300),
+            ("unknown-time", "daily_backfill", "ui", old, "invalid", "partial", ""),
+        ])
+        with db.write_connection(self.path) as conn:
+            conn.execute("UPDATE sync_jobs SET name=? WHERE job_id='watched_hourly'", ("关注商品整点核心监控",))
+            conn.execute("INSERT INTO sync_jobs(job_id,name,capabilities_json,updated_at) VALUES (?,?,?,?)",
+                         ("configured", "自定义采集", "[]", recent))
+        with patch("miao.task_queue.time.time", return_value=now.timestamp()):
+            self.queue = TaskQueue(self.path)
+        runs = {task["run_id"]: task for task in self.queue.detail()["recent"]}
+        self.assertEqual(self.queue.summary()["failed_count"], 2)
+        self.assertTrue(runs["old"]["resolved"])
+        self.assertTrue(runs["unknown-time"]["resolved"])
+        self.assertFalse(runs["recent"]["resolved"])
+        self.assertFalse(runs["boundary"]["resolved"])
+        self.assertEqual(runs["old"]["name"], "往日日结补全")
+        self.assertEqual(runs["recent"]["name"], "关注商品-小时报")
+        self.assertEqual(runs["boundary"]["name"], "自定义采集")
+        self.assertEqual(runs["old"]["summary"], "日结补全：成功 0/5 项（完整补齐 0/1 天）；失败: 数据暂不可用")
+        self.assertEqual(runs["recent"]["summary"], "失败(9): 数据延迟")
+        self.assertIsNone(runs["recent"]["reason"])
+        self.assertEqual(runs["unknown-time"]["summary"], "任务执行失败")
+        self.assertEqual(len(runs["boundary"]["summary"].encode()), 384)
+        self.control("pause")
+        for kind, jid, name in [
+            ("sync", "watched_hourly", "关注商品-小时报"),
+            ("daily", "daily_backfill", "往日日结补全"),
+            ("sync", "configured", "自定义采集"),
+        ]:
+            self.assertEqual(self.queue.submit(TaskSpec(kind, job_id=jid), lambda _: None).name, name)
+        result = self.control("dismiss-failures", through_seq=0)
+        self.assertEqual(result["affected"], 2)
+        self.assertEqual(self.queue.summary()["failed_count"], 0)
+        self.assertEqual(self.control("clear-completed", through_seq=0)["affected"], 4)
+        with sqlite3.connect(self.path) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM sync_runs").fetchone(), (4,))
 
     def test_request_ids_are_idempotent_per_client_and_conflict_on_body_change(self):
         body = {"epoch": self.queue.epoch, "request_id": "same-body"}

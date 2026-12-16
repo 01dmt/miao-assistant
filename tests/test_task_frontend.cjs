@@ -219,9 +219,13 @@ test("task detail submits every control with the visible target and version", as
   const { store, data, drain, get, click, requests } = setup({ ui: true, auto: true });
   const wait = (position, id) => ({ id, position, name: id, description: "日期范围", source: "ui" });
   const failed = { id: "failed", name: "失败项", state: "partial", retryable: true, reason: "失败原因" };
-  data.summary = summary({ rev: 3, running_count: 1, queued_count: 2, current: runningTask(), terminal_seq: 7, queue_rev: 3 });
+  const otherFailure = { id: "failed-history", name: "往日日结补全", state: "failed", source: "history",
+    summary: "日结补全：成功 0/5 项；失败: 数据未就绪" };
+  const done = { id: "done", name: "完成项", state: "done" };
+  data.summary = summary({ rev: 3, running_count: 1, queued_count: 2, current: runningTask(),
+    terminal_seq: 7, queue_rev: 3, failed_count: 2 });
   data.detail = detail({ rev: 3, running: [runningTask()], queued: [wait(1, "first"), wait(2, "second")],
-    recent: [failed, { id: "done", name: "完成项", state: "done" }], terminal_seq: 7, queue_rev: 3 });
+    recent: [failed, otherFailure, done], terminal_seq: 7, queue_rev: 3 });
   await drain();
   store.refresh();
   await drain();
@@ -271,8 +275,24 @@ test("task detail submits every control with the visible target and version", as
   assert.equal(find(waiting, "[data-confirm]").hidden, true);
   click(clear);
   await control(confirmed, "clear-queue", { queue_rev: 6 }, { queue_rev: 7, queued: [], queued_count: 0 });
-  await control(action(recent, "retry"), "retry", { id: "failed" });
-  await control(action(recent, "clear-completed"), "clear-completed", { through_seq: 7 });
+  await control(action(recent, "retry"), "retry", { id: "failed" }, { running_count: 0, current: null, running: [] });
+  const bar = get("taskBar");
+  const firstRow = find(recent, "[data-list]").firstElementChild;
+  assert.equal(bar.getAttribute("data-state"), "failed");
+  assert.match(find(bar, "[data-failed]").textContent, /最近 2 项/);
+  assert.ok(firstRow.nextElementSibling.textContent.includes(otherFailure.summary));
+  await control(action(firstRow, "dismiss"), "dismiss", { id: "failed" },
+    { failed_count: 1, recent: [{ ...failed, resolved: true }, otherFailure, done] });
+  assert.match(firstRow.textContent, /已解决/);
+  assert.equal(action(firstRow, "dismiss").hidden, true);
+  assert.match(find(bar, "[data-failed]").textContent, /最近 1 项/);
+  await control(action(recent, "dismiss-failures"), "dismiss-failures", { through_seq: 7 },
+    { failed_count: 0, recent: [{ ...failed, resolved: true }, { ...otherFailure, resolved: true }, done] });
+  assert.equal(action(recent, "dismiss-failures").hidden, true);
+  assert.equal(bar.getAttribute("data-state"), "idle");
+  assert.equal(find(bar, "[data-status]").textContent, "待机");
+  await control(action(recent, "clear-completed"), "clear-completed", { through_seq: 7 }, { recent: [] });
+  assert.equal(find(recent, "[data-list]").children.length, 0);
 });
 
 const detail = (changes = {}) => ({
@@ -879,6 +899,14 @@ test("task bar and detail CSS keep theme, breakpoint and reduced-motion contract
   assert.match(block(".app-shell {"), /min-height:\s*100vh/);
   assert.match(block(".topbar {"), /position:\s*sticky;\s*top:\s*0/);
   assert.match(block(".topbar-task-slot {"), /position:\s*relative/);
+  for (const [outcome, background, color] of [
+    ["failed", "red-soft", "red"], ["partial", "amber-soft", "amber"], ["done", "green-soft", "green"],
+    ["cancelled", "surface-2", "muted"], ["skipped", "surface-2", "muted"],
+  ]) {
+    const tag = block(`#taskDetail .task-tag[data-outcome="${outcome}"]`);
+    assert.ok(tag.includes(`background: var(--${background}); color: var(--${color});`));
+  }
+  assert.match(block("#taskDetail .task-tag {"), /background: var\(--blue-soft\)/);
   const detail = block("#taskDetail {");
   assert.match(detail, /position:\s*absolute/);
   assert.match(detail, /top:\s*calc\(100% \+ 6px\)/);

@@ -132,7 +132,10 @@
             <section id="taskRecent" aria-labelledby="taskRecentHeading">
               <header class="task-section-head">
                 <h3 id="taskRecentHeading">最近失败与完成</h3>
-                <button type="button" data-action="clear-completed" aria-describedby="taskClearHelp" disabled>清空已完成</button>
+                <div class="task-actions">
+                  <button type="button" data-action="dismiss-failures" hidden disabled>全部忽略</button>
+                  <button type="button" data-action="clear-completed" aria-describedby="taskClearHelp" disabled>清空已完成</button>
+                </div>
               </header>
               <p id="taskClearHelp">仅清空本次视图，保留未解决失败项。</p>
               <p data-empty>暂无任务结果</p>

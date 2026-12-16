@@ -27,6 +27,7 @@ _NAMES = dict(sync="实时采集", daily="往日日结补全", review_fetch="评
               rank="搜索排行拉取", title_ai="标题 AI 分析")
 _LEASED = {"sync", "daily", "review_fetch"}
 _FAILURE = {"failed", "partial"}
+_HISTORY_ALERT_MS = 24 * 60 * 60 * 1000
 _MESSAGES = {
     "invalid_request": "请求参数无效", "too_large": "请求体超过大小限制",
     "unsupported_media_type": "请求体须为 JSON", "task_not_found": "任务不存在或已过期",
@@ -34,6 +35,7 @@ _MESSAGES = {
     "not_queued": "任务已离开等待队列", "not_running": "任务未在运行",
     "too_late": "任务已进入提交收尾阶段", "not_cancellable": "此任务不支持取消或跳过",
     "not_retryable": "请从原入口重新发起任务", "already_retried": "任务已提交重试",
+    "not_dismissible": "只能忽略近期列表中的失败或部分失败任务",
     "conflict": "任务已有其他停止操作", "request_conflict": "请求编号已用于其他操作",
     "queue_full": "等待队列已满", "restarting": "服务正在重启，请稍后再试",
     "collection_busy": "该数据库已有采集或会话操作正在运行，请稍候。",
@@ -118,7 +120,7 @@ class Task:
     resolved: bool = False
 
     def __post_init__(self):
-        self.name = clean(self.name or self.spec.job_id or _NAMES[self.spec.kind], 96)
+        self.name = _task_name(self.spec, self.name)
 
     def check(self):
         if self.cancel_event.is_set():
@@ -131,10 +133,25 @@ class Task:
         self.reason = _failure_text(reason)
 
 
-def _history_task(row):
-    rid, jid, _, started, ended, status, summary = row
+def _task_name(spec, name=None):
+    name = (name or "").strip()
+    if spec.job_id == "watched_hourly" and name in {"", "watched_hourly", "关注商品整点核心监控"}:
+        name = "关注商品-小时报"
+    if spec.job_id == "daily_backfill" and name in {"", "daily_backfill"}:
+        name = _NAMES["daily"]
+    return clean(name or spec.job_id or _NAMES[spec.kind], 96)
+
+
+def _job_names(conn):
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sync_jobs'").fetchone():
+        return {}
+    return dict(conn.execute("SELECT job_id, name FROM sync_jobs"))
+
+
+def _history_task(row, names, cutoff):
+    rid, jid, started, ended, status, summary = row
     kind = {"daily_backfill": "daily", "reviews": "review_fetch"}.get(jid, "sync")
-    task = Task(TaskSpec(kind, "history", jid), run_id=clean(rid, 96), created_at=None)
+    task = Task(TaskSpec(kind, "history", jid), run_id=clean(rid, 96), created_at=None, name=names.get(jid))
     task.state = {"ok": "done", "partial": "partial", "error": "failed"}[status]
     for terminal in ("cancelled", "skipped"):
         if (summary or "").startswith(f"[task:{terminal}]"):
@@ -143,8 +160,11 @@ def _history_task(row):
     if task.started_at is not None and task.ended_at is not None:
         task.elapsed_ms = max(0, task.ended_at - task.started_at)
     task.summary = _terminal_text(task.state)
+    if task.state == "done" or task.state in _FAILURE:
+        fallback = "任务执行失败" if task.state in _FAILURE else task.summary
+        task.summary = _business_summary(summary, fallback)
     if task.state in _FAILURE:
-        task.reason = _MESSAGES["not_retryable"]
+        task.resolved = task.ended_at is None or task.ended_at < cutoff
     return task
 
 
@@ -182,16 +202,18 @@ class TaskQueue:
             with read_connection(self.db_path) as conn:
                 conn.execute("BEGIN")
                 rows = conn.execute("""
-                    SELECT run_id,job_id,trigger,started_at,finished_at,status,substr(summary,1,240)
+                    SELECT run_id,job_id,started_at,finished_at,status,summary
                     FROM sync_runs WHERE status IN ('ok','partial','error')
                     ORDER BY finished_at DESC,run_id DESC LIMIT 50
                 """).fetchall()
+                names = _job_names(conn)
                 self._orphan_ids = {rid for (rid,) in conn.execute(
                     "SELECT run_id FROM sync_runs WHERE status='running' ORDER BY started_at DESC LIMIT 50"
                 )}
         except (OSError, sqlite3.Error):
             return
-        self.recent = [_history_task(row) for row in rows]
+        cutoff = int(time.time() * 1000) - _HISTORY_ALERT_MS
+        self.recent = [_history_task(row, names, cutoff) for row in rows]
 
     def _recover_runs(self):
         recover_interrupted_runs(self.db_path)
@@ -201,12 +223,14 @@ class TaskQueue:
             return
         with read_connection(self.db_path) as conn:
             rows = conn.execute(
-                "SELECT run_id,job_id,trigger,started_at,finished_at,status,substr(summary,1,240) "
+                "SELECT run_id,job_id,started_at,finished_at,status,summary "
                 "FROM sync_runs WHERE status IN ('ok','partial','error') AND run_id IN ("
                 + ",".join("?" for _ in ids) + ")",
                 tuple(ids),
             ).fetchall()
-        restored = [_history_task(row) for row in rows]
+            names = _job_names(conn)
+        cutoff = int(time.time() * 1000) - _HISTORY_ALERT_MS
+        restored = [_history_task(row, names, cutoff) for row in rows]
         with self.lock:
             self._orphan_ids = set()
             known = {task.run_id for task in self.recent}
@@ -317,6 +341,15 @@ class TaskQueue:
     def submit_batch(self, tasks, *, immediate=False, parallel=False):
         if not tasks:
             return None
+        named_jobs = [task for task in tasks if task.spec.job_id and task.spec.kind in {"sync", "daily"}]
+        if named_jobs:
+            try:
+                with read_connection(self.db_path) as conn:
+                    names = _job_names(conn)
+            except (OSError, sqlite3.Error):
+                names = {}
+            for task in named_jobs:
+                task.name = _task_name(task.spec, names.get(task.spec.job_id) or task.name)
         with self.lock:
             admitted, first = self._admit(tasks, immediate, parallel)
         if not admitted:
@@ -498,9 +531,11 @@ class TaskQueue:
     def report(self, task, event=None, *, run_id=None):
         event = event or {}
         values = {}
-        for key, source, limit in (("name", "job_name", 96), ("stage", "current_step", 144)):
-            if source in event:
-                values[key] = clean(event[source], limit)
+        job_name = event.get("job_name")
+        if job_name and job_name != task.spec.job_id and task.spec.job_id != "daily_backfill":
+            values["name"] = _task_name(task.spec, job_name)
+        if "current_step" in event:
+            values["stage"] = clean(event["current_step"], 144)
         for key, source in (("done", "step_done"), ("total", "step_total")):
             if source in event:
                 values[key] = min(2**53 - 1, max(0, int(event[source])))
@@ -549,6 +584,8 @@ class TaskQueue:
                 self._delay = 1
             task.state, task.result, task.error = state, result, error
             task.summary = _terminal_text(state)
+            if task.spec.kind in {"sync", "daily"} and (state == "done" or state in _FAILURE):
+                task.summary = _business_summary(data.get("summary"), task.summary)
             if state in _FAILURE and not reason:
                 detail = error if error is not None else data.get("error") or data.get("message")
                 if detail:
@@ -661,7 +698,8 @@ class TaskQueue:
                 "last_terminal": None if last is None else {
                     "id": last.id, "kind": last.spec.kind, "state": last.state,
                     "name": last.name, "ended_at": last.ended_at,
-                    **({"error": display_text(last.reason or last.summary, 120)} if last.state in _FAILURE else {}),
+                    **({"error": display_text(last.reason or last.summary, 120)}
+                       if last.state in _FAILURE and not last.resolved else {}),
                 },
             }
         if len(encode_summary(data)) > 1536:
@@ -759,7 +797,7 @@ class TaskQueue:
                 except QueueError as exc:
                     validation_error = exc
             retry = Task(spec, parent.executor, parent.prepare, parent.after, parent.validate,
-                         on_start=parent.on_start, on_finish=parent.on_finish)
+                         name=parent.name, on_start=parent.on_start, on_finish=parent.on_finish)
         with self.lock, self._cache_errors(body, key):
             cached = self._check_request(action, body, key)
             if cached is not None:
@@ -842,8 +880,15 @@ class TaskQueue:
             if affected:
                 self._change(waiting=True)
             return affected
+        if action == "dismiss":
+            task = next((t for t in self.recent if t.id == body["id"]), None)
+            if task is None or task.state not in _FAILURE:
+                raise QueueError("not_dismissible")
+            return self._dismiss_failures([task])
         if body["through_seq"] > self.terminal_seq:
             raise QueueError("invalid_request", 400)
+        if action == "dismiss-failures":
+            return self._dismiss_failures(t for t in self.recent if t.seq <= body["through_seq"])
         before = len(self.recent)
         self.recent = [t for t in self.recent if t.seq > body["through_seq"]
                        or (t.state in _FAILURE and not t.resolved)]
@@ -854,12 +899,23 @@ class TaskQueue:
             self._change()
         return affected
 
+    def _dismiss_failures(self, tasks):
+        affected = 0
+        for task in tasks:
+            if task.state in _FAILURE and not task.resolved:
+                task.resolved = True
+                affected += 1
+        if affected:
+            self._change()
+        return affected
+
 
 def validate_control(action, body):
     extra = {
         "pause": {}, "resume": {}, "cancel": {"id": str}, "skip": {"id": str},
         "promote": {"id": str, "queue_rev": int}, "remove": {"id": str, "queue_rev": int},
         "clear-queue": {"queue_rev": int}, "retry": {"id": str},
+        "dismiss": {"id": str}, "dismiss-failures": {"through_seq": int},
         "clear-completed": {"through_seq": int},
     }.get(action)
     if extra is None:
@@ -910,6 +966,17 @@ _FAILURE_TAIL = re.compile(
 )
 
 
+def _without_sensitive_tail(message):
+    return _FAILURE_TAIL.split(message, maxsplit=1)[0].strip(" ·：:，,（([{=\"'")
+
+
+def _business_summary(summary, fallback):
+    message = display_text(summary, 8192).strip()
+    if not message:
+        return fallback
+    return display_text(_without_sensitive_tail(message), 384) or "[已隐藏]"
+
+
 def _failure_text(value, fallback="任务执行失败"):
     if isinstance(value, CollectionBusy):
         return "采集锁被占用，请稍候"
@@ -918,8 +985,7 @@ def _failure_text(value, fallback="任务执行失败"):
     except Exception:
         return fallback
     # Normalize obfuscated field names before stripping diagnostic tails.
-    message = display_text(first_line, 8192)
-    message = _FAILURE_TAIL.split(message, maxsplit=1)[0].strip(" ·：:，,（([{=\"'")
+    message = _without_sensitive_tail(display_text(first_line, 8192))
     if "生意参谋" in message and re.search(r"\bcode\s*=\s*5810\b", message):
         return "生意参谋 · 登录失效 · code=5810"
     return display_text(message, 384) or fallback

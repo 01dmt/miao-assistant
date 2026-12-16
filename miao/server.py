@@ -258,12 +258,11 @@ def _int_param(qs: dict[str, list[str]], key: str, default: int) -> int:
 def _sync_task(db_path, spec):
     queue = get_queue(db_path)
     jid = spec.job_id
-    name = "往日日结补全" if spec.kind == "daily" else jid
 
     def start(task):
         with _SYNC_LOCK:
             state = _ACTIVE_SYNCS.setdefault(queue.db_path, dict(_EMPTY_SYNC))
-            state.update(running=True, job_id=jid, job_name=name, step_done=0, step_total=0,
+            state.update(running=True, job_id=jid, job_name=task.name, step_done=0, step_total=0,
                          current_step="正在准备采集任务...", logs=[])
 
     def stop(task, result, error):
@@ -307,7 +306,7 @@ def _sync_task(db_path, spec):
         except collector.CollectionError:
             raise QueueError("not_retryable") from None
 
-    return Task(spec, execute, validate=validate, name=name, on_start=start, on_finish=stop)
+    return Task(spec, execute, validate=validate, on_start=start, on_finish=stop)
 
 
 def _submit_sync_tasks(db_path, tasks, queue_mode):

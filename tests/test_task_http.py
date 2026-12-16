@@ -64,6 +64,39 @@ class HttpHarness(unittest.TestCase):
         })
 
 class TaskHttpTest(HttpHarness):
+    def test_dismiss_failure_controls_and_snapshot_boundary(self):
+        with self.queue.observe("sku") as first:
+            first.fail("第一项失败")
+        with self.queue.observe("sku") as second:
+            second.fail("第二项失败")
+        through_seq = self.request("/api/tasks/detail")[2]["terminal_seq"]
+        with self.queue.observe("sku") as latest:
+            latest.fail("新失败")
+        body = {"epoch": self.queue.epoch, "request_id": "dismiss-first", "id": first.id}
+        result = self.request("/api/tasks/dismiss", body)
+        self.assertEqual((result[0], result[2]["changed"], result[2]["affected"]), (200, True, 1))
+        self.assertEqual(self.request("/api/tasks/dismiss", body), result)
+        self.assertEqual(self.request("/api/tasks/dismiss", dict(body, id=second.id))[2]["code"], "request_conflict")
+        again = self.control("dismiss", id=first.id)
+        self.assertEqual((again[0], again[2]["changed"], again[2]["affected"]), (200, False, 0))
+        self.assertEqual(self.control("dismiss", id=second.id, extra=True)[0], 400)
+        self.assertEqual(self.control("dismiss", id="missing")[0], 409)
+        for seq in (-1, True, self.queue.terminal_seq + 1):
+            self.assertEqual(self.control("dismiss-failures", through_seq=seq)[0], 400)
+        self.assertEqual(self.control("dismiss-failures", through_seq=through_seq, extra=True)[0], 400)
+        self.assertEqual(self.control("dismiss-failures", through_seq=through_seq)[2]["affected"], 1)
+        self.assertEqual(self.control("dismiss-failures", through_seq=through_seq)[2]["affected"], 0)
+        self.assertEqual(self.request("/api/tasks/summary")[2]["failed_count"], 1)
+        self.assertEqual(self.control("dismiss", id=latest.id)[2]["affected"], 1)
+        summary = self.request("/api/tasks/summary")[2]
+        self.assertEqual(summary["failed_count"], 0)
+        self.assertEqual(summary["last_terminal"]["id"], latest.id)
+        self.assertNotIn("error", summary["last_terminal"])
+        self.assertEqual(self.control("clear-completed", through_seq=summary["terminal_seq"])[2]["affected"], 3)
+        done = self.queue.submit(TaskSpec("review_ai"), lambda _: {"status": "ok"})
+        self.assertTrue(done.completion.wait(3))
+        self.assertEqual(self.control("dismiss", id=done.id)[2]["code"], "not_dismissible")
+
     def test_summary_detail_controls_admission_and_validation(self):
         self.assertEqual(self.request("/api/tasks/summary", authorized=False)[:2], (401, "no-store"))
         status, cache, summary = self.request("/api/tasks/summary")
