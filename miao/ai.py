@@ -63,8 +63,8 @@ DEFAULT_TITLE_SEARCH_DATA_SOURCES = [source["id"] for source in AI_TITLE_SEARCH_
 AI_SCENES_META = {
     "review_sentiment": {
         "name": "评价情感判定",
-        "short": "识别纯文字评价中的非正面表达",
-        "description": "只静默全篇正向的评价，带图或视频的评价由看板直接提醒。",
+        "short": "评价文字语义判定 · 含图/视频也识别文字",
+        "description": "对关注商品评价的有效文字做严格语义判定（只送文字，不发送图片/视频）；带图/视频的评价文字同样识别。",
         "tone": "red",
     },
     "title_search": {

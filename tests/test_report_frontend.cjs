@@ -305,6 +305,10 @@ function app({
     "buildSceneModelSelectModel",
     "formatAiFallbackReason",
     "reviewStatusMessage",
+    "reviewSourceLabel",
+    "reviewFallbackMessage",
+    "reviewFailureSource",
+    "formatReviewTime",
     "openReviewBindDialog",
     "startReviewsPolling",
     "groupReviewsForDisplay",
@@ -847,17 +851,17 @@ test("watched reviews merges main+append by parent_feed_id, shows standalone app
   const cardMatches = html.match(/<article class="review-card/g) || [];
   assert.equal(cardMatches.length, 3);
 
-  // Merged card shows append highlight above main review content
-  const appendPos = html.indexOf("追评 · 收货 3 天后");
+  // Main review precedes the follow-up
+  const appendPos = html.indexOf("3天后追评：");
   const mainPos = html.indexOf("衣服收到有点色差，袖口线头也比较多");
-  assert.ok(appendPos > 0 && mainPos > appendPos, "append highlight should appear above main body in merged card");
+  assert.ok(mainPos > 0 && appendPos > mainPos, "follow-up must appear below the main review");
   assert.match(html, /穿了一次起球挺明显，联系客服还没回复/);
   assert.match(html, /亲非常抱歉，已为您安排售后补发/);
   assert.match(html, /色差/);
   assert.match(html, /线头多/);
 
   // Standalone append card shows V1.1 badge + 追评 tag
-  assert.match(html, /追评 · 收货 7 天后/);
+  assert.match(html, /7天后追评：/);
   assert.match(html, /洗了一次缩水严重/);
 
   // Pending + handled + empty content placeholder
@@ -965,12 +969,12 @@ test("watched reviews filter switching, product switcher, and next_cursor pagina
   assert.equal(ui.state.reviewsFilter, "all");
   assert.match(revReqs().at(-1).url, /filter=all/);
 
-  // Switch filter -> media
-  const mediaBtn = ui.node("viewRoot").querySelectorAll("[data-review-filter]").find((b) => b.dataset.reviewFilter === "media");
+  // Switch filter -> media_review（待复核）
+  const mediaBtn = ui.node("viewRoot").querySelectorAll("[data-review-filter]").find((b) => b.dataset.reviewFilter === "media_review");
   mediaBtn.handlers.click();
   await new Promise((r) => setImmediate(r));
-  assert.equal(ui.state.reviewsFilter, "media");
-  assert.match(revReqs().at(-1).url, /filter=media/);
+  assert.equal(ui.state.reviewsFilter, "media_review");
+  assert.match(revReqs().at(-1).url, /filter=media_review/);
 
   // Switch handled -> all
   const handledAllBtn = ui.node("viewRoot").querySelectorAll("[data-review-handled]").find((b) => b.dataset.reviewHandled === "all");
@@ -1315,7 +1319,7 @@ test("watched reviews renders neutral/positive badges and standalone non-negativ
   assert.match(html, />AI判定 · 纯好评<\/span>/);
   assert.match(html, />中性<\/span>/);
   assert.match(html, />未识别<\/span>/);
-  assert.match(html, />追评 · 收货 5 天后<\/span>/);
+  assert.match(html, />5天后追评：<\/span>/);
   assert.doesNotMatch(html, /负面追评/);
 });
 
@@ -1465,6 +1469,36 @@ test("watched reviews displays coverage_gap=true, paused_reason, last_error and 
   assert.match(ui.html(), /data-review-pick-item="1001"[\s\S]*?<span class="badge red">2<\/span>/);
 });
 
+test("append keeps its original date and read-only parent across filters, pagination and handling", async () => {
+  const parent = {content: "该用户觉得商品非常好，给出5星好评", is_default: true,
+    occurred_at: "2026-11-24T00:00:00.000000+08:00"};
+  const append = {feed_id:"same", parent_feed_id:"same", item_id:"1001", rate_type:"append",
+    content:"风力很大", append_days:19, occurred_at:"2026-12-13T00:00:00.000000+08:00",
+    sentiment:"non_positive", handled:false, parent_review:parent};
+  const ui = app({
+    interactiveDom: true, watched:[{item_id:"1001", title:"风扇"}],
+    fetchOverride: async ({endpoint, url}) => {
+      if (endpoint === "/api/reviews/handle") return {ok:true, json:async () => ({handled:true})};
+      if (endpoint !== "/api/reviews") return null;
+      const next = url.includes("cursor=more");
+      const items = next ? [{...parent, item_id:"1001", rate_type:"main", feed_id:"same"}] : [append];
+      return {ok:true, status:200, json:async () => ({items, sync:{}, next_cursor:next ? null : "more"})};
+    }
+  });
+  Object.assign(ui.state, {tab:"watched_reviews", shop:"测试店铺", reviewsFilter:"negative"});
+  await ui.renderWatchedReviews();
+  const html = ui.html();
+  assert.match(html, /2026-11-24[\s\S]*给出5星好评[\s\S]*19天后追评：[\s\S]*风力很大[\s\S]*2026-12-13/);
+  assert.doesNotMatch(html, /收货 19/);
+  await ui.node("viewRoot").querySelectorAll("[data-review-handle]")[0].handlers.click();
+  assert.deepEqual(ui.requests.filter(r => r.endpoint === "/api/reviews/handle").map(r => r.body.rate_type), ["append"]);
+  Object.assign(ui.state, {reviewsFilter:"all", reviewsHideDefault:false});
+  await ui.renderWatchedReviews();
+  await ui.loadMoreReviews();
+  assert.equal(ui.html().split(parent.content).length, 2);
+  assert.equal(ui.html().split("风力很大").length, 2);
+});
+
 test("handling a merged review card updates every changed record and survives a list reload", async () => {
   const rows = [
     { feed_id: "main", rate_type: "main", item_id: "1001", emotion: "negative", handled: false },
@@ -1609,7 +1643,7 @@ test("AI config renders review_sentiment scene card, shows unbound hint, and sav
   assert.match(initialHtml, /id="aiEditReviewScene"/);
   assert.match(initialHtml, /评价情感严格判定/);
   assert.match(initialHtml, /暂不绑定（评价留待识别）/);
-  assert.match(initialHtml, /未绑定模型，新纯文案评价将留在『待识别』供人工扫一眼通过/);
+  assert.match(initialHtml, /未绑定模型，新评价文字将留在『待识别』供人工扫一眼通过/);
 
   // Click review_sentiment card to open scene config modal
   ui.node("aiEditReviewScene").handlers.click({ currentTarget: ui.node("aiEditReviewScene") });
@@ -1690,7 +1724,8 @@ test("watched reviews V1.1 displays actionable/pending counts, 4-segment filters
   assert.match(html, /· 含待识别 <strong class="reviews-pending-num">1<\/strong>/);
   assert.match(html, /data-review-filter="actionable"[\s\S]*?待处理[\s\S]*?4/);
   assert.match(html, /data-review-filter="pending"[\s\S]*?待识别[\s\S]*?1/);
-  assert.match(html, /data-review-filter="media"[\s\S]*?带图\/视频[\s\S]*?2/);
+  assert.match(html, /data-review-filter="media_review"[\s\S]*?待复核[\s\S]*?2/);
+  assert.match(html, /data-review-filter="negative"[\s\S]*?非正面[\s\S]*?2/);
   assert.match(html, /data-review-filter="all">全部最新/);
   assert.match(html, /data-review-handled="unhandled">未通过/);
   assert.match(html, /data-review-handled="all">含已通过/);
@@ -1699,8 +1734,9 @@ test("watched reviews V1.1 displays actionable/pending counts, 4-segment filters
   assert.doesNotMatch(html, /\[object Object\]/);
 
   // All 6 V1.1 badges render cleanly with distinct classes
-  assert.match(html, /review-badge-media-nonpos">带图待审 · 非正面<\/span>/);
-  assert.match(html, /review-badge-media">带图\/视频 · 需审图<\/span>/);
+  assert.match(html, /review-badge-media-nonpos">带图\/视频 · 非正面 ⚠<\/span>/);
+  assert.match(html, /review-badge-media">带图\/视频 · 待复核<\/span>/);
+  assert.match(html, /review-badge-media-text-pos">文字正面 · 仍需看图<\/span>/);
   assert.match(html, /badge red">AI判定 · 非正面<\/span>/);
   assert.match(html, /badge blue">待识别 · AI暂未判定<\/span>/);
   assert.match(html, /badge green">AI判定 · 纯好评<\/span>/);
@@ -2800,4 +2836,837 @@ test("watched reviews AI reclassify submits shop/item_id, disables while busy, r
     && t.html.includes("AI 补识别完成：处理 2 条（非正面 0 条，纯好评 2 条）")
     && !t.html.includes("可再次点击补识别")
   )));
+});
+
+test("watched reviews shows source pill, fallback reason, and limited Taobao coverage without misleading login hints", async () => {
+  // 1) Taobao fallback after Qianniu login expiry: source pill + fallback note + limited coverage note.
+  const fallbackUi = app({
+    interactiveDom: true,
+    watched: [{ item_id: "1001", title: "主推商品A", alias: "A款" }],
+    reviews: {
+      shop: "测试店铺",
+      items: [],
+      next_cursor: null,
+      sync: {
+        enabled: true,
+        running: false,
+        last_sync_at: "2026-12-15 10:00",
+        bound: true,
+        binding: { shop: "测试店铺", uid_masked: "22…5579" },
+        last_source: "taobao",
+        fallback_reason: "login",
+        taobao_available: true,
+        coverage: "partial",
+      },
+      counts: { unhandled_actionable: 0 },
+    },
+  });
+  fallbackUi.state.shop = "测试店铺";
+  fallbackUi.state.tab = "watched_reviews";
+  await fallbackUi.renderWatchedReviews();
+  const fallbackHtml = fallbackUi.html();
+  assert.match(fallbackHtml, /id="reviewsSourceInfo"[\s\S]*?来源 <strong>淘宝官网<\/strong>/);
+  assert.match(fallbackHtml, /id="reviewsFallbackNote"[\s\S]*?已回退官网/);
+  assert.match(fallbackHtml, /千牛登录失效，已改用淘宝官网采集/);
+  assert.match(fallbackHtml, /id="reviewsTaobaoScopeNote"[\s\S]*?有限覆盖/);
+  assert.match(fallbackHtml, /仅覆盖本店启用的关注商品公开评价，非全店覆盖/);
+  // Should not tell the user to re-login when fallback already succeeded
+  assert.doesNotMatch(fallbackHtml, /请重新登录后手动刷新/);
+  // Raw fallback code must not leak into the DOM text
+  assert.doesNotMatch(fallbackHtml, />login</);
+
+  // 2) Qianniu full-shop success: source pill shows 千牛全店, no limited-coverage note, no fallback note.
+  const qianniuUi = app({
+    interactiveDom: true,
+    watched: [{ item_id: "1001", title: "主推商品A", alias: "A款" }],
+    reviews: {
+      shop: "测试店铺",
+      items: [],
+      next_cursor: null,
+      sync: {
+        enabled: true,
+        running: false,
+        last_sync_at: "2026-12-15 11:00",
+        bound: true,
+        binding: { shop: "测试店铺", uid_masked: "22…5579" },
+        last_source: "qianniu",
+        fallback_reason: null,
+        taobao_available: true,
+      },
+      counts: { unhandled_actionable: 0 },
+    },
+  });
+  qianniuUi.state.shop = "测试店铺";
+  qianniuUi.state.tab = "watched_reviews";
+  await qianniuUi.renderWatchedReviews();
+  const qianniuHtml = qianniuUi.html();
+  assert.match(qianniuHtml, /id="reviewsSourceInfo"[\s\S]*?来源 <strong>千牛全店<\/strong>/);
+  assert.doesNotMatch(qianniuHtml, /id="reviewsTaobaoScopeNote"/);
+  assert.doesNotMatch(qianniuHtml, /id="reviewsFallbackNote"/);
+  assert.doesNotMatch(qianniuHtml, /有限覆盖/);
+
+  // 3) Legacy payload without any of the new fields: no source pill, no new notes, old behavior unchanged.
+  const legacyUi = app({
+    interactiveDom: true,
+    watched: [{ item_id: "1001", title: "主推商品A", alias: "A款" }],
+    reviews: {
+      shop: "测试店铺",
+      items: [],
+      next_cursor: null,
+      sync: { enabled: false, running: false, last_sync_at: null, bound: true },
+      counts: { unhandled_actionable: 0 },
+    },
+  });
+  legacyUi.state.shop = "测试店铺";
+  legacyUi.state.tab = "watched_reviews";
+  await legacyUi.renderWatchedReviews();
+  const legacyHtml = legacyUi.html();
+  assert.doesNotMatch(legacyHtml, /id="reviewsSourceInfo"/);
+  assert.doesNotMatch(legacyHtml, /id="reviewsTaobaoScopeNote"/);
+  assert.doesNotMatch(legacyHtml, /id="reviewsFallbackNote"/);
+  assert.doesNotMatch(legacyHtml, /来源 <strong>/);
+});
+
+test("watched reviews: unbound but taobao_available can refresh and enable auto-monitor without forced binding", async () => {
+  let enabled = false;
+  const configPayload = () => ({
+    shop: "测试店铺",
+    enabled,
+    enabled_at: enabled ? "2026-12-15 12:00:00" : null,
+    baseline_at: enabled ? "2026-12-15 12:00:00" : null,
+    bound: false,
+    binding: null,
+    taobao_available: true,
+    last_source: "taobao",
+    fallback_reason: null,
+  });
+  const ui = app({
+    interactiveDom: true,
+    watched: [{ item_id: "1001", title: "主推商品A", alias: "A款" }],
+    fetchOverride: async ({ endpoint, method, body }) => {
+      if (endpoint === "/api/reviews/config" && method === "GET") {
+        return { ok: true, status: 200, json: async () => configPayload() };
+      }
+      if (endpoint === "/api/reviews/config" && method === "POST") {
+        enabled = Boolean(body.enabled);
+        return { ok: true, status: 200, json: async () => configPayload() };
+      }
+      if (endpoint === "/api/reviews" && method === "GET") {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            shop: "测试店铺",
+            items: [],
+            next_cursor: null,
+            sync: { ...configPayload(), running: false, last_sync_at: null },
+            counts: { unhandled_actionable: 0 },
+          }),
+        };
+      }
+      if (endpoint === "/api/reviews/fetch" && method === "POST") {
+        return { ok: true, status: 202, json: async () => ({ accepted: true, running: true, run_id: "run_tb" }) };
+      }
+      return null;
+    },
+  });
+  ui.state.shop = "测试店铺";
+  ui.state.tab = "watched_reviews";
+  await ui.renderWatchedReviews();
+
+  // Banner is optional (not blocking) and does not use the old forced-bind copy
+  const html = ui.html();
+  assert.match(html, /class="reviews-bind-banner is-optional" id="reviewsBindBanner"/);
+  assert.match(html, /绑定千牛店铺（可选）/);
+  assert.doesNotMatch(html, /先绑定千牛店铺/);
+  assert.doesNotMatch(html, /请先完成绑定后再拉取最新评价/);
+  // Empty state primary button is refresh, not bind
+  assert.match(html, /id="reviewsEmptyActionBtn"[\s\S]*?↻ 立即刷新评价/);
+  assert.match(html, /有限覆盖/);
+  assert.match(html, /仅覆盖本店启用的关注商品公开评价，非全店覆盖/);
+
+  // Clicking the empty-card primary button calls POST /api/reviews/fetch (not open bind dialog)
+  await ui.node("reviewsEmptyActionBtn").handlers.click();
+  assert.ok(ui.requests.some((r) => r.endpoint === "/api/reviews/fetch" && r.method === "POST"));
+  assert.equal(ui.node("reviewBindDialog").open, false);
+
+  // Auto-monitor toggle is allowed while unbound+taobao_available
+  await ui.node("reviewsAutoMonitorChk").handlers.change({ target: { checked: true } });
+  const cfgReq = ui.requests.filter((r) => r.endpoint === "/api/reviews/config" && r.method === "POST").at(-1);
+  assert.deepEqual(cfgReq.body, { shop: "测试店铺", enabled: true });
+  assert.ok(ui.toasts.some((t) => t.className.includes("is-success") && t.html.includes("淘宝官网")));
+
+  // The optional banner still opens the bind dialog (binding entry kept)
+  await ui.node("reviewsBindBannerBtn").handlers.click();
+  assert.equal(ui.node("reviewBindDialog").open, true);
+});
+
+test("watched reviews: unbound and no watched items (taobao_available=false) keeps legacy bind-first flow", async () => {
+  const ui = app({
+    interactiveDom: true,
+    watched: [],
+    reviews: {
+      shop: "测试店铺",
+      items: [],
+      next_cursor: null,
+      sync: { enabled: false, running: false, last_sync_at: null, bound: false, taobao_available: false, last_source: null, fallback_reason: null },
+      counts: { unhandled_actionable: 0 },
+    },
+  });
+  ui.state.shop = "测试店铺";
+  ui.state.tab = "watched_reviews";
+  await ui.renderWatchedReviews();
+  const html = ui.html();
+  assert.match(html, /尚未配置关注商品，请先前往「采集中心」添加需要监控的关注商品/);
+  assert.doesNotMatch(html, /id="reviewsSourceInfo"/);
+  assert.doesNotMatch(html, /有限覆盖/);
+});
+
+test("watched reviews: 409 binding_required with taobao_available:false opens bind dialog and never claims fetched", async () => {
+  const ui = app({
+    interactiveDom: true,
+    watched: [{ item_id: "1001", title: "主推商品A", alias: "A款" }],
+    fetchOverride: async ({ endpoint, method }) => {
+      if (endpoint === "/api/reviews/config" && method === "GET") {
+        return { ok: true, status: 200, json: async () => ({ shop: "测试店铺", enabled: false, bound: false, taobao_available: false }) };
+      }
+      if (endpoint === "/api/reviews" && method === "GET") {
+        return { ok: true, status: 200, json: async () => ({
+          shop: "测试店铺", items: [], next_cursor: null,
+          sync: { enabled: false, running: false, bound: false, taobao_available: true },
+          counts: { unhandled_actionable: 0 },
+        }) };
+      }
+      if (endpoint === "/api/reviews/fetch" && method === "POST") {
+        // 后端明确告知：本次未受理，且已无关注商品可走官网
+        return { ok: false, status: 409, json: async () => ({ code: "binding_required", error: "binding_required", shop: "测试店铺", taobao_available: false }) };
+      }
+      return null;
+    },
+  });
+  ui.state.shop = "测试店铺";
+  ui.state.tab = "watched_reviews";
+  await ui.renderWatchedReviews();
+  await ui.triggerReviewsFetch();
+  // 409 表示未受理：弹出绑定对话框，且不能出现「已开始刷新 / 已采集」类成功提示
+  assert.equal(ui.node("reviewBindDialog").open, true);
+  assert.ok(!ui.toasts.some((t) => /已开始刷新|已采集|已刷新|走淘宝官网采集/.test(t.html)));
+  assert.ok(ui.toasts.some((t) => t.html.includes("未绑定千牛")));
+  // 409 的 taobao_available:false 覆盖了旧缓存 true，页面不再声称可走官网
+  assert.equal(ui.state.reviewsSync.taobao_available, false);
+  assert.doesNotMatch(ui.html(), /id="reviewsTaobaoScopeNote"/);
+  assert.match(ui.html(), /id="reviewsBindBanner"[^>]*aria-label="千牛店铺绑定引导"/);
+});
+
+test("watched reviews: 409 binding_required without taobao_available refetches config and drops stale taobao cache", async () => {
+  let configCalls = 0;
+  const ui = app({
+    interactiveDom: true,
+    watched: [{ item_id: "1001", title: "主推商品A", alias: "A款" }],
+    fetchOverride: async ({ endpoint, method }) => {
+      if (endpoint === "/api/reviews/config" && method === "GET") {
+        configCalls += 1;
+        // 第一次（页面加载）称有可走官网的关注商品；刷新后的真值是没有（用户刚停用了全部关注商品）
+        const taobao = configCalls === 1 ? true : false;
+        return { ok: true, status: 200, json: async () => ({ shop: "测试店铺", enabled: false, bound: false, taobao_available: taobao }) };
+      }
+      if (endpoint === "/api/reviews" && method === "GET") {
+        return { ok: true, status: 200, json: async () => ({
+          shop: "测试店铺", items: [], next_cursor: null,
+          sync: { enabled: false, running: false, bound: false, taobao_available: true },
+          counts: { unhandled_actionable: 0 },
+        }) };
+      }
+      if (endpoint === "/api/reviews/fetch" && method === "POST") {
+        // 旧版后端 409 不带 taobao_available
+        return { ok: false, status: 409, json: async () => ({ code: "binding_required", error: "binding_required", shop: "测试店铺" }) };
+      }
+      return null;
+    },
+  });
+  ui.state.shop = "测试店铺";
+  ui.state.tab = "watched_reviews";
+  await ui.renderWatchedReviews();
+  assert.equal(ui.state.reviewsSync.taobao_available, true);
+  await ui.triggerReviewsFetch();
+  // 缺字段时不沿用陈旧缓存，而是重新取配置（GET /api/reviews/config）
+  assert.equal(configCalls, 2);
+  assert.equal(ui.state.reviewsSync.taobao_available, false);
+  assert.equal(ui.node("reviewBindDialog").open, true);
+  assert.ok(!ui.toasts.some((t) => /已开始刷新|已采集|已刷新|走淘宝官网采集/.test(t.html)));
+  assert.ok(!ui.toasts.some((t) => t.html.includes("binding_required")));
+});
+
+test("watched reviews: 409 binding_required without taobao_available and config unreachable clears cached taobao flag", async () => {
+  let cfgCalls = 0;
+  const ui = app({
+    interactiveDom: true,
+    watched: [{ item_id: "1001", title: "主推商品A", alias: "A款" }],
+    fetchOverride: async ({ endpoint, method }) => {
+      if (endpoint === "/api/reviews/config" && method === "GET") {
+        cfgCalls += 1;
+        if (cfgCalls === 1) {
+          return { ok: true, status: 200, json: async () => ({ shop: "测试店铺", enabled: false, bound: false, taobao_available: true }) };
+        }
+        throw new Error("network down"); // 409 后的配置刷新失败
+      }
+      if (endpoint === "/api/reviews" && method === "GET") {
+        return { ok: true, status: 200, json: async () => ({
+          shop: "测试店铺", items: [], next_cursor: null,
+          sync: { enabled: false, running: false, bound: false, taobao_available: true },
+          counts: { unhandled_actionable: 0 },
+        }) };
+      }
+      if (endpoint === "/api/reviews/fetch" && method === "POST") {
+        return { ok: false, status: 409, json: async () => ({ code: "binding_required", error: "binding_required", shop: "测试店铺" }) };
+      }
+      return null;
+    },
+  });
+  ui.state.shop = "测试店铺";
+  ui.state.tab = "watched_reviews";
+  await ui.renderWatchedReviews();
+  assert.equal(ui.state.reviewsSync.taobao_available, true);
+  await ui.triggerReviewsFetch();
+  // 配置刷新失败时：清掉陈旧缓存（不继续信它），仍按未绑定引导绑定，且绝不提示已采集
+  assert.ok(cfgCalls >= 2);
+  assert.ok(!Object.hasOwn(ui.state.reviewsSync, "taobao_available"));
+  assert.equal(ui.node("reviewBindDialog").open, true);
+  assert.ok(!ui.toasts.some((t) => /已开始刷新|已采集|已刷新|走淘宝官网采集/.test(t.html)));
+});
+
+test("reviewSourceLabel and reviewFallbackMessage translate known codes and never leak raw English", async () => {
+  const ui = app();
+  assert.equal(ui.reviewSourceLabel("qianniu"), "千牛全店");
+  assert.equal(ui.reviewSourceLabel("taobao"), "淘宝官网");
+  assert.equal(ui.reviewSourceLabel(""), "");
+  assert.equal(ui.reviewSourceLabel(null), "");
+  assert.equal(ui.reviewSourceLabel("unknown_source"), "");
+  for (const code of ["login", "fetch_failed", "risk", "bridge_unavailable", "not_logged_in", "timeout"]) {
+    const msg = ui.reviewFallbackMessage(code);
+    assert.ok(msg && msg.includes("淘宝官网"), `Expected fallback message for ${code}, got ${msg}`);
+    assert.doesNotMatch(msg, new RegExp(`\\b${code}\\b`));
+  }
+  assert.equal(ui.reviewFallbackMessage(""), "");
+  assert.equal(ui.reviewFallbackMessage(null), "");
+  assert.equal(ui.reviewFallbackMessage("some_unknown_code"), "");
+});
+
+test("watched reviews: unbound direct-to-Taobao (fallback_reason=binding_required) does not show 已回退官网 or duplicate notice", async () => {
+  const ui = app({
+    interactiveDom: true,
+    watched: [{ item_id: "1001", title: "主推商品A", alias: "A款" }],
+    reviews: {
+      shop: "测试店铺", items: [], next_cursor: null,
+      sync: {
+        enabled: true, running: false, last_sync_at: "2026-12-15 10:00",
+        bound: false, binding: null,
+        last_source: "taobao", fallback_reason: "binding_required", taobao_available: true,
+        coverage: "partial",
+      },
+      counts: { unhandled_actionable: 0 },
+    },
+  });
+  ui.state.shop = "测试店铺";
+  ui.state.tab = "watched_reviews";
+  await ui.renderWatchedReviews();
+  const html = ui.html();
+  // 未绑千牛直接走官网不是「回退」：不出现 已回退官网 / 千牛登录失效 这类误导文案
+  assert.doesNotMatch(html, /id="reviewsFallbackNote"/);
+  assert.doesNotMatch(html, /已回退官网/);
+  assert.doesNotMatch(html, /千牛登录已失效/);
+  // 只保留一份「有限覆盖」说明（不用横幅 + 提醒各说一遍）
+  const scopeNoteMatches = html.match(/仅覆盖本店启用的关注商品公开评价，非全店覆盖/g) || [];
+  assert.equal(scopeNoteMatches.length, 1);
+  assert.match(html, /id="reviewsTaobaoScopeNote"/);
+  assert.match(html, /class="reviews-bind-banner is-optional"[^>]*id="reviewsBindBanner"/);
+  assert.match(html, /来源 <strong>淘宝官网<\/strong>/);
+});
+
+test("watched reviews: Taobao-side login/risk failure is worded as 淘宝官网, not 千牛", async () => {
+  const taobaoFail = app({
+    interactiveDom: true,
+    watched: [{ item_id: "1001", title: "主推商品A", alias: "A款" }],
+    reviews: {
+      shop: "测试店铺", items: [], next_cursor: null,
+      sync: {
+        enabled: true, running: false, last_sync_at: "2026-12-15 10:00",
+        bound: false, binding: null,
+        last_source: "taobao", fallback_reason: null, taobao_available: true,
+        paused_reason: "login", last_error: "login",
+      },
+      counts: { unhandled_actionable: 0 },
+    },
+  });
+  taobaoFail.state.shop = "测试店铺";
+  taobaoFail.state.tab = "watched_reviews";
+  await taobaoFail.renderWatchedReviews();
+  const html = taobaoFail.html();
+  assert.match(html, /淘宝官网登录已失效/);
+  assert.doesNotMatch(html, /千牛登录已失效/);
+  assert.doesNotMatch(html, /千牛触发风控/);
+  // 暂停提示不应自相矛盾地说「已暂停」又「仍可采集」
+  assert.doesNotMatch(html, /已暂停[\s\S]{0,10}关注商品仍可走淘宝官网采集/);
+
+  // 风险：同样是官网的措辞
+  const riskUi = app({
+    interactiveDom: true,
+    watched: [{ item_id: "1001", title: "主推商品A", alias: "A款" }],
+    reviews: {
+      shop: "测试店铺", items: [], next_cursor: null,
+      sync: {
+        enabled: true, running: false, last_sync_at: "2026-12-15 10:00",
+        bound: false, binding: null,
+        last_source: "taobao", fallback_reason: null, taobao_available: true,
+        paused_reason: "risk", last_error: "risk",
+      },
+      counts: { unhandled_actionable: 0 },
+    },
+  });
+  riskUi.state.shop = "测试店铺";
+  riskUi.state.tab = "watched_reviews";
+  await riskUi.renderWatchedReviews();
+  assert.match(riskUi.html(), /淘宝官网触发风控/);
+  assert.doesNotMatch(riskUi.html(), /千牛触发风控/);
+});
+
+test("watched reviews: paused qianniu login with taobao_available is not contradictory and not a plain 已暂停", async () => {
+  const ui = app({
+    interactiveDom: true,
+    watched: [{ item_id: "1001", title: "主推商品A", alias: "A款" }],
+    reviews: {
+      shop: "测试店铺", items: [], next_cursor: null,
+      sync: {
+        enabled: true, running: false, last_sync_at: "2026-12-15 10:00",
+        bound: true, binding: { shop: "测试店铺", uid_masked: "22…5579" },
+        last_source: "qianniu", fallback_reason: null, taobao_available: true,
+        paused_reason: "login",
+      },
+      counts: { unhandled_actionable: 0 },
+    },
+  });
+  ui.state.shop = "测试店铺";
+  ui.state.tab = "watched_reviews";
+  await ui.renderWatchedReviews();
+  const html = ui.html();
+  assert.match(html, /千牛登录已失效/);
+  assert.match(html, /仍可用淘宝官网采集/);
+  assert.doesNotMatch(html, /请重新登录后手动刷新/);
+  assert.doesNotMatch(html, /badge red[^>]*>已暂停</);
+  // 不能同时又说 已暂停 和 可手动刷新/开启自动监控
+  assert.doesNotMatch(html, /已暂停[\s\S]{0,20}可手动刷新或开启自动监控/);
+});
+
+test("watched reviews: paused qianniu login without taobao_available keeps 已暂停 wording", async () => {
+  const ui = app({
+    interactiveDom: true,
+    watched: [{ item_id: "1001", title: "主推商品A", alias: "A款" }],
+    reviews: {
+      shop: "测试店铺", items: [], next_cursor: null,
+      sync: {
+        enabled: true, running: false, last_sync_at: "2026-12-15 10:00",
+        bound: true, binding: { shop: "测试店铺", uid_masked: "22…5579" },
+        last_source: "qianniu", fallback_reason: null, taobao_available: false,
+        paused_reason: "login",
+      },
+      counts: { unhandled_actionable: 0 },
+    },
+  });
+  ui.state.shop = "测试店铺";
+  ui.state.tab = "watched_reviews";
+  await ui.renderWatchedReviews();
+  const html = ui.html();
+  assert.match(html, /已暂停/);
+  assert.match(html, /千牛登录已失效，请重新登录后手动刷新/);
+  assert.doesNotMatch(html, /仍可用淘宝官网采集/);
+});
+
+test("reviewStatusMessage covers previously untranslated failure codes (binding_changed/config_changed/source_conflict/interrupted)", async () => {
+  const ui = app();
+  for (const code of ["binding_changed", "config_changed", "source_conflict", "interrupted"]) {
+    const msg = ui.reviewStatusMessage(code);
+    assert.ok(msg && !/评价同步异常，请稍后重试/.test(msg), `Expected specific Chinese message for ${code}, got ${msg}`);
+    assert.doesNotMatch(msg, new RegExp(`\\b${code}\\b`));
+  }
+  // 未绑千牛时（只能走官网）login/risk 用官网措辞
+  assert.match(ui.reviewStatusMessage("login", undefined, "taobao"), /淘宝官网登录已失效/);
+  assert.match(ui.reviewStatusMessage("risk", undefined, "taobao"), /淘宝官网触发风控/);
+  // 未指定来源时保持原来的千牛措辞
+  assert.match(ui.reviewStatusMessage("login"), /千牛登录已失效/);
+  // reviewFailureSource 判定
+  assert.equal(ui.reviewFailureSource({ last_source: "taobao" }), "taobao");
+  assert.equal(ui.reviewFailureSource({ last_source: "qianniu", taobao_available: true }), "");
+  assert.equal(ui.reviewFailureSource({ bound: false, taobao_available: true }), "taobao");
+  assert.equal(ui.reviewFailureSource({ bound: true, taobao_available: false }), "");
+  assert.equal(ui.reviewFailureSource(null), "");
+});
+
+test("review page narrow-screen rules collapse the sidebar only for the reviews view and keep nav reachable", () => {
+  const css = fs.readFileSync(path.join(__dirname, "../web/styles.css"), "utf8");
+  // 390px 侧栏折叠规则必须限定在评价页（:has(.reviews-status-bar)），不能影响其它页面
+  assert.match(css, /@media \(max-width: 640px\) \{[\s\S]*?\.app-shell:has\(\.reviews-status-bar\) \{ flex-direction: column; \}/);
+  assert.match(css, /\.app-shell:has\(\.reviews-status-bar\) \.sidebar \{[\s\S]*?width: auto;[\s\S]*?height: auto;/);
+  assert.match(css, /\.app-shell:has\(\.reviews-status-bar\) \.nav \{ flex-direction: row;[^}]*overflow-x: auto;/);
+  // 只对评价页生效，不能误伤全站 sidebar 规则（原 .sidebar 仍固定 224px 给其它页面）
+  assert.match(css, /^\.sidebar \{\n  width: 224px; flex: 0 0 224px;/m);
+  // 绑定弹窗徽标不折行 + 760 窄屏隐藏分隔竖线
+  assert.match(css, /\.review-bind-status-box \.badge \{\s*flex-shrink: 0;\s*white-space: nowrap;\s*\}/);
+  assert.match(css, /@media \(max-width: 760px\) \{\s*\.app-shell:has\(\.reviews-status-bar\) \.reviews-status-divider \{ display: none; \}/);
+});
+
+test("reviewFailureSource prefers last_error_source over last successful last_source", async () => {
+  const ui = app();
+  // 上次成功来自官网，但这次错误来源是千牛 → 不能说成千牛登录失效。
+  assert.equal(ui.reviewFailureSource({ last_source: "taobao", last_error_source: "qianniu" }), "qianniu");
+  // 上次成功来自千牛，这次错误来源是官网 → 按官网措辞。
+  assert.equal(ui.reviewFailureSource({ last_source: "qianniu", last_error_source: "taobao" }), "taobao");
+  // 后端明确给 null：本次没有错误来源，不回退到启发式（不再拿 last_source 当本次失败来源）。
+  const withNull = { last_source: "taobao", last_error_source: null, taobao_available: true };
+  assert.equal(ui.reviewFailureSource(withNull), "");
+  // 未绑且可走官网，但 last_error_source 为空 → 不从 taobao_available 推断。
+  assert.equal(ui.reviewFailureSource({ bound: false, taobao_available: true, last_error_source: null }), "");
+  // 旧版后端（完全没有该字段）才退回启发式。
+  assert.equal(ui.reviewFailureSource({ last_source: "taobao" }), "taobao");
+
+  // 千牛错误但上次成功来自官网：错误提示按千牛措辞，不串成官网。
+  const qianniuErrUi = app({
+    interactiveDom: true,
+    watched: [{ item_id: "1001", title: "主推商品A", alias: "A款" }],
+    reviews: {
+      shop: "测试店铺", items: [], next_cursor: null,
+      sync: {
+        enabled: true, running: false, last_sync_at: "2026-12-15 10:00",
+        bound: true, binding: { shop: "测试店铺", uid_masked: "22…5579" },
+        last_source: "taobao", last_error_source: "qianniu",
+        fallback_reason: null, taobao_available: true,
+        last_error: "login", paused_reason: "login",
+      },
+      counts: { unhandled_actionable: 0 },
+    },
+  });
+  qianniuErrUi.state.shop = "测试店铺";
+  qianniuErrUi.state.tab = "watched_reviews";
+  await qianniuErrUi.renderWatchedReviews();
+  const qianniuHtml = qianniuErrUi.html();
+  assert.match(qianniuHtml, /千牛登录已失效/);
+  assert.doesNotMatch(qianniuHtml, /淘宝官网登录已失效/);
+  // 有当前错误时，不能拿上次成功的 fallback 记录/「已回退官网」当这次结果提示。
+  assert.doesNotMatch(qianniuHtml, /id="reviewsFallbackNote"/);
+});
+
+test("watched reviews: active error hides the stale 已回退官网 note from the last successful fallback", async () => {
+  const ui = app({
+    interactiveDom: true,
+    watched: [{ item_id: "1001", title: "主推商品A", alias: "A款" }],
+    reviews: {
+      shop: "测试店铺", items: [], next_cursor: null,
+      sync: {
+        enabled: true, running: false, last_sync_at: "2026-12-15 10:00",
+        bound: true, binding: { shop: "测试店铺", uid_masked: "22…5579" },
+        last_source: "taobao", last_error_source: "taobao",
+        fallback_reason: "login", taobao_available: true,
+        paused_reason: "login", last_error: "login",
+      },
+      counts: { unhandled_actionable: 0 },
+    },
+  });
+  ui.state.shop = "测试店铺";
+  ui.state.tab = "watched_reviews";
+  await ui.renderWatchedReviews();
+  const html = ui.html();
+  assert.doesNotMatch(html, /id="reviewsFallbackNote"/);
+  assert.doesNotMatch(html, /已回退官网/);
+  // 错误来源是淘宝官网 → 用官网措辞。
+  assert.match(html, /淘宝官网登录已失效/);
+  // 无当前错误、最近成功确实是回退时，才显示「已回退官网」。
+  const okUi = app({
+    interactiveDom: true,
+    watched: [{ item_id: "1001", title: "主推商品A", alias: "A款" }],
+    reviews: {
+      shop: "测试店铺", items: [], next_cursor: null,
+      sync: {
+        enabled: true, running: false, last_sync_at: "2026-12-15 10:00",
+        bound: true, binding: { shop: "测试店铺", uid_masked: "22…5579" },
+        last_source: "taobao", last_error_source: null,
+        fallback_reason: "login", taobao_available: true,
+        paused_reason: null, last_error: null,
+      },
+      counts: { unhandled_actionable: 0 },
+    },
+  });
+  okUi.state.shop = "测试店铺";
+  okUi.state.tab = "watched_reviews";
+  await okUi.renderWatchedReviews();
+  assert.match(okUi.html(), /id="reviewsFallbackNote"/);
+  assert.match(okUi.html(), /千牛登录失效，已改用淘宝官网采集/);
+});
+
+test("watched reviews: unbound optional banner describes capability, never claims already collected", async () => {
+  const ui = app({
+    interactiveDom: true,
+    watched: [{ item_id: "1001", title: "主推商品A", alias: "A款" }],
+    reviews: {
+      shop: "测试店铺", items: [], next_cursor: null,
+      sync: {
+        enabled: false, running: false, last_sync_at: null,
+        bound: false, binding: null,
+        last_source: null, fallback_reason: null, taobao_available: true,
+        coverage: null,
+      },
+      counts: { unhandled_actionable: 0 },
+    },
+  });
+  ui.state.shop = "测试店铺";
+  ui.state.tab = "watched_reviews";
+  await ui.renderWatchedReviews();
+  const html = ui.html();
+  assert.match(html, /class="reviews-bind-banner is-optional"/);
+  assert.match(html, /可按本店关注的商品从淘宝官网采集/);
+  assert.doesNotMatch(html, /已按本店启用的关注商品/);
+  assert.doesNotMatch(html, /已采集/);
+});
+
+test("formatReviewTime shows date-only for midnight-zero-microsecond timestamps (Taobao date-only) and keeps real times", async () => {
+  const ui = app();
+  // 官网只有年月日，后端归一为 00:00:00.000000+08:00 → 只显示日期
+  assert.equal(ui.formatReviewTime("2026-12-15T00:00:00.000000+08:00", { dateOnlyIfMidnight: true }), "2026-12-15");
+  assert.equal(ui.formatReviewTime("2026-12-15 00:00:00", { dateOnlyIfMidnight: true }), "2026-12-15");
+  // 非零微秒 / 非午夜的保持原样（带钟点，与不带选项的结果一致）
+  assert.equal(
+    ui.formatReviewTime("2026-12-15T00:00:00.123456+08:00", { dateOnlyIfMidnight: true }),
+    ui.formatReviewTime("2026-12-15T00:00:00.123456+08:00"),
+  );
+  assert.equal(
+    ui.formatReviewTime("2026-12-15T09:10:00.000000+08:00", { dateOnlyIfMidnight: true }),
+    ui.formatReviewTime("2026-12-15T09:10:00.000000+08:00"),
+  );
+  assert.notEqual(ui.formatReviewTime("2026-12-15T09:10:00.000000+08:00", { dateOnlyIfMidnight: true }), "2026-12-15");
+  assert.equal(ui.formatReviewTime("2026-12-15 09:10:00", { dateOnlyIfMidnight: true }), "2026-12-15 09:10");
+  // 不加 dateOnlyIfMidnight 时保持原行为（状态栏时间仍带钟点）
+  assert.match(ui.formatReviewTime("2026-12-15T00:00:00.000000+08:00"), /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/);
+});
+
+test("watched reviews merges last_error_source from /api/reviews/config when sync omits it", async () => {
+  const ui = app({
+    interactiveDom: true,
+    watched: [{ item_id: "1001", title: "主推商品A", alias: "A款" }],
+    reviewsConfig: {
+      shop: "测试店铺", enabled: true, baseline_at: null,
+      bound: true, binding: { shop: "测试店铺", uid_masked: "22…5579" },
+      last_source: "taobao", last_error_source: "qianniu",
+      taobao_available: true, paused_reason: "login", last_error: "login",
+    },
+    reviews: {
+      shop: "测试店铺", items: [], next_cursor: null,
+      // sync 里没有 last_error_source 字段；配置顶层带着 → 要合并进来。
+      sync: {
+        enabled: true, running: false, last_sync_at: "2026-12-15 09:00",
+        bound: true, last_source: "taobao", taobao_available: true,
+        paused_reason: "login",
+      },
+      counts: { unhandled_actionable: 0 },
+    },
+  });
+  ui.state.shop = "测试店铺";
+  ui.state.tab = "watched_reviews";
+  await ui.renderWatchedReviews();
+  const html = ui.html();
+  assert.match(html, /千牛登录已失效/);
+  assert.doesNotMatch(html, /淘宝官网登录已失效/);
+});
+
+test("review triage filters expose negative and media_review, send hide_default 1/0, and keep filters in requests", async () => {
+  const reqUrls = [];
+  const ui = app({
+    interactiveDom: true,
+    watched: [{ item_id: "1001", title: "主推商品A", alias: "A款" }],
+    fetchOverride: async ({ url, endpoint }) => {
+      if (endpoint !== "/api/reviews") return null;
+      reqUrls.push(url);
+      return {
+        ok: true, status: 200, json: async () => ({
+          shop: "测试店铺",
+          items: [
+            { feed_id: "n1", rate_type: "main", item_id: "1001", alert_reason: "non_positive", sentiment: "non_positive", content: "有线头不开心", occurred_at: "2026-12-15 10:00", handled: false },
+            { feed_id: "m1", rate_type: "main", item_id: "1001", alert_reason: "media", sentiment: "positive", content: "好看", media: [{ type: "image", url: "https://img.example.com/a.jpg" }], occurred_at: "2026-12-15 09:00", handled: false },
+          ],
+          next_cursor: null,
+          sync: { running: false, enabled: true, last_sync_at: "2026-12-15 11:00", bound: true },
+          counts: { unhandled_actionable: 5, unhandled_pending: 2, unhandled_media: 2, unhandled_media_review: 2, unhandled_non_positive: 3, unhandled_default: 4 },
+        }),
+      };
+    },
+  });
+  ui.state.shop = "测试店铺";
+  ui.state.tab = "watched_reviews";
+  await ui.renderWatchedReviews();
+
+  const first = reqUrls[0];
+  assert.match(first, /filter=actionable/);
+  assert.match(first, /hide_default=1/);           // 默认隐藏默认评价，显式发 1
+  assert.equal(ui.state.reviewsHideDefault, true);
+
+  const html = ui.html();
+  assert.match(html, /data-review-filter="negative"[\s\S]*?非正面[\s\S]*?3/);
+  assert.match(html, /data-review-filter="media_review"[\s\S]*?待复核[\s\S]*?2/);
+  assert.match(html, /id="reviewsHideDefaultChk"[^>]*checked/);
+  assert.match(html, /reviews-default-hidden-note">已隐藏 4/);
+  assert.match(html, /class="reviews-status-item reviews-status-nonpos is-hot" id="reviewsNonPositiveStat"[\s\S]*?非正面 <span class="badge red">3<\/span>/);
+  assert.match(html, /id="reviewsMediaReviewStat"[\s\S]*?待复核 <span class="badge amber">2<\/span>/);
+
+  // Hidden-default toggle off → hide_default=0 refetch from page 1
+  const toggle = ui.node("reviewsHideDefaultChk");
+  toggle.checked = false;
+  toggle.handlers.change({ target: toggle });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(ui.state.reviewsHideDefault, false);
+  assert.match(reqUrls.at(-1), /hide_default=0/);
+  assert.doesNotMatch(ui.html(), /reviews-default-hidden-note/);
+
+  // Negative filter pill: click switches filter and requests that filter
+  const negBtn = ui.node("viewRoot").querySelectorAll("[data-review-filter]").find((b) => b.dataset.reviewFilter === "negative");
+  assert.ok(negBtn);
+  assert.match(negBtn.attrs.class || negBtn.className || "", /is-negative-pill/);
+  negBtn.handlers.click();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(ui.state.reviewsFilter, "negative");
+  assert.match(reqUrls.at(-1), /filter=negative/);
+  assert.match(reqUrls.at(-1), /hide_default=0/);
+
+  // 待复核 (media_review) filter still supported
+  const mrBtn = ui.node("viewRoot").querySelectorAll("[data-review-filter]").find((b) => b.dataset.reviewFilter === "media_review");
+  mrBtn.handlers.click();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(ui.state.reviewsFilter, "media_review");
+  assert.match(reqUrls.at(-1), /filter=media_review/);
+});
+
+test("review pills use the selected product and an old page cannot overwrite a refreshed result", async () => {
+  let finishOld;
+  const ui = app({
+    interactiveDom: true,
+    watched: [{item_id: "1001", title: "商品 A"}],
+    fetchOverride: async ({url, endpoint}) => {
+      if (endpoint !== "/api/reviews") return null;
+      const old = url.includes("cursor=old");
+      if (old) await new Promise(resolve => { finishOld = resolve; });
+      return {ok: true, status: 200, json: async () => ({
+        shop: "测试店铺", sync: {bound: true, running: false},
+        items: [{item_id: "1001", rate_type: "main", feed_id: old ? "stale" : "current",
+          content: "掉色", sentiment: "non_positive", handled: false}],
+        counts: {unhandled_actionable: 9, unhandled_non_positive: 7,
+          by_item: {"1001": {unhandled_actionable: 2, unhandled_non_positive: 1}}},
+        next_cursor: url.includes("filter=negative") ? null : "old"
+      })};
+    },
+  });
+  Object.assign(ui.state, {tab: "watched_reviews", shop: "测试店铺", reviewsItemId: "1001"});
+  await ui.renderWatchedReviews();
+  assert.match(ui.html(), /data-review-filter="negative">\s*非正面 <span[^>]*>1<\/span>/);
+  const pending = ui.loadMoreReviews();
+  ui.state.reviewsFilter = "negative";
+  await ui.renderWatchedReviews();
+  finishOld();
+  await pending;
+  assert.equal(ui.state.reviewsNextCursor, null);
+  assert.equal(ui.state.reviewsItems.length, 1);
+  assert.doesNotMatch(ui.html(), /data-review-card="stale"/);
+});
+
+test("media reviews are never plain praise: media text positive is 待复核, media text non-positive is highlighted non-positive", async () => {
+  const ui = app({
+    interactiveDom: true,
+    watched: [{ item_id: "1001", title: "纯棉T恤", alias: "T恤" }],
+    reviews: {
+      shop: "测试店铺",
+      items: [
+        { feed_id: "mn", rate_type: "main", item_id: "1001", alert_reason: "media_and_non_positive", sentiment: "non_positive", content: "有图差评", media: [{ type: "image", url: "https://img.example.com/n.jpg" }], occurred_at: "2026-12-15 12:00", handled: false },
+        { feed_id: "mp", rate_type: "main", item_id: "1001", alert_reason: "media", sentiment: "positive", content: "小孩说好看", media: [{ type: "video", url: "https://img.example.com/v.mp4" }], occurred_at: "2026-12-15 11:00", handled: false },
+        { feed_id: "me", rate_type: "main", item_id: "1001", alert_reason: "media", sentiment: "empty", content: "", media: [{ type: "image", url: "https://img.example.com/e.jpg" }], occurred_at: "2026-12-15 10:00", handled: false },
+        { feed_id: "tp", rate_type: "main", item_id: "1001", alert_reason: "none", sentiment: "positive", content: "很满意", occurred_at: "2026-12-15 09:00", handled: false },
+      ],
+      next_cursor: null,
+      sync: { running: false, enabled: true, last_sync_at: "2026-12-15 13:00", bound: true },
+      counts: { unhandled_actionable: 2, unhandled_non_positive: 1, unhandled_media_review: 2, unhandled_pending: 0 },
+    },
+  });
+  ui.state.shop = "测试店铺";
+  ui.state.tab = "watched_reviews";
+  await ui.renderWatchedReviews();
+  const html = ui.html();
+
+  // 带媒体但文字非正面：属于非正面（分区里红色强调），不混为「待复核」
+  assert.match(html, /data-review-card="mn"/);
+  const nonPosZone = html.slice(html.indexOf("reviews-zone-non-positive"), html.indexOf('data-review-card="mp"'));
+  assert.match(nonPosZone, /data-review-card="mn"/);
+  assert.match(nonPosZone, /review-badge-media-nonpos">带图\/视频 · 非正面 ⚠<\/span>/);
+  assert.doesNotMatch(nonPosZone, /data-review-card="mp"/);
+  const cardOf = (feed) => {
+    const start = html.indexOf(`data-review-card="${feed}"`);
+    assert.ok(start >= 0, `missing card ${feed}`);
+    const end = html.indexOf("</article>", start);
+    return html.slice(start, end);
+  };
+  // 带图 + 正面文字 → 待复核徽标，绝不写「纯好评」
+  const mpCard = cardOf("mp");
+  assert.match(mpCard, /review-badge-media">带图\/视频 · 待复核<\/span>/);
+  assert.match(mpCard, /review-badge-media-text-pos">文字正面 · 仍需看图<\/span>/);
+  assert.doesNotMatch(mpCard, /AI判定 · 纯好评/);
+  // 带图 + 无有效文字 → 仍需看图
+  const meCard = cardOf("me");
+  assert.match(meCard, /review-badge-media">带图\/视频 · 待复核<\/span>/);
+  assert.match(meCard, /review-badge-empty">无有效文字 · 需看图<\/span>/);
+  // 纯文字正面仍显示「AI判定 · 纯好评」
+  assert.match(cardOf("tp"), /badge green">AI判定 · 纯好评<\/span>/);
+});
+
+test("default actionable first screen puts non-positive cards in a separate top zone above the rest", async () => {
+  const ui = app({
+    interactiveDom: true,
+    watched: [{ item_id: "1001", title: "纯棉T恤", alias: "T恤" }],
+    reviews: {
+      shop: "测试店铺",
+      items: [
+        // 服务端全局非正面优先：前两条非正面，然后待复核/待识别
+        { feed_id: "np_1", rate_type: "main", item_id: "1001", alert_reason: "non_positive", sentiment: "non_positive", content: "第一条非正面", occurred_at: "2026-12-13 10:00", handled: false },
+        { feed_id: "np_2", rate_type: "main", item_id: "1001", alert_reason: "media_and_non_positive", sentiment: "non_positive", content: "第二条带图非正面", media: [{ type: "image", url: "https://img.example.com/n.jpg" }], occurred_at: "2026-12-14 10:00", handled: false },
+        { feed_id: "mr_1", rate_type: "main", item_id: "1001", alert_reason: "media", sentiment: "positive", content: "带图好评", media: [{ type: "image", url: "https://img.example.com/m.jpg" }], occurred_at: "2026-12-15 10:00", handled: false },
+        { feed_id: "pd_1", rate_type: "main", item_id: "1001", alert_reason: "pending", sentiment: "pending", content: "还没识别", occurred_at: "2026-12-15 11:00", handled: false },
+      ],
+      next_cursor: null,
+      sync: { running: false, enabled: true, last_sync_at: "2026-12-15 12:00", bound: true },
+      counts: { unhandled_actionable: 4, unhandled_pending: 1, unhandled_media_review: 1, unhandled_non_positive: 2 },
+    },
+  });
+  ui.state.shop = "测试店铺";
+  ui.state.tab = "watched_reviews";
+  await ui.renderWatchedReviews();
+  const html = ui.html();
+
+  const zoneIdx = html.indexOf("reviews-zone-non-positive");
+  const restIdx = html.indexOf('data-review-card="mr_1"');
+  const np1 = html.indexOf('data-review-card="np_1"');
+  const np2 = html.indexOf('data-review-card="np_2"');
+  assert.ok(zoneIdx >= 0 && np1 > zoneIdx && np2 > zoneIdx, "non-positive cards live inside the non-positive zone");
+  assert.ok(np1 < restIdx && np2 < restIdx, "non-positive zone renders before the rest of the cards");
+  assert.match(html, /reviews-zone-head is-non-positive-zone" data-review-zone="non_positive"[\s\S]*?非正面优先[\s\S]*?reviews-zone-count">2</);
+  // The remaining zone comes after and is labelled separately
+  assert.ok(html.indexOf("reviews-zone-rest") > np2);
+  // The zone sits above the filter bar? No — filter bar above feed; check feed contains zones.
+  assert.match(html, /class="reviews-feed" id="reviewsFeed">\s*<section class="reviews-zone reviews-zone-non-positive"/);
+});
+
+test("resolveReviewCounts exposes unhandled_media_review and unhandled_default from new counts", () => {
+  const ui = app();
+  const resolved = ui.resolveReviewCounts({
+    unhandled_actionable: 6, unhandled_pending: 2, unhandled_media: 1,
+    unhandled_media_review: 3, unhandled_non_positive: 4, unhandled_default: 9,
+    by_item: { "1001": 6 },
+  }, [], "all", "actionable", "unhandled");
+  assert.equal(resolved.unhandledActionable, 6);
+  assert.equal(resolved.unhandledPending, 2);
+  assert.equal(resolved.unhandledMediaReview, 3);
+  assert.equal(resolved.unhandledNonPositive, 4);
+  assert.equal(resolved.unhandledDefault, 9);
 });

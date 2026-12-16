@@ -462,7 +462,9 @@ class ReviewNotifyTests(unittest.TestCase):
         self.now += timedelta(minutes=5)
         bridge.load([[source_row("new-1", at=int(self.now.timestamp() * 1000), content="新差评：掉色严重"), baseline]])
         with patch.object(ai, "get_review_sentiment_runtime", return_value={"ai_ready": True, "effective_model": "fixture"}), \
-                patch.object(ai, "classify_review_sentiment", return_value={0: "non_positive"}):
+                patch.object(ai, "classify_review_sentiment", side_effect=lambda db, texts, rt: {
+                    i: "non_positive" for i in range(len(texts))
+                }):
             self.collect(service)
         self.assertEqual(len(self.deliveries), 1)
         self.assertIn("新差评：掉色严重", self.deliveries[0][2])
@@ -495,14 +497,15 @@ class ReviewNotifyTests(unittest.TestCase):
         def classify(_db, texts, _runtime):
             self.assertFalse(collection_is_busy(self.db))
             self.assertIn("附图好评原文", self.deliveries[0][2])
-            self.assertEqual(texts, ["新主评非正面原文"])
-            return {0: "non_positive"}
+            return {i: "non_positive" if text == "新主评非正面原文" else "positive"
+                    for i, text in enumerate(texts)}
         with patch.object(ai, "get_review_sentiment_runtime", return_value={"ai_ready": True, "effective_model": "fixture"}), \
                 patch.object(ai, "classify_review_sentiment", side_effect=classify) as classifier:
             self.collect(service)
             self.now += timedelta(minutes=5)
             self.collect(service)
         classifier.assert_called_once()
+        self.assertCountEqual(classifier.call_args.args[1], ["新主评非正面原文", "较早主评", "附图好评原文"])
         self.assertEqual(len(self.deliveries), 2)
         self.assertIn("新主评非正面原文", self.deliveries[1][2])
         self.assertEqual(self.sql("SELECT feed_id, rate_type, alert_reason FROM review_alert_events ORDER BY feed_id"),

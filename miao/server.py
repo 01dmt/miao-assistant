@@ -402,11 +402,28 @@ def _trigger_async_daily_backfill(
     return {"accepted": True, "running": True, "job_id": "daily_backfill", "message": "已开始补全往日日结，实时进度同步中..."}
 
 
+def _review_sync_failure_text(reason: str, source: str | None, fallback_attempted: bool) -> tuple[str, str]:
+    """暂停通知文案：按实际失败来源（千牛 / 淘宝官网）与是否真的回退过分情况，绝不张冠李戴。"""
+    what = {"login": "登录状态已失效", "risk": "遇到风控或拦截"}[reason]
+    if source == "taobao":
+        if fallback_attempted:
+            return f"千牛取数失败后已自动改用淘宝官网采集关注商品评价，但淘宝官网{what}。", \
+                   "请确认千牛与淘宝登录状态后手动采集。"
+        return f"淘宝官网采集关注商品评价时{what}。", "请确认淘宝登录状态后手动采集。"
+    if source == "qianniu":
+        return f"千牛全店评价采集{what}。", "请确认千牛登录状态与页面后手动采集。"
+    return f"评价采集{what}。", "请确认登录状态与页面后手动采集。"
+
+
 def _notify_review_sync_failure(db_path: Path, shop: str, run_id: str, reason: str) -> None:
     """Review outage entry hook. Route to the existing scene independently of hourly sync."""
-    detail = {"login": "千牛登录已失效。", "risk": "千牛返回风控或拦截。"}[reason]
+    # reason 是 SyncFailure（字符串等价于固定码），带实际失败来源与是否尝试过回退；
+    # 没有语境的旧调用按通用描述处理，不臆测是千牛还是官网失败。
+    detail, action = _review_sync_failure_text(
+        reason, getattr(reason, "source", None), bool(getattr(reason, "fallback_attempted", False)),
+    )
     notify.dispatch_notification(
-        db_path, "评价采集已暂停", detail + "请确认千牛页面状态后手动采集。",
+        db_path, "评价采集已暂停", detail + action,
         level="timeSensitive", event="sync_failure", scene="sync_failure",
     )
 
@@ -535,7 +552,9 @@ def make_handler(
             try:
                 if path in ("/api/reviews", "/api/reviews/config"):
                     try:
-                        review_args = parse_qs(parsed.query, keep_blank_values=True, errors="strict", max_num_fields=6)
+                        # 评价列表 GET 的 7 个允许参数：shop / item_id / filter / handled / limit / cursor / hide_default。
+                        review_args = parse_qs(parsed.query, keep_blank_values=True, errors="strict",
+                                               max_num_fields=7 if path == "/api/reviews" else 6)
                         if path == "/api/reviews/config":
                             fields = reviews.query_fields(review_args, {"shop"})
                             self._send_json(reviews.get_config(db_path, fields["shop"]))
@@ -1245,7 +1264,9 @@ def make_handler(
             except reviews.ReviewNotFound as exc:
                 self._send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
             except reviews.BindingRequired as exc:
-                self._send_json({"error": str(exc), "code": exc.code, "shop": exc.shop}, HTTPStatus.CONFLICT)
+                # taobao_available=False：没绑定千牛、也没有可走官网的关注商品（前端据此才弹绑定）。
+                self._send_json({"error": str(exc), "code": exc.code, "shop": exc.shop,
+                                 "taobao_available": False}, HTTPStatus.CONFLICT)
             except reviews.BindingRefused as exc:
                 self._send_json(exc.payload, HTTPStatus.CONFLICT)
             except reviews.ReclassifyRefused as exc:

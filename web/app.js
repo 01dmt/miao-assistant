@@ -74,8 +74,9 @@
     watchedAdsHourlyPlanId: "all",
     watchedAdsHourlyHour: "",
     reviewsItemId: "all", // "all" | <item_id>
-    reviewsFilter: "actionable", // "actionable" | "pending" | "media" | "all"
+    reviewsFilter: "actionable", // "actionable" | "negative" | "media_review" | "pending" | "all"
     reviewsHandled: "unhandled", // "unhandled" | "all"
+    reviewsHideDefault: true, // 默认隐藏平台无媒体默认模板（显式发 hide_default=1/0）
     reviewsShop: "",
     reviewsItems: [],
     reviewsNextCursor: null,
@@ -5168,8 +5169,8 @@
     const reviewScene = info.scenes_meta.review_sentiment || {
       id: "review_sentiment",
       name: "评价情感严格判定",
-      short: "纯文案严格语义判定 · 仅 100% 纯正向免推",
-      description: "对关注商品纯文案评价进行严格语义判定，仅 100% 纯正向无转折免推，其余均进待处理",
+      short: "评价文字语义判定 · 含图/视频也识别文字",
+      description: "对关注商品评价的有效文字进行严格语义判定（不发送图片/视频）；仅 100% 纯正向无转折免推，其余进待处理",
       tone: "amber",
     };
     const prompt = cfg.prompts || {};
@@ -5398,8 +5399,8 @@
       : (reviewBinding ? "绑定实例未就绪" : "未绑定模型");
     const reviewSceneSoftNote = !reviewRuntime.ai_ready
       ? `<span class="ai-scene-soft-note">${reviewBinding
-          ? `绑定实例「${esc(reviewBinding.name)}」尚未启用或未配置完整密钥，新纯文案评价将留在『待识别』供人工扫一眼通过`
-          : "未绑定模型，新纯文案评价将留在『待识别』供人工扫一眼通过"}</span>`
+          ? `绑定实例「${esc(reviewBinding.name)}」尚未启用或未配置完整密钥，新评价文字将留在『待识别』供人工扫一眼通过`
+          : "未绑定模型，新评价文字将留在『待识别』供人工扫一眼通过"}</span>`
       : "";
 
     root.innerHTML = `
@@ -6262,7 +6263,7 @@
             modelHintEl.textContent = "当前保存的是历史自定义模型，不在该渠道已配列表中，建议切换为「跟随渠道默认」或列表内模型";
             modelHintEl.className = "card-sub ai-model-hint warn";
           } else if (!channel && isReviewScene) {
-            modelHintEl.textContent = "未选择渠道时无需指定模型，新纯文案评价将留在『待识别』";
+            modelHintEl.textContent = "未选择渠道时无需指定模型，新评价文字将留在『待识别』";
             modelHintEl.className = "card-sub ai-model-hint";
           } else {
             modelHintEl.textContent = "不选时默认走「跟随渠道默认」，渠道切换默认模型后本场景自动生效";
@@ -6424,12 +6425,12 @@
       const runtimeBannerText = reviewRuntime.ai_ready
         ? `当前已就绪：${reviewEffectiveInstance || "已绑定渠道"}${reviewEffectiveModel ? " · 模型：" + reviewEffectiveModel : ""}`
         : (reviewBinding
-            ? `已绑定「${reviewBinding.name}」，但当前未就绪；未就绪前新纯文案评价将留在『待识别』供人工扫一眼通过`
-            : "未绑定模型，新纯文案评价将留在『待识别』供人工扫一眼通过");
+            ? `已绑定「${reviewBinding.name}」，但当前未就绪；未就绪前新评价文字将留在『待识别』供人工扫一眼通过`
+            : "未绑定模型，新评价文字将留在『待识别』供人工扫一眼通过");
       const modal = openModal({
         title: reviewScene.name + " · 场景配置",
         icon: reviewSceneIcon,
-        note: "仅用于纯文案评价严格情感判定（带图评价一律直接推送，空白评价跳过不调 AI）",
+        note: "用于评价有效文字的严格情感判定：带图/视频的评价也识别文字（图片/视频不发给 AI），无有效文字或平台默认模板不调 AI",
         size: "ai-modal-wide",
         trigger,
         body: `
@@ -8665,6 +8666,7 @@
         shop,
         filter: "actionable",
         handled: "unhandled",
+        hide_default: "1",
         limit: 1,
       });
       const resolved = resolveReviewCounts(data.counts, data.items || [], "all", "actionable", "unhandled");
@@ -8673,10 +8675,43 @@
     } catch (_) {}
   }
 
-  function formatReviewTime(ts) {
+  // 淘宝官网只给年月日，后端统一归一为 00:00:00.000000+08:00。
+  // 「精确到午夜零微秒」的 occurred_at 在卡片上只显示日期（不伪造 00:00 的钟点）。
+  function isReviewMidnightStamp(ts) {
+    const raw = String(ts ?? "").trim();
+    if (!raw) return false;
+    // 带偏移的 ISO 时间戳：换算到 +08:00（北京）后判午夜零微秒；不带偏移按本地墙上时间判。
+    const iso = raw.match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,6}))?)?(Z|[+-]\d{2}:?\d{2})?$/);
+    if (iso) {
+      const [, y, mo, d, hh, mm, ss = "0", frac = "", tz = ""] = iso;
+      if (/[1-9]/.test(frac)) return false;      // 有非零微秒：不是「午夜零微秒」
+      let ms = Date.UTC(Number(y), Number(mo) - 1, Number(d), Number(hh), Number(mm), Number(ss), 0);
+      if (tz && tz !== "Z") {
+        const sign = tz[0] === "-" ? -1 : 1;
+        const digits = tz.slice(1).replace(":", "");
+        const off = sign * (Number(digits.slice(0, 2)) * 60 + Number(digits.slice(2))) * 60000;
+        ms -= off;
+      } else if (!tz) {
+        // 无时区：按本地墙上时间，直接判是否 00:00:00。
+        return Number(hh) === 0 && Number(mm) === 0 && Number(ss) === 0;
+      }
+      const cn = new Date(ms + 8 * 3600000);
+      return cn.getUTCHours() === 0 && cn.getUTCMinutes() === 0 && cn.getUTCSeconds() === 0 && cn.getUTCMilliseconds() === 0;
+    }
+    const d = new Date(raw);
+    if (Number.isNaN(d.getTime())) return false;
+    return d.getHours() === 0 && d.getMinutes() === 0 && d.getSeconds() === 0 && d.getMilliseconds() === 0;
+  }
+
+  function formatReviewTime(ts, { dateOnlyIfMidnight = false } = {}) {
     if (!ts) return "—";
     const raw = String(ts).trim();
     if (!raw) return "—";
+    if (dateOnlyIfMidnight && isReviewMidnightStamp(raw)) {
+      // 日期按 +08:00 的墙上日期（与后端的 00:00:00.000000+08:00 对齐）。
+      const isoDate = raw.match(/^(\d{4}-\d{2}-\d{2})/);
+      if (isoDate) return isoDate[1];
+    }
     const plainMatch = raw.match(/^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2})(?::\d{2})?$/);
     if (plainMatch) return `${plainMatch[1]} ${plainMatch[2]}`;
     const d = new Date(raw);
@@ -8727,52 +8762,26 @@
 
   function groupReviewsForDisplay(items) {
     const rows = Array.isArray(items) ? items : [];
-    const mainById = new Map();
-    for (const row of rows) {
-      if (!row || !row.feed_id) continue;
-      if ((row.rate_type || "main") !== "append") {
-        mainById.set(String(row.feed_id), row);
-      }
-    }
-
-    const appendsByParent = new Map();
-    for (const row of rows) {
-      if (!row || (row.rate_type || "main") !== "append") continue;
-      const parentId = row.parent_feed_id ? String(row.parent_feed_id) : "";
-      if (parentId && mainById.has(parentId)) {
-        if (!appendsByParent.has(parentId)) appendsByParent.set(parentId, []);
-        appendsByParent.get(parentId).push(row);
-      }
-    }
-
-    const emittedMainIds = new Set();
+    // Keep the position of the first matching record. A parent supplied only for
+    // context must never become a handle/undo target or count as a page result.
     const groups = [];
+    const byParent = new Map();
     for (const row of rows) {
       if (!row) continue;
-      const isAppend = (row.rate_type || "main") === "append";
-      if (isAppend) {
-        const parentId = row.parent_feed_id ? String(row.parent_feed_id) : "";
-        if (parentId && mainById.has(parentId)) {
-          if (!emittedMainIds.has(parentId)) {
-            emittedMainIds.add(parentId);
-            groups.push({
-              kind: "main",
-              row: mainById.get(parentId),
-              appends: appendsByParent.get(parentId) || [],
-            });
-          }
-        } else {
-          groups.push({ kind: "standalone_append", row, appends: [] });
-        }
-      } else {
-        const fid = String(row.feed_id || "");
-        if (fid && emittedMainIds.has(fid)) continue;
-        if (fid) emittedMainIds.add(fid);
-        groups.push({
-          kind: "main",
-          row,
-          appends: fid ? (appendsByParent.get(fid) || []) : [],
-        });
+      const append = row.rate_type === "append";
+      const parentId = append ? row.parent_feed_id : row.feed_id;
+      const key = parentId && JSON.stringify([String(row.item_id || ""), String(parentId)]);
+      const group = key && byParent.get(key);
+      if (!group) {
+        const entry = {kind: append ? "standalone_append" : "main", row, appends: []};
+        groups.push(entry);
+        if (key) byParent.set(key, entry);
+      } else if (append) {
+        group.appends.push(row);
+      } else if (group.kind === "standalone_append") {
+        group.appends.unshift(group.row);
+        group.row = row;
+        group.kind = "main";
       }
     }
     return groups;
@@ -8809,10 +8818,36 @@
 
   function isReviewActionable(row) {
     if (!row || typeof row !== "object") return false;
+    if (isReviewDefault(row)) return reviewHasMedia(row);
     if (typeof row.needs_action === "boolean") return row.needs_action;
     if (row.alert_reason && row.alert_reason !== "none") return true;
     return isReviewNonPositive(row) || isReviewPending(row) || isReviewMediaAlert(row);
   }
+
+  function reviewMediaOf(row) {
+    return Array.isArray(row?.media) ? row.media.filter(Boolean) : [];
+  }
+
+  function reviewHasMedia(row) {
+    return reviewMediaOf(row).length > 0;
+  }
+
+  // 平台默认模板（无媒体、无有效文字）在服务端被标记 is_default；前端仅在「隐藏默认评价」开启时忽略它。
+  function isReviewDefault(row) {
+    if (!row || typeof row !== "object") return false;
+    if (typeof row.is_default === "boolean") return row.is_default;
+    return row.is_default === 1 || row.is_default === "1" || row.is_default === true;
+  }
+
+  // 「待复核」= 带图/视频且文字不是非正面（正面 / 无有效文字 / 待 AI）。
+  // 带媒体但 AI 判非正面的不在此列——它属于非正面，必须单独醒目。
+  function isReviewMediaReview(row) {
+    if (!row || typeof row !== "object") return false;
+    if (isReviewNonPositive(row)) return false;
+    if (row.alert_reason === "media") return true;
+    return reviewHasMedia(row);
+  }
+
 
   function reviewRowSeverity(row) {
     if (!row || typeof row !== "object") return 0;
@@ -8824,24 +8859,30 @@
     return 0;
   }
 
-  function reviewBadgeKey(row) {
-    return `${row?.alert_reason || ""}|${reviewSentimentOf(row)}`;
+  function reviewAppendLabel(days) {
+    if (!isNum(days) || !Number.isInteger(Number(days)) || Number(days) < 0) return "追评";
+    return Number(days) === 0 ? "当天追评" : `${Number(days)}天后追评`;
   }
 
   function renderReviewBadges(row) {
     const alertReason = String(row?.alert_reason || "").trim();
     const sentiment = reviewSentimentOf(row);
+    if (isReviewDefault(row)) {
+      return '<span class="badge">平台默认评价</span>' + (isReviewMediaReview(row)
+        ? '<span class="badge review-badge-media">带图/视频 · 待复核</span>' : "");
+    }
     if (alertReason === "media_and_non_positive") {
-      return `<span class="badge review-badge-media-nonpos">带图待审 · 非正面</span>`;
+      return `<span class="badge review-badge-media-nonpos">带图/视频 · 非正面 ⚠</span>`;
     }
     if (alertReason === "media") {
-      const badges = [`<span class="badge review-badge-media">带图/视频 · 需审图</span>`];
-      if (sentiment === "positive") badges.push(`<span class="badge green">AI判定 · 纯好评</span>`);
+      const badges = [`<span class="badge review-badge-media">带图/视频 · 待复核</span>`];
+      if (sentiment === "positive") badges.push(`<span class="badge review-badge-media-text-pos">文字正面 · 仍需看图</span>`);
       else if (sentiment === "pending") badges.push(`<span class="badge blue">待识别 · AI暂未判定</span>`);
       else if (sentiment === "non_positive") badges.push(`<span class="badge red">AI判定 · 非正面</span>`);
+      else if (sentiment === "empty") badges.push(`<span class="badge review-badge-empty">无有效文字 · 需看图</span>`);
       return badges.join("");
     }
-    if (sentiment === "non_positive") return `<span class="badge red">AI判定 · 非正面</span>`;
+    if (isReviewNonPositive(row)) return `<span class="badge red">AI判定 · 非正面</span>`;
     if (sentiment === "pending") return `<span class="badge blue">待识别 · AI暂未判定</span>`;
     if (sentiment === "positive") return `<span class="badge green">AI判定 · 纯好评</span>`;
     if (sentiment === "empty") return `<span class="badge review-badge-empty">无图无字</span>`;
@@ -8925,6 +8966,16 @@
     const unhandledNonPositive = isNum(counts?.unhandled_non_positive)
       ? Math.max(0, Math.round(Number(counts.unhandled_non_positive)))
       : 0;
+    // 待复核（带媒体且非 non_positive）：新契约带 unhandled_media_review；旧后端退回 unhandled_media 近似。
+    const unhandledMediaReview = isNum(counts?.unhandled_media_review)
+      ? Math.max(0, Math.round(Number(counts.unhandled_media_review)))
+      : (filter === "media_review" && handled === "unhandled"
+          ? rows.filter((r) => !r.handled && isReviewMediaReview(r)).length
+          : 0);
+    // 被隐藏的无媒体默认评价数量（用于「已隐藏 N 条」提示）。
+    const unhandledDefault = isNum(counts?.unhandled_default)
+      ? Math.max(0, Math.round(Number(counts.unhandled_default)))
+      : 0;
 
     const rawRecent = counts?.recent_total ?? counts?.total_recent ?? counts?.total ?? counts?.all;
     const recentTotal = isNum(rawRecent) ? Math.max(0, Math.round(Number(rawRecent))) : null;
@@ -8934,23 +8985,23 @@
       unhandledActionable,
       unhandledPending,
       unhandledMedia,
+      unhandledMediaReview,
       unhandledNonPositive,
+      unhandledDefault,
       recentTotal,
       perItemUnhandledNeg,
       byItem: perItemUnhandledNeg,
     };
   }
 
-  function resolveScopedPendingCount(counts, items, activeItemId, filter) {
+  function resolveScopedReviewCount(counts, items, activeItemId, field, visiblePredicate = null) {
     const rows = Array.isArray(items) ? items : [];
     const isSingleItem = Boolean(activeItemId && activeItemId !== "all");
     const targetId = isSingleItem ? String(activeItemId) : "";
 
     let count = null;
     if (!isSingleItem) {
-      if (isNum(counts?.unhandled_pending)) {
-        count = Math.max(0, Math.round(Number(counts.unhandled_pending)));
-      }
+      if (isNum(counts?.[field])) count = Math.max(0, Math.round(Number(counts[field])));
     } else {
       const rawByItem = counts?.by_item ?? counts?.unhandled_negative_by_item ?? counts?.items;
       let itemEntry = null;
@@ -8959,27 +9010,25 @@
       } else if (rawByItem && typeof rawByItem === "object" && Object.hasOwn(rawByItem, targetId)) {
         itemEntry = rawByItem[targetId];
       }
-      if (itemEntry && typeof itemEntry === "object" && isNum(itemEntry.unhandled_pending)) {
-        count = Math.max(0, Math.round(Number(itemEntry.unhandled_pending)));
+      if (itemEntry && typeof itemEntry === "object" && isNum(itemEntry[field])) {
+        count = Math.max(0, Math.round(Number(itemEntry[field])));
       }
     }
-
-    const visiblePending = rows.filter((row) => {
-      if (!row || row.handled || !isReviewPending(row)) return false;
-      if (isSingleItem && String(row.item_id || "") !== targetId) return false;
-      return true;
-    }).length;
-
-    if (count !== null) {
-      if (count === 0 && filter === "pending" && visiblePending > 0) {
-        return visiblePending;
-      }
-      return count;
-    }
-    if (filter === "pending" && visiblePending > 0) {
-      return visiblePending;
+    if (count !== null) return count;
+    if (typeof visiblePredicate === "function") {
+      return rows.filter((row) => {
+        if (!row || row.handled) return false;
+        if (isSingleItem && String(row.item_id || "") !== targetId) return false;
+        return visiblePredicate(row);
+      }).length;
     }
     return 0;
+  }
+
+  function resolveScopedPendingCount(counts, items, activeItemId, filter) {
+    const count = resolveScopedReviewCount(counts, items, activeItemId, "unhandled_pending");
+    if (count || filter !== "pending") return count;
+    return resolveScopedReviewCount(null, items, activeItemId, "unhandled_pending", isReviewPending);
   }
 
   function adjustLocalReviewCounts(row, nextHandled) {
@@ -9013,8 +9062,14 @@
     if (media && isNum(counts.unhandled_media)) {
       counts.unhandled_media = clamp(counts.unhandled_media);
     }
+    if (isReviewMediaReview(row) && isNum(counts.unhandled_media_review)) {
+      counts.unhandled_media_review = clamp(counts.unhandled_media_review);
+    }
     if (nonPositive && isNum(counts.unhandled_non_positive)) {
       counts.unhandled_non_positive = clamp(counts.unhandled_non_positive);
+    }
+    if (isReviewDefault(row) && isNum(counts.unhandled_default)) {
+      counts.unhandled_default = clamp(counts.unhandled_default);
     }
     if (!actionable && !pending) return;
     const iid = String(row.item_id || "");
@@ -9099,24 +9154,96 @@
     timeout: "评价同步超时，请确认千牛取数扩展与网络状态后重试",
     ai_not_configured: "尚未配置「评价情感判定」AI 模型，请先到 AI 配置页绑定模型",
     reclassify_busy: "AI 补识别正在进行中，请稍候片刻再试",
+    binding_changed: "采集期间千牛店铺绑定发生了变化，请重新刷新确认当前绑定",
+    config_changed: "采集期间评价监控配置（关注商品 / 开关）发生了变化，请刷新后重试",
+    source_conflict: "同一评价同时来自千牛和淘宝官网且内容冲突，已保留原记录，请稍后刷新确认",
+    interrupted: "上次评价同步被意外中断（应用重启或退出），请手动刷新重新采集",
   };
 
-  function reviewStatusMessage(reason, fallback = "评价同步异常，请稍后重试") {
+  // 淘宝官网采集自己失败时（不是千牛）的措辞：不能说成「千牛登录失效 / 千牛风控」。
+  const REVIEW_STATUS_MESSAGES_TAOBAO = {
+    login: "淘宝官网登录已失效，请重新登录淘宝后手动刷新",
+    risk: "淘宝官网触发风控，请稍后再试或稍后手动刷新",
+    identity_unverified: "淘宝官网账号身份未核验，请确认已登录的淘宝账号后重试",
+    fetch_failed: "从淘宝官网拉取评价失败，请检查网络后重试",
+    timeout: "淘宝官网采集超时，请检查网络后重试",
+  };
+
+  function reviewStatusMessage(reason, fallback = "评价同步异常，请稍后重试", source = "") {
     const raw = String(reason ?? "").trim();
     if (!raw) return fallback;
     const lower = raw.toLowerCase();
-    if (Object.hasOwn(REVIEW_STATUS_MESSAGES, lower)) {
-      return REVIEW_STATUS_MESSAGES[lower];
-    }
-    for (const [code, msg] of Object.entries(REVIEW_STATUS_MESSAGES)) {
-      if (lower.startsWith(`${code}:`) || lower.includes(`(${code})`)) {
-        return msg;
+    const preferTaobao = String(source ?? "").trim().toLowerCase() === "taobao";
+    const pick = (table) => {
+      if (Object.hasOwn(table, lower)) return table[lower];
+      for (const [code, msg] of Object.entries(table)) {
+        if (lower.startsWith(`${code}:`) || lower.includes(`(${code})`)) return msg;
       }
+      return null;
+    };
+    if (preferTaobao) {
+      const taobaoMsg = pick(REVIEW_STATUS_MESSAGES_TAOBAO);
+      if (taobaoMsg) return taobaoMsg;
     }
+    const qiMsg = pick(REVIEW_STATUS_MESSAGES);
+    if (qiMsg) return qiMsg;
     if (/^[a-z0-9_.-]+$/.test(raw)) {
       return fallback;
     }
     return raw;
+  }
+
+  const REVIEW_SOURCE_LABELS = {
+    qianniu: "千牛全店",
+    taobao: "淘宝官网",
+  };
+
+  // 回退说明保持简明：只说「为什么回退 + 已改用官网」，覆盖范围由「有限覆盖」提醒单独说明。
+  const REVIEW_FALLBACK_MESSAGES = {
+    login: "千牛登录失效，已改用淘宝官网采集",
+    fetch_failed: "千牛取数失败，已改用淘宝官网采集",
+    risk: "千牛触发风控，已改用淘宝官网采集",
+    bridge_unavailable: "未检测到千牛取数桥，已改用淘宝官网采集",
+    bridge_upgrade_required: "千牛取数扩展版本过低，已改用淘宝官网采集",
+    not_logged_in: "千牛尚未登录，已改用淘宝官网采集",
+    binding_required: "未绑定千牛，已改用淘宝官网采集",
+    identity_unverified: "店铺身份未核验，已改用淘宝官网采集",
+    shop_mismatch: "千牛登录店铺与看板店铺不一致，已改用淘宝官网采集",
+    timeout: "千牛取数超时，已改用淘宝官网采集",
+  };
+
+  function reviewSourceLabel(source) {
+    const key = String(source ?? "").trim().toLowerCase();
+    return REVIEW_SOURCE_LABELS[key] || "";
+  }
+
+  // 回退原因固定码 → 可读说明；未知码返回空串（不展示原始英文码）。
+  function reviewFallbackMessage(reason) {
+    const key = String(reason ?? "").trim().toLowerCase();
+    if (!key) return "";
+    if (Object.hasOwn(REVIEW_FALLBACK_MESSAGES, key)) return REVIEW_FALLBACK_MESSAGES[key];
+    for (const [code, msg] of Object.entries(REVIEW_FALLBACK_MESSAGES)) {
+      if (key.startsWith(`${code}:`) || key.includes(`(${code})`)) return msg;
+    }
+    return "";
+  }
+
+  // 淘宝官网只覆盖本店启用的关注商品公开评价：有限覆盖说明，非全店。
+  const REVIEW_TAOBAO_SCOPE_NOTE = "仅覆盖本店启用的关注商品公开评价，非全店覆盖";
+
+  // 判断这次失败来自千牛还是淘宝官网：优先用后端给的 last_error_source（本次错误的来源，不是上次成功来源）。
+  // 只有旧版后端没有该字段时才退回启发式：最近一次成功来源是官网，或未绑千牛（只有官网这条路）。
+  function reviewFailureSource(sync) {
+    if (!sync || typeof sync !== "object") return "";
+    if (Object.hasOwn(sync, "last_error_source")) {
+      const errSource = String(sync.last_error_source ?? "").trim().toLowerCase();
+      return (errSource === "qianniu" || errSource === "taobao") ? errSource : "";
+    }
+    const lastSource = String(sync.last_source ?? "").trim().toLowerCase();
+    if (lastSource === "taobao") return "taobao";
+    const taobaoAvailable = sync.taobao_available === true || sync.taobao_available === "true";
+    if (sync.bound === false && taobaoAvailable) return "taobao";
+    return "";
   }
 
   function buildReviewQueryParams(cursor = "", shopOverride = "") {
@@ -9125,6 +9252,8 @@
       shop,
       filter: state.reviewsFilter || "actionable",
       handled: state.reviewsHandled || "unhandled",
+      // 默认隐藏没有图片或视频的平台占位评价。
+      hide_default: state.reviewsHideDefault === false ? "0" : "1",
       limit: 20,
     };
     if (state.reviewsItemId && state.reviewsItemId !== "all") {
@@ -9350,7 +9479,7 @@
             const failedReason = data.sync?.last_error
               || (data.sync?.last_status === "failed" || data.sync?.status === "failed" ? "fetch_failed" : "");
             if (failedReason) {
-              showToast(`评价同步失败：${reviewStatusMessage(failedReason)}`, "error");
+              showToast(`评价同步失败：${reviewStatusMessage(failedReason, undefined, reviewFailureSource(data.sync))}`, "error");
             } else {
               showToast("最新评价已刷新", "success");
             }
@@ -9410,8 +9539,38 @@
       state.reviewsFetching = false;
       state.reviewsActiveRunId = "";
       if (err?.code === "binding_required") {
+        // 409 binding_required：此次刷新未被受理（没有排采集、没有写 run_id），绝不能提示「已采集」。
+        const errData = err?.data && typeof err.data === "object" ? err.data : {};
+        const errTaobao = typeof errData.taobao_available === "boolean" ? errData.taobao_available : null;
         state.reviewsSync = { ...(state.reviewsSync || {}), bound: false, running: false };
+        if (errTaobao === null) {
+          // 旧版后端 409 不带 taobao_available：不沿用页面上的陈旧缓存，先向配置接口取真值。
+          // 取不到就把缓存的 taobao_available 清掉，避免"能走官网"的旧状态误导。
+          const fresh = await api("/api/reviews/config", { shop: resolveReviewsShop() }).catch(() => null);
+          const freshTaobao = fresh && typeof fresh.taobao_available === "boolean" ? fresh.taobao_available : null;
+          if (freshTaobao !== null) {
+            state.reviewsConfig = fresh;
+            state.reviewsSync.taobao_available = freshTaobao;
+          } else {
+            delete state.reviewsSync.taobao_available;
+            if (state.reviewsConfig && typeof state.reviewsConfig === "object") {
+              const next = { ...state.reviewsConfig };
+              delete next.taobao_available;
+              state.reviewsConfig = next;
+            }
+          }
+        } else {
+          state.reviewsSync.taobao_available = errTaobao;
+          if (state.reviewsConfig && typeof state.reviewsConfig === "object") {
+            state.reviewsConfig = { ...state.reviewsConfig, taobao_available: errTaobao };
+          }
+        }
         renderWatchedReviewsDom();
+        if (errTaobao === true) {
+          // 极少见：后端明确说有关注商品可走官网，却仍是 409（例如刚被清空）。如实说明，不谎称已采集。
+          showToast("未绑定千牛，本次刷新未受理；请稍后重试或绑定千牛店铺", "info");
+          return;
+        }
         showToast(reviewStatusMessage("binding_required"), "error");
         await openReviewBindDialog();
         return;
@@ -9445,7 +9604,13 @@
       state.reviewsConfigSaving = false;
       renderWatchedReviewsDom();
       if (state.reviewsSync.enabled) {
-        showToast("已开启自动评价监控，首次同步将建立基线不补发旧差评", "success");
+        const unboundTaobao = state.reviewsSync.bound === false
+          && state.reviewsSync.taobao_available === true;
+        if (unboundTaobao) {
+          showToast("已开启自动评价监控（未绑定千牛，按关注商品走淘宝官网采集，仅覆盖关注商品公开评价）", "success");
+        } else {
+          showToast("已开启自动评价监控，首次同步将建立基线不补发旧差评", "success");
+        }
       } else {
         showToast("已暂停自动评价监控", "info");
       }
@@ -9617,6 +9782,9 @@
       const data = await postJson("/api/reviews/reclassify", payload);
       if (resolveReviewsShop() !== shop || state.tab !== tab) return;
       if (data?.ok !== true) throw new Error("AI 补识别失败，请稍后重试");
+      if (Number(data.non_positive) > 0 && state.reviewsFilter !== "actionable") {
+        state.reviewsFilter = "negative";
+      }
       try {
         await renderWatchedReviews();
       } catch (_) {}
@@ -9636,19 +9804,23 @@
 
   async function loadMoreReviews() {
     if (state.reviewsLoadingMore || !state.reviewsNextCursor) return;
+    const seq = reviewsRenderSeq;
     state.reviewsLoadingMore = true;
     renderWatchedReviewsDom();
     try {
       const data = await api("/api/reviews", buildReviewQueryParams(state.reviewsNextCursor));
+      if (seq !== reviewsRenderSeq) return;
       state.reviewsItems = mergeReviewItems(state.reviewsItems, data.items || []);
       state.reviewsNextCursor = data.next_cursor || null;
       if (data.sync) state.reviewsSync = { ...(state.reviewsSync || {}), ...data.sync };
       if (data.counts !== undefined) state.reviewsCounts = data.counts;
     } catch (err) {
-      showToast("加载更多评价失败：" + formatApiError(err), "error");
+      if (seq === reviewsRenderSeq) showToast("加载更多评价失败：" + formatApiError(err), "error");
     } finally {
-      state.reviewsLoadingMore = false;
-      renderWatchedReviewsDom();
+      if (seq === reviewsRenderSeq) {
+        state.reviewsLoadingMore = false;
+        renderWatchedReviewsDom();
+      }
     }
   }
 
@@ -9673,15 +9845,64 @@
       ? sync.coverage_gap.trim()
       : (sync.coverage_note || "存在覆盖缺口，部分旧评价未扫全");
 
+    // 采集来源 / 回退 / 官网采集条件（旧版后端无这些字段时保持原行为）。
+    const lastSource = String(sync.last_source ?? state.reviewsConfig?.last_source ?? "").trim().toLowerCase();
+    const fallbackReasonRaw = sync.fallback_reason ?? state.reviewsConfig?.fallback_reason ?? null;
+    const fallbackReason = fallbackReasonRaw ? String(fallbackReasonRaw).trim().toLowerCase() : "";
+    const taobaoAvailableRaw = typeof sync.taobao_available === "boolean"
+      ? sync.taobao_available
+      : (typeof state.reviewsConfig?.taobao_available === "boolean" ? state.reviewsConfig.taobao_available : null);
+    // 旧版后端不下发 taobao_available 时保持原有「未绑定先引导绑定」行为，不自行推断。
+    const taobaoAvailable = taobaoAvailableRaw === true;
+    const sourceLabel = reviewSourceLabel(lastSource);
+    // 最近一次成功采集来自官网（或已回退官网）才提示「有限覆盖」，避免对千牛全店采集误导。
+    const usingTaobao = lastSource === "taobao" || Boolean(reviewFallbackMessage(fallbackReason));
+    // 未绑千牛（bound=false）时只能走官网：这时的 login/risk 失败来自淘宝官网，不能说成千牛。
+    const failureSource = reviewFailureSource({ ...sync, taobao_available: taobaoAvailable });
+    // 有当前错误时，fallback_reason / last_source 可能还是上次成功那次的记录：
+    // 别把「上次成功回退」当成这次的结果展示。
+    const hasActiveError = Boolean(sync.last_error) || Boolean(sync.paused_reason);
+    // 「未绑千牛 → 直接走官网」不是回退（fallback_reason=binding_required 或空），
+    // 不再叠一条「已回退官网」；有限覆盖 + 可选绑定横幅已经说明，避免重复。
+    const unboundDirectTaobao = sync.bound === false && taobaoAvailable;
+    const fallbackMessage = (unboundDirectTaobao || fallbackReason === "binding_required" || hasActiveError)
+      ? ""
+      : reviewFallbackMessage(fallbackReason);
+
     const statusAlerts = [];
     if (sync.paused_reason) {
-      statusAlerts.push(`<span class="reviews-status-alert is-danger"><span class="badge red">已暂停</span><span>${esc(reviewStatusMessage(sync.paused_reason))}</span></span>`);
+      const pausedCode = String(sync.paused_reason).trim().toLowerCase();
+      const pausedMsg = reviewStatusMessage(sync.paused_reason, undefined, failureSource);
+      if (taobaoAvailable && (pausedCode === "login" || pausedCode.startsWith("login:"))) {
+        // 千牛登录失效但官网仍可采集：不要再说「已暂停」+「请重新登录后手动刷新」，避免自相矛盾。
+        const heading = failureSource === "taobao" ? "淘宝官网登录失效" : "千牛登录失效";
+        const detail = failureSource === "taobao"
+          ? "淘宝官网登录已失效，请重新登录淘宝后手动刷新"
+          : "千牛登录已失效；本店关注商品仍可用淘宝官网采集（可手动刷新或开启自动监控），重新登录千牛可恢复全店覆盖";
+        statusAlerts.push(`<span class="reviews-status-alert is-warn"><span class="badge amber">${esc(heading)}</span><span>${esc(detail)}</span></span>`);
+      } else {
+        const pausedHeading = failureSource === "taobao" ? "已暂停（官网采集）" : "已暂停";
+        statusAlerts.push(`<span class="reviews-status-alert is-danger"><span class="badge red">${esc(pausedHeading)}</span><span>${esc(pausedMsg)}</span></span>`);
+      }
     }
     if (hasCoverageGap) {
       statusAlerts.push(`<span class="reviews-status-alert is-warn"><span class="badge amber">覆盖缺口</span><span>${esc(coverageDetail)}</span></span>`);
     }
     if (sync.last_error) {
-      statusAlerts.push(`<span class="reviews-status-alert is-danger"><span class="badge red">同步异常</span><span title="${esc(sync.last_error)}">${esc(reviewStatusMessage(sync.last_error))}</span></span>`);
+      const errCode = String(sync.last_error).trim().toLowerCase();
+      const pausedCode = String(sync.paused_reason ?? "").trim().toLowerCase();
+      // 同步异常若与「已暂停」是同一个错误码，就不必再说一遍（避免两条重复提醒）。
+      const sameAsPaused = Boolean(pausedCode) && (errCode === pausedCode || errCode.startsWith(`${pausedCode}:`));
+      if (!sameAsPaused) {
+        const errMsg = reviewStatusMessage(sync.last_error, undefined, failureSource);
+        statusAlerts.push(`<span class="reviews-status-alert is-danger"><span class="badge red">同步异常</span><span title="${esc(sync.last_error)}">${esc(errMsg)}</span></span>`);
+      }
+    }
+    if (fallbackMessage) {
+      statusAlerts.push(`<span class="reviews-status-alert is-warn" id="reviewsFallbackNote"><span class="badge amber">已回退官网</span><span>${esc(fallbackMessage)}</span></span>`);
+    }
+    if (usingTaobao) {
+      statusAlerts.push(`<span class="reviews-status-alert is-warn" id="reviewsTaobaoScopeNote"><span class="badge amber">有限覆盖</span><span>${esc(REVIEW_TAOBAO_SCOPE_NOTE)}</span></span>`);
     }
     const statusAlertsHtml = statusAlerts.length
       ? `<div class="reviews-status-alerts">${statusAlerts.join("")}</div>`
@@ -9770,13 +9991,13 @@
     const pendingCount = resolveScopedPendingCount(state.reviewsCounts, items, activeItemId, filter);
     const showReclassifyBtn = pendingCount > 0 || state.reviewsReclassifying;
 
-    const cardsHtml = groups.map((g, index) => {
+    const cardEntries = groups.map((g, index) => {
       const row = g.row;
       const appends = g.appends || [];
       const allRows = [row, ...appends];
       const isStandaloneAppend = g.kind === "standalone_append";
-      const hasMergedAppends = !isStandaloneAppend && appends.length > 0;
-
+      const main = isStandaloneAppend ? row.parent_review : row;
+      const followups = isStandaloneAppend ? allRows : appends;
       const watched = watchedMap.get(String(row.item_id));
       const thumbUrl = safeReviewUrl(watched?.pict_url, true);
       const shortName = watched?.alias || watched?.title || row.item_title || `商品 ${row.item_id || ""}`;
@@ -9789,18 +10010,19 @@
           primaryRow = candidate;
         }
       }
-      const primaryBadgeKey = reviewBadgeKey(primaryRow);
 
       const anyNonPositive = allRows.some((r) => isReviewNonPositive(r));
       const anyMediaAlert = allRows.some((r) => isReviewMediaAlert(r));
+      const anyMediaReview = allRows.some((r) => isReviewMediaReview(r));
       const anyPending = allRows.some((r) => isReviewPending(r));
       const isHandled = allRows.every((review) => review.handled);
       const cardToneClass = anyNonPositive
         ? "is-non-positive is-negative"
-        : (anyMediaAlert ? "is-media" : (anyPending ? "is-pending" : ""));
+        : (anyMediaAlert || anyMediaReview ? "is-media is-media-review" : (anyPending ? "is-pending" : ""));
 
       const displayTime = formatReviewTime(
-        hasMergedAppends ? (appends[0]?.occurred_at || row.occurred_at) : row.occurred_at,
+        main?.occurred_at,
+        { dateOnlyIfMidnight: true },
       );
       const fallbackMetaRow = appends[0] || row;
       const buyerMasked = primaryRow.buyer_masked || row.buyer_masked || fallbackMetaRow.buyer_masked || "";
@@ -9809,41 +10031,29 @@
         || fallbackMetaRow.copy_order_no || fallbackMetaRow.main_order_id || fallbackMetaRow.order_id || "";
       const qnUrl = safeReviewUrl(primaryRow.qianniu_order_url || row.qianniu_order_url || fallbackMetaRow.qianniu_order_url);
 
-      const standaloneAppendTag = isStandaloneAppend
-        ? `<span class="badge ${isReviewNonPositive(row) ? "red" : "amber"}">追评${isNum(row.append_days) ? ` · 收货 ${Math.round(Number(row.append_days))} 天后` : ""}</span>`
-        : "";
-
-      const appendBlocksHtml = hasMergedAppends
-        ? appends.map((ap) => {
-            const daysText = isNum(ap.append_days) ? ` · 收货 ${Math.round(Number(ap.append_days))} 天后` : "";
-            const apIsNonPos = isReviewNonPositive(ap);
-            return `
-              <div class="review-append-box ${apIsNonPos ? "is-negative" : ""}" data-append-feed-id="${esc(ap.feed_id)}">
-                <div class="review-append-head">
-                  <span class="review-append-tag">追评${esc(daysText)}</span>
-                  <div class="toolbar" style="gap:6px;">
-                    ${reviewBadgeKey(ap) !== primaryBadgeKey ? renderReviewBadges(ap) : ""}
-                    <span class="review-time">${esc(formatReviewTime(ap.occurred_at))}</span>
-                  </div>
-                </div>
-                ${renderContent(ap.content)}
-                ${renderLabels(ap.labels)}
-                ${renderMediaRow(ap.media, `${shortName} · 追评实拍`)}
-                ${renderReply(ap)}
-              </div>`;
-          }).join("")
-        : "";
-
-      const mainSectionHtml = `
+      const mainSectionHtml = main ? `
         <div class="review-main-section">
-          ${hasMergedAppends ? `<div class="review-section-tag">主评 · ${esc(formatReviewTime(row.occurred_at))}</div>` : ""}
-          ${renderContent(row.content)}
-          ${renderLabels(row.labels)}
-          ${renderMediaRow(row.media, `${shortName} · 买家实拍`)}
-          ${renderReply(row)}
-        </div>`;
+          ${renderContent(main.content)}
+          ${renderLabels(main.labels)}
+          ${renderMediaRow(main.media, `${shortName} · 买家实拍`)}
+          ${renderReply(main)}
+        </div>` : "";
 
-      return `
+      const appendBlocksHtml = followups.map((ap) => `
+        <div class="review-append-box" data-append-feed-id="${esc(ap.feed_id)}">
+          <div class="review-append-line">
+            <span class="review-append-tag">${reviewAppendLabel(ap.append_days)}：</span>${renderContent(ap.content)}
+          </div>
+          ${renderLabels(ap.labels)}
+          ${renderMediaRow(ap.media, `${shortName} · 追评实拍`)}
+          ${renderReply(ap)}
+          <div class="review-append-meta">
+            ${renderReviewBadges(ap)}
+            ${ap.occurred_at ? `<span class="review-time">${esc(formatReviewTime(ap.occurred_at, { dateOnlyIfMidnight: true }))}</span>` : ""}
+          </div>
+        </div>`).join("");
+
+      const card = `
         <article class="review-card ${cardToneClass} ${isHandled ? "is-handled" : ""}" data-review-card="${esc(primaryRow.feed_id)}">
           <div class="review-card-head">
             <div class="review-product-info">
@@ -9851,15 +10061,14 @@
                 ? `<img class="item-thumb" src="${esc(thumbUrl)}" referrerpolicy="no-referrer" alt="" />`
                 : `<span class="review-thumb-placeholder" aria-hidden="true">🛍</span>`}
               <span class="review-product-name" title="${esc(fullTitle)}">${esc(shortName)}</span>
-              ${renderReviewBadges(primaryRow)}
-              ${standaloneAppendTag}
+              ${!isStandaloneAppend ? renderReviewBadges(row) : main?.is_default ? '<span class="badge">平台默认评价</span>' : ""}
               ${isHandled ? `<span class="badge review-handled-badge">✓ 已通过</span>` : ""}
             </div>
-            <span class="review-time">${esc(displayTime)}</span>
+            ${main?.occurred_at ? `<span class="review-time">${esc(displayTime)}</span>` : ""}
           </div>
 
-          ${appendBlocksHtml}
           ${mainSectionHtml}
+          ${appendBlocksHtml}
 
           <div class="review-card-foot">
             <div class="review-foot-meta">
@@ -9879,9 +10088,62 @@
             </div>
           </div>
         </article>`;
-    }).join("");
+      return { g, index, html: card };
+    });
+
+    // 默认待处理页：首屏最上方给「非正面」独立分区（服务端已全局非正面优先，这里只负责视觉分隔）。
+    const zoneOf = (group) => {
+      const rows = [group.row, ...(Array.isArray(group.appends) ? group.appends : [])];
+      if (rows.some((r) => isReviewNonPositive(r))) return "non_positive";
+      if (rows.some((r) => isReviewMediaReview(r))) return "media_review";
+      if (rows.some((r) => isReviewPending(r))) return "pending";
+      return "other";
+    };
+    const zoneTitles = {
+      non_positive: { label: "非正面优先", icon: "⚠", cls: "is-non-positive-zone" },
+      media_review: { label: "待复核 · 带图/视频", icon: "🖼", cls: "is-media-review-zone" },
+      pending: { label: "待识别 · 等待 AI", icon: "🤖", cls: "is-pending-zone" },
+      other: { label: "其他", icon: "·", cls: "" },
+    };
+    const zoneHead = (zone, count) => {
+      const meta = zoneTitles[zone] || zoneTitles.other;
+      return `<div class="reviews-zone-head ${esc(meta.cls)}" data-review-zone="${esc(zone)}">
+          <span class="reviews-zone-icon" aria-hidden="true">${meta.icon}</span>
+          <span class="reviews-zone-title">${esc(meta.label)}</span>
+          <span class="reviews-zone-count">${count}</span>
+        </div>`;
+    };
+    const nonPositiveEntries = cardEntries.filter((entry) => zoneOf(entry.g) === "non_positive");
+    const restEntries = cardEntries.filter((entry) => zoneOf(entry.g) !== "non_positive");
+    let nonPositiveZoneHtml = "";
+    let restZoneHtml = "";
+    if (nonPositiveEntries.length) {
+      nonPositiveZoneHtml = `<section class="reviews-zone reviews-zone-non-positive" aria-label="非正面优先区">
+          ${zoneHead("non_positive", nonPositiveEntries.length)}
+          <div class="reviews-zone-feed">${nonPositiveEntries.map((e) => e.html).join("")}</div>
+        </section>`;
+    }
+    if (restEntries.length) {
+      // 非正面区之外按 待复核 → 待识别 → 其他 分组并各带小标题（顺序与后端 actionable 的 tier 一致）。
+      const restKinds = ["media_review", "pending", "other"];
+      const restParts = restKinds
+        .map((kind) => ({ kind, entries: restEntries.filter((e) => zoneOf(e.g) === kind) }))
+        .filter((part) => part.entries.length);
+      const showRestHeads = nonPositiveEntries.length > 0 || restParts.length > 1;
+      const restBody = restParts.map((part) => `
+          ${showRestHeads ? zoneHead(part.kind, part.entries.length) : ""}
+          <div class="reviews-zone-feed">${part.entries.map((e) => e.html).join("")}</div>`).join("");
+      restZoneHtml = `<section class="reviews-zone reviews-zone-rest" aria-label="其他待处理">${restBody}
+        </section>`;
+    }
+    const cardsHtml = filter === "actionable"
+      ? `${nonPositiveZoneHtml}${restZoneHtml}`
+      : cardEntries.map((entry) => entry.html).join("");
 
     const isUnbound = sync.bound === false;
+    // 未绑千牛但关注商品可用于官网采集：可刷新/启用监控，不再强制先绑定。
+    const canUseTaobao = taobaoAvailable && watchedList.length > 0;
+    const blockedByBinding = isUnbound && !canUseTaobao;
     const boundUidMasked = sync.bound === true && sync.binding?.uid_masked
       ? String(sync.binding.uid_masked).trim()
       : "";
@@ -9894,29 +10156,40 @@
     let emptyHint = "当前筛选条件下暂无最新评价";
     if (!watchedList.length) {
       emptyHint = "尚未配置关注商品，请先前往「采集中心」添加需要监控的关注商品";
-    } else if (isUnbound) {
+    } else if (blockedByBinding) {
       emptyHint = "当前店铺尚未绑定千牛取数账号，请先完成绑定后再拉取最新评价";
     } else if (!sync.last_sync_at) {
       emptyHint = "暂无评价记录，点击下方按钮立即拉取最新评价";
-    } else if ((filter === "actionable" || filter === "negative") && handled === "unhandled") {
+    } else if (filter === "negative" && handled === "unhandled") {
+      emptyHint = "暂无未通过的非正面评价 🎉";
+    } else if (filter === "actionable" && handled === "unhandled") {
       emptyHint = "暂无待处理评价 🎉";
     } else if (filter === "pending" && handled === "unhandled") {
       emptyHint = "暂无待识别评价 🎉";
+    } else if (filter === "media_review") {
+      emptyHint = "暂无待复核评价（带图/视频且 AI 未判非正面）";
     } else if (filter === "media" || filter === "media_append") {
       emptyHint = "当前筛选下暂无带图/视频或追评评价";
     }
 
     const emptyActionBtnHtml = watchedList.length
-      ? (isUnbound
+      ? (blockedByBinding
           ? `<button type="button" class="btn btn-primary reviews-empty-action-btn" id="reviewsEmptyActionBtn" data-reviews-empty-action="bind">🔗 先绑定千牛店铺</button>`
           : `<button type="button" class="btn btn-primary reviews-empty-action-btn" id="reviewsEmptyActionBtn" data-reviews-empty-action="refresh" ${isSyncing ? "disabled" : ""}>${isSyncing ? "同步中..." : "↻ 立即刷新评价"}</button>`)
       : "";
 
+    // 列表为空但开着「隐藏默认评价」且确有被隐藏的默认模板 → 告诉用户怎么把「全部最新」看回来。
+    const scopedCounts = state.reviewsCounts?.by_item?.[activeItemId];
+    const tabs = scopedCounts ? resolveReviewCounts(scopedCounts, items, "all", filter, handled) : countsInfo;
+    const hiddenDefaultHint = (state.reviewsHideDefault !== false && tabs.unhandledDefault > 0 && !groups.length)
+      ? `<div class="reviews-empty-sub reviews-default-empty-note">已隐藏 ${tabs.unhandledDefault} 条平台默认评价，关闭上方「隐藏默认评价」即可在「全部最新」里查看</div>`
+      : "";
     const feedHtml = groups.length
       ? `<div class="reviews-feed" id="reviewsFeed">${cardsHtml}</div>`
-      : `<div class="card"><div class="empty-state reviews-empty-card"><div class="reviews-empty-text">${esc(emptyHint)}</div>${emptyActionBtnHtml}</div></div>`;
+      : `<div class="card"><div class="empty-state reviews-empty-card"><div class="reviews-empty-text">${esc(emptyHint)}</div>${hiddenDefaultHint}${emptyActionBtnHtml}</div></div>`;
 
-    const bindBannerHtml = isUnbound
+    // 未绑千牛但可走官网时：横幅改为说明 + 可选绑定入口，不阻断刷新/自动监控。
+    const bindBannerHtml = blockedByBinding
       ? `<div class="reviews-bind-banner" id="reviewsBindBanner" role="region" aria-label="千牛店铺绑定引导">
            <div class="reviews-bind-banner-copy">
              <span class="badge amber">未绑定千牛</span>
@@ -9924,7 +10197,15 @@
            </div>
            <button type="button" class="btn btn-primary" id="reviewsBindBannerBtn">🔗 连接并绑定当前千牛店铺</button>
          </div>`
-      : "";
+      : (isUnbound && canUseTaobao
+          ? `<div class="reviews-bind-banner is-optional" id="reviewsBindBanner" role="region" aria-label="千牛店铺绑定（可选）">
+               <div class="reviews-bind-banner-copy">
+                 <span class="badge blue">未绑定千牛</span>
+                 <span>未绑定千牛：可按本店关注的商品从淘宝官网采集公开评价（有限覆盖）。绑定千牛可切换为全店覆盖。</span>
+               </div>
+               <button type="button" class="btn" id="reviewsBindBannerBtn">🔗 绑定千牛店铺（可选）</button>
+             </div>`
+          : "");
 
     const loadMoreHtml = state.reviewsNextCursor
       ? `<div class="reviews-load-more-wrap">
@@ -9954,8 +10235,17 @@
             <span class="reviews-status-item">
               待处理 <span class="badge ${countsInfo.unhandledActionable > 0 ? "red" : "green"}">${countsInfo.unhandledActionable}</span>${countsInfo.unhandledPending > 0 ? ` <span class="reviews-status-pending">· 含待识别 <strong class="reviews-pending-num">${countsInfo.unhandledPending}</strong></span>` : ""}
             </span>
+            <span class="reviews-status-item reviews-status-nonpos ${countsInfo.unhandledNonPositive > 0 ? "is-hot" : ""}" id="reviewsNonPositiveStat" title="所有未通过的非正面评价（含带图/视频判非正面）">
+              非正面 <span class="badge ${countsInfo.unhandledNonPositive > 0 ? "red" : ""}">${countsInfo.unhandledNonPositive}</span>
+            </span>
+            ${countsInfo.unhandledMediaReview > 0
+              ? `<span class="reviews-status-item reviews-status-media-review" id="reviewsMediaReviewStat" title="带图/视频且 AI 未判非正面：需人工看图">待复核 <span class="badge amber">${countsInfo.unhandledMediaReview}</span></span>`
+              : ""}
             <span class="reviews-status-divider"></span>
             <span class="reviews-status-item">上次同步 <strong>${esc(sync.last_sync_at ? formatReviewTime(sync.last_sync_at) : "尚未同步")}</strong></span>
+            ${sourceLabel
+              ? `<span class="reviews-status-divider"></span><span class="reviews-status-item reviews-source-pill ${lastSource === "taobao" ? "is-taobao" : "is-qianniu"}" id="reviewsSourceInfo" title="${esc(lastSource === "taobao" ? "最近一次成功采集来自淘宝官网（有限覆盖）" : "最近一次成功采集来自千牛全店")}">来源 <strong>${esc(sourceLabel)}</strong></span>`
+              : ""}
             ${sync.bound === true
               ? `<span class="reviews-status-divider"></span><span class="reviews-status-item reviews-binding-pill" id="reviewsBindingInfo" title="${esc(boundTitle)}">已绑定${boundUidMasked ? ` <strong>${esc(boundUidMasked)}</strong>` : ""}</span>`
               : ""}
@@ -9982,22 +10272,32 @@
       ${bindBannerHtml}
 
       <div class="reviews-filter-bar">
-        <div class="reviews-filter-group">
+        <div class="reviews-filter-group reviews-filter-group-primary">
           <span class="reviews-filter-label">筛选</span>
           <div class="ios-segmented" id="reviewsFilterSeg" role="tablist" aria-label="评价类型筛选">
             <button type="button" class="pill ${filter === "actionable" ? "active" : ""}" data-review-filter="actionable">
-              待处理${countsInfo.unhandledActionable > 0 ? ` <span class="reviews-seg-badge is-red">${countsInfo.unhandledActionable}</span>` : ""}
+              待处理${tabs.unhandledActionable > 0 ? ` <span class="reviews-seg-badge is-red">${tabs.unhandledActionable}</span>` : ""}
+            </button>
+            <button type="button" class="pill is-negative-pill ${filter === "negative" ? "active" : ""}" data-review-filter="negative">
+              非正面${tabs.unhandledNonPositive > 0 ? ` <span class="reviews-seg-badge is-red is-strong">${tabs.unhandledNonPositive}</span>` : ""}
+            </button>
+            <button type="button" class="pill ${filter === "media_review" ? "active" : ""}" data-review-filter="media_review">
+              待复核${tabs.unhandledMediaReview > 0 ? ` <span class="reviews-seg-badge is-amber">${tabs.unhandledMediaReview}</span>` : ""}
             </button>
             <button type="button" class="pill ${filter === "pending" ? "active" : ""}" data-review-filter="pending">
-              待识别${countsInfo.unhandledPending > 0 ? ` <span class="reviews-seg-badge is-blue">${countsInfo.unhandledPending}</span>` : ""}
-            </button>
-            <button type="button" class="pill ${filter === "media" ? "active" : ""}" data-review-filter="media">
-              带图/视频${countsInfo.unhandledMedia > 0 ? ` <span class="reviews-seg-badge is-amber">${countsInfo.unhandledMedia}</span>` : ""}
+              待识别${tabs.unhandledPending > 0 ? ` <span class="reviews-seg-badge is-blue">${tabs.unhandledPending}</span>` : ""}
             </button>
             <button type="button" class="pill ${filter === "all" ? "active" : ""}" data-review-filter="all">全部最新</button>
           </div>
         </div>
         <div class="reviews-filter-group">
+          <label class="ios-switch reviews-default-switch" for="reviewsHideDefaultChk"
+            title="平台默认模板（如『该用户未填写评价内容』）没有图片或视频时默认隐藏，关闭后可在全部最新中查看">
+            <input type="checkbox" class="ios-switch-input" id="reviewsHideDefaultChk" ${state.reviewsHideDefault !== false ? "checked" : ""} />
+            <span class="ios-switch-track" aria-hidden="true"></span>
+            <span class="ios-switch-label">隐藏默认评价</span>
+            ${state.reviewsHideDefault !== false && tabs.unhandledDefault > 0 ? `<span class="reviews-default-hidden-note">已隐藏 ${tabs.unhandledDefault}</span>` : ""}
+          </label>
           <span class="reviews-filter-label">状态</span>
           <div class="ios-segmented" id="reviewsHandledSeg" role="tablist" aria-label="处理状态筛选">
             <button type="button" class="pill ${handled === "unhandled" ? "active" : ""}" data-review-handled="unhandled">未通过</button>
@@ -10076,6 +10376,14 @@
       });
     });
 
+    $("reviewsHideDefaultChk")?.addEventListener("change", (e) => {
+      const checked = Boolean(e?.target?.checked ?? $("reviewsHideDefaultChk")?.checked);
+      if (checked === (state.reviewsHideDefault !== false)) return;
+      state.reviewsHideDefault = checked;
+      // 重新拉取当前筛选（游标随筛选/隐藏开关绑定，切回后从头看起）。
+      renderWatchedReviews();
+    });
+
     $("reviewsAutoMonitorChk")?.addEventListener("change", (e) => {
       const checked = Boolean(e?.target?.checked ?? $("reviewsAutoMonitorChk")?.checked);
       return toggleReviewsAutoMonitor(checked);
@@ -10091,7 +10399,7 @@
     }
     $("reviewsBindBannerBtn")?.addEventListener("click", () => openReviewBindDialog());
     $("reviewsEmptyActionBtn")?.addEventListener("click", () => {
-      if (isUnbound) return openReviewBindDialog();
+      if (blockedByBinding) return openReviewBindDialog();
       return triggerReviewsFetch();
     });
 
@@ -10187,6 +10495,7 @@
 
   async function renderWatchedReviews() {
     const seq = ++reviewsRenderSeq;
+    state.reviewsLoadingMore = false;
     stopReviewsPolling();
 
     let watchData;
@@ -10242,6 +10551,12 @@
     }
     if (configData?.baseline_at && !mergedSync.baseline_at) mergedSync.baseline_at = configData.baseline_at;
     if (configData?.enabled_at && !mergedSync.enabled_at) mergedSync.enabled_at = configData.enabled_at;
+    if (typeof mergedSync.taobao_available !== "boolean" && typeof configData?.taobao_available === "boolean") {
+      mergedSync.taobao_available = configData.taobao_available;
+    }
+    if (mergedSync.last_source === undefined && configData?.last_source !== undefined) mergedSync.last_source = configData.last_source;
+    if (mergedSync.fallback_reason === undefined && configData?.fallback_reason !== undefined) mergedSync.fallback_reason = configData.fallback_reason;
+    if (mergedSync.last_error_source === undefined && configData?.last_error_source !== undefined) mergedSync.last_error_source = configData.last_error_source;
     state.reviewsSync = mergedSync;
     state.reviewsCounts = reviewsData.counts ?? null;
     state.reviewsFetching = Boolean(state.reviewsSync.running);
@@ -10255,7 +10570,10 @@
 
   async function renderActiveTab() {
     dismissAiModal?.();
-    if (state.tab !== "watched_reviews") stopReviewsPolling();
+    if (state.tab !== "watched_reviews") {
+      reviewsRenderSeq++;
+      stopReviewsPolling();
+    }
     $("pageTitle").textContent = TAB_TITLES[state.tab] || "喵助理";
     $("historyDateControls").classList.toggle("hidden", !["overview", "analysis", "explorer"].includes(state.tab));
     $("viewRoot").innerHTML = `<div class="empty-state">加载中...</div>`;

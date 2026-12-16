@@ -376,7 +376,68 @@ CREATE INDEX watched_reviews_unhandled ON watched_reviews(shop, item_id)
     WHERE handled_at IS NULL;
 """
 
-SCHEMA_VERSION = 4
+# v1.0.43：评价采集可回退淘宝官网（按本店启用的关注商品）。千牛全店锚点（anchors_json）
+# 与官网锚点（taobao_anchors_json）分开保存，互不覆盖；官网采集有自己的基线时间，
+# 不冒充千牛全店基线。last_source / fallback_reason 只记录固定码，不存原始错误文本。
+REVIEW_SOURCE_SCHEMA = """
+ALTER TABLE review_sync_state ADD COLUMN last_source TEXT CHECK(last_source IN ('qianniu', 'taobao'));
+ALTER TABLE review_sync_state ADD COLUMN fallback_reason TEXT
+    CHECK(fallback_reason IN ('binding_required', 'login', 'fetch_failed', 'bridge_unavailable',
+                              'bridge_upgrade_required'));
+ALTER TABLE review_sync_state ADD COLUMN taobao_baseline_at TEXT;
+ALTER TABLE review_sync_state ADD COLUMN taobao_anchors_json TEXT NOT NULL DEFAULT '[]'
+    CHECK(json_valid(taobao_anchors_json));
+-- 官网单次扫描最多 MAX_ITEMS (30) 个商品：服务层按本游标轮转分批，避免超额商品永远采不到。
+ALTER TABLE review_sync_state ADD COLUMN taobao_cursor INTEGER NOT NULL DEFAULT 0;
+-- 最近一次失败来自哪条采集路径（千牛 / 淘宝官网）；成功清空。不能靠 last_source 推断本轮失败来源。
+ALTER TABLE review_sync_state ADD COLUMN last_error_source TEXT
+    CHECK(last_error_source IN ('qianniu', 'taobao'));
+-- 无独立 ID 追评（官网 主评 ID + append 代用键）第一次归并时记下的独立追评 ID；
+-- 之后只与同一独立 ID 归并，另一个不同 ID 按独立记录入库，不覆盖已归并的那条。
+ALTER TABLE watched_reviews ADD COLUMN alias_feed_id TEXT;
+"""
+
+# v6 为平台占位句加标记，同时允许旧版带媒体的真实正文进入识别队列。
+REVIEW_AI_TRIAGE_SCHEMA = """
+ALTER TABLE watched_reviews ADD COLUMN is_default INTEGER NOT NULL DEFAULT 0 CHECK(is_default IN (0, 1));
+CREATE INDEX IF NOT EXISTS watched_reviews_default ON watched_reviews(shop, is_default) WHERE is_default=1;
+"""
+
+SCHEMA_VERSION = 7
+
+
+def _mark_default_reviews(conn: sqlite3.Connection) -> None:
+    from .review_text import is_default_review_text
+
+    conn.create_function("miao_is_default_review", 1, is_default_review_text)
+    try:
+        conn.execute("""
+            UPDATE watched_reviews SET is_default=1
+            WHERE is_default=0 AND miao_is_default_review(content)
+        """)
+    finally:
+        conn.create_function("miao_is_default_review", 1, None)
+
+
+def _migrate_review_ai_triage(conn: sqlite3.Connection) -> None:
+    """schema v5 → v6 的数据迁移（在同一个事务里调用）。
+
+    * ``is_default`` 用 Python 侧 ``review_text.is_default_review_text`` 精确判定（与运行时同一函数）；
+    * 历史 ``not_applicable``（旧规则：带图一律不送 AI）且有有效文字的未处理行 → ``pending`` 待识别，
+      ``ai_queued_at`` 记成最早可用的时间（保留原队列时间，没有就用资格时间 / 发生时间 / 首次看到时间），
+      ``ai_attempted_at`` / ``ai_error_code`` 清空（旧规则下它们从未被送过 AI）。
+    * 已有真实判定、处理状态、通知去重全部保留；不在这里调用任何模型。
+    """
+    _mark_default_reviews(conn)
+    conn.execute("""
+        UPDATE watched_reviews SET
+            sentiment='pending',
+            ai_queued_at=COALESCE(ai_queued_at, notify_eligible_at, occurred_at, first_seen_at),
+            ai_attempted_at=NULL, ai_error_code=NULL
+        WHERE sentiment='not_applicable' AND is_default=0
+          AND TRIM(COALESCE(content, ''), ' ' || char(9, 10, 11, 12, 13, 160, 12288))<>''
+          AND handled_at IS NULL
+    """)
 
 
 def _run_schema(conn: sqlite3.Connection, schema: str) -> None:
@@ -394,10 +455,36 @@ def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
     return {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
 
 
+def _ensure_review_columns(conn: sqlite3.Connection) -> None:
+    """Repair older installations inside the caller's write transaction."""
+    state = _columns(conn, "review_sync_state")
+    if "taobao_cursor" not in state:
+        conn.execute("ALTER TABLE review_sync_state ADD COLUMN taobao_cursor INTEGER NOT NULL DEFAULT 0")
+    if "last_error_source" not in state:
+        conn.execute("""
+            ALTER TABLE review_sync_state ADD COLUMN last_error_source TEXT
+                CHECK(last_error_source IN ('qianniu', 'taobao'))
+        """)
+    reviews = _columns(conn, "watched_reviews")
+    if "alias_feed_id" not in reviews:
+        conn.execute("ALTER TABLE watched_reviews ADD COLUMN alias_feed_id TEXT")
+    if "is_default" not in reviews:
+        _run_schema(conn, REVIEW_AI_TRIAGE_SCHEMA)
+
+
 def ensure_miao_schema(conn: sqlite3.Connection) -> None:
     """Initialize or upgrade the warehouse in a single durable transaction."""
     version = conn.execute("PRAGMA user_version").fetchone()[0]
     if version == SCHEMA_VERSION:
+        # 同版本补列（幂等、只加不删，不碰 version）：v5 补过 taobao_cursor / last_error_source / alias_feed_id，
+        # v6 补 is_default（v6 迁移前的库不会有它；真的缺时补列并回填默认模板标记）。
+        missing = {"taobao_cursor", "last_error_source"} - _columns(conn, "review_sync_state")
+        review_missing = {"alias_feed_id", "is_default"} - _columns(conn, "watched_reviews")
+        if missing or review_missing:
+            with immediate_transaction(conn):
+                _ensure_review_columns(conn)
+                if "is_default" in review_missing:
+                    _mark_default_reviews(conn)
         return
     with immediate_transaction(conn):
         version = conn.execute("PRAGMA user_version").fetchone()[0]
@@ -420,6 +507,20 @@ def ensure_miao_schema(conn: sqlite3.Connection) -> None:
         if version == 3:
             _run_schema(conn, REVIEW_SENTIMENT_SCHEMA)
             conn.execute("PRAGMA user_version=4")
+            version = 4
+        if version == 4:
+            _run_schema(conn, REVIEW_SOURCE_SCHEMA)
+            conn.execute("PRAGMA user_version=5")
+            version = 5
+        if version in (5, 6):
+            _ensure_review_columns(conn)
+        if version == 5:
+            _migrate_review_ai_triage(conn)
+            conn.execute("PRAGMA user_version=6")
+        # 从旧版逐级升级时，v5 迁移已经使用最新模板标记过正文。
+        if version == 6:
+            _mark_default_reviews(conn)
+        conn.execute("PRAGMA user_version=7")
 
 
 def _migrate_initial(conn: sqlite3.Connection) -> None:

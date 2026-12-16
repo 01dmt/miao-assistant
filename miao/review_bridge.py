@@ -6,6 +6,11 @@ after the request. For an explicitly dedicated single-shop UID binding, the
 extension omits whoAfter when its two UID reads agree. Version 0.10.1 or newer
 is required for gateway-scoped token reads and single-attempt POSTs.
 
+A server opened only for the buyer-side Taobao review scanner may pass
+``min_version=_TAOBAO_MIN_VERSION`` (0.9.1): that bridge release whitelists the
+item.taobao.com read-only rate.detaillist GET and reports who/whoAfter/instance
+the same way — it just lacks Qianniu. The Qianniu minimum above is unchanged.
+
 MIAO_REVIEW_TOKEN_LAUNCH=myseller moves only the signing-token read to the
 existing myseller launch page. The list POST always uses the qn-only whitelist.
 """
@@ -31,6 +36,10 @@ from .reviews import (
 
 _MIN_VERSION = (0, 10, 1)
 MIN_VERSION_TEXT = ".".join(map(str, _MIN_VERSION))
+# 官网（买家侧）专用 server 的最低版本：0.9.1 的取数桥明确放行 item.taobao.com 的
+# mtop.taobao.rate.detaillist.get GET 并同样回 who/whoAfter/instance，唯独没有千牛。
+# 只作用于官网专用 server，千牛的最小版本 / 绑定探测 / 校验都不变。
+_TAOBAO_MIN_VERSION = (0, 9, 1)
 _PORTS = range(47831, 47841)
 _EXTENSION_IDS = {"gifdenhgccikkfbodclkdbohicghfhco", "ecahndljpkaakkjofejgcjnikikcemni"}
 _QN = "https://qn.taobao.com/robots.txt"
@@ -60,9 +69,9 @@ def _json(value: object) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
-def _supported(version: str) -> bool:
+def _supported(version: str, minimum: tuple = _MIN_VERSION) -> bool:
     return bool(re.fullmatch(r"[0-9]{1,5}(?:\.[0-9]{1,5}){2,3}", version)
-                and tuple(map(int, version.split(".")[:3])) >= _MIN_VERSION)
+                and tuple(map(int, version.split(".")[:3])) >= minimum)
 
 
 def _list_job(current: int, token: str, timestamp: str) -> dict:
@@ -171,7 +180,7 @@ class _BridgeHandler(BaseHTTPRequestHandler):
         if announced != self.server.instance_id:
             return self._reply(404)
         version = query.get("v", [""])[0]
-        if not _supported(version):
+        if not _supported(version, self.server.min_version):
             self.server.reject_version(extension, version)
             return self._reply(426)
         if url.path == "/hello":
@@ -217,9 +226,11 @@ class _BridgeServer(ThreadingHTTPServer):
 
     daemon_threads = True
 
-    def __init__(self, instance_id: str | None, ports=_PORTS, *, probe: bool = False):
+    def __init__(self, instance_id: str | None, ports=_PORTS, *, probe: bool = False,
+                 min_version: tuple = _MIN_VERSION):
         self.instance_id = instance_id
         self.probe = probe
+        self.min_version = min_version
         self.version: str | None = None
         self.rejected_version: str | None = None
         self.extension: str | None = None
