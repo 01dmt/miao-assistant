@@ -185,10 +185,9 @@ class MiaoAssistantTests(unittest.TestCase):
     def test_manual_check_and_config_changes_supersede_old_collection_evidence(self):
         old = "2026-01-01T00:00:00+08:00"
         auth.record_collection_auth(self.db_path, "alimama", "login", old)
-        with mock.patch.object(auth, "_run_bridge_account_op", return_value={"ok": False}), \
-             mock.patch.object(auth, "_run_tb", side_effect=[
-            (0, "现在登录：测试账号"), (0, "checkAccess 通过"), (0, "probe = ok"),
-        ]):
+        auth.save_auth_config(self.db_path, {"mode": "cookies"})
+        with mock.patch.object(auth, "_fetch_shop_profile", return_value={}), \
+             mock.patch.object(auth, "_run_tb", side_effect=[(0, "checkAccess 通过"), (0, "probe = ok")]):
             auth.check_auth_status(self.db_path)
         connections = auth.get_auth_connections(self.db_path)
         self.assertEqual(connections["alimama"]["source"], "manual")

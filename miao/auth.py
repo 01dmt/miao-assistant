@@ -64,16 +64,64 @@ _TB_BOOTSTRAP = _TB_IMPORT_PATH + (
 )
 _BRIDGE_BOOTSTRAP = _TB_IMPORT_PATH + """
 import json
-from tb.core import accounts
+import time
+from concurrent.futures import ThreadPoolExecutor
+from tb.core import accounts, bridge, browsers, transport
 
 op, name = sys.argv[1:]
-server = accounts._connect()
+
+def instance_account(server, instance):
+    try:
+        if bridge.version_tuple(server.version_of(instance)) >= bridge.version_tuple(bridge.min_version(accounts.ACCOUNT)):
+            return server.submit({"account": {"op": "list", "scope": "taobao"}}, 8, to=instance).get("account") or {}
+    except bridge.BridgeError:
+        pass
+    return {}
+
+discover = op == "list" and not browsers.wanted()
+if discover:
+    server = bridge.BridgeServer(accounts.ACCOUNT)
+    server.start()
+else:
+    server = accounts._connect()
 try:
-    result = accounts._ask(server, op, name)
+    if discover:
+        if not transport._wait_for_extension(server, 12):
+            raise bridge.BridgeError("没有连上取数桥插件")
+        memory = browsers.load()
+        with ThreadPoolExecutor() as pool:
+            pending = {i: pool.submit(instance_account, server, i) for i in list(server.instances)}
+            # Ask the first instance while the other browser extensions discover this server.
+            time.sleep(browsers.GRACE if memory.get("_multi") else min(browsers.GRACE, 2.2))
+            for i in list(server.instances):
+                if i not in pending:
+                    pending[i] = pool.submit(instance_account, server, i)
+            replies = {i: future.result() for i, future in pending.items()}
+        if replies:
+            preferred = (memory.get("account") or {}).get("instance")
+            logged = [i for i, reply in replies.items()
+                      if ((reply.get("current") or {}).get("taobao") or {}).get("loggedIn")]
+            server.bound = preferred if preferred in replies else next(iter(logged or replies))
+            result = replies[server.bound]
+        else:
+            result = accounts._ask(server, op, name)
+    else:
+        result = accounts._ask(server, op, name)
+        replies = {server.bound: result} if op == "list" and server.bound else {}
+        if op == "list":
+            others = [i for i in server.instances if i != server.bound]
+            if others:
+                with ThreadPoolExecutor() as pool:
+                    replies.update(zip(others, pool.map(lambda i: instance_account(server, i), others)))
     if op == "list":
-        result = {"current": result["current"]["taobao"],
-                  "accounts": result["scopes"].get("taobao", []),
-                  "browser_binding": server.bound}
+        instances = []
+        for inst, reply in replies.items():
+            current = (reply.get("current") or {}).get("taobao") or {}
+            instances.append({"id": inst, "nick": current.get("nick") or "",
+                              "uid": current.get("uid") or "", "loggedIn": bool(current.get("loggedIn"))})
+        result = {"current": (result.get("current") or {}).get("taobao") or {},
+                  "accounts": (result.get("scopes") or {}).get("taobao", []),
+                  "browser_binding": server.bound, "instances": instances}
     elif op == "check":
         result = {"results": result}
     print(json.dumps(result, ensure_ascii=False))
@@ -236,7 +284,10 @@ def get_builtin_browser_info(db_path: Path = DEFAULT_DB) -> dict[str, Any]:
 
 
 def get_last_auth_check(db_path: Path = DEFAULT_DB) -> dict[str, Any] | None:
-    last = _get_setting(db_path, "auth_last_check")
+    return _public_auth_check(_get_setting(db_path, "auth_last_check"))
+
+
+def _public_auth_check(last: dict[str, Any]) -> dict[str, Any] | None:
     if not last or last.get("platform", current_platform()) != current_platform():
         return None
     if "platform" not in last:
@@ -252,10 +303,9 @@ def get_account_checks(db_path: Path = DEFAULT_DB) -> dict[str, Any]:
     return _get_setting(db_path, "auth_account_checks")
 
 
-def get_auth_connections(db_path: Path) -> dict[str, dict[str, Any]]:
-    """Return the latest account evidence for each platform in the current configuration."""
+def _auth_evidence(db_path: Path) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     if not db_path.is_file():
-        return {}
+        return {}, {}
     with read_connection(db_path) as conn:
         rows = {
             key: (value, updated) for key, value, updated in conn.execute(
@@ -284,7 +334,45 @@ def get_auth_connections(db_path: Path) -> dict[str, dict[str, Any]]:
                 "checked_at": manual_at,
                 "source": "manual",
             }
-    return connections
+    return last, connections
+
+
+def get_auth_connections(db_path: Path) -> dict[str, dict[str, Any]]:
+    """Return the latest account evidence for each platform in the current configuration."""
+    return _auth_evidence(db_path)[1]
+
+
+def _project_auth_check(last: dict[str, Any] | None, connections: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
+    if not connections:
+        return last
+    result = dict(last or {})
+    cards = result.get("saved_accounts", [])
+    if result.get("current_logged_in") is not False:
+        current = result.get("current") or {"uid": result.get("current_uid"), "name": result.get("current_account")}
+        active = next((card for card in cards if _same_account(card, current)), None)
+        if active is None:
+            active = next((card for card in cards if card.get("active") and
+                           (not card.get("uid") or not current.get("uid"))), None)
+        if active is not None:
+            projected = {**active, "active": True}
+            for key, connection in connections.items():
+                if connection["checked_at"] > ((active.get(key) or {}).get("checked_at") or ""):
+                    projected[key] = connection
+            result["saved_accounts"] = [projected if card is active else card for card in cards]
+    for key, connection in connections.items():
+        recorded = result.get(key) or {}
+        recorded_at = recorded.get("checked_at") or (result.get("checked_at") if recorded else "") or ""
+        if connection["checked_at"] > recorded_at:
+            result[key] = connection
+    result["checked_at"] = max([result.get("checked_at") or "", *(row["checked_at"] for row in connections.values())])
+    result["ready"] = all((result.get(key) or {}).get("ok") is True for key in _PLATFORMS)
+    return result
+
+
+def get_auth_snapshot(db_path: Path) -> dict[str, Any]:
+    """Project live evidence onto the current account without rewriting cached checks."""
+    last, connections = _auth_evidence(db_path)
+    return {"last_check": _project_auth_check(_public_auth_check(last), connections), "connections": connections}
 
 
 def record_collection_auth(db_path: Path, platform: str, category: str, checked_at: str) -> None:
@@ -696,12 +784,15 @@ def _ensure_account_avatar(
     account: dict[str, Any],
     checks: dict[str, Any],
     env: dict[str, str],
+    *,
+    profile: dict[str, str] | None = None,
 ) -> dict[str, str]:
     record = checks.get(_account_key(account, checks)) or {}
     existing_uid = str(record.get("avatar_uid") or "").strip()
     if existing_uid and get_cached_avatar(db_path, existing_uid) is not None and record.get("shop_title"):
         return {}
-    profile = _fetch_shop_profile(env)
+    if profile is None:
+        profile = _fetch_shop_profile(env)
     fallback_uid = str(account.get("uid") or "").strip()
     if not _AVATAR_UID_RE.fullmatch(fallback_uid):
         fallback_uid = ""
@@ -809,6 +900,62 @@ def _live_list(env: dict[str, str]) -> dict[str, Any]:
     return listed
 
 
+def _prefer_chrome_cookies(mode: str, env: dict[str, str], wake: dict[str, Any]) -> bool:
+    return mode == "auto" and current_platform() != "windows" and not env.get("TB_BROWSER") and not wake.get("managed")
+
+
+def _cookie_env(env: dict[str, str]) -> dict[str, str]:
+    cookies = dict(env, ALIMAMA_MODE="cookies", SYCM_MODE="cookies")
+    cookies.pop("TB_BROWSER", None)
+    return cookies
+
+
+def _other_bridge_instances(listed: dict[str, Any]):
+    instances = (row for row in listed.get("instances") or []
+                 if row.get("id") and row["id"] != listed.get("browser_binding"))
+    return sorted(instances, key=lambda row: not row.get("loggedIn"))
+
+
+def _run_doctors(env: dict[str, str]) -> dict[str, dict[str, Any]]:
+    return {key: _doctor_result(key, env) for key in _PLATFORMS}
+
+
+def _doctor_count(doctors: dict[str, dict[str, Any]]) -> int:
+    return sum(row["ok"] for row in doctors.values())
+
+
+def _check_extension(env: dict[str, str], *, managed: bool = False) -> tuple:
+    env = dict(env, ALIMAMA_MODE="extension", SYCM_MODE="extension")
+    pinned = env.get("TB_BROWSER")
+    listed = _live_list(env)
+    binding = listed.get("browser_binding")
+    if pinned and binding and str(binding) != pinned:
+        listed = {}
+    if binding and not pinned:
+        env["TB_BROWSER"] = str(binding)
+    doctors = _run_doctors(env)
+    if pinned or managed or _doctor_count(doctors) == len(_PLATFORMS):
+        return env, listed, doctors
+
+    selected = None
+    last_trial = env
+    for candidate in _other_bridge_instances(listed):
+        last_trial = dict(env, TB_BROWSER=str(candidate["id"]))
+        trial = _run_doctors(last_trial)
+        if _doctor_count(trial) > _doctor_count(doctors):
+            env, doctors, selected = last_trial, trial, candidate
+            if _doctor_count(doctors) == len(_PLATFORMS):
+                break
+    if env is not last_trial and env.get("TB_BROWSER"):
+        # Explicit doctor probes update both tools' remembered binding.
+        _run_doctors(env)
+    if selected:
+        listed = _live_list(env)
+        if listed.get("browser_binding") != env["TB_BROWSER"]:
+            listed = {"current": selected, "browser_binding": env["TB_BROWSER"]}
+    return env, listed, doctors
+
+
 @session_operation
 def check_auth_status(db_path: Path = DEFAULT_DB) -> dict[str, Any]:
     """Run both platform checks against the selected browser's current account."""
@@ -824,13 +971,17 @@ def _check_auth_status(db_path: Path) -> dict[str, Any]:
     env = build_tb_env(db_path)
     env.pop("TB_ACCOUNT", None)
     listed = {}
+    cookies = cfg["mode"] == "cookies"
     try:
         if wake.get("ready"):
-            if cfg["mode"] != "cookies":
-                listed = _live_list(env)
-                if listed.get("browser_binding") and (listed.get("current") or {}).get("loggedIn"):
-                    env.update(TB_BROWSER=str(listed["browser_binding"]), ALIMAMA_MODE="extension", SYCM_MODE="extension")
-            doctors = {key: _doctor_result(key, env) for key in _PLATFORMS}
+            if cookies or _prefer_chrome_cookies(cfg["mode"], env, wake):
+                env = _cookie_env(env)
+                doctors = _run_doctors(env)
+                cookies = True
+            if cfg["mode"] != "cookies" and (not cookies or _doctor_count(doctors) < len(_PLATFORMS)):
+                ext_env, ext_listed, ext_doctors = _check_extension(env, managed=bool(wake.get("managed")))
+                if not cookies or not _doctor_count(doctors) or _doctor_count(ext_doctors) > _doctor_count(doctors):
+                    env, listed, doctors, cookies = ext_env, ext_listed, ext_doctors, False
         else:
             doctors = {
                 key: {"ok": False, "code": 1, "checked_at": started, "summary": "专用后台浏览器未就绪",
@@ -841,7 +992,17 @@ def _check_auth_status(db_path: Path) -> dict[str, Any]:
         if cfg["mode"] != "cookies":
             mgr.mark_activity()
     avatar_meta: dict[str, str] = {}
-    if wake.get("ready") and doctors["sycm"]["ok"]:
+    if cookies and _doctor_count(doctors):
+        profile = _fetch_shop_profile(env) if doctors["sycm"]["ok"] else {}
+        label = profile.get("shop_title") or profile.get("login_user_name") or cfg["shop"] or "Chrome 实时登录"
+        listed["current"] = {"loggedIn": True, "name": label,
+                             "uid": profile.get("main_user_id", ""),
+                             "nick": profile.get("login_user_name") or profile.get("shop_title", "")}
+        if doctors["sycm"]["ok"]:
+            avatar_meta = _ensure_account_avatar(
+                db_path, listed["current"], get_account_checks(db_path), env, profile=profile,
+            )
+    elif wake.get("ready") and doctors["sycm"]["ok"]:
         pre_checks = get_account_checks(db_path)
         active_hint = (listed.get("current") or {}) if (listed.get("current") or {}).get("loggedIn") else {"name": cfg["shop"] or "当前浏览器"}
         avatar_meta = _ensure_account_avatar(db_path, active_hint, pre_checks, env)
@@ -850,6 +1011,7 @@ def _check_auth_status(db_path: Path) -> dict[str, Any]:
         "checked_at": stamp, "config": cfg, "platform": current_platform(),
         "ready": all(value["ok"] for value in doctors.values()),
         "extension_path": str(ALIMAMA_ROOT / "extension" / "unpacked"),
+        **({"browser_binding": env["TB_BROWSER"]} if env.get("TB_BROWSER") and not cookies else {}),
         **doctors,
     }
     with write_connection(db_path) as conn:
@@ -861,21 +1023,12 @@ def _check_auth_status(db_path: Path) -> dict[str, Any]:
         if last.get("platform", result["platform"]) != result["platform"]:
             last = {}
         identified = bool((listed.get("current") or {}).get("loggedIn"))
-        if not identified:
+        if cookies or not identified:
             accounts = listed.get("accounts", last.get("saved_accounts", []))
-            chrome = cfg["mode"] in ("auto", "cookies") and any(row["ok"] for row in doctors.values())
             listed = {
-                "current": {},
+                "current": listed.get("current") or {},
                 "accounts": [dict(row, active=False) for row in accounts] if cfg["mode"] != "cookies" else [],
             }
-            if chrome:
-                label = "Chrome 实时登录" if cfg["mode"] == "cookies" else "当前浏览器"
-                listed["current"] = {
-                    "loggedIn": True,
-                    "name": cfg["shop"] or avatar_meta.get("shop_title") or label,
-                    **({"uid": avatar_meta["avatar_uid"]} if avatar_meta.get("avatar_uid") else {}),
-                    **({"nick": avatar_meta["shop_title"]} if avatar_meta.get("shop_title") else {}),
-                }
         state = _account_state(listed, checks, result)
         result["tested_account"] = state["current"]
         if state["current_logged_in"] and config_at <= started:
@@ -890,7 +1043,8 @@ def _check_auth_status(db_path: Path) -> dict[str, Any]:
         result.update(state)
         if config_at <= started and last_at <= started:
             _write_setting(conn, "auth_last_check", result, started)
-    return {**result, "connections": get_auth_connections(db_path)}
+    connections = get_auth_connections(db_path)
+    return {**_project_auth_check(result, connections), "connections": connections}
 
 
 def _apply_probe(checks: dict[str, Any], row: dict[str, Any], stamp: str) -> None:

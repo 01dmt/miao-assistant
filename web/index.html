@@ -89,7 +89,56 @@
         <div class="topbar-left">
           <h1 id="pageTitle">关注商品 · 小时监控</h1>
           <span class="badge blue" id="shopBadge">加载中...</span>
-          <span class="badge amber hidden" id="syncStatusPill">采集中...</span>
+        </div>
+        <div class="topbar-task-slot" id="taskAnchor">
+          <section id="taskBar" aria-label="全局任务">
+            <button type="button" id="taskToggle" aria-expanded="false" aria-controls="taskDetail">
+              <span data-status>连接中...</span><span data-name hidden></span><span data-stage hidden></span>
+              <progress max="100" aria-label="当前任务进度" hidden></progress><span data-percent hidden></span>
+              <span data-count hidden></span><span data-extra hidden></span><span data-failed hidden></span>
+              <span data-offline hidden>连接中断，正在重试</span><span data-control-error hidden></span><span class="task-chevron" aria-hidden="true"></span>
+            </button>
+            <button type="button" id="taskPause" data-action="pause" disabled>暂停</button>
+            <span data-live class="task-sr" role="status" aria-live="polite"></span>
+          </section>
+          <aside id="taskDetail" hidden aria-labelledby="taskHeading">
+            <header class="task-section-head">
+              <h2 id="taskHeading" tabindex="-1">任务与队列</h2>
+              <button type="button" data-action="close">关闭</button>
+            </header>
+            <p data-note>正在读取任务详情...</p>
+            <p data-error role="status" hidden></p>
+            <section id="taskRunning" aria-labelledby="taskRunningHeading">
+              <h3 id="taskRunningHeading">进行中</h3>
+              <p data-empty>暂无进行中的任务</p>
+              <p data-help hidden>取消或跳过后，队列保持当前暂停状态。</p>
+              <div data-list></div>
+            </section>
+            <section id="taskWaiting" aria-labelledby="taskWaitingHeading">
+              <header class="task-section-head">
+                <h3 id="taskWaitingHeading">等待队列</h3>
+                <div class="task-actions">
+                  <button type="button" id="taskDetailPause" data-action="pause" disabled>暂停</button>
+                  <button type="button" data-action="confirm-clear" disabled>清空等待队列</button>
+                </div>
+              </header>
+              <div data-confirm class="task-actions" hidden>
+                <button type="button" data-action="clear-queue"></button>
+                <button type="button" data-action="dismiss-clear">返回</button>
+              </div>
+              <p data-empty>暂无等待任务</p>
+              <div data-list></div>
+            </section>
+            <section id="taskRecent" aria-labelledby="taskRecentHeading">
+              <header class="task-section-head">
+                <h3 id="taskRecentHeading">最近失败与完成</h3>
+                <button type="button" data-action="clear-completed" aria-describedby="taskClearHelp" disabled>清空已完成</button>
+              </header>
+              <p id="taskClearHelp">仅清空本次视图，保留未解决失败项。</p>
+              <p data-empty>暂无任务结果</p>
+              <div data-list></div>
+            </section>
+          </aside>
         </div>
         <div class="topbar-controls">
           <div id="historyDateControls" class="toolbar hidden">
@@ -105,21 +154,6 @@
           <button class="btn" id="refreshBtn">刷新</button>
         </div>
       </header>
-
-      <div class="sync-panel hidden" id="syncPanel">
-        <div class="sync-panel-head">
-          <div class="sync-panel-left">
-            <span class="badge amber" id="syncPanelBadge">采集中</span>
-            <strong id="syncPanelStep">正在准备采集...</strong>
-            <span class="card-sub" id="syncPanelCount"></span>
-          </div>
-          <button class="btn btn-ghost" id="syncPanelCloseBtn">收起</button>
-        </div>
-        <div class="sync-progress-track">
-          <div class="sync-progress-fill" id="syncProgressFill" style="width:0%"></div>
-        </div>
-        <pre class="sync-log-box" id="syncLogBox"></pre>
-      </div>
 
       <main class="content" id="viewRoot">
         <div class="empty-state">正在读取喵助理本地数据库...</div>
@@ -203,6 +237,8 @@
     </div>
   </div>
 
+  <script src="/task_store.js"></script>
+  <script src="/task_bar.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

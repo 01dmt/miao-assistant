@@ -575,8 +575,9 @@ def get_watched_sku(
         target_iid = str(watched[0]["item_id"])
 
     mode_clean = "live" if str(mode or "live").strip().lower() == "live" else "range"
+    today_iso = datetime.now(CN).date().isoformat()
     yesterday_iso = (datetime.now(CN).date() - timedelta(days=1)).isoformat()
-    s_str = str(start_date or yesterday_iso).strip() if mode_clean != "live" else datetime.now(CN).date().isoformat()
+    s_str = str(start_date or yesterday_iso).strip() if mode_clean != "live" else today_iso
     e_str = str(end_date or s_str).strip() if mode_clean != "live" else s_str
 
     if mode_clean == "live":
@@ -590,15 +591,26 @@ def get_watched_sku(
     rows_out: list[dict[str, Any]] = []
     if target_iid:
         try:
-            batch = conn.execute(
-                """
-                SELECT report_date, observed_at, row_count, status, note
-                FROM warehouse_batch
-                WHERE shop = ? AND dataset = 'sycm.sku_sales' AND scope = ?
-                ORDER BY observed_at DESC LIMIT 1
-                """,
-                (active_shop, scope),
-            ).fetchone()
+            if mode_clean == "live":
+                batch = conn.execute(
+                    """
+                    SELECT report_date, observed_at, row_count, status, note
+                    FROM warehouse_batch
+                    WHERE shop = ? AND dataset = 'sycm.sku_sales' AND report_date = ? AND scope = ?
+                    ORDER BY observed_at DESC LIMIT 1
+                    """,
+                    (active_shop, today_iso, scope),
+                ).fetchone()
+            else:
+                batch = conn.execute(
+                    """
+                    SELECT report_date, observed_at, row_count, status, note
+                    FROM warehouse_batch
+                    WHERE shop = ? AND dataset = 'sycm.sku_sales' AND scope = ?
+                    ORDER BY observed_at DESC LIMIT 1
+                    """,
+                    (active_shop, scope),
+                ).fetchone()
         except sqlite3.OperationalError:
             batch = None
 

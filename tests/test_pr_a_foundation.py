@@ -276,6 +276,51 @@ with collection_lock(path):
         self.assertFalse(collection_is_busy(self.path))
         self.assertFalse(collection_is_busy(second))
 
+    def test_auto_freezes_chrome_cookies_then_falls_back_if_profile_is_missing(self):
+        with patch.object(auth, "current_platform", return_value="macos"):
+            auth.save_auth_config(self.path, {"mode": "auto", "shop": "店铺", "shop_uid": "20", "account": "运营"})
+            profile = {"main_user_id": "20", "shop_title": "店铺", "login_user_name": "运营"}
+            listed = {"browser_binding": "bridge", "current": {"loggedIn": True, "uid": "20"}}
+            for cookies in (True, False):
+                with self.subTest(cookies=cookies), patch.object(collector, "_tb_env", return_value={"TB_ACCOUNT": "运营"}), \
+                     patch.object(auth, "_live_list", return_value=listed) as live, \
+                     patch.object(auth, "_fetch_shop_profile", side_effect=[profile] if cookies else [{}, profile]) as fetch:
+                    session = collector._CollectionSession(self.path, shop="店铺")
+                    env = session.freeze()
+                mode = "cookies" if cookies else "extension"
+                self.assertEqual((env["SYCM_MODE"], env["ALIMAMA_MODE"]), (mode, mode))
+                self.assertEqual(env.get("TB_BROWSER"), None if cookies else "bridge")
+                self.assertNotIn("TB_ACCOUNT", env)
+                self.assertEqual([call.args[0]["SYCM_MODE"] for call in fetch.call_args_list],
+                                 ["cookies"] if cookies else ["cookies", "extension"])
+                self.assertEqual(live.call_count, 0 if cookies else 1)
+                self.assertEqual(session.profile, profile)
+
+    def test_collection_switches_failed_plugin_before_freezing_and_respects_explicit_binding(self):
+        auth.save_auth_config(self.path, {"mode": "extension", "shop": "店铺", "shop_uid": "20"})
+        old = {"id": "old", "loggedIn": True, "uid": "10"}
+        new = {"id": "new", "loggedIn": True, "uid": "20"}
+        listings = {
+            "old": {"browser_binding": "old", "current": old, "instances": [old, new]},
+            "new": {"browser_binding": "new", "current": new},
+        }
+        for pinned in (False, True):
+            with self.subTest(pinned=pinned), \
+                 patch.object(collector, "_tb_env", return_value={"TB_BROWSER": "old"} if pinned else {}), \
+                 patch.object(auth, "_live_list", side_effect=lambda env: listings[env.get("TB_BROWSER", "old")]), \
+                 patch.object(auth, "_fetch_shop_profile",
+                              side_effect=lambda env: {"main_user_id": "20"} if env["TB_BROWSER"] == "new" else {}) as fetch:
+                session = collector._CollectionSession(self.path)
+                if pinned:
+                    with self.assertRaisesRegex(collector.CollectionError, "UID"):
+                        session.freeze()
+                else:
+                    self.assertEqual(session.freeze()["TB_BROWSER"], "new")
+                    self.assertEqual(session.bridge_identity["uid"], "20")
+                    session.verify(check_remote=True)
+            self.assertEqual([call.args[0]["TB_BROWSER"] for call in fetch.call_args_list],
+                             ["old"] if pinned else ["old", "new", "new"])
+
     def test_collection_freezes_instance_and_rejects_changed_identity(self):
         self.add_watch("A", "101")
         self.add_watch("B", "202")

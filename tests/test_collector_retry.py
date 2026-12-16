@@ -255,6 +255,21 @@ class TestCollectorRetry(unittest.TestCase):
             self.assertEqual(q["totals"]["pay_amt"], 564.0)
             self.assertEqual(q["rows"][0]["recent7_pay_cnt"], 80.0)
 
+            # A prior-day live snapshot must not be shown under today's "今日实时"
+            with sqlite3.connect(db) as conn:
+                conn.execute(
+                    "UPDATE warehouse_batch SET report_date = '2026-11-30', observed_at = '2026-11-30T23:40:49+08:00' "
+                    "WHERE dataset = 'sycm.sku_sales' AND scope = 'live:934622231301'"
+                )
+                conn.commit()
+                conn.row_factory = sqlite3.Row
+                stale = mq.get_watched_sku(conn, "测试店", "934622231301", mode="live")
+            self.assertFalse(stale["has_data"])
+            self.assertIsNone(stale["observed_at"])
+            self.assertEqual(stale["rows"], [])
+            self.assertEqual(stale["totals"]["sku_count"], 0)
+            self.assertEqual(stale["totals"]["pay_amt"], 0.0)
+
             # Custom 3-day range sums 3 daily pulls including payByrCnt
             with patch.object(collector, "_call_json_cli", return_value=day_payload) as mock_cli:
                 res2 = collector.fetch_item_sku_sales(

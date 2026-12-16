@@ -27,13 +27,13 @@ import uuid
 import webbrowser
 
 from .collection_lock import (
-    CollectionBusy, collection_is_busy, collection_lock, recover_interrupted_runs,
-    try_acquire_collection_lock, use_collection_lease,
+    CollectionBusy, collection_is_busy, collection_lock,
 )
 from .db import initialize_journal, local_storage_confirmed, read_connection, write_connection
 from . import ab_test, ai, auth, backup, browser, collector, db, notify, query as mq, reviews, sysops, tray, updater
 from .config import ALIMAMA_ROOT, CN, DEFAULT_DB, ROOT
 from .schema import ensure_miao_schema
+from .task_queue import QueueError, Task, TaskSpec, encode_summary, get_queue
 
 WEB_DIR = ROOT / "web"
 
@@ -54,7 +54,9 @@ RESTART_LEAD_SECONDS = 180
 
 
 def _sync_snapshot(db_path: Path) -> dict[str, object]:
-    return dict(_ACTIVE_SYNCS.get(db_path.expanduser().resolve(), _EMPTY_SYNC))
+    path = db_path.expanduser().resolve()
+    with _SYNC_LOCK:
+        return dict(_ACTIVE_SYNCS.get(path, _EMPTY_SYNC))
 
 
 @contextmanager
@@ -153,13 +155,9 @@ def check_restart_safety(
     attempted_hourly_slots: set[str] | None = None,
 ) -> tuple[bool, str]:
     """Return (is_safe, reason). Defers hot-update restart while a job is running or about to start."""
-    if active_sync is None or inflight_fetches is None:
-        with _SYNC_LOCK:
-            sync_snapshot = _sync_snapshot(db_path) if active_sync is None else active_sync
-            inflight = _INFLIGHT_FETCHES if inflight_fetches is None else inflight_fetches
-    else:
-        sync_snapshot = active_sync
-        inflight = inflight_fetches
+    sync_snapshot = _sync_snapshot(db_path) if active_sync is None else active_sync
+    with _SYNC_LOCK:
+        inflight = _INFLIGHT_FETCHES if inflight_fetches is None else inflight_fetches
 
     if sync_snapshot.get("running"):
         job_name = str(sync_snapshot.get("job_name") or sync_snapshot.get("job_id") or "采集任务")
@@ -167,6 +165,10 @@ def check_restart_safety(
 
     if inflight > 0:
         return False, "当前有商品数据拉取正在执行，完成后将自动重启"
+
+    activity = get_queue(db_path).busy_snapshot()
+    if activity["running"] or activity["queued"] or activity["observed"]:
+        return False, "当前有任务正在执行或等待，完成后将自动重启"
 
     if collection_is_busy(db_path):
         return False, "当前有采集或账号会话操作正在执行，完成后将自动重启"
@@ -218,6 +220,23 @@ def check_restart_safety(
     return True, ""
 
 
+def try_begin_restart(db_path: Path, **kwargs) -> tuple[bool, str]:
+    safe, reason = check_restart_safety(db_path, **kwargs)
+    if not safe:
+        return safe, reason
+    queue = get_queue(db_path)
+    if not queue.begin_restart():
+        return False, "任务队列状态已变化，请稍后重试"
+    try:
+        if not collection_is_busy(db_path):
+            return True, ""
+    except BaseException:
+        queue.abort_restart()
+        raise
+    queue.abort_restart()
+    return False, "当前有采集或账号会话操作正在执行，完成后将自动重启"
+
+
 def _first(qs: dict[str, list[str]], key: str, default: str | None = None) -> str | None:
     vals = qs.get(key)
     if not vals:
@@ -236,170 +255,220 @@ def _int_param(qs: dict[str, list[str]], key: str, default: int) -> int:
         return default
 
 
+def _sync_task(db_path, spec):
+    queue = get_queue(db_path)
+    jid = spec.job_id
+    name = "往日日结补全" if spec.kind == "daily" else jid
+
+    def start(task):
+        with _SYNC_LOCK:
+            state = _ACTIVE_SYNCS.setdefault(queue.db_path, dict(_EMPTY_SYNC))
+            state.update(running=True, job_id=jid, job_name=name, step_done=0, step_total=0,
+                         current_step="正在准备采集任务...", logs=[])
+
+    def stop(task, result, error):
+        with _SYNC_LOCK:
+            state = _ACTIVE_SYNCS.get(queue.db_path)
+            if state is not None:
+                if result is not None:
+                    state.update(last_result=result, logs=result.get("logs", [])[-(40 if spec.kind == "daily" else 30):])
+                elif error is not None:
+                    state["last_result"] = {"job_id": jid, "status": "error", "summary": str(error)}
+                state.update(running=False, job_id=None, current_step="")
+
+    def execute(task):
+        args = dict(task.spec.args)
+        hour_start = args.pop("hour_start", None)
+        if hour_start:
+            now_slot = datetime.now(CN).replace(minute=0, second=0, microsecond=0).isoformat(timespec="seconds")
+            if now_slot != hour_start:
+                return {"status": "skipped", "reason": "hour_expired"}
+            if jid not in collector.recheck_hourly_jobs(db_path, hour_start):
+                return {"status": "skipped", "reason": "not_due"}
+
+        def progress(event):
+            queue.report(task, event)
+            with _SYNC_LOCK:
+                state = _ACTIVE_SYNCS[queue.db_path]
+                for key in ("job_name", "step_done", "step_total", "current_step", "logs"):
+                    if key in event:
+                        state[key] = event[key]
+
+        hooks = dict(progress_cb=progress, cancel_check=task.check,
+                     seal_commit=lambda: queue.seal(task),
+                     on_run_id=lambda run_id: queue.report(task, run_id=run_id))
+        if spec.kind == "daily":
+            return collector.backfill_daily_settled(db_path, shop=task.spec.shop, **args, **hooks)
+        return collector.run_sync_job(db_path, jid, shop=task.spec.shop, **args, **hooks)
+
+    def validate(retry_spec):
+        try:
+            collector.submission_shop(db_path, retry_spec.shop)
+        except collector.CollectionError:
+            raise QueueError("not_retryable") from None
+
+    return Task(spec, execute, validate=validate, name=name, on_start=start, on_finish=stop)
+
+
+def _submit_sync_tasks(db_path, tasks, queue_mode):
+    queue = get_queue(db_path)
+    try:
+        first = queue.submit_batch(tasks, immediate=not queue_mode)
+    except QueueError as exc:
+        if queue_mode or exc.code not in {"queue_busy", "queue_paused", "collection_busy"}:
+            raise
+        return {"accepted": False, "running": exc.code != "queue_paused", "job_id": None,
+                "code": exc.code, "message": str(exc)}
+    if first is None:
+        return {"accepted": False, "running": False, "job_id": None, "no_due": True}
+    if queue_mode:
+        return queue.accepted_response(first)
+    return {"accepted": True, "running": True, "job_id": first.spec.job_id,
+            "message": "已开始采集，实时进度同步中..."}
+
+
 def _trigger_async_sync(
     db_path: Path, job_id: str, *, trigger: str = "ui", shop: str | None = None,
+    queue_mode: bool = False,
 ) -> dict:
-    return _trigger_async_sync_jobs(db_path, [job_id], trigger=trigger, shop=shop)
+    return _trigger_async_sync_jobs(db_path, [job_id], trigger=trigger, shop=shop, queue_mode=queue_mode)
 
 
 def _trigger_async_sync_jobs(
     db_path: Path, job_ids: list[str], *, trigger: str = "ui", shop: str | None = None,
-    hour_start: str | None = None,
+    hour_start: str | None = None, queue_mode: bool = False,
 ) -> dict:
-    clean_ids = [j for j in job_ids if j]
-    if not clean_ids and hour_start is None:
-        return {"accepted": False, "running": False, "job_id": None, "message": "没有可执行的采集任务"}
-    lease = try_acquire_collection_lock(db_path)
-    if lease is None:
-        return {"accepted": False, "running": True, "job_id": None, "code": "collection_busy",
-                "message": "该数据库已有采集或会话操作正在运行，请稍候。"}
-    try:
-        with use_collection_lease(lease):
-            recover_interrupted_runs(db_path)
-            if hour_start is not None:
-                clean_ids = collector.hourly_jobs_due(db_path, hour_start)
-    except BaseException:
-        lease.close()
-        raise
+    clean_ids = [jid for jid in job_ids if jid]
+    if hour_start is not None:
+        # A session mutation may hold a lease without owning a run. Let that
+        # short operation finish before the scheduler fixes an account.
+        with read_connection(db_path) as conn:
+            running = {jid for (jid,) in conn.execute("SELECT job_id FROM sync_runs WHERE status='running'")}
+        if not running and collection_is_busy(db_path) and not get_queue(db_path).busy_snapshot()["running"]:
+            return {"accepted": False, "running": True, "job_id": None, "code": "collection_busy"}
+        due = set(collector.hourly_jobs_due(db_path, hour_start))
+        clean_ids = [jid for jid in _list_enabled_hourly_job_ids(db_path) if jid in due or jid in running]
     if not clean_ids:
-        lease.close()
-        return {"accepted": False, "running": False, "job_id": None, "no_due": True}
-    first_id = clean_ids[0]
-    with _SYNC_LOCK:
-        state = _ACTIVE_SYNCS.setdefault(db_path.expanduser().resolve(), dict(_EMPTY_SYNC))
-        if state["running"]:
-            lease.close()
-            return {"accepted": False, "running": True, "job_id": state["job_id"], "message": "已有采集任务在运行中，请稍候..."}
-        state.update({
-            "running": True,
-            "job_id": first_id,
-            "job_name": first_id,
-            "step_done": 0,
-            "step_total": 0,
-            "current_step": "正在准备采集任务...",
-            "logs": [],
-        })
-
-    def make_progress(jid: str):
-        def on_progress(ev: dict) -> None:
-            with _SYNC_LOCK:
-                state["job_id"] = jid
-                state["job_name"] = ev.get("job_name") or jid
-                state["step_done"] = ev.get("step_done", 0)
-                state["step_total"] = ev.get("step_total", 0)
-                state["current_step"] = ev.get("current_step", "")
-                state["logs"] = ev.get("logs", [])
-        return on_progress
-
-    def collect() -> None:
-        try:
-            for jid in clean_ids:
-                try:
-                    res = collector.run_sync_job(
-                        db_path, jid, trigger=trigger, shop=shop, progress_cb=make_progress(jid),
-                    )
-                    with _SYNC_LOCK:
-                        state["last_result"] = res
-                        state["logs"] = res.get("logs", [])[-30:]
-                except Exception as exc:
-                    with _SYNC_LOCK:
-                        state["last_result"] = {"job_id": jid, "status": "error", "summary": str(exc)}
-        finally:
-            with _SYNC_LOCK:
-                state["running"] = False
-                state["job_id"] = None
-                state["current_step"] = ""
-
-    def worker() -> None:
-        try:
-            with use_collection_lease(lease):
-                collect()
-        finally:
-            lease.close()
-
-    try:
-        threading.Thread(target=worker, daemon=True).start()
-    except BaseException:
-        with _SYNC_LOCK:
-            state.update(running=False, job_id=None, current_step="")
-        lease.close()
-        raise
-    return {"accepted": True, "running": True, "job_id": first_id, "message": "已开始采集，实时进度同步中..."}
+        return {"accepted": False, "running": False, "job_id": None,
+                **({"no_due": True} if hour_start else {"message": "没有可执行的采集任务"})}
+    shop = collector.submission_shop(db_path, shop)
+    source = "schedule" if trigger.startswith("schedule") else "ui"
+    tasks = [_sync_task(db_path, TaskSpec("sync", source, jid, shop,
+                                        {"trigger": trigger, "hour_start": hour_start}, hour_start))
+             for jid in clean_ids]
+    return _submit_sync_tasks(db_path, tasks, queue_mode)
 
 
 def _trigger_async_daily_backfill(
-    db_path: Path, lookback_days: int = 30, dates: list[str] | None = None, *, trigger: str = "ui", shop: str | None = None,
+    db_path: Path, lookback_days: int = 30, dates: list[str] | None = None, *, trigger: str = "ui",
+    shop: str | None = None, queue_mode: bool = False, slot: str | None = None,
 ) -> dict:
-    lease = try_acquire_collection_lock(db_path)
-    if lease is None:
-        return {"accepted": False, "running": True, "job_id": None, "code": "collection_busy",
-                "message": "该数据库已有采集或会话操作正在运行，请稍候。"}
-    try:
-        with use_collection_lease(lease):
-            recover_interrupted_runs(db_path)
-    except BaseException:
-        lease.close()
-        raise
-    with _SYNC_LOCK:
-        state = _ACTIVE_SYNCS.setdefault(db_path.expanduser().resolve(), dict(_EMPTY_SYNC))
-        if state["running"]:
-            lease.close()
-            return {"accepted": False, "running": True, "job_id": state["job_id"], "message": "已有采集任务在运行中，请稍候..."}
-        state.update({
-            "running": True,
-            "job_id": "daily_backfill",
-            "job_name": "往日日结补全",
-            "step_done": 0,
-            "step_total": 0,
-            "current_step": "正在扫描缺失的往日日结日期...",
-            "logs": [],
-        })
+    shop = collector.submission_shop(db_path, shop)
+    spec = TaskSpec("daily", "schedule" if trigger.startswith("schedule") else "ui",
+                    "daily_backfill", shop, {"trigger": trigger, "dates": dates,
+                                             "lookback_days": lookback_days}, slot)
+    return _submit_sync_tasks(db_path, [_sync_task(db_path, spec)], queue_mode)
 
-    def on_progress(ev: dict) -> None:
-        with _SYNC_LOCK:
-            state["job_name"] = ev.get("job_name") or "往日日结补全"
-            state["step_done"] = ev.get("step_done", 0)
-            state["step_total"] = ev.get("step_total", 0)
-            state["current_step"] = ev.get("current_step", "")
-            state["logs"] = ev.get("logs", [])
 
-    def collect() -> None:
-        try:
-            res = collector.backfill_daily_settled(
-                db_path,
-                dates=dates,
-                shop=shop,
-                lookback_days=lookback_days,
-                trigger=trigger,
-                progress_cb=on_progress,
-            )
-            with _SYNC_LOCK:
-                state["last_result"] = res
-                state["logs"] = res.get("logs", [])[-40:]
-        except Exception as exc:
-            with _SYNC_LOCK:
-                state["last_result"] = {"job_id": "daily_backfill", "status": "error", "summary": str(exc)}
-        finally:
-            with _SYNC_LOCK:
-                state["running"] = False
-                state["job_id"] = None
-                state["current_step"] = ""
+_AUTO_REVIEW = object()
 
-    def worker() -> None:
-        try:
-            with use_collection_lease(lease):
-                collect()
-        finally:
-            lease.close()
+
+def _submit_review_ai(queue, service, *, body=_AUTO_REVIEW, shop=None, delivered_batch=None, parent_id=None,
+                      legacy=False):
+    if body is _AUTO_REVIEW:
+        spec = TaskSpec("review_ai", "auto", shop=shop, args={"delivered_batch": delivered_batch},
+                        parent_id=parent_id)
+    else:
+        shop, item_id, limit, _ = service.validate_reclassify(body)
+        spec = TaskSpec("review_ai", "ui", shop=shop, args={"item_id": item_id, "limit": limit})
+
+    def execute(task):
+        args = dict(task.spec.args)
+        hooks = dict(cancel_check=task.check, seal_commit=lambda: queue.seal(task),
+                     progress_cb=lambda event: queue.report(task, event))
+        if "limit" in args:
+            return service.reclassify({"shop": task.spec.shop, **args}, **hooks)
+        return service.process_pending(task.spec.shop, **args, **hooks, strict=True)
+
+    def validate(retry_spec):
+        args = dict(retry_spec.args)
+        if "limit" in args:
+            try:
+                service.validate_reclassify({"shop": retry_spec.shop, **args})
+            except reviews.ReclassifyRefused:
+                raise QueueError("ai_not_configured") from None
+            except ValueError:
+                raise QueueError("not_retryable") from None
 
     try:
-        threading.Thread(target=worker, daemon=True).start()
-    except BaseException:
-        with _SYNC_LOCK:
-            state.update(running=False, job_id=None, current_step="")
-        lease.close()
+        task = queue.submit(spec, execute, immediate=legacy, parallel=legacy, validate=validate,
+                            defer_full_scan=body is _AUTO_REVIEW and shop is None)
+    except QueueError as exc:
+        if legacy and exc.code == "reclassify_busy":
+            raise reviews.ReclassifyRefused(exc.code, str(exc)) from None
         raise
-    return {"accepted": True, "running": True, "job_id": "daily_backfill", "message": "已开始补全往日日结，实时进度同步中..."}
+    if legacy:
+        if task.error is not None:
+            raise task.error
+        return task.result
+    return queue.accepted_response(task) if task else None
+
+
+def _submit_review_fetch(queue, service, shop, *, slot=None, legacy=False):
+    shop = reviews._key(shop, "shop")
+    expected = service.binding_token(shop)
+    spec = TaskSpec("review_fetch", "schedule" if slot else "ui", reviews.JOB_ID, shop, slot=slot)
+
+    def prepare(task):
+        slot = task.spec.slot
+        if slot is not None:
+            local = service.clock().astimezone(CN)
+            if not 25 <= local.minute <= 29 or slot != local.strftime("%Y-%m-%dT%H:25"):
+                return None
+        run_id = uuid.uuid4().hex
+        state = service._accept(shop, run_id, slot, expected=expected)
+        if state is not None:
+            queue.report(task, run_id=run_id)
+        return state
+
+    def execute(task, state):
+        if state is None:
+            return {"status": "skipped", "reason": "not_due"}
+        queue.report(task, {"current_step": "正在读取评价"})
+        return service.run_accepted(shop, task.run_id, state, expected=expected, cancel_check=task.check,
+                                    seal_commit=lambda: queue.seal(task))
+
+    def after(task, result):
+        if task.run_id is None:
+            return
+
+        def submit_pending(name, run_id):
+            try:
+                _submit_review_ai(queue, service, shop=name, delivered_batch=run_id, parent_id=task.id)
+            except QueueError:
+                logging.getLogger(__name__).warning("评价待识别任务暂未入队")
+
+        service.after_collection(shop, task.run_id, result, submit_pending=submit_pending)
+
+    def validate(_):
+        try:
+            unchanged = service.binding_token(shop) == expected
+        except reviews.BindingRequired:
+            unchanged = False
+        if not unchanged:
+            raise QueueError("binding_changed")
+
+    try:
+        task = queue.submit(spec, execute, immediate=legacy, prepare=prepare, after=after, validate=validate)
+    except QueueError as exc:
+        if legacy and exc.code in {"collection_busy", "queue_busy"}:
+            raise CollectionBusy() from None
+        raise
+    if task is None:
+        return None
+    if legacy:
+        return {"accepted": True, "shop": shop, "run_id": task.run_id}
+    return queue.accepted_response(task)
 
 
 def _notify_review_sync_failure(db_path: Path, shop: str, run_id: str, reason: str) -> None:
@@ -444,6 +513,7 @@ def make_handler(
             pass  # Recover orphaned sync_runs without interfering with another collector.
     except CollectionBusy:
         pass
+    queue = get_queue(db_path)
     review_service = review_service or reviews.ReviewService(
         db_path, on_sync_failure=_notify_review_sync_failure, on_run_complete=_notify_review_run_complete,
     )
@@ -469,6 +539,7 @@ def make_handler(
                     pass
             body = b"Unauthorized"
             self.send_response(HTTPStatus.UNAUTHORIZED)
+            self.send_header("Cache-Control", "no-store")
             self.send_header("WWW-Authenticate", 'Basic realm="Miao Assistant"')
             self.send_header("Content-Type", "text/plain; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -476,19 +547,63 @@ def make_handler(
             self.wfile.write(body)
             return False
 
-        def _send_json(self, payload: object, status: int = HTTPStatus.OK) -> None:
-            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        def _send_json(self, payload: object, status: int = HTTPStatus.OK, *, compact=False) -> None:
+            body = encode_summary(payload) if compact else json.dumps(payload, ensure_ascii=False).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(body)))
+            if getattr(getattr(self, "_task_observation", None), "state", None) == "failed":
+                self.send_header("X-Miao-Task-Error-Recorded", "1")
             self.end_headers()
             self.wfile.write(body)
+
+        @contextmanager
+        def _observe_fetch(self, kind, shop):
+            with queue.observe(kind, shop) as observation:
+                self._task_observation = observation
+                with _track_inflight_fetch():
+                    yield observation
 
         def _read_json(self) -> dict:
             length = int(self.headers.get("Content-Length") or "0")
             raw = self.rfile.read(min(length, 131072)).decode("utf-8") if length > 0 else "{}"
             return json.loads(raw)
+
+        def _task_control_body(self, parsed):
+            if "?" in self.path or parsed.params:
+                raise QueueError("invalid_request", 400)
+            if (len(self.headers.get_all("Content-Type", [])) != 1
+                    or self.headers.get_content_type() != "application/json"):
+                raise QueueError("unsupported_media_type", 415)
+            lengths = self.headers.get_all("Content-Length", [])
+            if self.headers.get("Transfer-Encoding") is not None or len(lengths) != 1:
+                raise QueueError("invalid_request", 400)
+            try:
+                raw_length = lengths[0].strip()
+                if not raw_length.isascii() or not raw_length.isdecimal():
+                    raise ValueError
+                length = int(raw_length)
+            except ValueError:
+                raise QueueError("invalid_request", 400) from None
+            if length > 4096:
+                raise QueueError("too_large", 413)
+            if length < 1:
+                raise QueueError("invalid_request", 400)
+
+            def unique(pairs):
+                result = dict(pairs)
+                if len(result) != len(pairs):
+                    raise ValueError("duplicate JSON key")
+                return result
+
+            try:
+                raw = self.rfile.read(length)
+                if len(raw) != length:
+                    raise ValueError
+                return json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
+            except (ValueError, RecursionError):
+                raise QueueError("invalid_request", 400) from None
 
         def _send_csv(self, filename: str, columns: list[dict], rows: list[dict]) -> None:
             buf = io.StringIO()
@@ -533,6 +648,12 @@ def make_handler(
                 self._serve_static(path.lstrip("/") or "index.html")
                 return
             try:
+                if path == "/api/tasks/summary":
+                    self._send_json(queue.summary(), compact=True)
+                    return
+                if path == "/api/tasks/detail":
+                    self._send_json(queue.detail())
+                    return
                 if path in ("/api/reviews", "/api/reviews/config"):
                     try:
                         review_args = parse_qs(parsed.query, keep_blank_values=True, errors="strict", max_num_fields=6)
@@ -580,8 +701,7 @@ def make_handler(
                         "in_docker": auth.in_docker(),
                         "profiles": auth.get_auth_profiles(db_path),
                         "platforms_meta": auth.PLATFORMS_META,
-                        "last_check": auth.get_last_auth_check(db_path),
-                        "connections": auth.get_auth_connections(db_path),
+                        **auth.get_auth_snapshot(db_path),
                         "account_checks": auth.get_account_checks(db_path),
                         "extension_path": str(ALIMAMA_ROOT / "extension" / "unpacked"),
                         "builtin_browser": auth.get_builtin_browser_info(db_path),
@@ -616,6 +736,7 @@ def make_handler(
                         "last_result": notify.get_last_notify_result(db_path),
                         "channels_meta": notify.CHANNELS_META,
                         "scenes_meta": notify.NOTIFY_SCENES,
+                        "default_scenes": notify.DEFAULT_INSTANCE_SCENES,
                     })
                     return
                 if path == "/api/notify/preview":
@@ -674,8 +795,7 @@ def make_handler(
                 if path == "/api/sync/status":
                     with sq_ro(db_path) as conn:
                         runs = mq.list_sync_runs(conn, limit=15)
-                    with _SYNC_LOCK:
-                        snapshot = _sync_snapshot(db_path)
+                    snapshot = _sync_snapshot(db_path)
                     self._send_json({**snapshot, "runs": runs})
                     return
 
@@ -913,7 +1033,14 @@ def make_handler(
                 return
             parsed = urlparse(self.path)
             path = parsed.path
+            queue_mode = self.headers.get("X-Miao-Queue") == "1"
+            self._task_observation = None
             try:
+                if path.startswith("/api/tasks/"):
+                    action = path.removeprefix("/api/tasks/")
+                    result = queue.control(action, self._task_control_body(parsed))
+                    self._send_json(result, 202 if action in {"cancel", "skip", "retry"} else 200)
+                    return
                 if path in ("/api/reviews/fetch", "/api/reviews/handle", "/api/reviews/handle_all", "/api/reviews/config",
                             "/api/reviews/bind", "/api/reviews/bind/probe", "/api/reviews/reclassify"):
                     if parsed.query or not 0 < int(self.headers.get("Content-Length") or "0") <= 131072:
@@ -921,7 +1048,8 @@ def make_handler(
                     body = self._read_json()
                     if path == "/api/reviews/fetch":
                         fields = reviews.body_fields(body, {"shop"})
-                        self._send_json(review_service.start(fields["shop"]), HTTPStatus.ACCEPTED)
+                        self._send_json(_submit_review_fetch(queue, review_service, fields["shop"], legacy=not queue_mode),
+                                        HTTPStatus.ACCEPTED)
                     elif path == "/api/reviews/bind/probe":
                         fields = reviews.body_fields(body, {"shop"})
                         self._send_json(reviews.probe_binding(fields["shop"]))
@@ -934,7 +1062,8 @@ def make_handler(
                     elif path == "/api/reviews/handle_all":
                         self._send_json(reviews.handle_all(db_path, body))
                     elif path == "/api/reviews/reclassify":
-                        self._send_json(review_service.reclassify(body))
+                        self._send_json(_submit_review_ai(queue, review_service, body=body, legacy=not queue_mode),
+                                        HTTPStatus.ACCEPTED if queue_mode else HTTPStatus.OK)
                     else:
                         fields = reviews.body_fields(body, {"shop", "enabled"})
                         self._send_json(reviews.set_config(db_path, **fields))
@@ -1006,7 +1135,7 @@ def make_handler(
                 elif path == "/api/sync/trigger":
                     job_id = str(body.get("job_id") or "watched_hourly").strip()
                     shop_arg = str(body.get("shop") or "").strip() or None
-                    self._send_json(_trigger_async_sync(db_path, job_id, shop=shop_arg))
+                    self._send_json(_trigger_async_sync(db_path, job_id, shop=shop_arg, queue_mode=queue_mode))
                 elif path == "/api/sync/backfill_daily":
                     lookback = int(body.get("lookback_days") or 30)
                     dates_arg = body.get("dates")
@@ -1014,6 +1143,7 @@ def make_handler(
                     shop_arg = str(body.get("shop") or "").strip() or None
                     self._send_json(_trigger_async_daily_backfill(
                         db_path, lookback_days=max(1, min(lookback, 90)), dates=clean_dates, shop=shop_arg,
+                        queue_mode=queue_mode,
                     ))
                 elif path == "/api/sku/fetch":
                     iid = str(body.get("item_id") or "").strip()
@@ -1021,30 +1151,30 @@ def make_handler(
                     s_date = str(body.get("start") or "").strip() or None
                     e_date = str(body.get("end") or "").strip() or None
                     shop_arg = str(body.get("shop") or "").strip() or None
-                    with _track_inflight_fetch():
+                    with self._observe_fetch("sku", shop_arg):
                         fetch_res = collector.fetch_item_sku_sales(
                             db_path, iid, mode=mode, start_date=s_date, end_date=e_date, shop=shop_arg
                         )
-                    with sq_ro(db_path) as conn:
-                        data = mq.get_watched_sku(
-                            conn, fetch_res.get("shop") or shop_arg, iid, mode=mode, start_date=s_date, end_date=e_date
-                        )
-                    data["fetch"] = fetch_res
+                        with sq_ro(db_path) as conn:
+                            data = mq.get_watched_sku(
+                                conn, fetch_res.get("shop") or shop_arg, iid, mode=mode, start_date=s_date, end_date=e_date
+                            )
+                        data["fetch"] = fetch_res
                     self._send_json(data)
                 elif path == "/api/title/fetch":
                     iid = str(body.get("item_id") or "").strip()
                     s_date = str(body.get("start") or "").strip() or None
                     e_date = str(body.get("end") or "").strip() or None
                     shop_arg = str(body.get("shop") or "").strip() or None
-                    with _track_inflight_fetch():
+                    with self._observe_fetch("title", shop_arg):
                         fetch_res = collector.fetch_item_title_analysis(
                             db_path, iid, start_date=s_date, end_date=e_date, shop=shop_arg
                         )
-                    with sq_ro(db_path) as conn:
-                        data = mq.get_watched_title(
-                            conn, fetch_res.get("shop") or shop_arg, iid, start_date=s_date, end_date=e_date
-                        )
-                    data["fetch"] = fetch_res
+                        with sq_ro(db_path) as conn:
+                            data = mq.get_watched_title(
+                                conn, fetch_res.get("shop") or shop_arg, iid, start_date=s_date, end_date=e_date
+                            )
+                        data["fetch"] = fetch_res
                     self._send_json(data)
                 elif path == "/api/title/roots":
                     iid = str(body.get("item_id") or "").strip()
@@ -1068,10 +1198,13 @@ def make_handler(
                     shop_arg = str(body.get("shop") or "").strip() or None
                     cate_id_arg = str(body.get("cate_id") or "").strip() or None
                     force = bool(body.get("force", False))
-                    res = collector.fetch_market_search_rank_for_item(
-                        db_path, shop_arg, iid, cate_id=cate_id_arg, force=force
-                    )
-                    status = HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST
+                    with self._observe_fetch("rank", shop_arg) as obs:
+                        res = collector.fetch_market_search_rank_for_item(
+                            db_path, shop_arg, iid, cate_id=cate_id_arg, force=force
+                        )
+                        status = HTTPStatus.OK if res.get("ok") else HTTPStatus.BAD_REQUEST
+                        if res.get("ok") is False:
+                            obs.fail(res.get("error") or res.get("message") or res.get("reason"))
                     self._send_json(res, status)
                 elif path == "/api/title/ai_analyze":
                     iid = str(body.get("item_id") or "").strip()
@@ -1080,16 +1213,17 @@ def make_handler(
                     e_date = str(body.get("end_date") or "").strip() or None
                     prov = str(body.get("provider") or "").strip() or None
                     force = bool(body.get("force", True))
-                    report = ai.analyze_title_search(
-                        db_path,
-                        iid,
-                        shop=shop_arg,
-                        start_date=s_date,
-                        end_date=e_date,
-                        provider=prov,
-                        instance_id=str(body.get("instance_id") or "").strip() or None,
-                        force=force,
-                    )
+                    with self._observe_fetch("title_ai", shop_arg):
+                        report = ai.analyze_title_search(
+                            db_path,
+                            iid,
+                            shop=shop_arg,
+                            start_date=s_date,
+                            end_date=e_date,
+                            provider=prov,
+                            instance_id=str(body.get("instance_id") or "").strip() or None,
+                            force=force,
+                        )
                     self._send_json(report)
                 elif path == "/api/alerts/thresholds":
                     saved = collector.save_alert_thresholds(db_path, body.get("thresholds") or body)
@@ -1173,8 +1307,10 @@ def make_handler(
                         "review_sentiment_runtime": review_runtime,
                     })
                     if review_runtime["ai_ready"]:
-                        threading.Thread(target=review_service.process_pending, daemon=True,
-                                         name="miao-review-ai-resume").start()
+                        try:
+                            _submit_review_ai(queue, review_service)
+                        except QueueError:
+                            logging.getLogger(__name__).warning("评价配置已保存，待识别扫描暂未入队")
                 elif path == "/api/ai/test":
                     provider = str(body.get("provider") or "").strip() or None
                     overrides = body.get("overrides") if isinstance(body.get("overrides"), dict) else None
@@ -1242,6 +1378,8 @@ def make_handler(
                         on_shutdown()
                 else:
                     self._send_json({"error": f"未知接口：{path}"}, HTTPStatus.NOT_FOUND)
+            except QueueError as exc:
+                self._send_json(queue.error_payload(exc), exc.status)
             except reviews.ReviewNotFound as exc:
                 self._send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
             except reviews.BindingRequired as exc:
@@ -1287,7 +1425,7 @@ def _start_daily_auto_scheduler(
                 slot = now.strftime("%Y-%m-%d-%H")
                 if enable_hourly and 1 <= now.hour <= 23 and 0 <= now.minute <= 4 and slot not in hourly_slots:
                     hour_start = now.replace(minute=0, second=0, microsecond=0).isoformat(timespec="seconds")
-                    result = _trigger_async_sync_jobs(db_path, [], trigger="schedule", hour_start=hour_start)
+                    result = _trigger_async_sync_jobs(db_path, [], trigger="schedule", hour_start=hour_start, queue_mode=True)
                     if result.get("accepted") or result.get("no_due"):
                         hourly_slots.add(slot)
                     if result.get("accepted"):
@@ -1298,6 +1436,7 @@ def _start_daily_auto_scheduler(
                     if (now.hour, now.minute) >= (9, 5) and daily_slot not in daily_slots:
                         result = _trigger_async_daily_backfill(
                             db_path, lookback_days=7, trigger=f"schedule_{due_hour:02d}",
+                            queue_mode=True, slot=daily_slot,
                         )
                         if result.get("accepted"):
                             daily_slots.add(daily_slot)
@@ -1427,10 +1566,16 @@ def main(argv: list[str] | None = None) -> int:
             if server_holder:
                 server_holder[0].shutdown()
 
-        threading.Thread(target=_shutdown, daemon=True).start()
+        try:
+            threading.Thread(target=_shutdown, daemon=True).start()
+        except BaseException:
+            with restart_lock:
+                restart_state["requested"] = False
+            get_queue(args.db).abort_restart()
+            raise
 
     def request_restart() -> dict[str, Any]:
-        safe, reason = check_restart_safety(
+        safe, reason = try_begin_restart(
             args.db,
             attempted_daily_slots=attempted_daily_slots,
             attempted_hourly_slots=attempted_hourly_slots,
@@ -1529,7 +1674,7 @@ def main(argv: list[str] | None = None) -> int:
                         )
                 if not pending:
                     continue
-                safe, reason = check_restart_safety(
+                safe, reason = try_begin_restart(
                     args.db,
                     attempted_daily_slots=attempted_daily_slots,
                     attempted_hourly_slots=attempted_hourly_slots,
@@ -1574,7 +1719,10 @@ def main(argv: list[str] | None = None) -> int:
             attempted_daily_slots=attempted_daily_slots,
             attempted_hourly_slots=attempted_hourly_slots,
         )
-        reviews.start_review_scheduler(review_service, scheduler_stop)
+        reviews.start_review_scheduler(
+            review_service, scheduler_stop,
+            submit=lambda shop, slot: _submit_review_fetch(get_queue(args.db), review_service, shop, slot=slot),
+        )
 
         threading.Thread(target=_safe_restart_watcher, name="miao-safe-restart", daemon=True).start()
 

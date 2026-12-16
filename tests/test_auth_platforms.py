@@ -1,6 +1,7 @@
 """Configuration, bridge account state, and HTTP coverage for Accounts V2."""
 from __future__ import annotations
 
+from datetime import datetime
 from http.server import ThreadingHTTPServer
 import json
 import os
@@ -145,7 +146,73 @@ class AuthPlatformsTest(unittest.TestCase):
         self.assertTrue(result["ready"])
         self.assertFalse(result["saved_accounts"][0]["saved"])
 
+    def test_auto_uses_valid_chrome_cookies_without_listing_extensions(self):
+        profile = {"main_user_id": "123", "shop_title": "Chrome 店铺", "login_user_name": "运营昵称"}
+        with mock.patch.object(auth, "_live_list") as live, \
+             mock.patch.object(auth, "_fetch_shop_profile", return_value=profile) as fetch, \
+             mock.patch.object(auth, "_download_shop_avatar", return_value="/api/auth/avatar?uid=123"), \
+             mock.patch.object(auth, "_run_tb", side_effect=[(0, "checkAccess 通过"), (0, "probe = ok")]) as run:
+            result = auth.check_auth_status(self.db)
+        live.assert_not_called()
+        cookie_env = fetch.call_args.args[0]
+        self.assertNotIn("TB_BROWSER", cookie_env)
+        self.assertEqual([call.args[2] for call in run.call_args_list], [cookie_env, cookie_env])
+        self.assertEqual((cookie_env["ALIMAMA_MODE"], cookie_env["SYCM_MODE"]), ("cookies", "cookies"))
+        self.assertTrue(result["ready"])
+        self.assertEqual(result["current_nick"], "运营昵称")
+        card = result["saved_accounts"][0]
+        self.assertEqual(card["shop_title"], "Chrome 店铺")
+        self.assertEqual(card["avatar_url"], "/api/auth/avatar?uid=123")
+        self.assertTrue(card["alimama"]["ok"] and card["sycm"]["ok"])
+
+    def test_auto_falls_back_to_extension_and_keeps_better_cookie_results(self):
+        listed = {"browser_binding": "bridge", "current": {"loggedIn": True, "uid": "2"}}
+        for cookie_results, extension_results, expected_uid, ready in (
+            ([(1, ""), (1, "")], [(0, "checkAccess 通过"), (0, "probe = ok")], "2", True),
+            ([(0, "checkAccess 通过"), (1, "")], [(1, ""), (1, "")], "", False),
+        ):
+            with self.subTest(ready=ready), mock.patch.object(auth, "_live_list", return_value=listed) as live, \
+                 mock.patch.object(auth, "_run_tb", side_effect=cookie_results + extension_results) as run:
+                result = auth.check_auth_status(self.db)
+                self.assertEqual(result["current_uid"], expected_uid)
+                self.assertEqual(result["ready"], ready)
+                self.assertTrue(result["alimama"]["ok"])
+                live.assert_called_once()
+                envs = [call.args[2] for call in run.call_args_list]
+                self.assertEqual([env["SYCM_MODE"] for env in envs], ["cookies"] * 2 + ["extension"] * 2)
+                self.assertEqual([env.get("TB_BROWSER") for env in envs], [None, None, "bridge", "bridge"])
+
+    def test_extension_switches_to_working_instance_unless_explicitly_bound(self):
+        auth.save_auth_config(self.db, {"mode": "extension"})
+        old = {"id": "old", "nick": "旧店", "uid": "1", "loggedIn": True}
+        new = {"id": "new", "nick": "有效店", "uid": "2", "loggedIn": True}
+        offline_login = {"id": "other", "loggedIn": False}
+        listings = {
+            "old": {"browser_binding": "old", "current": old, "instances": [old, offline_login, new]},
+            "new": {"browser_binding": "new", "current": new},
+        }
+
+        def live_list(env):
+            return listings[env.get("TB_BROWSER", "old")]
+
+        def doctor(platform, argv, env, **kwargs):
+            if env["TB_BROWSER"] == "new":
+                return 0, "checkAccess 通过" if platform == "alimama" else "probe = ok"
+            return 1, "请重新登录"
+
+        for pinned in (False, True):
+            with self.subTest(pinned=pinned), mock.patch.dict(os.environ, {"TB_BROWSER": "old"} if pinned else {}, clear=True), \
+                 mock.patch.object(auth, "_live_list", side_effect=live_list), \
+                 mock.patch.object(auth, "_run_tb", side_effect=doctor) as run:
+                result = auth.check_auth_status(self.db)
+            self.assertEqual(result["ready"], not pinned)
+            self.assertEqual(result["browser_binding"], "old" if pinned else "new")
+            self.assertEqual(result["current_uid"], "1" if pinned else "2")
+            self.assertEqual([call.args[2]["TB_BROWSER"] for call in run.call_args_list],
+                             ["old"] * 2 + ([] if pinned else ["new"] * 2))
+
     def test_account_operations_and_isolated_platform_evidence(self):
+        auth.save_auth_config(self.db, {"mode": "extension"})
         current = {"uid": "1", "nick": "子账号", "loggedIn": True}
         account = {"uid": "1", "name": "主店", "nick": "子账号", "active": True}
         other = {"uid": "2", "name": "副店", "nick": "备用", "active": False}
@@ -220,6 +287,7 @@ class AuthPlatformsTest(unittest.TestCase):
         self.assertEqual(call("config")["profiles"]["windows"]["account"], "Win")
 
         listed = {"current": {"loggedIn": True, "nick": "测试", "uid": "123"}, "accounts": []}
+        auth.save_auth_config(self.db, {"mode": "extension"})
         with mock.patch.object(auth, "_run_bridge_account_op", return_value=listed), \
              mock.patch.object(auth, "_run_tb", side_effect=[(0, "checkAccess 通过"), (1, "failed")]):
             self.assertTrue(call("account", {"action": "list"})["current"]["loggedIn"])
@@ -227,6 +295,50 @@ class AuthPlatformsTest(unittest.TestCase):
         self.assertTrue(checked["connections"]["alimama"]["ok"])
         self.assertFalse(checked["saved_accounts"][0]["sycm"]["ok"])
         self.assertIn("123", call("config")["account_checks"])
+
+    def test_collection_failure_projects_only_onto_the_current_account(self):
+        active = {"uid": "1", "name": "当前店", "active": True}
+        cached = {"uid": "2", "name": "缓存店", "active": False}
+        listed = {"current": {**active, "loggedIn": True}, "accounts": [active, cached]}
+        earlier = "2026-12-16T10:50:00+08:00"
+        failure = "2026-12-16T13:45:21+08:00"
+        recovered = "2026-12-16T14:00:00+08:00"
+        healthy = {"ok": True, "summary": "登录态有效", "checked_at": earlier}
+        with mock.patch.object(auth, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime.fromisoformat(earlier)
+            auth.save_auth_config(self.db, {"mode": "extension"})
+        with sqlite3.connect(self.db) as conn:
+            auth._write_setting(conn, "auth_account_checks", {"2": {**cached, "sycm": healthy}}, earlier)
+
+        with mock.patch.object(auth, "_run_bridge_account_op", return_value=listed), \
+             mock.patch.object(auth, "_run_tb", side_effect=[
+                 (0, "checkAccess 通过"), (0, "probe = ok"),
+                 (0, "checkAccess 通过"), (0, "probe = ok"),
+             ]), mock.patch.object(auth, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime.fromisoformat(earlier)
+            self.assertTrue(auth.check_auth_status(self.db)["ready"])
+            auth.record_collection_auth(self.db, "sycm", "login", failure)
+            snapshot = auth.get_auth_snapshot(self.db)
+            last = snapshot["last_check"]
+            live = snapshot["connections"]["sycm"]
+            self.assertFalse(last["ready"])
+            self.assertEqual(last["checked_at"], failure)
+            self.assertEqual(last["sycm"], live)
+            self.assertEqual(last["saved_accounts"][0]["sycm"], live)
+            self.assertEqual(live["category"], "login")
+            self.assertTrue(last["saved_accounts"][0]["alimama"]["ok"])
+            self.assertEqual(last["saved_accounts"][1]["sycm"], healthy)
+            self.assertTrue(auth.get_last_auth_check(self.db)["ready"])
+            self.assertTrue(auth.get_account_checks(self.db)["1"]["sycm"]["ok"])
+
+            clock.now.return_value = datetime.fromisoformat(recovered)
+            result = auth.check_auth_status(self.db)
+            snapshot = auth.get_auth_snapshot(self.db)
+            self.assertTrue(snapshot["connections"]["sycm"]["ok"])
+            self.assertTrue(snapshot["last_check"]["ready"])
+            self.assertEqual(snapshot["last_check"]["saved_accounts"][0]["sycm"]["checked_at"], recovered)
+            self.assertEqual(snapshot["last_check"]["saved_accounts"][1]["sycm"], healthy)
+            self.assertTrue(result["saved_accounts"][0]["sycm"]["ok"])
 
     def test_shop_avatar_auto_cached_on_first_save_and_served_safely(self):
         fake_jpeg = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"

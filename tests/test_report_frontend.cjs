@@ -3,12 +3,86 @@ const fs = require("node:fs");
 const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
+require("./test_task_frontend.cjs");
 
 const source = fs.readFileSync(path.join(__dirname, "../web/app.js"), "utf8");
 const normal = {
   pay_amt: 1000, ztc_spend: 100, ztc_gmv: 400, crowd_spend: 100, crowd_gmv: 100,
 };
 const link = (item_id, rows) => ({ item_id, title: item_id, rows });
+
+test("task submissions use the queue header, and terminal notifications leave the active view intact", async () => {
+  const events = new Map();
+  const taskErrors = [];
+  let refreshes = 0;
+  let rejectSubmission = false;
+  const fixture = app({
+    interactiveDom: true,
+    appWindow: {
+      addEventListener: (type, fn) => events.set(type, fn),
+      MiaoTasks: { refresh: () => refreshes++, clearError() {}, reportError: (...args) => taskErrors.push(args) },
+    },
+    reviews: { items: [], counts: { total: 0 } },
+    fetchOverride: ({ endpoint, method }) => {
+      if (method !== "POST") return null;
+      assert.ok(["/api/sync/trigger", "/api/sync/backfill_daily", "/api/reviews/fetch",
+        "/api/reviews/reclassify"].includes(endpoint));
+      return { ok: true, status: 200, json: async () => rejectSubmission
+        ? { accepted: false, message: "任务未受理" }
+        : { accepted: true, task_id: endpoint, queued: true } };
+    },
+  });
+  fixture.state.shop = "测试店";
+  fixture.state.tab = "watched_reviews";
+  await Promise.all([fixture.triggerSync("watched_hourly"), fixture.triggerSync("watched_hourly")]);
+  assert.equal(fixture.requests.length, 1);
+  await fixture.triggerDailyBackfillDates(["2026-12-14"]);
+  await fixture.triggerReviewsFetch();
+  await fixture.triggerReviewsReclassify();
+  assert.equal(refreshes, 4);
+  assert.ok(fixture.requests.every((request) => request.headers["X-Miao-Queue"] === "1"));
+  assert.equal(fixture.state.reviewsFetching, false);
+  assert.equal(fixture.state.reviewsReclassifying, false);
+  assert.equal(fixture.pendingTimers.filter((timer) => timer.ms === 2000).length, 0);
+  rejectSubmission = true;
+  await fixture.triggerSync("watched_hourly");
+  assert.equal(refreshes, 5);
+  assert.deepEqual(taskErrors, [["任务未受理", "触发采集失败"]]);
+
+  const root = fixture.node("viewRoot");
+  root.innerHTML = '<input value="编辑中">';
+  const before = fixture.html();
+  const requestsBefore = fixture.requests.length;
+  events.get("miao:tasks-terminal")();
+  events.get("miao:tasks-terminal")();
+  assert.equal(fixture.pendingTimers.filter((timer) => timer.ms === 400).length, 1);
+  await fixture.flushNextTimer(400);
+  assert.equal(fixture.html(), before);
+  assert.deepEqual(fixture.requests.slice(requestsBefore).map((request) => request.endpoint), ["/api/reviews"]);
+  assert.match(fixture.toasts.at(-1).html, /有新任务结果，可点刷新查看/);
+});
+
+test("review submission releases the current shop's controls after the shop changes", async () => {
+  let respond;
+  const fixture = app({
+    interactiveDom: true,
+    appWindow: { addEventListener() {}, MiaoTasks: { refresh() {}, clearError() {} } },
+    reviews: { items: [], counts: { total: 0 } },
+    fetchOverride: ({ endpoint, method }) => {
+      if (endpoint !== "/api/reviews/fetch" || method !== "POST") return null;
+      return new Promise((resolve) => { respond = resolve; });
+    },
+  });
+  fixture.state.shop = "A";
+  fixture.state.tab = "watched_reviews";
+  const request = fixture.triggerReviewsFetch();
+  assert.match(fixture.html(), /id="reviewsRefreshBtn" disabled/);
+  fixture.state.shop = "B";
+  respond({ ok: true, status: 202, json: async () => ({ accepted: true, task_id: "from-a", queued: true }) });
+  await request;
+  assert.equal(fixture.state.reviewsFetching, false);
+  assert.match(fixture.html(), /id="reviewsRefreshBtn"\s*>/);
+});
 
 function decodeHtml(str) {
   return String(str ?? "")
@@ -198,6 +272,7 @@ function app({
   interactiveDom = false,
   clipboard = null,
   execCommand = null,
+  appWindow,
 } = {}) {
   const nodes = new Map();
   const node = (id) => {
@@ -230,6 +305,7 @@ function app({
     Blob,
     URLSearchParams,
     URL: MockURL,
+    window: { location: { hostname: "localhost" }, ...(appWindow || {}) },
     navigator: clipboard ? { clipboard } : {},
     confirm: () => true,
     alert: () => {},
@@ -282,7 +358,7 @@ function app({
     async fetch(url, opts = {}) {
       const endpoint = url.split("?")[0];
       const parsedBody = opts.body ? JSON.parse(opts.body) : undefined;
-      requests.push({ url, endpoint, method: opts.method || "GET", body: parsedBody });
+      requests.push({ url, endpoint, method: opts.method || "GET", body: parsedBody, headers: opts.headers });
       if (fetchOverride) {
         const custom = await fetchOverride({ url, endpoint, method: opts.method || "GET", body: parsedBody });
         if (custom) return custom;
@@ -301,6 +377,8 @@ function app({
     "renderSyncCenter",
     "renderNotify",
     "renderAiConfig",
+    "renderAuth",
+    "refreshAuthConnections",
     "normalizeProviderModels",
     "buildSceneModelSelectModel",
     "formatAiFallbackReason",
@@ -327,6 +405,8 @@ function app({
     "calculateReportPaidMetrics",
     "renderSimpleBarChart",
     "postJson",
+    "triggerSync",
+    "triggerDailyBackfillDates",
     "showToast",
     "hideToast",
     "bindImeSearchInput",
@@ -415,6 +495,100 @@ test("daily page and downloaded CSV share one product and calendar range", async
   assert.equal(selected.rows[0]["商品 ID"], "100000000002");
   assert.equal(selected.rows[0].ROI, "3.13");
   assert.equal(selected.rows[0]["直通车ROI"], "3.13");
+});
+
+test("live auth failures update the active card, navigation and check record together", async () => {
+  const earlier = "2026-12-16T10:50:00+08:00";
+  const failure = "2026-12-16T13:45:21+08:00";
+  const recovered = "2026-12-16T14:00:00+08:00";
+  const healthy = { ok: true, summary: "登录态有效", checked_at: earlier };
+  let connections = { alimama: healthy, sycm: healthy };
+  const last = {
+    ready: true, checked_at: earlier, alimama: healthy, sycm: healthy,
+    current_uid: "1", current_account: "当前店", current_logged_in: true,
+    saved_accounts: [
+      { name: "当前店", uid: "1", active: true, alimama: healthy, sycm: healthy },
+      { name: "缓存店", uid: "2", active: false, alimama: healthy, sycm: healthy },
+    ],
+  };
+  const ui = app({
+    interactiveDom: true,
+    fetchOverride: ({ endpoint, method }) => {
+      let data;
+      if (endpoint === "/api/auth/config") {
+        data = {
+          current_platform: "macos", profiles: { macos: { mode: "extension" } },
+          platforms_meta: { macos: { name: "macOS" } }, last_check: last, connections,
+          managed_browser: {}, builtin_browser: {},
+        };
+      } else if (endpoint === "/api/auth/status") {
+        data = { connections };
+      } else if (endpoint === "/api/auth/check" && method === "POST") {
+        const passed = { ...healthy, checked_at: recovered };
+        Object.assign(last, { checked_at: recovered, alimama: passed, sycm: passed });
+        Object.assign(last.saved_accounts[0], { alimama: passed, sycm: passed });
+        connections = { alimama: passed, sycm: passed };
+        data = { ready: true };
+      } else if (endpoint === "/api/system/status") {
+        data = null;
+      } else {
+        return null;
+      }
+      return { ok: true, status: 200, json: async () => data };
+    },
+  });
+  ui.state.tab = "auth";
+  const view = ui.node("viewRoot");
+  const warning = ui.node("authNavWarning");
+  const cards = () => [...view.innerHTML.matchAll(/<article class="[^"]*auth-account[^"]*">[\s\S]*?<\/article>/g)]
+    .map(([html]) => html);
+  const summary = () => view.innerHTML.match(/<summary class="[^"]*auth-record-summary[^"]*">[\s\S]*?<\/summary>/)[0];
+
+  await ui.renderAuth();
+  assert.equal(warning.classList.contains("hidden"), true);
+  assert.match(cards()[0], /10:50 有效/);
+  assert.match(summary(), /已连通/);
+
+  connections = { ...connections, sycm: {
+    ok: false, category: "login", summary: "生意参谋登录失效，请重新登录", checked_at: failure,
+  } };
+  await ui.refreshAuthConnections();
+  assert.equal(warning.classList.contains("hidden"), false);
+  assert.match(warning.title, /生意参谋登录失效.*13:45:21/);
+  let [active, cached] = cards();
+  assert.match(active, /is-unhealthy/);
+  assert.match(active, /13:45 生意参谋 · 登录失效/);
+  assert.match(active, /auth-status red"\s+title="生意参谋登录失效，请重新登录 · 2026-12-16 13:45:21">生意参谋 · 登录失效/);
+  assert.match(active, /万相台 · 正常/);
+  assert.doesNotMatch(active, /10:50 有效/);
+  assert.match(cached, /生意参谋 · 正常/);
+  assert.doesNotMatch(cached, /is-unhealthy/);
+  assert.match(summary(), /13:45[\s\S]*部分异常/);
+  assert.doesNotMatch(summary(), /已连通/);
+
+  const checkButtons = view.querySelectorAll('[data-auth-action="check"]');
+  assert.equal(checkButtons.length, 2);
+  await checkButtons[0].onclick();
+  assert.equal(warning.classList.contains("hidden"), true);
+  [active, cached] = cards();
+  assert.match(active, /14:00 有效/);
+  assert.match(active, /生意参谋 · 正常/);
+  assert.doesNotMatch(active, /is-unhealthy/);
+  assert.match(cached, /10:50 有效/);
+  assert.match(summary(), /14:00[\s\S]*已连通/);
+
+  last.saved_accounts[0].alimama = { ok: true, summary: "历史检测通过" };
+  connections = { ...connections, alimama: {
+    ok: false, category: "bridge", summary: "万相台取数桥连接异常", checked_at: "2026-12-16T14:05:00+08:00",
+  } };
+  await ui.refreshAuthConnections();
+  assert.match(cards()[0], /14:05 万相台 · 异常/);
+  assert.match(cards()[1], /万相台 · 正常/);
+  assert.equal(warning.classList.contains("hidden"), false);
+  await view.querySelectorAll('[data-auth-action="check"]')[1].onclick();
+  assert.equal(warning.classList.contains("hidden"), true);
+  assert.match(cards()[0], /万相台 · 正常/);
+  assert.match(summary(), /已连通/);
 });
 
 test("hourly page shows actual source windows and omits cross-window fee ratios", async () => {
@@ -2800,4 +2974,37 @@ test("watched reviews AI reclassify submits shop/item_id, disables while busy, r
     && t.html.includes("AI 补识别完成：处理 2 条（非正面 0 条，纯好评 2 条）")
     && !t.html.includes("可再次点击补识别")
   )));
+});
+
+test("notify page new channel modal leaves hourly_alert unchecked by default", async () => {
+  const baseConfig = {
+    config: {
+      enabled: true,
+      hourly_report: { only_scheduled: false },
+      channel_instances: [],
+    },
+    scenes_meta: [
+      { id: "hourly_report", name: "小时简报", short: "整点增量与日累计", description: "每整点抓取成功后推送", tone: "blue" },
+      { id: "daily_summary", name: "日报总结", short: "昨日正式日结汇总", description: "每日汇总推送", tone: "green" },
+      { id: "hourly_alert", name: "异动告警", short: "流量/转化/费比阈值触发", description: "异动明细", tone: "amber" },
+      { id: "sync_failure", name: "采集失败 / 掉登录", short: "抓取异常第一时间提醒", description: "失败提醒", tone: "red" },
+      { id: "negative_review", name: "评价待审提醒", short: "带图待审 / 非正面即时提醒", description: "评价提醒", tone: "red" },
+    ],
+    default_scenes: ["hourly_report", "sync_failure", "daily_summary"],
+    last_result: null,
+  };
+  const ui = app({ interactiveDom: true, notifyConfig: baseConfig });
+  await ui.renderNotify();
+  ui.node("notifyAddChBtn").handlers.click();
+  const modalRoot = ui.node("notifyModalRoot");
+  const addBarkBtn = modalRoot.querySelectorAll("button[data-add-type]").find((b) => b.dataset.addType === "bark");
+  assert.ok(addBarkBtn);
+  addBarkBtn.handlers.click();
+  const checks = modalRoot.querySelectorAll('input[name="mChScene"]');
+  const checkedIds = checks.filter((el) => el.checked).map((el) => el.value);
+  assert.ok(checkedIds.includes("hourly_report"));
+  assert.ok(checkedIds.includes("daily_summary"));
+  assert.ok(checkedIds.includes("sync_failure"));
+  assert.ok(!checkedIds.includes("hourly_alert"));
+  assert.ok(!checkedIds.includes("negative_review"));
 });

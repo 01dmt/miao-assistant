@@ -565,5 +565,32 @@ class NotificationDeliveryTests(unittest.TestCase):
         self.assertTrue(missing["uncertain"])
 
 
+    def test_hourly_alert_off_by_default_and_can_opt_in(self):
+        self.assertNotIn("hourly_alert", notify.DEFAULT_INSTANCE_SCENES)
+        self.assertFalse(notify.DEFAULT_NOTIFY_CONFIG["hourly_report"]["include_alerts"])
+
+        # New instance without explicit scenes omits hourly_alert
+        cfg = notify.save_notify_config(self.db, {
+            "enabled": True,
+            "channel_instances": [{"id": "fresh", "type": "bark", "config": {"device_key": "k1"}}],
+        })
+        self.assertNotIn("hourly_alert", cfg["channel_instances"][0]["scenes"])
+        self.assertIn("hourly_report", cfg["channel_instances"][0]["scenes"])
+
+        # Sending hourly sync with active alerts only sends hourly_report for default-subscribed channel
+        with patch.object(query, "get_hourly_live", return_value=self.hourly_data(alert=True)):
+            result = notify.notify_hourly_sync_result(self.db, {"status": "ok"}, trigger="schedule")
+            self.assertTrue(result["ok"])
+        self.assertEqual([(cid, "异动" in title) for _, cid, title, _ in self.deliveries], [("fresh", False)])
+
+        # Legacy channels without include_alerts also omit hourly_alert by default
+        legacy = notify._deep_merge_notify_config({
+            "enabled": True,
+            "channels": {"bark": {"enabled": True, "device_key": "k2"}},
+        })
+        self.assertNotIn("hourly_alert", legacy["channel_instances"][0]["scenes"])
+        self.assertIn("hourly_report", legacy["channel_instances"][0]["scenes"])
+
+
 if __name__ == "__main__":
     unittest.main()

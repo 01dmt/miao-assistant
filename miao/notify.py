@@ -90,7 +90,7 @@ NOTIFY_SCENES: list[dict[str, Any]] = [
 ]
 
 ALL_SCENE_IDS: list[str] = [s["id"] for s in NOTIFY_SCENES]
-DEFAULT_INSTANCE_SCENES: list[str] = ["hourly_report", "hourly_alert", "sync_failure", "daily_summary"]
+DEFAULT_INSTANCE_SCENES: list[str] = ["hourly_report", "sync_failure", "daily_summary"]
 
 DEFAULT_NOTIFY_CONFIG: dict[str, Any] = {
     "enabled": False,
@@ -99,7 +99,7 @@ DEFAULT_NOTIFY_CONFIG: dict[str, Any] = {
         "notify_on_success": True,
         "notify_on_failure": True,
         "only_scheduled": False,
-        "include_alerts": True,
+        "include_alerts": False,
     },
     "channel_instances": [],
     "channels": {
@@ -223,7 +223,7 @@ def _migrate_legacy_channels_to_instances(channels: dict[str, Any], hr: dict[str
     default_scenes: list[str] = []
     if hr.get("notify_on_success", True):
         default_scenes.append("hourly_report")
-    if hr.get("include_alerts", True):
+    if hr.get("include_alerts", False):
         default_scenes.append("hourly_alert")
     if hr.get("notify_on_failure", True):
         default_scenes.append("sync_failure")
