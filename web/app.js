@@ -101,7 +101,6 @@
     explorerSearch: "",
     explorerOffset: 0,
     explorerLimit: 200,
-    syncPollTimer: null,
     sort: {},
     abTestSelectedId: "",
     abTestFilterStatus: "all",
@@ -439,6 +438,7 @@
       err.status = res.status;
       err.code = data?.code || "";
       err.data = data;
+      err.taskErrorRecorded = res.headers?.get("X-Miao-Task-Error-Recorded") === "1";
       throw err;
     }
     return data;
@@ -451,13 +451,54 @@
     return parseApiResponse(res);
   }
 
-  async function postJson(path, body) {
+  async function postJson(path, body, headers = {}) {
     const res = await fetch(path, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...headers },
       body: JSON.stringify(body),
     });
     return parseApiResponse(res);
+  }
+
+  const taskSubmissions = new Map();
+
+  function reportTaskError(title, err, message = formatApiError(err)) {
+    const tasks = globalThis.window?.MiaoTasks;
+    if (tasks) {
+      if (!err?.taskErrorRecorded) tasks.reportError(message, title);
+      tasks.refresh();
+    } else {
+      showToast(title ? `${title}：${message}` : message, "error");
+    }
+  }
+
+  async function postObservedTask(path, payload) {
+    const tasks = globalThis.window?.MiaoTasks;
+    tasks?.clearError();
+    const result = await postJson(path, payload);
+    if (result?.ok === false) throw new Error(result.error || result.message || "平台返回失败");
+    tasks?.refresh();
+    return result;
+  }
+
+  function submitTask(path, payload) {
+    const key = JSON.stringify([path, payload]);
+    if (taskSubmissions.has(key)) return taskSubmissions.get(key);
+    globalThis.window?.MiaoTasks?.clearError();
+    const request = postQueuedTask(path, payload).finally(() => taskSubmissions.delete(key));
+    taskSubmissions.set(key, request);
+    return request;
+  }
+
+  async function postQueuedTask(path, payload) {
+    const result = await postJson(path, payload, { "X-Miao-Queue": "1" });
+    if (result.accepted === true) {
+      globalThis.window?.MiaoTasks?.refresh();
+      if (result.task_id) {
+        showToast(result.queued ? "已加入队列" : result.running ? "已开始" : "任务已受理", "info");
+      }
+    }
+    return result;
   }
 
   function renderDonutChart(slices, total) {
@@ -544,18 +585,9 @@
 
   async function triggerSync(jobId = "watched_hourly") {
     try {
-      const res = await postJson("/api/sync/trigger", { job_id: jobId, shop: state.shop });
-      updateSyncPill(true, res.message || "采集中...");
-      renderSyncPanel({
-        running: true,
-        step_done: 0,
-        step_total: 0,
-        current_step: res.message || "正在启动采集任务...",
-        logs: [],
-      });
-      startSyncPolling();
+      await submitTask("/api/sync/trigger", { job_id: jobId, shop: state.shop });
     } catch (err) {
-      showToast("触发采集失败：" + formatApiError(err), "error");
+      reportTaskError("触发采集失败", err);
     }
   }
 
@@ -563,18 +595,9 @@
     try {
       const payload = { dates };
       if (state.shop) payload.shop = state.shop;
-      const res = await postJson("/api/sync/backfill_daily", payload);
-      updateSyncPill(true, res.message || "补全单日日结中...");
-      renderSyncPanel({
-        running: true,
-        step_done: 0,
-        step_total: 0,
-        current_step: res.message || `正在补全 ${dates.join(", ")} 日结数据...`,
-        logs: [],
-      });
-      startSyncPolling();
+      await submitTask("/api/sync/backfill_daily", payload);
     } catch (err) {
-      showToast("启动单日补全失败：" + formatApiError(err), "error");
+      reportTaskError("启动单日补全失败", err);
     }
   }
 
@@ -694,85 +717,6 @@
 
   document.addEventListener("click", () => { if (_closeActiveCal) _closeActiveCal(); });
   document.addEventListener("keydown", (e) => { if (e.key === "Escape" && _closeActiveCal) _closeActiveCal(); });
-
-  function updateSyncPill(running, text) {
-    const pill = $("syncStatusPill");
-    const btn = $("syncNowBtn");
-    if (running) {
-      pill.textContent = text || "采集中...";
-      pill.classList.remove("hidden");
-      btn.disabled = true;
-      btn.textContent = "采集中...";
-    } else {
-      pill.classList.add("hidden");
-      btn.disabled = false;
-      btn.textContent = "立即采集";
-    }
-  }
-
-  function renderSyncPanel(st) {
-    const panel = $("syncPanel");
-    if (!panel) return;
-    panel.classList.remove("hidden");
-    const badge = $("syncPanelBadge");
-    const stepEl = $("syncPanelStep");
-    const countEl = $("syncPanelCount");
-    const fill = $("syncProgressFill");
-    const logBox = $("syncLogBox");
-    const done = Number(st.step_done || 0);
-    const total = Number(st.step_total || 0);
-    const pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : (st.running ? 12 : 100);
-
-    if (st.running) {
-      badge.textContent = "采集中";
-      badge.className = "badge amber";
-      stepEl.textContent = st.current_step || "正在抓取数据...";
-      countEl.textContent = total > 0 ? `${done} / ${total} (${pct}%)` : "";
-      fill.className = "sync-progress-fill";
-      fill.style.width = `${pct}%`;
-    } else {
-      const lr = st.last_result || {};
-      const stCode = lr.status || "ok";
-      badge.textContent = stCode === "ok" ? "采集完成" : stCode === "partial" ? "部分失败" : "采集失败";
-      badge.className = `badge ${stCode === "ok" ? "green" : stCode === "partial" ? "amber" : "red"}`;
-      stepEl.textContent = lr.summary || "采集任务已结束";
-      countEl.textContent = total > 0 ? `${total} / ${total} (100%)` : "";
-      fill.className = `sync-progress-fill ${stCode}`;
-      fill.style.width = "100%";
-    }
-
-    const lines = st.logs || (st.last_result && st.last_result.logs) || [];
-    logBox.textContent = lines.length ? lines.join("\n") : "等待采集日志...";
-    logBox.scrollTop = logBox.scrollHeight;
-  }
-
-  function startSyncPolling() {
-    if (state.syncPollTimer) clearInterval(state.syncPollTimer);
-    const poll = async () => {
-      try {
-        const st = await api("/api/sync/status");
-        renderSyncPanel(st);
-        if (st.running) {
-          const total = Number(st.step_total || 0);
-          const done = Number(st.step_done || 0);
-          const pillText = total > 0 ? `采集中 ${done}/${total}` : (st.current_step || "采集中...");
-          updateSyncPill(true, pillText);
-        } else {
-          clearInterval(state.syncPollTimer);
-          state.syncPollTimer = null;
-          updateSyncPill(false);
-          await loadMeta(false);
-          await renderActiveTab();
-        }
-      } catch {
-        clearInterval(state.syncPollTimer);
-        state.syncPollTimer = null;
-        updateSyncPill(false);
-      }
-    };
-    poll();
-    state.syncPollTimer = setInterval(poll, 800);
-  }
 
   function switchToTab(tabName, scrollToId = "") {
     state.tab = tabName;
@@ -1757,20 +1701,22 @@
         onMissing: async (iso) => {
           if (!activeItem) return;
           if (!confirm(`日期 ${iso} 暂无本地标题数据，是否立即从商品 360 尝试拉取补全？`)) return;
-          state.titleDay = iso;
           const btn = $("fetchTitleBtn");
+          const label = btn?.textContent;
           if (btn) { btn.disabled = true; btn.textContent = `补全 ${iso} 中...`; }
           try {
-            await postJson("/api/title/fetch", {
+            await postObservedTask("/api/title/fetch", {
               shop: state.shop,
               item_id: activeItem.item_id,
               start: iso,
               end: iso,
             });
+            state.titleDay = iso;
             await renderWatchedTitle();
           } catch (err) {
-            alert("补全失败：" + err.message);
-            await renderWatchedTitle();
+            reportTaskError("补全标题失败", err);
+          } finally {
+            if (btn) { btn.disabled = false; btn.textContent = label; }
           }
         },
       });
@@ -1877,9 +1823,10 @@
 
     const doFetch = async (btnEl) => {
       if (!activeItem) return;
+      const label = btnEl?.textContent;
       if (btnEl) { btnEl.disabled = true; btnEl.textContent = "下载搜索词并拉取标题中..."; }
       try {
-        const fetched = await postJson("/api/title/fetch", {
+        const fetched = await postObservedTask("/api/title/fetch", {
           shop: state.shop,
           item_id: activeItem.item_id,
           start: win.start,
@@ -1891,12 +1838,13 @@
           void triggerMarketRankFetch(false, latestRank?.cate_id);
         }
       } catch (err) {
-        alert("拉取标题数据失败：" + err.message);
-        await renderWatchedTitle();
+        reportTaskError("标题数据拉取失败", err);
+      } finally {
+        if (btnEl) { btnEl.disabled = false; btnEl.textContent = label; }
       }
     };
-    $("fetchTitleBtn")?.addEventListener("click", (e) => doFetch(e.target));
-    $("emptyFetchTitleBtn")?.addEventListener("click", (e) => doFetch(e.target));
+    $("fetchTitleBtn")?.addEventListener("click", (e) => doFetch(e.currentTarget));
+    $("emptyFetchTitleBtn")?.addEventListener("click", (e) => doFetch(e.currentTarget));
 
     const runTitleAiAnalyze = async () => {
       if (!activeItem || !data.has_data || state.titleAiLoading) return;
@@ -1905,7 +1853,7 @@
       state.titleAiCollapsed = false;
       renderWatchedTitle();
       try {
-        const report = await postJson("/api/title/ai_analyze", {
+        const report = await postObservedTask("/api/title/ai_analyze", {
           shop: data.shop || state.shop,
           item_id: activeItem.item_id,
           start_date: win.start,
@@ -1917,6 +1865,7 @@
         state.titleAiError = "";
         if (state.tab === "watched_title") await renderWatchedTitle();
       } catch (err) {
+        reportTaskError("标题 AI 分析失败", err);
         state.titleAiLoading = false;
         state.titleAiError = err.message || String(err);
         if (state.tab === "watched_title") await renderWatchedTitle();
@@ -1947,7 +1896,7 @@
         state.titleAiShowPayload = true;
         renderWatchedTitle();
       } catch (err) {
-        alert("获取喂入数据失败：" + err.message);
+        reportTaskError("获取喂入数据失败", err);
       }
     });
     $("copyAiPayloadBtn")?.addEventListener("click", async (e) => {
@@ -1989,16 +1938,16 @@
       state.marketRankError = "";
       renderWatchedTitle();
       try {
-        const res = await postJson("/api/title/search_rank/fetch", {
+        await postObservedTask("/api/title/search_rank/fetch", {
           shop: data.shop || state.shop,
           item_id: activeItem.item_id,
           cate_id: cateIdOverride || marketRank.cate_id || undefined,
           force: forceFetch,
         });
         state.marketRankSyncing = false;
-        state.marketRankError = res && res.ok === false ? (res.error || "未知错误") : "";
         if (state.tab === "watched_title") await renderWatchedTitle();
       } catch (err) {
+        reportTaskError("搜索排行拉取失败", err);
         state.marketRankSyncing = false;
         state.marketRankError = err.message || String(err);
         if (state.tab === "watched_title") await renderWatchedTitle();
@@ -2262,9 +2211,10 @@
 
     const doFetch = async (btnEl) => {
       if (!activeItem) return;
+      const label = btnEl?.textContent;
       if (btnEl) { btnEl.disabled = true; btnEl.textContent = "拉取中..."; }
       try {
-        await postJson("/api/sku/fetch", {
+        await postObservedTask("/api/sku/fetch", {
           shop: state.shop,
           item_id: activeItem.item_id,
           mode: win.mode,
@@ -2273,12 +2223,13 @@
         });
         await renderWatchedSku();
       } catch (err) {
-        alert("拉取 SKU 失败：" + err.message);
-        await renderWatchedSku();
+        reportTaskError("SKU 数据拉取失败", err);
+      } finally {
+        if (btnEl) { btnEl.disabled = false; btnEl.textContent = label; }
       }
     };
-    $("fetchSkuBtn")?.addEventListener("click", (e) => doFetch(e.target));
-    $("emptyFetchSkuBtn")?.addEventListener("click", (e) => doFetch(e.target));
+    $("fetchSkuBtn")?.addEventListener("click", (e) => doFetch(e.currentTarget));
+    $("emptyFetchSkuBtn")?.addEventListener("click", (e) => doFetch(e.currentTarget));
   }
 
   async function renderWatchedDaily() {
@@ -2547,18 +2498,9 @@
       try {
         const payload = { lookback_days: 30 };
         if (state.shop) payload.shop = state.shop;
-        const res = await postJson("/api/sync/backfill_daily", payload);
-        updateSyncPill(true, res.message || "补全往日日结中...");
-        renderSyncPanel({
-          running: true,
-          step_done: 0,
-          step_total: 0,
-          current_step: res.message || "正在补全往日日结...",
-          logs: [],
-        });
-        startSyncPolling();
+        await submitTask("/api/sync/backfill_daily", payload);
       } catch (err) {
-        showToast("启动日结补全失败：" + formatApiError(err), "error");
+        reportTaskError("启动日结补全失败", err);
       }
     });
     document.querySelectorAll("tr[data-daily-paid-date]").forEach((tr) => tr.addEventListener("click", () => {
@@ -3402,6 +3344,7 @@
                 ? `<span class="badge green">系统 launchd 整点调度已启用</span>`
                 : `<span class="badge">整点调度已手动关闭</span>`}
             <button class="btn" id="openNewJobBtn">+ 新建采集任务</button>
+            <button type="button" class="btn" id="openTaskQueueBtn" data-open-task-detail>查看队列</button>
             <button class="btn btn-primary" id="syncWatchedNowBtn">立即采集关注商品</button>
           </div>
         </div>
@@ -3595,23 +3538,18 @@
 
     $("openNewJobBtn")?.addEventListener("click", () => openEditor(null));
     $("closeJobEditorBtn")?.addEventListener("click", () => $("jobEditorCard")?.classList.add("hidden"));
+    $("openTaskQueueBtn")?.addEventListener("click", (event) => {
+      event.currentTarget.focus();
+      globalThis.window?.MiaoTasks?.open();
+    });
     $("syncWatchedNowBtn")?.addEventListener("click", () => triggerSync("watched_hourly"));
     $("syncBackfillDailyBtn")?.addEventListener("click", async () => {
       try {
         const payload = { lookback_days: 30 };
         if (state.shop) payload.shop = state.shop;
-        const res = await postJson("/api/sync/backfill_daily", payload);
-        updateSyncPill(true, res.message || "补全往日日结中...");
-        renderSyncPanel({
-          running: true,
-          step_done: 0,
-          step_total: 0,
-          current_step: res.message || "正在补全往日日结...",
-          logs: [],
-        });
-        startSyncPolling();
+        await submitTask("/api/sync/backfill_daily", payload);
       } catch (err) {
-        showToast("触发补全失败：" + formatApiError(err), "error");
+        reportTaskError("触发补全失败", err);
       }
     });
     document.querySelectorAll("button[data-jump-tab]").forEach((btn) => btn.addEventListener("click", () => {
@@ -8667,6 +8605,7 @@
         handled: "unhandled",
         limit: 1,
       });
+      if (resolveReviewsShop() !== shop) return;
       const resolved = resolveReviewCounts(data.counts, data.items || [], "all", "actionable", "unhandled");
       state.reviewsLastKnownUnhandledNeg = resolved.unhandledActionable;
       updateReviewsNavBadge(resolved.unhandledActionable);
@@ -9396,10 +9335,19 @@
 
   async function triggerReviewsFetch() {
     if (state.reviewsFetching) return;
+    const shop = resolveReviewsShop();
+    const tab = state.tab;
+    const stillHere = () => state.tab === tab && resolveReviewsShop() === shop;
     state.reviewsFetching = true;
     renderWatchedReviewsDom();
     try {
-      const res = await postJson("/api/reviews/fetch", { shop: resolveReviewsShop() });
+      const res = await submitTask("/api/reviews/fetch", { shop });
+      if (!stillHere() || (res?.task_id && globalThis.window?.MiaoTasks)) {
+        state.reviewsFetching = false;
+        state.reviewsActiveRunId = "";
+        if (state.tab === tab) renderWatchedReviewsDom();
+        return;
+      }
       if (res?.sync) state.reviewsSync = { ...(state.reviewsSync || {}), ...res.sync };
       const runId = String(res?.run_id || res?.sync?.run_id || "").trim();
       state.reviewsActiveRunId = runId;
@@ -9409,20 +9357,20 @@
     } catch (err) {
       state.reviewsFetching = false;
       state.reviewsActiveRunId = "";
+      const message = isCollectionBusyError(err) ? "当前正在采集中，请稍后再试" :
+        err?.code ? reviewStatusMessage(err.code, formatApiError(err)) : reviewStatusMessage(formatApiError(err));
+      reportTaskError("刷新评价失败", err, message);
+      if (!stillHere()) {
+        if (state.tab === tab) renderWatchedReviewsDom();
+        return;
+      }
       if (err?.code === "binding_required") {
         state.reviewsSync = { ...(state.reviewsSync || {}), bound: false, running: false };
         renderWatchedReviewsDom();
-        showToast(reviewStatusMessage("binding_required"), "error");
         await openReviewBindDialog();
         return;
       }
       renderWatchedReviewsDom();
-      if (isCollectionBusyError(err)) {
-        showToast("当前正在采集中，请稍后再试", "error");
-      } else {
-        const msg = err?.code ? reviewStatusMessage(err.code, formatApiError(err)) : reviewStatusMessage(formatApiError(err));
-        showToast("刷新评价失败：" + msg, "error");
-      }
     }
   }
 
@@ -9614,7 +9562,8 @@
     state.reviewsReclassifying = true;
     renderWatchedReviewsDom();
     try {
-      const data = await postJson("/api/reviews/reclassify", payload);
+      const data = await submitTask("/api/reviews/reclassify", payload);
+      if (data?.accepted === true && data.task_id) return;
       if (resolveReviewsShop() !== shop || state.tab !== tab) return;
       if (data?.ok !== true) throw new Error("AI 补识别失败，请稍后重试");
       try {
@@ -9625,9 +9574,7 @@
         showToast(formatReclassifySuccessMessage(data), "success", remaining > 0 ? 4800 : 3600);
       }
     } catch (err) {
-      if (resolveReviewsShop() === shop && state.tab === tab) {
-        showToast(formatReclassifyError(err), "error", 4800);
-      }
+      reportTaskError("评价 AI 补识别失败", err, formatReclassifyError(err));
     } finally {
       state.reviewsReclassifying = false;
       if (state.tab === tab) renderWatchedReviewsDom();
@@ -9665,7 +9612,7 @@
     state.reviewsLastKnownUnhandledNeg = countsInfo.unhandledActionable;
     updateReviewsNavBadge(countsInfo.unhandledActionable);
 
-    const isSyncing = Boolean(state.reviewsFetching || sync.running);
+    const isSyncing = Boolean(state.reviewsFetching || (!globalThis.window?.MiaoTasks && sync.running));
     const autoEnabled = Boolean(sync.enabled);
     const baselineAt = sync.baseline_at || state.reviewsConfig?.baseline_at || "";
     const hasCoverageGap = sync.coverage === "partial" || Boolean(sync.coverage_gap);
@@ -9959,7 +9906,7 @@
             ${sync.bound === true
               ? `<span class="reviews-status-divider"></span><span class="reviews-status-item reviews-binding-pill" id="reviewsBindingInfo" title="${esc(boundTitle)}">已绑定${boundUidMasked ? ` <strong>${esc(boundUidMasked)}</strong>` : ""}</span>`
               : ""}
-            ${isSyncing ? `<span class="badge amber">同步中...</span>` : ""}
+            ${isSyncing || sync.running ? `<span class="badge amber">同步中...</span>` : ""}
           </div>
           <div class="toolbar reviews-status-actions">
             <button type="button" class="btn" id="reviewsRefreshBtn" ${isSyncing ? "disabled" : ""}>
@@ -10244,11 +10191,11 @@
     if (configData?.enabled_at && !mergedSync.enabled_at) mergedSync.enabled_at = configData.enabled_at;
     state.reviewsSync = mergedSync;
     state.reviewsCounts = reviewsData.counts ?? null;
-    state.reviewsFetching = Boolean(state.reviewsSync.running);
+    if (!globalThis.window?.MiaoTasks) state.reviewsFetching = Boolean(state.reviewsSync.running);
 
     renderWatchedReviewsDom();
 
-    if (state.reviewsSync.running) {
+    if (state.reviewsSync.running && !globalThis.window?.MiaoTasks) {
       startReviewsPolling(false, state.reviewsSync.last_run_id || state.reviewsSync.run_id || "");
     }
   }
@@ -10303,6 +10250,15 @@
     if (resetDates) applyDatePreset("all");
   }
 
+  let taskTerminalTimer;
+  globalThis.window?.addEventListener?.("miao:tasks-terminal", () => {
+    clearTimeout(taskTerminalTimer);
+    taskTerminalTimer = setTimeout(() => {
+      showToast("有新任务结果，可点刷新查看");
+      refreshReviewsNavBadge();
+    }, 400);
+  });
+
   async function init() {
     if (localStorage.getItem("miao_theme") === "dark") document.documentElement.setAttribute("data-theme", "dark");
     $("themeToggle").addEventListener("click", () => {
@@ -10325,13 +10281,6 @@
     $("endDate").addEventListener("change", (e) => { state.end = e.target.value; renderActiveTab(); });
     $("refreshBtn").addEventListener("click", async () => { await loadMeta(false); await renderActiveTab(); });
     $("syncNowBtn").addEventListener("click", () => triggerSync("watched_hourly"));
-    $("syncPanelCloseBtn")?.addEventListener("click", () => $("syncPanel")?.classList.add("hidden"));
-    api("/api/sync/status").then((st) => {
-      if (st && st.running) {
-        renderSyncPanel(st);
-        startSyncPolling();
-      }
-    }).catch(() => {});
     const closeDrawer = () => { $("drawerBackdrop").classList.add("hidden"); $("detailDrawer").classList.add("hidden"); };
     $("drawerClose").addEventListener("click", closeDrawer);
     $("drawerBackdrop").addEventListener("click", closeDrawer);

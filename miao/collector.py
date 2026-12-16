@@ -17,6 +17,7 @@ import time
 from typing import Any, Callable
 import uuid
 
+from .task_control import TaskCancelled, cancel_log, check_cancel, collection_check, interruptible_wait
 from .collection_lock import CollectionBusy, INTERRUPTED_RUN, collection_lock, recover_interrupted_runs
 from .db import immediate_transaction, read_connection, write_connection
 from . import auth
@@ -207,20 +208,43 @@ def _collection_operation(func=None, *, background: bool = False):
                 ensure_miao_schema(conn)
             session = _CollectionSession(path)
             _collection.session = session
+            token = collection_check.set(kwargs.get("cancel_check"))
             try:
                 return func(path, *args, **kwargs)
+            except TaskCancelled as exc:
+                if session.run_id:
+                    try:
+                        with write_connection(path, background=background) as conn, conn:
+                            conn.execute(
+                                "UPDATE sync_runs SET status='error',finished_at=?,summary=?,log_text=? "
+                                "WHERE run_id=? AND status='running'",
+                                (datetime.now(CN).isoformat(timespec="seconds"), exc.marker,
+                                 "\n".join(getattr(session, "cancel_logs", ())), session.run_id),
+                            )
+                    finally:
+                        recover_interrupted_runs(path, run_id=session.run_id)
+                raise
             except BaseException:
                 if session.run_id:
                     recover_interrupted_runs(path, run_id=session.run_id)
                 raise
             finally:
+                collection_check.reset(token)
                 _collection.session = previous
 
     return run
 
 
 def _collection_shop(db_path: Path, explicit: str | None = None) -> str:
-    session = _collection.session
+    return _resolve_collection_shop(_collection.session, explicit)
+
+
+def submission_shop(db_path: Path, explicit: str | None = None) -> str:
+    return _resolve_collection_shop(_CollectionSession(db_path), explicit)
+
+
+def _resolve_collection_shop(session: _CollectionSession, explicit: str | None) -> str:
+    db_path = session.db_path
     if session.shop is not None:
         if explicit and explicit != session.shop:
             session.reject("同一次采集不能切换店铺")
@@ -436,6 +460,7 @@ def _save_wh_batch(
             session.reject("写入店铺与本次采集不符")
         if rows or status not in ("error", "missing"):
             session.verify(check_remote=True)
+    check_cancel()
     # Deduplicate by entity_id (keep latest entry) so repeated platform rows never trigger UNIQUE error
     dedup: dict[str, tuple[str, str, dict, dict[str, Any]]] = {}
     for item in rows:
@@ -455,6 +480,7 @@ def _save_wh_batch(
             if numeric is not None:
                 cycle = value.get("cycleCrc") if isinstance(value, dict) else None
                 metric_records.append((*key, metric, numeric, _num(cycle), None, None))
+    check_cancel()
     transaction = immediate_transaction(conn) if not conn.in_transaction else conn
     with transaction:
         if status in ("partial", "missing", "error") and (daily_counted or daily_flow):
@@ -487,6 +513,8 @@ def _save_wh_batch(
         )
         conn.executemany("INSERT INTO warehouse_row VALUES(?,?,?,?,?,?,?)", row_records)
         conn.executemany("INSERT INTO warehouse_metric VALUES(?,?,?,?,?,?,?,?,?,?)", metric_records)
+        check_cancel()
+    check_cancel()
 
 
 def _save_item_batch(conn, shop, dataset, day, scope, stamp, rows, targets, failed, *, note, unit):
@@ -515,6 +543,7 @@ def _call_json_cli(
     retry_delay: float = 5.0,
     on_retry: Callable[[int, int, str], None] | None = None,
 ) -> dict | list:
+    check_cancel()
     checked_at = datetime.now(CN).isoformat()
     effective_db = db_path or DEFAULT_DB
     session = getattr(_collection, "session", None)
@@ -533,6 +562,7 @@ def _call_json_cli(
                 platform, argv_tail, dict(env), timeout=timeout, out_file=out_file,
                 max_retries=max_retries, retry_delay=retry_delay, on_retry=on_retry,
             )
+            check_cancel()
             if session is not None:
                 session.verify(payload)
     except CollectionError as exc:
@@ -573,6 +603,7 @@ def _run_json_cli(
 
     proc = None
     for attempt in range(max_retries + 1):
+        check_cancel()
         try:
             if out_file is not None:
                 out_file.unlink(missing_ok=True)
@@ -586,15 +617,17 @@ def _run_json_cli(
                 **extra_kwargs,
             )
         except subprocess.TimeoutExpired:
+            check_cancel()
             if attempt < max_retries:
                 if on_retry is not None:
                     on_retry(attempt + 1, max_retries, f"命令超时（>{timeout}s）")
-                time.sleep(retry_delay)
+                interruptible_wait(retry_delay)
                 continue
             raise CollectionError(platform, "timeout", endpoint, f"命令执行超过 {timeout} 秒") from None
         except OSError as exc:
             raise CollectionError(platform, "unknown", endpoint, f"无法启动取数命令：{exc.strerror}") from None
 
+        check_cancel()
         if proc.returncode != 0:
             error_output = decode_subprocess_output(proc.stderr).strip()
             if endpoint == "item-title-export" and "invalid choice: 'item-title-export'" in error_output:
@@ -618,7 +651,7 @@ def _run_json_cli(
             if category == "network" and attempt < max_retries:
                 if on_retry is not None:
                     on_retry(attempt + 1, max_retries, _safe_diagnostic(reason))
-                time.sleep(retry_delay)
+                interruptible_wait(retry_delay)
                 continue
             raise CollectionError(platform, category, failure_endpoint, reason)
         break
@@ -1158,8 +1191,12 @@ def run_sync_job(
     delay: float = 1.2,
     dry_run: bool = False,
     progress_cb: Callable[[dict[str, Any]], None] | None = None,
+    cancel_check: Callable[[], None] | None = None,
+    seal_commit: Callable[[], None] | None = None,
+    on_run_id: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Execute a configured sync job and persist run log into sync_runs."""
+    check_cancel(cancel_check)
     active_shop = _collection_shop(db_path, shop)
     started = datetime.now(CN)
     day = started.date().isoformat()
@@ -1185,12 +1222,16 @@ def run_sync_job(
                     "current_step": prog["current_step"],
                     "logs": list(logs[-30:]),
                 })
+            except TaskCancelled:
+                raise
             except Exception:
                 pass
 
     def log(msg: str) -> None:
         line = f"[{datetime.now(CN).strftime('%H:%M:%S')}] {msg}"
         logs.append(line)
+        if cancel_check is not None:
+            _collection.session.cancel_logs = tuple(cancel_log(line) for line in logs[-30:])
         print(line, flush=True)
         emit()
 
@@ -1220,6 +1261,9 @@ def run_sync_job(
                     (run_id, job_id, trigger, started_at, "running", f"开始执行：{jrow['name']}", ""),
                 )
 
+    if not dry_run and on_run_id is not None:
+        on_run_id(run_id)
+    check_cancel()
     emit(f"开始执行：{jrow['name']}")
     log(f"任务：{jrow['name']} ({job_id}) | 能力={caps} | 目标商品={[t[0] for t in targets]}")
     ok_parts: list[str] = []
@@ -1241,6 +1285,7 @@ def run_sync_job(
                 ov_rows = []
                 ov_failed = []
                 for iid, title in targets:
+                    check_cancel()
                     emit(f"正在采集：[单品实时总览] {title} ({iid})")
                     try:
                         payload = _call_json_cli(
@@ -1262,12 +1307,14 @@ def run_sync_job(
                         ov_rows.append((iid, title, attrs, dobj.get("data") or {}))
                         emit(done_delta=1)
                         log(f"[单品实时总览] {iid} 成功")
+                    except TaskCancelled:
+                        raise
                     except Exception as exc:
                         ov_failed.append(iid)
                         err_parts.append(f"overview:{iid}")
                         emit(done_delta=1)
                         _record_collection_failure(log, failures, "sycm", f"[单品实时总览] {iid}", exc)
-                    time.sleep(delay)
+                    interruptible_wait(delay)
                 _save_item_batch(conn, active_shop, "sycm.live_item_overview", day, live_scope,
                                  ov_rows[-1][2]["observed_at"] if ov_rows else stamp, ov_rows, targets, ov_failed, note=live_note, unit="商品")
                 if len(ov_failed) < len(targets):
@@ -1278,6 +1325,7 @@ def run_sync_job(
                 fl_rows = []
                 fl_failed = []
                 for iid, title in targets:
+                    check_cancel()
                     emit(f"正在采集：[实时流量来源] {title} ({iid})")
                     try:
                         payload = _call_json_cli(
@@ -1310,12 +1358,14 @@ def run_sync_job(
                             raise RuntimeError("实时流量来源分页覆盖不完整")
                         emit(done_delta=1)
                         log(f"[实时流量来源] {iid} 成功")
+                    except TaskCancelled:
+                        raise
                     except Exception as exc:
                         fl_failed.append(iid)
                         err_parts.append(f"flow:{iid}")
                         emit(done_delta=1)
                         _record_collection_failure(log, failures, "sycm", f"[实时流量来源] {iid}", exc)
-                    time.sleep(delay)
+                    interruptible_wait(delay)
                 _save_item_batch(conn, active_shop, "sycm.live_item_flow", day, live_scope,
                                  fl_rows[-1][2]["observed_at"] if fl_rows else stamp, fl_rows, targets, fl_failed, note=live_note, unit="流量来源节点")
                 if len(fl_failed) < len(targets):
@@ -1326,6 +1376,7 @@ def run_sync_job(
                 tr_rows = []
                 tr_failed = []
                 for iid, title in targets:
+                    check_cancel()
                     emit(f"正在采集：[官方24h分时] {title} ({iid})")
                     try:
                         payload = _call_json_cli(
@@ -1353,12 +1404,14 @@ def run_sync_job(
                         tr_rows.extend(item_rows)
                         emit(done_delta=1)
                         log(f"[官方24h分时] {iid} 成功")
+                    except TaskCancelled:
+                        raise
                     except Exception as exc:
                         tr_failed.append(iid)
                         err_parts.append(f"trend:{iid}")
                         emit(done_delta=1)
                         _record_collection_failure(log, failures, "sycm", f"[官方24h分时] {iid}", exc)
-                    time.sleep(delay)
+                    interruptible_wait(delay)
                 _save_item_batch(conn, active_shop, "sycm.live_item_trend", day, live_scope,
                                  stamp, tr_rows, targets, tr_failed, note=live_note, unit="商品小时")
                 if len(tr_failed) < len(targets):
@@ -1369,6 +1422,7 @@ def run_sync_job(
                 sku_rows = []
                 sku_failed = []
                 for iid, title in targets:
+                    check_cancel()
                     emit(f"正在采集：[SKU实时库存] {title} ({iid})")
                     try:
                         out_p = stage / f"sku-{iid}.json"
@@ -1389,12 +1443,14 @@ def run_sync_job(
                             raise RuntimeError("SKU实时库存分页覆盖不完整")
                         emit(done_delta=1)
                         log(f"[SKU实时库存] {iid} 成功 ({len(entries)} SKU)")
+                    except TaskCancelled:
+                        raise
                     except Exception as exc:
                         sku_failed.append(iid)
                         err_parts.append(f"sku:{iid}")
                         emit(done_delta=1)
                         _record_collection_failure(log, failures, "sycm", f"[SKU实时库存] {iid}", exc)
-                    time.sleep(delay)
+                    interruptible_wait(delay)
                 _save_item_batch(conn, active_shop, "sycm.live_item_sku", day, live_scope,
                                  stamp, sku_rows, targets, sku_failed, note=live_note, unit="SKU")
                 if len(sku_failed) < len(targets):
@@ -1403,11 +1459,13 @@ def run_sync_job(
             # 5. alimama.live_campaigns (universalBP: 关键词+人群 + onebpSite: 货品全站推广)
             seen_cids_this_run: set[tuple[str, str]] = set()
             if "alimama.live_campaigns" in caps:
+                check_cancel()
                 emit("正在采集：[万相台计划实时]")
                 try:
                     def fetch_live(page: int):
+                        check_cancel()
                         if page > 1 and delay > 0:
-                            time.sleep(delay)
+                            interruptible_wait(delay)
                         return _call_json_cli(
                             "alimama",
                             ["report-realtime", "--date", day, "--dim", "campaign", "--limit", "100",
@@ -1421,11 +1479,12 @@ def run_sync_job(
                     )
                     ad_observed_at = datetime.now(CN).isoformat(timespec="seconds")
                     if delay > 0:
-                        time.sleep(max(delay, 1.8))
+                        interruptible_wait(max(delay, 1.8))
 
                     def fetch_site(page: int):
+                        check_cancel()
                         if page > 1 and delay > 0:
-                            time.sleep(delay)
+                            interruptible_wait(delay)
                         body = json.dumps({
                             "bizCode": "onebpSite", "fromRealTime": True, "source": "baseReport",
                             "from": "pcBaseReport", "byPage": True, "byPageWithoutCount": False,
@@ -1497,15 +1556,18 @@ def run_sync_job(
                     )
                     emit(done_delta=1)
                     log(f"[万相台计划实时] {status}（{len(ad_rows)} 条）")
+                except TaskCancelled:
+                    raise
                 except Exception as exc:
                     err_parts.append("alimama.live_campaigns")
                     emit(done_delta=1)
                     _record_collection_failure(log, failures, "alimama", "[万相台计划实时]", exc)
                 if delay > 0:
-                    time.sleep(max(delay, 2.5))
+                    interruptible_wait(max(delay, 2.5))
 
             # 5b. alimama.campaign_status (wholesite + keyword + crowd plan status & dayBudget)
             if "alimama.campaign_status" in caps:
+                check_cancel()
                 emit("正在采集：[万相台计划状态]")
                 try:
                     st_total = 0
@@ -1513,13 +1575,14 @@ def run_sync_job(
                     for scene_idx, (scene_key, biz) in enumerate((
                         ("wholesite", "onebpSite"), ("keyword", "onebpSearch"), ("crowd", "onebpDisplay"),
                     )):
+                        check_cancel()
                         if scene_idx > 0 and delay > 0:
-                            time.sleep(max(delay, 2.0))
+                            interruptible_wait(max(delay, 2.0))
                         label = f"[计划状态:{scene_key}]"
 
                         def fetch_status(page: int):
                             if page > 1 and delay > 0:
-                                time.sleep(delay)
+                                interruptible_wait(delay)
                             return _call_json_cli(
                                 "alimama",
                                 [f"promo-{scene_key}", "--status", "start", "pause", "end", "--limit", "100", "--page", str(page)],
@@ -1566,15 +1629,18 @@ def run_sync_job(
                         ok_parts.append(f"计划状态 {st_total}条")
                     emit(done_delta=1)
                     log(f"[万相台计划状态] 成功 ({st_scenes_ok} 场景，共 {st_total} 条)")
+                except TaskCancelled:
+                    raise
                 except Exception as exc:
                     err_parts.append("alimama.campaign_status")
                     emit(done_delta=1)
                     _record_collection_failure(log, failures, "alimama", "[万相台计划状态]", exc)
                 if delay > 0:
-                    time.sleep(max(delay, 2.5))
+                    interruptible_wait(max(delay, 2.5))
 
             # 6. alimama.promo_units (on-demand during hourly sync: only fetch when new unmapped campaign IDs appear)
             if "alimama.promo_units" in caps:
+                check_cancel()
                 skip_pu = False
                 if job_id == "watched_hourly" and seen_cids_this_run:
                     mapping = _promo_item_map(conn, active_shop, day)
@@ -1612,6 +1678,7 @@ def run_sync_job(
                             raise RuntimeError("推广单元接口未返回明细列表")
                         pu_rows = []
                         for r in items:
+                            check_cancel()
                             if not isinstance(r, dict):
                                 continue
                             biz = str(r.get("biz") or r.get("scene") or "unit")
@@ -1630,6 +1697,8 @@ def run_sync_job(
                             pu_status = "matched_count" if expected is not None else "returned"
                         else:
                             pu_status = "empty" if expected == 0 else "missing"
+                    except TaskCancelled:
+                        raise
                     except Exception as exc:
                         expected, pu_rows, pu_status = None, [], "error"
                         err_parts.append("alimama.promo_units")
@@ -1647,6 +1716,9 @@ def run_sync_job(
                     )
                     emit(done_delta=1)
 
+            check_cancel()
+            if seal_commit is not None:
+                seal_commit()
             status = "ok" if not err_parts else ("partial" if ok_parts else "error")
             summary = "；".join([*ok_parts, *([f"失败({len(err_parts)}): {', '.join(err_parts)}"] if err_parts else [])]) or "无数据写入"
             finished_at = datetime.now(CN).isoformat(timespec="seconds")
@@ -1674,6 +1746,8 @@ def run_sync_job(
         if nres and not nres.get("skipped"):
             result["notify"] = nres
             log(f"[通知推送] {'成功' if nres.get('ok') else '失败'} ({nres.get('title', '')})")
+    except TaskCancelled:
+        raise
     except Exception as exc:
         log(f"[通知推送] 异常：{exc}")
 
@@ -1787,11 +1861,15 @@ def _collect_pages(fetch, parse, *, platform: str, page_size: int, max_pages: in
     expected = None
     for page in range(1, max_pages + 1):
         try:
+            check_cancel()
             payload = fetch(page)
+            check_cancel()
             if payload is None:
                 return list(rows.values()), expected, "missing", "分页接口无响应"
             entries, count = _page_data(platform, payload)
             parsed = parse(payload)
+        except TaskCancelled:
+            raise
         except Exception as exc:
             return list(rows.values()), expected, "error", exc
         if expected is None:
@@ -1901,8 +1979,12 @@ def backfill_daily_settled(
     delay: float = 1.5,
     trigger: str = "ui",
     progress_cb: Callable[[dict[str, Any]], None] | None = None,
+    cancel_check: Callable[[], None] | None = None,
+    seal_commit: Callable[[], None] | None = None,
+    on_run_id: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Backfill missing settled daily data (`sycm.daily_items` + `alimama.campaigns` + `sycm.daily_item_flow`) for past dates."""
+    check_cancel(cancel_check)
     active_shop = _collection_shop(db_path, shop)
     now = datetime.now(CN)
     report_date = (now.date() - timedelta(days=1)).isoformat()
@@ -1917,12 +1999,14 @@ def backfill_daily_settled(
             for iid, title in _resolve_targets(conn, active_shop, "watched", ""):
                 watched_titles[iid] = title
 
+    check_cancel()
     if dates:
         all_watched = list(watched_titles.keys())
         plan = [(d.strip(), True, True, list(all_watched)) for d in sorted(set(dates)) if d.strip() and d.strip() <= report_date]
     else:
         plan = find_missing_daily_dates(db_path, active_shop, lookback_days=lookback_days)
 
+    check_cancel()
     step_total = sum((1 if ms else 0) + (1 if ma else 0) + len(mf) for _, ms, ma, mf in plan)
     prog = {"job_name": "关注商品-日报", "step_done": 0, "step_total": step_total, "current_step": "正在扫描缺失日结日期..."}
 
@@ -1941,12 +2025,16 @@ def backfill_daily_settled(
                     "current_step": prog["current_step"],
                     "logs": list(logs[-40:]),
                 })
+            except TaskCancelled:
+                raise
             except Exception:
                 pass
 
     def log(msg: str) -> None:
         line = f"[{datetime.now(CN).strftime('%H:%M:%S')}] {msg}"
         logs.append(line)
+        if cancel_check is not None:
+            _collection.session.cancel_logs = tuple(cancel_log(line) for line in logs[-30:])
         print(line, flush=True)
         emit()
 
@@ -1957,6 +2045,7 @@ def backfill_daily_settled(
         return _on_retry
 
     def deliver_daily_report() -> dict[str, Any] | None:
+        check_cancel()
         # Explicit historical-only requests do not trigger yesterday's delivery.
         if dates and not any(d.strip() == report_date for d in dates):
             return None
@@ -1964,11 +2053,16 @@ def backfill_daily_settled(
             from .notify import notify_daily_ready
 
             return notify_daily_ready(db_path, shop=active_shop, report_date=report_date)
+        except TaskCancelled:
+            raise
         except Exception as exc:
             log(f"[日报通知] 异常：{exc}")
             return None
 
     if not plan:
+        check_cancel()
+        if seal_commit is not None:
+            seal_commit()
         msg = f"近 {lookback_days} 天（截至昨日）的日结数据已全部完整，无需补抓。"
         log(msg)
         result = {"run_id": run_id, "job_id": "daily_backfill", "status": "ok", "summary": msg, "filled_dates": [], "logs": logs}
@@ -1989,6 +2083,9 @@ def backfill_daily_settled(
                 (run_id, "daily_backfill", trigger, started_at, "running", f"补全 {len(plan)} 天往日日结", ""),
             )
 
+    if on_run_id is not None:
+        on_run_id(run_id)
+    check_cancel()
     log(f"开始补全往日日结：共 {len(plan)} 天（{plan[0][0]} ~ {plan[-1][0]}），共 {step_total} 个接口请求")
     ok_count = 0
     err_parts: list[str] = []
@@ -2007,12 +2104,14 @@ def backfill_daily_settled(
                     """
                 )
             for d, need_sycm, need_ad, flow_iids in plan:
+                check_cancel()
                 day_ok = True
                 stamp = datetime.now(CN).isoformat(timespec="seconds")
                 for needed, platform, dataset, scope, page_size, parser, label in (
                     (need_sycm, "sycm", "sycm.daily_items", "rank", 50, _parse_sycm_daily_items, "日结单品"),
                     (need_ad, "alimama", "alimama.campaigns", "15d", 100, _parse_alimama_daily_campaigns, "日结计划"),
                 ):
+                    check_cancel()
                     if not needed:
                         continue
                     emit(f"正在补全 {d} {label}...")
@@ -2020,7 +2119,7 @@ def backfill_daily_settled(
 
                     def fetch(page: int):
                         if page > 1 and delay > 0:
-                            time.sleep(delay)
+                            interruptible_wait(delay)
                         if platform == "sycm":
                             args = ["item-list", "--date", d, "--limit", str(page_size), "--page", str(page)]
                         else:
@@ -2045,20 +2144,23 @@ def backfill_daily_settled(
                             raise RuntimeError(detail)
                         ok_count += 1
                         log(f"[{label}] {d} 成功 ({len(rows)} 条)")
+                    except TaskCancelled:
+                        raise
                     except Exception as exc:
                         day_ok = False
                         err_parts.append(f"{platform}:{d}")
                         _record_collection_failure(log, failures, platform, f"[{label}] {d}", exc)
                     emit(done_delta=1)
-                    time.sleep(delay)
+                    interruptible_wait(delay)
 
                 for iid in flow_iids:
+                    check_cancel()
                     title = watched_titles.get(iid, iid)
                     emit(f"正在补全 {d} 手淘搜索-商品及其他 ({title})...")
                     try:
                         def fetch_flow(page: int):
                             if page > 1 and delay > 0:
-                                time.sleep(delay)
+                                interruptible_wait(delay)
                             return _call_json_cli(
                                 "sycm",
                                 [
@@ -2094,16 +2196,21 @@ def backfill_daily_settled(
                         ok_count += 1
                         emit(done_delta=1)
                         log(f"[日结流量来源] {d} {iid} 成功 ({len(rows)} 节点)")
+                    except TaskCancelled:
+                        raise
                     except Exception as exc:
                         day_ok = False
                         err_parts.append(f"flow:{d}:{iid}")
                         emit(done_delta=1)
                         _record_collection_failure(log, failures, "sycm", f"[日结流量来源] {d} {iid}", exc)
-                    time.sleep(max(0.4, delay * 0.5))
+                    interruptible_wait(max(0.4, delay * 0.5))
 
                 if day_ok:
                     filled_dates.append(d)
 
+            check_cancel()
+            if seal_commit is not None:
+                seal_commit()
             status = "ok" if not err_parts else ("partial" if ok_count > 0 else "error")
             summary = f"日结补全：成功 {ok_count}/{step_total} 项（完整补齐 {len(filled_dates)}/{len(plan)} 天）"
             if err_parts:
@@ -2989,6 +3096,10 @@ def fetch_item_title_analysis(
 
 def hourly_jobs_due(db_path: Path, hour_start: str) -> list[str]:
     """Return due jobs or propagate a query failure to the scheduler."""
+    return recheck_hourly_jobs(db_path, hour_start)
+
+
+def recheck_hourly_jobs(db_path: Path, hour_start: str) -> list[str]:
     with read_connection(db_path) as conn:
         return [
             job_id for (job_id,) in conn.execute(

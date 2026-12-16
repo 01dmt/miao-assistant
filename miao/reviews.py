@@ -41,6 +41,7 @@ from .collection_lock import (
 from .config import CN
 from .db import immediate_transaction, read_connection, write_connection
 from .schema import ensure_miao_schema
+from .task_control import TaskCancelled, check_cancel
 
 JOB_ID = "reviews"
 PAGE_SIZE = 20
@@ -478,8 +479,9 @@ def _decode_row(value: object, facts: Mapping) -> tuple[tuple[str, str] | None, 
 
 
 def _scan(transport: ReviewTransport, binding: ShopBinding, old_anchors: set[tuple[str, str]],
-          has_baseline: bool) -> Scan:
+          has_baseline: bool, *, cancel_check=None) -> Scan:
     """Overlap can confirm continuity from any known shop-wide first-page anchor."""
+    check_cancel(cancel_check)
     initial = transport.identity()
     _verify_identity(initial, binding)
     collected = []
@@ -488,7 +490,9 @@ def _scan(transport: ReviewTransport, binding: ShopBinding, old_anchors: set[tup
     first_total = None
     coverage = "partial"
     for current in range(1, MAX_PAGES + 1):
+        check_cancel(cancel_check)
         reply = transport.page(current)
+        check_cancel(cancel_check)
         _verify_identity(reply.before, binding, initial)
         _verify_identity(reply.after, binding, initial)
         try:
@@ -526,7 +530,9 @@ def _scan(transport: ReviewTransport, binding: ShopBinding, old_anchors: set[tup
             # A previous empty list supplied no feed anchor to miss. Keep the
             # confirmed first-page keys without claiming coverage of later pages.
             break
+    check_cancel(cancel_check)
     _verify_identity(transport.identity(), binding, initial)
+    check_cancel(cancel_check)
     return Scan(coverage, first_anchors, collected, first_total is not None)
 
 
@@ -724,7 +730,7 @@ def _reserve_sentiment(conn: sqlite3.Connection, shop: str, rows: list[sqlite3.R
     return claimed, consumed
 
 
-def _claim_sentiment(db_path: Path, shop: str, model: str, at: datetime) -> list[tuple[sqlite3.Row, str]]:
+def _claim_sentiment(db_path: Path, shop: str, model: str, at: datetime) -> tuple[list[tuple[sqlite3.Row, str]], int]:
     cutoff = _stamp(at - FRESH_WINDOW)
     with write_connection(db_path, background=True, row_factory=sqlite3.Row) as conn, immediate_transaction(conn):
         rows = conn.execute(f"""
@@ -737,7 +743,7 @@ def _claim_sentiment(db_path: Path, shop: str, model: str, at: datetime) -> list
               AND r.ai_error_code IS NULL AND r.ai_queued_at>=? AND r.ai_queued_at>=s.baseline_at
             ORDER BY r.ai_queued_at, r.feed_id, r.rate_type LIMIT ?
         """, (shop, cutoff, ai.REVIEW_BATCH_SIZE)).fetchall()
-        return _reserve_sentiment(conn, shop, rows, model, at)[0]
+        return _reserve_sentiment(conn, shop, rows, model, at)
 
 
 def _store_sentiment(db_path: Path, shop: str, batch_key: str, claimed: list[tuple[sqlite3.Row, str]],
@@ -805,13 +811,36 @@ class ReviewService:
         self.on_run_complete = on_run_complete
         self.clock = clock or (lambda: datetime.now(CN))
 
-    def _require_binding(self, shop: str) -> None:
-        """未绑定就直接拒绝受理（同步 409），不再先回 202 再在后台静默失败。"""
-        with read_connection(self.db_path) as conn:
-            binding = _read_binding(conn, shop)
+    @staticmethod
+    def _binding_token(conn, shop):
+        binding = _read_binding(conn, shop)
         if (binding is None or not _valid_key(binding.instance_id)
                 or not _valid_key(binding.tenant_id or binding.uid)):
             raise BindingRequired(shop)
+        state = _state(conn, shop)
+        generation = state["config_generation"] if state is not None else 0
+        fingerprint = hashlib.sha256(_json([binding.instance_id, binding.tenant_id, binding.uid]).encode()).digest()
+        return fingerprint, generation
+
+    def _require_binding(self, shop: str) -> None:
+        self.binding_token(shop)
+
+    def binding_token(self, shop):
+        with read_connection(self.db_path, row_factory=sqlite3.Row) as conn:
+            conn.execute("BEGIN")
+            return self._binding_token(conn, shop)
+
+    def _verify_token(self, conn, shop, expected):
+        if expected is None:
+            return
+        try:
+            fingerprint, generation = self._binding_token(conn, shop)
+        except BindingRequired:
+            raise ReviewFailure("binding_changed") from None
+        if fingerprint != expected[0]:
+            raise ReviewFailure("binding_changed")
+        if generation != expected[1]:
+            raise ReviewFailure("config_changed")
 
     def start(self, shop: str, *, slot: str | None = None) -> dict | None:
         """Acquire the DB-wide process lease before persisting/accepting a review run."""
@@ -841,8 +870,9 @@ class ReviewService:
             raise
         return {"accepted": True, "run_id": run_id, "shop": shop}
 
-    def _accept(self, shop: str, run_id: str, slot: str | None) -> sqlite3.Row | None:
+    def _accept(self, shop: str, run_id: str, slot: str | None, *, expected=None) -> sqlite3.Row | None:
         with write_connection(self.db_path, background=True, row_factory=sqlite3.Row) as conn, immediate_transaction(conn):
+            self._verify_token(conn, shop, expected)
             _ensure_state(conn, shop)
             state = _state(conn, shop)
             if slot is not None and (not state["enabled"] or state["paused_reason"]
@@ -859,36 +889,63 @@ class ReviewService:
             return state
 
     def _worker(self, shop: str, run_id: str, start_state: sqlite3.Row, lease: CollectionLease) -> None:
-        outage = None
-        coverage = None
-        generation = start_state["config_generation"]
         try:
             with use_collection_lease(lease):
-                try:
-                    coverage = self._collect(shop, run_id, start_state)
-                except ReviewFailure as exc:
-                    outage = self._failed(shop, run_id, exc.code, generation)
-                except Exception:
-                    self._failed(shop, run_id, "fetch_failed", generation)
-                    LOG.warning("评价采集失败")
-                finally:
-                    recover_interrupted_runs(self.db_path, run_id=run_id)
+                result = self.run_accepted(shop, run_id, start_state)
         finally:
             lease.close()
+        self.after_collection(shop, run_id, result)
+
+    def run_accepted(self, shop, run_id, start_state, *, expected=None, cancel_check=None, seal_commit=None):
+        outage = coverage = reason = None
+        generation = start_state["config_generation"]
+        try:
+            try:
+                coverage = self._collect(shop, run_id, start_state, expected=expected,
+                                         cancel_check=cancel_check, seal_commit=seal_commit)
+            except TaskCancelled:
+                raise
+            except ReviewFailure as exc:
+                reason = exc.code
+            except Exception:
+                reason = "fetch_failed"
+                LOG.warning("评价采集失败")
+            if reason is not None:
+                if seal_commit is not None:
+                    seal_commit()
+                outage = self._failed(shop, run_id, reason, generation)
+        except TaskCancelled as exc:
+            with write_connection(self.db_path, background=True) as conn, immediate_transaction(conn):
+                _finish_run(conn, run_id, _stamp(self.clock()), "error", exc.marker)
+            raise
+        finally:
+            recover_interrupted_runs(self.db_path, run_id=run_id)
+        status = "ok" if coverage == "complete" else ("partial" if coverage else "error")
+        return {"status": status, "coverage": coverage, "reason": reason, "outage": outage}
+
+    def after_collection(self, shop, run_id, result, *, submit_pending=None):
+        outage = result["outage"]
+        coverage = result["coverage"]
         if outage and self.on_sync_failure:
             try:
                 self.on_sync_failure(self.db_path, shop, run_id, outage)
+            except TaskCancelled:
+                raise
             except Exception:
                 LOG.warning("评价采集暂停通知调用失败")
         if coverage:
-            # Media must be dispatched before waiting for the text classifier.
             self._notify_batch(shop, run_id, coverage)
-            self.process_pending(shop, delivered_batch=run_id)
+            if submit_pending is None:
+                self.process_pending(shop, delivered_batch=run_id)
+            else:
+                submit_pending(shop, run_id)
 
     def _notify_batch(self, shop: str, batch_key: str, coverage: str) -> None:
         if self.on_run_complete:
             try:
                 self.on_run_complete(self.db_path, shop, batch_key, coverage)
+            except TaskCancelled:
+                raise
             except Exception:
                 LOG.warning("评价采集完成通知调用失败")
 
@@ -914,7 +971,8 @@ class ReviewService:
         for (batch_key,) in batches:
             self._notify_batch(shop, batch_key, "complete")
 
-    def process_pending(self, shop: str | None = None, *, delivered_batch: str | None = None) -> None:
+    def process_pending(self, shop: str | None = None, *, delivered_batch: str | None = None,
+                        cancel_check=None, seal_commit=None, progress_cb=None, strict=False) -> dict | None:
         """Drain new committed reviews, never retaining the browser or SQLite write lock."""
         try:
             if shop is None:
@@ -922,48 +980,86 @@ class ReviewService:
                     shops = [name for (name,) in conn.execute("SELECT shop FROM review_sync_state")]
             else:
                 shops = [shop]
+            still_pending = 0
             for name in shops:
+                check_cancel(cancel_check)
                 with _sentiment_lock(self.db_path, name):
+                    check_cancel(cancel_check)
                     self._recover_unqueued_alerts(name, delivered_batch)
-                    self._classify_pending(name)
+                    still_pending += self._classify_pending(name, cancel_check=cancel_check, progress_cb=progress_cb)
+            if seal_commit is not None:
+                seal_commit()
+            if strict:
+                return {"still_pending": still_pending}
+        except TaskCancelled:
+            raise
         except Exception:
+            if strict:
+                raise
             LOG.warning("评价待识别任务失败")
 
-    def _classify_pending(self, shop: str) -> None:
+    def _classify_pending(self, shop: str, *, cancel_check=None, progress_cb=None) -> int:
         # 3 pages contain at most 120 main/append records. Larger backlogs resume
         # on the next collection or review-scene configuration save.
-        for _ in range(8):
+        still_pending = 0
+        for batch_index in range(8):
+            check_cancel(cancel_check)
             runtime = ai.get_review_sentiment_runtime(self.db_path)
             if not runtime["ai_ready"]:
-                return
+                break
+            check_cancel(cancel_check)
             claimed_at = self.clock()
-            claimed = _claim_sentiment(self.db_path, shop, runtime["effective_model"], claimed_at)
-            if not claimed or self._classify_batch(shop, claimed, runtime, claimed_at) is None:
-                return
+            claimed, consumed = _claim_sentiment(self.db_path, shop, runtime["effective_model"], claimed_at)
+            if not consumed:
+                break
+            still_pending += consumed - len(claimed)
+            if not claimed:
+                continue
+            result = self._classify_batch(shop, claimed, runtime, claimed_at)
+            check_cancel(cancel_check)
+            if progress_cb is not None:
+                progress_cb({"current_step": "正在处理待识别评价", "step_done": batch_index + 1, "step_total": 0})
+            if result is None:
+                still_pending += len(claimed)
+                break
+            still_pending += len(claimed) - result["positive"] - result["non_positive"]
+        return still_pending
 
     def _classify_batch(self, shop: str, claimed: list[tuple[sqlite3.Row, str]],
-                        runtime: dict, claimed_at: datetime, *, manual: bool = False) -> dict[str, int] | None:
+                        runtime: dict, claimed_at: datetime, *, manual: bool = False,
+                        seal_commit=None) -> dict[str, int] | None:
         error = None
         try:
             labels = ai.classify_review_sentiment(self.db_path, [text for _, text in claimed], runtime)
-        except ai.ReviewSentimentConfigChanged:
+        except (ai.ReviewSentimentConfigChanged, TaskCancelled) as exc:
             with write_connection(self.db_path, background=True) as conn, immediate_transaction(conn):
                 conn.executemany("""
                     UPDATE watched_reviews SET ai_attempted_at=?, ai_model=?, ai_prompt_version=?
                     WHERE shop=? AND feed_id=? AND rate_type=? AND ai_attempted_at=?
                 """, [(row["ai_attempted_at"], row["ai_model"], row["ai_prompt_version"],
                        shop, row["feed_id"], row["rate_type"], _stamp(claimed_at)) for row, _ in claimed])
+            if isinstance(exc, TaskCancelled):
+                raise
             return None
         except Exception:
             labels, error = {}, "ai_request_failed"
+        cancelled = None
+        if seal_commit is not None:
+            try:
+                seal_commit()
+            except TaskCancelled as exc:
+                # A claimed batch must settle even when stopping before the final write.
+                cancelled = exc
         batch_key = "review-ai-" + uuid.uuid4().hex
         counts = _store_sentiment(self.db_path, shop, batch_key, claimed, labels, error,
                                   self.clock(), claimed_at, manual=manual)
         if counts["notified"] or (labels and not manual):
             self._notify_batch(shop, batch_key, "complete")
+        if cancelled is not None:
+            raise cancelled
         return counts
 
-    def reclassify(self, body: object) -> dict:
+    def validate_reclassify(self, body: object) -> tuple:
         if not isinstance(body, dict) or set(body) - {"shop", "item_id", "limit"}:
             raise ValueError("无效的评价补识别请求字段")
         shop = _key(body.get("shop"), "shop")
@@ -986,15 +1082,22 @@ class ReviewService:
         runtime = ai.get_review_sentiment_runtime(self.db_path)
         if not runtime["ai_ready"]:
             raise ReclassifyRefused("ai_not_configured", "尚未配置「评价情感判定」AI 模型，请先到 AI 配置页绑定模型")
+        return shop, item_id, limit, runtime
+
+    def reclassify(self, body: object, *, cancel_check=None, seal_commit=None, progress_cb=None) -> dict:
+        check_cancel(cancel_check)
+        shop, item_id, limit, runtime = self.validate_reclassify(body)
         lock = _sentiment_lock(self.db_path, shop)
         if not lock.acquire(blocking=False):
             raise ReclassifyRefused("reclassify_busy", "AI 补识别正在进行中，请稍候")
         try:
-            return self._reclassify_pending(shop, item_id, limit, runtime)
+            return self._reclassify_pending(shop, item_id, limit, runtime, cancel_check=cancel_check,
+                                            seal_commit=seal_commit, progress_cb=progress_cb)
         finally:
             lock.release()
 
-    def _reclassify_pending(self, shop: str, item_id: str, limit: int, runtime: dict) -> dict:
+    def _reclassify_pending(self, shop: str, item_id: str, limit: int, runtime: dict, *,
+                            cancel_check=None, seal_commit=None, progress_cb=None) -> dict:
         scope = """
             FROM watched_reviews r JOIN watched_items w USING (shop, item_id)
             WHERE r.shop=? AND w.enabled=1 AND (?='' OR r.item_id=?)
@@ -1011,6 +1114,7 @@ class ReviewService:
         totals = {"positive": 0, "non_positive": 0, "notified": 0}
         offset = 0
         while offset < len(rows):
+            check_cancel(cancel_check)
             claimed_at = self.clock()
             with write_connection(self.db_path, background=True) as conn, immediate_transaction(conn):
                 claimed, consumed = _reserve_sentiment(
@@ -1018,11 +1122,23 @@ class ReviewService:
                 )
             offset += consumed
             if claimed:
-                result = self._classify_batch(shop, claimed, runtime, claimed_at, manual=True)
+                result = self._classify_batch(
+                    shop, claimed, runtime, claimed_at, manual=True,
+                    seal_commit=seal_commit if offset >= len(rows) else None,
+                )
                 if result is None:
+                    check_cancel(cancel_check)
                     break
+                if offset >= len(rows):
+                    seal_commit = None
                 for key, count in result.items():
                     totals[key] += count
+            if offset < len(rows):
+                check_cancel(cancel_check)
+            if progress_cb is not None:
+                progress_cb({"current_step": "正在补识别评价", "step_done": offset, "step_total": len(rows)})
+        if seal_commit is not None:
+            seal_commit()
 
         with read_connection(self.db_path) as conn:
             conn.execute("BEGIN")
@@ -1044,9 +1160,12 @@ class ReviewService:
         return {"ok": True, "shop": shop, "scanned": len(rows), "classified": classified, **totals,
                 "still_pending": still_pending, "remaining_pending": remaining_pending, "message": message}
 
-    def _collect(self, shop: str, run_id: str, start_state: sqlite3.Row) -> str:
-        with read_connection(self.db_path) as conn:
+    def _collect(self, shop: str, run_id: str, start_state: sqlite3.Row, *,
+                 expected=None, cancel_check=None, seal_commit=None) -> str:
+        check_cancel(cancel_check)
+        with read_connection(self.db_path, row_factory=sqlite3.Row) as conn:
             conn.execute("BEGIN")
+            self._verify_token(conn, shop, expected)
             binding = _read_binding(conn, shop)
             if (binding is None or not _valid_key(binding.instance_id)
                     or not _valid_key(binding.tenant_id or binding.uid)):
@@ -1055,10 +1174,12 @@ class ReviewService:
                 _require_single_shop(conn, shop)
         anchors = {tuple(key) for key in json.loads(start_state["anchors_json"])}
         with self.transport_factory(binding) as transport:
-            result = _scan(transport, binding, anchors, start_state["baseline_at"] is not None)
+            result = _scan(transport, binding, anchors, start_state["baseline_at"] is not None,
+                           cancel_check=cancel_check)
 
         at = self.clock()
         now = _stamp(at)
+        check_cancel(cancel_check)
         with write_connection(self.db_path, background=True, row_factory=sqlite3.Row) as conn, immediate_transaction(conn):
             if _read_binding(conn, shop) != binding:
                 raise ReviewFailure("binding_changed")
@@ -1067,6 +1188,8 @@ class ReviewService:
             state = _state(conn, shop)
             if state["config_generation"] != start_state["config_generation"]:
                 raise ReviewFailure("config_changed")
+            if seal_commit is not None:
+                seal_commit()
             _persist_reviews(conn, state, result, run_id, at)
             complete = result.coverage == "complete"
             save_anchors = complete or (not anchors and result.coverage == "coverage_gap")
@@ -1097,7 +1220,7 @@ class ReviewService:
                         return code
         return None
 
-    def scheduler_tick(self, now: datetime) -> None:
+    def scheduler_tick(self, now: datetime, *, submit=None) -> None:
         local = now.astimezone(CN)
         if not 25 <= local.minute <= 29:
             return
@@ -1111,7 +1234,9 @@ class ReviewService:
             """, (slot,)).fetchall()
         for (shop,) in shops:
             try:
-                if self.start(shop, slot=slot):
+                if submit is not None:
+                    submit(shop, slot=slot)
+                elif self.start(shop, slot=slot):
                     return
             except BindingRequired:
                 # 绑定在查询与受理之间被删掉：跳过这家店，别打断其他店的调度。
@@ -1130,14 +1255,17 @@ def review_scheduler_enabled(env: Mapping[str, str] = os.environ) -> bool:
             and env.get("MIAO_ENABLE_HOURLY_SCHEDULER", "").strip().lower() not in off)
 
 
-def start_review_scheduler(service: ReviewService, stop_event: threading.Event) -> None:
+def start_review_scheduler(service: ReviewService, stop_event: threading.Event, *, submit=None) -> None:
     if not review_scheduler_enabled():
         return
 
     def loop() -> None:
         while not stop_event.wait(20):
             try:
-                service.scheduler_tick(datetime.now(CN))
+                if submit is None:
+                    service.scheduler_tick(datetime.now(CN))
+                else:
+                    service.scheduler_tick(datetime.now(CN), submit=submit)
             except Exception:
                 LOG.warning("评价采集调度失败")
 

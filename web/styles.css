@@ -49,8 +49,187 @@ html, body {
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Microsoft YaHei", sans-serif;
   background: var(--bg); color: var(--text); font-size: 13px; line-height: 1.5;
 }
+body { height: auto; min-height: 100%; }
 
 .app-shell { display: flex; min-height: 100vh; }
+
+#taskBar {
+  height: 38px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+#taskBar[data-state="active"] {
+  background: var(--blue-soft);
+  border-color: color-mix(in srgb, var(--accent-2) 35%, var(--border));
+  box-shadow: var(--shadow);
+}
+#taskBar[data-state="paused"] { background: var(--amber-soft); border-color: var(--amber); }
+#taskBar[data-state="failed"], #taskBar[data-error-visible="true"] {
+  background: var(--red-soft);
+  border-color: var(--red);
+}
+#taskBar button, #taskDetail button {
+  font: inherit;
+  color: var(--text);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 3px 8px;
+  cursor: pointer;
+}
+#taskBar button:disabled, #taskDetail button:disabled { opacity: .55; cursor: default; }
+#taskBar button:focus-visible, #taskDetail :is(button, summary, h2):focus-visible {
+  outline: 2px solid var(--accent-2);
+  outline-offset: 1px;
+}
+#taskBar #taskToggle {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  text-align: left;
+  background: transparent;
+  border-color: transparent;
+  padding-inline: 4px 6px;
+}
+#taskToggle .task-chevron {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  margin-inline-start: auto;
+  color: var(--muted);
+  transition: transform .15s ease;
+}
+.task-chevron::before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  border: solid currentColor;
+  border-width: 0 2px 2px 0;
+  transform: translateY(-2px) rotate(45deg);
+}
+#taskToggle[aria-expanded="true"] .task-chevron { transform: rotate(180deg); }
+#taskBar [data-name] { max-width: 280px; font-weight: 650; }
+#taskBar #taskToggle > span:not(.task-chevron) {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+#taskPause { flex: none; }
+#taskBar [data-stage], #taskBar[data-state="idle"] [data-status] { color: var(--muted); }
+#taskBar [data-offline] { order: -1; color: var(--amber); }
+#taskBar [data-control-error] { order: -2; flex: 1 1 42%; font-weight: 650; }
+#taskBar :is([data-control-error], [data-failed]), #taskDetail [data-outcome="failed"] {
+  background: var(--red-soft);
+  color: var(--red);
+  border-radius: 12px;
+  padding: 0 7px;
+}
+#taskBar progress, #taskDetail progress { accent-color: var(--accent-2); min-width: 22px; width: 90px; height: 9px; }
+#taskBar progress { margin: 0; }
+#taskBar .task-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+#taskDetail {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  right: 0;
+  z-index: 30;
+  width: 100%;
+  max-height: min(480px, 60vh, calc(100vh - var(--task-detail-offset, 84px)));
+  max-height: min(480px, 60dvh, calc(100dvh - var(--task-detail-offset, 84px)));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+  padding: 12px 16px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  box-shadow: 0 10px 28px rgb(0 0 0 / .2);
+}
+#taskDetail > section { padding: 10px 0; border-top: 1px solid var(--border); }
+#taskDetail h2, #taskDetail h3, #taskDetail p { margin: 0; }
+#taskDetail h2 { font-size: 17px; }
+#taskDetail h3 { font-size: 14px; }
+#taskDetail p, #taskDetail .task-hint, #taskDetail .task-shop, #taskDetail .task-source { color: var(--muted); }
+#taskDetail [data-note], #taskDetail [data-error] { margin: 6px 0; }
+#taskDetail [data-error] { color: var(--red); overflow-wrap: anywhere; }
+#taskDetail .task-section-head, #taskDetail .task-row-title, #taskDetail .task-actions, #taskDetail .task-stats {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 8px;
+}
+#taskDetail .task-section-head { justify-content: space-between; margin: 0 0 6px; }
+#taskDetail [data-confirm] { margin: 6px 0; color: var(--amber); }
+#taskDetail .task-row {
+  display: grid;
+  min-width: 0;
+  gap: 5px;
+  margin: 6px 0;
+  padding: 8px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+#taskDetail .task-tag {
+  border-radius: 12px;
+  padding: 0 7px;
+  background: var(--blue-soft);
+  color: var(--accent-2);
+}
+#taskDetail [data-outcome="partial"] { background: var(--amber-soft); color: var(--amber); }
+#taskDetail .task-elapsed { font-variant-numeric: tabular-nums; color: var(--muted); }
+#taskDetail details { color: var(--muted); }
+#taskDetail summary { cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#taskDetail pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 180px; overflow: auto; margin: 4px 0; }
+#taskBar [hidden], #taskDetail[hidden], #taskDetail [hidden] { display: none; }
+@media (max-width: 1280px) {
+  #taskBar [data-name] { max-width: 210px; }
+}
+@media (max-width: 760px) {
+  #taskBar { padding-inline: 6px; }
+  #taskBar #taskToggle { gap: 5px; padding-inline: 4px; }
+  #taskBar [data-stage] { max-width: 135px; }
+  #taskBar[data-error-visible="true"] :is([data-status], [data-stage], [data-percent], [data-extra], progress) {
+    display: none;
+  }
+}
+@media (max-width: 480px) {
+  #taskBar [data-name] { max-width: 85px; }
+  #taskBar [data-stage] { max-width: 85px; }
+  #taskBar progress { width: 40px; }
+  #taskBar[data-error-visible="true"] :is([data-name], [data-offline]) { display: none; }
+  #taskDetail .task-source { display: none; }
+}
+@media (max-width: 375px) {
+  #taskBar [data-name] { max-width: 54px; }
+  #taskBar [data-stage] { max-width: 62px; }
+  #taskDetail { padding-inline: 8px; }
+}
+@media (max-width: 320px) {
+  #taskBar { gap: 2px; }
+  #taskBar #taskToggle { gap: 3px; }
+  #taskBar progress { width: 26px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  #taskBar *, #taskDetail * { transition: none; animation: none; }
+}
 
 .sidebar {
   width: 224px; flex: 0 0 224px;
@@ -93,11 +272,32 @@ html, body {
 .topbar {
   background: var(--surface); border-bottom: 1px solid var(--border);
   padding: 12px 20px; display: flex; flex-wrap: wrap; align-items: center;
-  justify-content: space-between; gap: 12px; position: sticky; top: 0; z-index: 10;
+  justify-content: space-between; gap: 12px; position: sticky; top: 0; z-index: 30;
 }
-.topbar-left { display: flex; align-items: center; gap: 10px; }
+.topbar-left { display: flex; align-items: center; gap: 10px; flex: 0 0 auto; max-width: 100%; }
 .topbar h1 { margin: 0; font-size: 17px; font-weight: 700; }
-.topbar-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.topbar-task-slot {
+  position: relative;
+  flex: 1 1 320px;
+  min-width: 220px;
+  max-width: 620px;
+  margin: 0 auto;
+}
+.topbar-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; flex: 0 0 auto; max-width: 100%; }
+@media (min-width: 761px) {
+  .topbar:has(#historyDateControls:not(.hidden)) .topbar-task-slot { flex-basis: 220px; }
+  .topbar-controls:has(#historyDateControls:not(.hidden)) {
+    flex-wrap: nowrap;
+    max-width: min(100%, 580px);
+  }
+  #historyDateControls { min-width: 0; gap: 6px; }
+  #historyDateControls .pill { padding-inline: 6px; }
+  #historyDateControls .date-input { gap: 4px; padding-inline: 5px; }
+  .topbar-controls > .btn { flex: none; }
+}
+@media (max-width: 760px) {
+  .topbar-task-slot { flex: 1 0 100%; min-width: 0; max-width: none; order: 3; }
+}
 
 .preset-group { display: inline-flex; background: var(--surface-2); padding: 2px; border-radius: 8px; }
 .pill {
@@ -619,59 +819,6 @@ table.hourly-main-table td.col-group-start {
   margin-top: 8px;
 }
 .settings-kv strong {
-  color: var(--text);
-}
-
-/* Live Sync Progress Panel */
-.sync-panel {
-  background: var(--surface);
-  border-bottom: 1px solid var(--border);
-  padding: 10px 20px 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-.sync-panel-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-.sync-panel-left {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  font-size: 12.5px;
-}
-.sync-progress-track {
-  height: 6px;
-  background: var(--surface-2);
-  border-radius: 999px;
-  overflow: hidden;
-}
-.sync-progress-fill {
-  height: 100%;
-  background: var(--accent);
-  border-radius: 999px;
-  transition: width 0.25s ease;
-}
-.sync-progress-fill.ok { background: var(--green); }
-.sync-progress-fill.partial { background: var(--amber); }
-.sync-progress-fill.error { background: var(--red); }
-.sync-log-box {
-  margin: 0;
-  padding: 8px 10px;
-  background: var(--surface-2);
-  border: 1px solid var(--border);
-  border-radius: 7px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 11px;
-  line-height: 1.45;
-  max-height: 120px;
-  overflow-y: auto;
-  white-space: pre-wrap;
   color: var(--text);
 }
 
@@ -1527,20 +1674,20 @@ tbody tr.row-selected { background: var(--accent-soft) !important; }
   .auth-account-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 640px) {
-  .app-shell:has(:is(#authView, #aiConfigView)) { flex-direction: column; }
-  .app-shell:has(:is(#authView, #aiConfigView)) .sidebar {
+  .app-shell { flex-direction: column; }
+  .sidebar {
     position: static; width: auto; height: auto; flex: none; gap: 8px;
     padding: 8px 12px; border-right: 0; border-bottom: 1px solid var(--border);
   }
-  .app-shell:has(:is(#authView, #aiConfigView)) :is(.brand, .sidebar-footer .meta-line) { display: none; }
-  .app-shell:has(:is(#authView, #aiConfigView)) .nav { flex-direction: row; align-items: flex-start; overflow-x: auto; margin: 0; }
-  .app-shell:has(:is(#authView, #aiConfigView)) :is(.nav-item, .nav-group) { flex: none; white-space: nowrap; }
-  .app-shell:has(:is(#authView, #aiConfigView)) .nav-group { order: 1; flex-direction: row; }
-  .app-shell:has(:is(#authView, #aiConfigView)) .nav-sub { flex-direction: row; margin: 0; padding: 0; border: 0; }
-  .app-shell:has(:is(#authView, #aiConfigView)) .sidebar-footer { flex-direction: row; gap: 4px; padding: 0; border: 0; }
-  .app-shell:has(:is(#authView, #aiConfigView)) .sidebar-footer .btn { width: auto; flex: 1; }
+  .sidebar :is(.brand, .meta-line) { display: none; }
+  .sidebar .nav { flex-direction: row; align-items: flex-start; overflow-x: auto; margin: 0; }
+  .sidebar :is(.nav-item, .nav-group) { flex: none; white-space: nowrap; }
+  .sidebar .nav-group { order: 1; flex-direction: row; }
+  .sidebar .nav-sub { flex-direction: row; margin: 0; padding: 0; border: 0; }
+  .sidebar-footer { flex-direction: row; gap: 4px; padding: 0; border: 0; }
+  .sidebar-footer .btn { width: auto; flex: 1; }
   .app-shell:has(:is(#authView, #aiConfigView)) .content { padding: 12px 12px 24px; }
-  .app-shell:has(:is(#authView, #aiConfigView)) .topbar { padding: 8px 12px; }
+  .topbar { padding: 8px 12px; }
   .auth-account-grid, .auth-choice-grid, .auth-preset-grid { grid-template-columns: minmax(0, 1fr); }
 }
 

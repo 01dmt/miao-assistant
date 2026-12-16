@@ -519,12 +519,32 @@ class ReviewTests(unittest.TestCase):
         self.run_fetch()
         with patch.object(ai, "classify_review_sentiment", side_effect=TimeoutError) as classify:
             self.configure_review_ai()
-            self.service.process_pending("shop-a")
+            self.assertEqual(self.service.process_pending("shop-a", strict=True), {"still_pending": 1})
             self.service.process_pending("shop-a")
         classify.assert_called_once()
         self.assertEqual(self.sql("SELECT sentiment, ai_error_code FROM watched_reviews WHERE feed_id='pending'"),
                          [("pending", "ai_request_failed")])
         self.assertEqual(self.events(), [])
+
+    def test_final_manual_batch_seals_before_storing_results(self):
+        self.configure_review_ai()
+        self.seed_pending("pending")
+        events = []
+        store = reviews._store_sentiment
+
+        def classify(*args):
+            events.append("classify")
+            return {0: "positive"}
+
+        def persist(*args, **kwargs):
+            events.append("persist")
+            return store(*args, **kwargs)
+
+        with patch.object(ai, "classify_review_sentiment", side_effect=classify), \
+             patch.object(reviews, "_store_sentiment", side_effect=persist):
+            self.service.reclassify({"shop": "shop-a"}, seal_commit=lambda: events.append("seal"))
+        self.assertEqual(events[:3], ["classify", "seal", "persist"])
+        self.assertEqual(self.sql("SELECT sentiment FROM watched_reviews"), [("positive",)])
 
     def test_approval_during_ai_request_prevents_alert_creation(self):
         self.enable()

@@ -3,12 +3,86 @@ const fs = require("node:fs");
 const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
+require("./test_task_frontend.cjs");
 
 const source = fs.readFileSync(path.join(__dirname, "../web/app.js"), "utf8");
 const normal = {
   pay_amt: 1000, ztc_spend: 100, ztc_gmv: 400, crowd_spend: 100, crowd_gmv: 100,
 };
 const link = (item_id, rows) => ({ item_id, title: item_id, rows });
+
+test("task submissions use the queue header, and terminal notifications leave the active view intact", async () => {
+  const events = new Map();
+  const taskErrors = [];
+  let refreshes = 0;
+  let rejectSubmission = false;
+  const fixture = app({
+    interactiveDom: true,
+    appWindow: {
+      addEventListener: (type, fn) => events.set(type, fn),
+      MiaoTasks: { refresh: () => refreshes++, clearError() {}, reportError: (...args) => taskErrors.push(args) },
+    },
+    reviews: { items: [], counts: { total: 0 } },
+    fetchOverride: ({ endpoint, method }) => {
+      if (method !== "POST") return null;
+      assert.ok(["/api/sync/trigger", "/api/sync/backfill_daily", "/api/reviews/fetch",
+        "/api/reviews/reclassify"].includes(endpoint));
+      return { ok: true, status: 200, json: async () => rejectSubmission
+        ? { accepted: false, message: "任务未受理" }
+        : { accepted: true, task_id: endpoint, queued: true } };
+    },
+  });
+  fixture.state.shop = "测试店";
+  fixture.state.tab = "watched_reviews";
+  await Promise.all([fixture.triggerSync("watched_hourly"), fixture.triggerSync("watched_hourly")]);
+  assert.equal(fixture.requests.length, 1);
+  await fixture.triggerDailyBackfillDates(["2026-12-14"]);
+  await fixture.triggerReviewsFetch();
+  await fixture.triggerReviewsReclassify();
+  assert.equal(refreshes, 4);
+  assert.ok(fixture.requests.every((request) => request.headers["X-Miao-Queue"] === "1"));
+  assert.equal(fixture.state.reviewsFetching, false);
+  assert.equal(fixture.state.reviewsReclassifying, false);
+  assert.equal(fixture.pendingTimers.filter((timer) => timer.ms === 2000).length, 0);
+  rejectSubmission = true;
+  await fixture.triggerSync("watched_hourly");
+  assert.equal(refreshes, 5);
+  assert.deepEqual(taskErrors, [["任务未受理", "触发采集失败"]]);
+
+  const root = fixture.node("viewRoot");
+  root.innerHTML = '<input value="编辑中">';
+  const before = fixture.html();
+  const requestsBefore = fixture.requests.length;
+  events.get("miao:tasks-terminal")();
+  events.get("miao:tasks-terminal")();
+  assert.equal(fixture.pendingTimers.filter((timer) => timer.ms === 400).length, 1);
+  await fixture.flushNextTimer(400);
+  assert.equal(fixture.html(), before);
+  assert.deepEqual(fixture.requests.slice(requestsBefore).map((request) => request.endpoint), ["/api/reviews"]);
+  assert.match(fixture.toasts.at(-1).html, /有新任务结果，可点刷新查看/);
+});
+
+test("review submission releases the current shop's controls after the shop changes", async () => {
+  let respond;
+  const fixture = app({
+    interactiveDom: true,
+    appWindow: { addEventListener() {}, MiaoTasks: { refresh() {}, clearError() {} } },
+    reviews: { items: [], counts: { total: 0 } },
+    fetchOverride: ({ endpoint, method }) => {
+      if (endpoint !== "/api/reviews/fetch" || method !== "POST") return null;
+      return new Promise((resolve) => { respond = resolve; });
+    },
+  });
+  fixture.state.shop = "A";
+  fixture.state.tab = "watched_reviews";
+  const request = fixture.triggerReviewsFetch();
+  assert.match(fixture.html(), /id="reviewsRefreshBtn" disabled/);
+  fixture.state.shop = "B";
+  respond({ ok: true, status: 202, json: async () => ({ accepted: true, task_id: "from-a", queued: true }) });
+  await request;
+  assert.equal(fixture.state.reviewsFetching, false);
+  assert.match(fixture.html(), /id="reviewsRefreshBtn"\s*>/);
+});
 
 function decodeHtml(str) {
   return String(str ?? "")
@@ -198,6 +272,7 @@ function app({
   interactiveDom = false,
   clipboard = null,
   execCommand = null,
+  appWindow,
 } = {}) {
   const nodes = new Map();
   const node = (id) => {
@@ -227,6 +302,7 @@ function app({
   MockURL.createObjectURL = (blob) => { pendingBlob = blob; return "blob:report"; };
   MockURL.revokeObjectURL = noOp;
   const context = vm.createContext({
+    ...(appWindow ? { window: appWindow } : {}),
     Blob,
     URLSearchParams,
     URL: MockURL,
@@ -282,7 +358,7 @@ function app({
     async fetch(url, opts = {}) {
       const endpoint = url.split("?")[0];
       const parsedBody = opts.body ? JSON.parse(opts.body) : undefined;
-      requests.push({ url, endpoint, method: opts.method || "GET", body: parsedBody });
+      requests.push({ url, endpoint, method: opts.method || "GET", body: parsedBody, headers: opts.headers });
       if (fetchOverride) {
         const custom = await fetchOverride({ url, endpoint, method: opts.method || "GET", body: parsedBody });
         if (custom) return custom;
@@ -327,6 +403,8 @@ function app({
     "calculateReportPaidMetrics",
     "renderSimpleBarChart",
     "postJson",
+    "triggerSync",
+    "triggerDailyBackfillDates",
     "showToast",
     "hideToast",
     "bindImeSearchInput",
