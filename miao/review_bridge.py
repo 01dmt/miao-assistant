@@ -30,7 +30,7 @@ import uuid
 
 from .collection_lock import try_acquire_file_lock
 from .reviews import (
-    Identity, LOGIN_CODES, MAX_PAGES, PAGE_SIZE, PageReply, ReviewFailure, RISK_CODES, ShopBinding,
+    Identity, LOGIN_CODES, PAGE_SIZE, PageReply, ReviewFailure, RISK_CODES, ShopBinding,
     _valid_key, _verify_identity,
 )
 
@@ -75,7 +75,7 @@ def _supported(version: str, minimum: tuple = _MIN_VERSION) -> bool:
 
 
 def _list_job(current: int, token: str, timestamp: str) -> dict:
-    if type(current) is not int or not 1 <= current <= MAX_PAGES:
+    if type(current) is not int or current != 1:
         raise ValueError("无效的评价页码")
     data = _json({"jsonBody": _json({
         "pageType": "rateWait4PC", "pagination": {"current": current, "pageSize": PAGE_SIZE},

@@ -2798,6 +2798,12 @@ ol.ai-details-body { padding-inline-start: 36px; }
   background: var(--surface);
   opacity: 0.82;
 }
+/* 非 normal 订单（已排除 / 待补单号）不保留待办强调色，只保留中性卡片和名单状态。 */
+.review-card.is-order-excluded,
+.review-card.is-order-awaiting {
+  border-left-width: 1px;
+  border-left-color: var(--border);
+}
 .badge.review-badge-media-nonpos {
   background: linear-gradient(135deg, rgba(249, 115, 22, 0.16) 0%, rgba(220, 38, 38, 0.16) 100%);
   color: #c2410c;
@@ -3014,12 +3020,21 @@ ol.ai-details-body { padding-inline-start: 36px; }
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+  min-width: 0;
+}
+.review-foot-meta > span {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 .review-order-no {
   font-family: ui-monospace, Menlo, Consolas, monospace;
   font-size: 11.5px;
   color: var(--text);
   font-variant-numeric: tabular-nums;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-all;
 }
 .review-copy-btn {
   padding: 3px 9px;
@@ -3309,6 +3324,377 @@ ol.ai-details-body { padding-inline-start: 36px; }
   flex-shrink: 0;
   white-space: nowrap;
 }
+
+/* 订单排除名单与订单状态（已排除 / 待补单号） */
+.reviews-exclusions-btn {
+  white-space: nowrap;
+}
+.review-order-status-badge {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.review-order-status-badge.is-excluded {
+  background: var(--surface-2);
+  color: var(--muted);
+  border: 1px solid var(--border);
+}
+.review-order-status-badge.is-awaiting {
+  background: var(--amber-soft);
+  color: var(--amber);
+  border: 1px solid rgba(217, 119, 6, 0.28);
+}
+.review-order-status-hint {
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.reviews-order-status-hint {
+  padding: 7px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.review-exclusions-dialog {
+  width: min(94vw, 580px);
+  max-height: 90vh;
+}
+.review-exclusions-close-icon {
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  font-size: 20px;
+  line-height: 1;
+}
+.review-exclusions-body {
+  overflow-y: auto;
+  max-height: calc(90vh - 122px);
+  gap: 12px;
+  min-width: 0;
+}
+.review-exclusions-policy {
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.review-exclusions-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.review-exclusions-label {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text);
+}
+.review-exclusions-input {
+  width: 100%;
+  min-height: 92px;
+  box-sizing: border-box;
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12.5px;
+  line-height: 1.5;
+  resize: vertical;
+}
+.review-exclusions-input:focus {
+  outline: 2px solid var(--accent-2);
+  outline-offset: 1px;
+}
+.review-exclusions-hint {
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.review-exclusions-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.review-exclusions-feedback {
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid transparent;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.review-exclusions-feedback.is-error {
+  background: var(--red-soft);
+  color: var(--red);
+  border-color: rgba(220, 38, 38, 0.25);
+}
+.review-exclusions-feedback.is-success {
+  background: var(--green-soft);
+  color: var(--green);
+  border-color: rgba(5, 150, 105, 0.24);
+}
+.review-exclusions-retry {
+  margin-left: 8px;
+  padding: 3px 9px;
+  font-size: 11.5px;
+}
+.review-exclusions-list-section {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+}
+.review-exclusions-list-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text);
+}
+.review-exclusions-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 240px;
+  overflow-y: auto;
+}
+.review-exclusions-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  padding: 7px 9px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--surface-2);
+}
+.review-exclusions-id {
+  min-width: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12.5px;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-all;
+  user-select: all;
+}
+.review-exclusions-remove-btn {
+  flex-shrink: 0;
+  padding: 3px 9px;
+  font-size: 11.5px;
+}
+.review-exclusions-empty,
+.review-exclusions-loading {
+  padding: 12px;
+  border: 1px dashed var(--border);
+  border-radius: 10px;
+  text-align: center;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+/* 评价页 · 商品优劣势 */
+.review-switch-product {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0;
+  padding: 0;
+  overflow: hidden;
+}
+.review-switch-pick, .review-context-entry {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  padding: 10px 12px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+}
+.review-switch-pick:focus-visible, .review-context-entry:focus-visible {
+  outline: 2px solid var(--accent-2);
+  outline-offset: -3px;
+  border-radius: 8px;
+}
+.review-context-entry {
+  flex: 1;
+  border-top: 1px solid var(--border);
+  min-height: 40px;
+  padding-block: 7px;
+  font-size: 12px;
+}
+.review-context-entry:hover { background: var(--blue-soft); }
+.review-context-add, .review-context-edit { color: var(--accent-2); font-weight: 600; flex: none; }
+.review-context-lines { flex: 1; min-width: 0; display: grid; gap: 3px; }
+.review-context-line { display: flex; min-width: 0; align-items: center; gap: 6px; }
+.review-context-line b { color: var(--muted); flex: none; font-size: 11px; }
+.review-context-line > span { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+@media (max-width: 640px) {
+  .review-context-entry { min-height: 44px; }
+}
+.review-product-context-dialog {
+  width: min(94vw, 580px);
+  max-height: 90vh;
+}
+.review-product-context-close-icon {
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  font-size: 20px;
+  line-height: 1;
+}
+.review-product-context-body {
+  overflow-y: auto;
+  max-height: calc(90vh - 122px);
+  gap: 12px;
+  min-width: 0;
+}
+.review-product-context-policy {
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.review-product-context-empty,
+.review-product-context-loading {
+  padding: 12px;
+  border: 1px dashed var(--border);
+  border-radius: 10px;
+  text-align: center;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--muted);
+}
+.review-product-context-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+.review-product-context-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.review-product-context-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.review-product-context-label {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text);
+}
+.review-product-context-select {
+  width: 100%;
+  min-width: 0;
+  height: 34px;
+  background: var(--surface);
+  color: var(--text);
+}
+.review-product-context-note,
+.review-product-context-hint {
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.review-product-context-textarea {
+  width: 100%;
+  min-width: 0;
+  min-height: 84px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 12.5px;
+  line-height: 1.55;
+  resize: vertical;
+}
+.review-product-context-textarea:focus {
+  outline: 2px solid var(--accent-2);
+  outline-offset: 1px;
+}
+.review-product-context-textarea:disabled,
+.review-product-context-select:disabled {
+  background: var(--surface-2);
+  color: var(--muted);
+  cursor: not-allowed;
+  opacity: 0.8;
+}
+.review-product-context-count {
+  font-size: 11.5px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.review-product-context-count.is-over {
+  color: var(--red);
+  font-weight: 700;
+}
+.review-product-context-feedback {
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid transparent;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.review-product-context-feedback.is-error {
+  background: var(--red-soft);
+  color: var(--red);
+  border-color: rgba(220, 38, 38, 0.25);
+}
+.review-product-context-feedback.is-success {
+  background: var(--green-soft);
+  color: var(--green);
+  border-color: rgba(5, 150, 105, 0.24);
+}
+.review-product-context-retry {
+  margin-left: 8px;
+  padding: 3px 9px;
+  font-size: 11.5px;
+}
+
 /* 760 窄屏：评价状态栏分隔竖线在折行端会孤零零留在行首，窄屏直接隐藏更干净 */
 @media (max-width: 760px) {
   .app-shell:has(.reviews-status-bar) .reviews-status-divider { display: none; }
@@ -3392,3 +3778,74 @@ ol.ai-details-body { padding-inline-start: 36px; }
   .app-shell:has(.reviews-status-bar) .reviews-status-nonpos,
   .app-shell:has(.reviews-status-bar) .reviews-status-media-review { font-size: 12px; }
 }
+@media (max-width: 640px) {
+  .review-exclusions-dialog {
+    width: calc(100vw - 20px);
+    max-height: 92vh;
+  }
+  .review-exclusions-body {
+    max-height: calc(92vh - 112px);
+    padding: 12px;
+  }
+  .review-exclusions-actions {
+    width: 100%;
+  }
+  .review-exclusions-actions .btn {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+  .review-exclusions-item {
+    align-items: flex-start;
+  }
+  .reviews-order-status-hint {
+    font-size: 11.5px;
+  }
+  .review-foot-meta {
+    width: 100%;
+  }
+  .review-foot-meta > span {
+    width: 100%;
+  }
+}
+@media (max-width: 640px) {
+  .review-product-context-dialog {
+    width: calc(100vw - 20px);
+    max-height: 92vh;
+  }
+  .review-product-context-body {
+    max-height: calc(92vh - 112px);
+    padding: 12px;
+  }
+  .review-product-context-dialog .review-confirm-dialog-foot {
+    padding: 10px 12px;
+  }
+  .review-product-context-dialog .review-confirm-dialog-foot .btn {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+  .review-product-context-textarea {
+    min-height: 88px;
+    font-size: 13px;
+  }
+  .review-product-context-select {
+    font-size: 13px;
+  }
+}
+
+.sync-review-account {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px;
+  scroll-margin-top: 80px;
+}
+.sync-review-account .card-title { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.sync-review-account .card-sub { margin-top: 4px; }
+.review-interval { display: inline-flex; align-items: center; gap: 8px; }
+.review-interval input {
+  width: 68px; border: 1px solid var(--border); background: var(--surface); color: var(--text);
+  border-radius: 7px; padding: 5px 4px; font: inherit; text-align: center;
+}
+.review-interval .btn { padding: 5px 9px; font-size: 12px; }
+button.reviews-binding-pill {
+  background: var(--blue-soft); border: 1px solid transparent; color: var(--accent-2);
+  padding: 3px 8px; border-radius: 7px; cursor: pointer; font: inherit;
+}
+button.reviews-binding-pill:hover { border-color: var(--accent-2); }

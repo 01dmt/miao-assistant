@@ -141,7 +141,7 @@ class RequestPathTests(unittest.TestCase):
     def test_signature_matches_public_mtop_algorithm(self):
         # md5(token & ts & appKey & data); pin against an independent computation.
         import hashlib
-        job = tb.detail_job("987300935579", 2, "sampleToken", "1730000000000")
+        job = tb.detail_job("987300935579", 1, "sampleToken", "1730000000000")
         from urllib.parse import parse_qs, urlsplit
         q = parse_qs(urlsplit(job["url"]).query)
         data = q["data"][0]
@@ -152,7 +152,7 @@ class RequestPathTests(unittest.TestCase):
         for bad in ("", "abc", "x" * 40, "123456789012345678901", "934622231301\n", 934622231301):
             with self.assertRaises(ValueError):
                 tb.detail_job(bad, 1, "t", "1730000000000")
-        for page in (0, 3, True, "1"):
+        for page in (0, 2, 3, True, "1"):
             with self.assertRaises(ValueError):
                 tb.detail_job("934622231301", page, "t", "1730000000000")
 
@@ -258,15 +258,6 @@ class ParsingTests(unittest.TestCase):
         with self.assertRaises(reviews.ReviewFailure) as ctx:
             scan([token_reply(), reply(text=mtop(page_data([good, bad], total=2)))], ["1001"])
         self.assertEqual(ctx.exception.code, "fetch_failed")
-
-    def test_repeated_page_two_is_rejected(self):
-        """第二页重复第一页的 feed → 不再算作新的 20 条（旧 bug：seen 是元组查不到）。"""
-        rows = [rate_row(f"f{n}", t=1730000000000 + n) for n in range(20)]
-        _, result = scan([token_reply(),
-                          reply(text=mtop(page_data(rows, total=40, current=1))),
-                          reply(text=mtop(page_data(rows, total=40, current=2)))], ["1001"])
-        self.assertEqual(result.coverage, "complete")
-        self.assertEqual(len(result.reviews), 20)   # page-2 duplicates not double counted
 
 
 class V6ShapeTests(unittest.TestCase):
@@ -572,25 +563,21 @@ class ErrorHandlingTests(unittest.TestCase):
             scan([token_reply(), reply(status=500)], ["1001"])
         self.assertEqual(ctx.exception.code, "fetch_failed")
 
-    def test_hot_item_valid_page1_is_complete_even_when_page2_is_unavailable(self):
-        """最新页语义：page 1 (最新页) 有效即 complete；第 2 页只是可选附加，坏了不算失败。"""
-        # i1: 单页 1 条 complete; i2: 热门商品 page1 满 20 条，page2 返回非 JSON -> 仍 complete
-        rows_i1 = [rate_row("1001-f")]
-        rows_i2 = [rate_row(f"1002-{n}", t=1730000000000 + n) for n in range(20)]
+    def test_full_first_page_goes_directly_to_next_item(self):
+        rows = [rate_row(f"1001-{n}", t=1730000000000 + n, auction_num_id="1001") for n in range(20)]
         script = [token_reply(),
-                  reply(text=mtop(page_data(rows_i1, total=1))),
-                  reply(text=mtop(page_data(rows_i2, total=40, current=1))),
-                  reply(text='not json')]
-        _, result = scan(script, ["1001", "1002"])
+                  reply(text=mtop(page_data(rows, total=40, has_next=True))),
+                  reply(text=mtop(page_data([rate_row("other", auction_num_id="1002")])))]
+        fake, result = scan(script, ["1001", "1002"])
+        self.assertEqual(len(fake.calls), 3)  # token and one page per item
         self.assertEqual(result.coverage, "complete")
-        self.assertIn(("1001", "1001-f"), result.anchors)
-        self.assertEqual(result.anchors[1], ("1002", "1002-19"))
-        self.assertTrue(result.scanned_first_page)
+        self.assertEqual(result.anchors[0], ("1001", "1001-19"))
+        self.assertEqual(result.anchors[-1], ("1002", "other"))
+        self.assertEqual(len(result.reviews), 21)
 
     def test_hot_item_page1_invalid_is_failed_not_complete(self):
-        """page 1（最新页）无效即该商品 failed，不因 page2 有效而掩盖。"""
+        """最新页无效即该商品 failed。"""
         rows_i1 = [rate_row("1001-f")]
-        good = [rate_row(f"1002-{n}", t=1730000000000 + n) for n in range(20)]
         script = [token_reply(),
                   reply(text=mtop(page_data(rows_i1, total=1))),
                   reply(text="not json")]
@@ -598,16 +585,15 @@ class ErrorHandlingTests(unittest.TestCase):
         self.assertEqual(result.coverage, "partial")
         self.assertEqual([r.source["item_id"] for r in result.reviews], ["1001"])
 
-    def test_hot_item_page2_valid_extends_reviews(self):
-        """page1 满页且 total>20 时顺带读 page2，把更多新评带回来（仍 complete）。"""
-        p1 = [rate_row(f"1002-{n}", t=1730000000000 + n) for n in range(20)]
-        p2 = [rate_row(f"1002-{n}", t=1730000000000 + n) for n in range(20, 40)]
-        script = [token_reply(),
-                  reply(text=mtop(page_data(p1, total=40, current=1))),
-                  reply(text=mtop(page_data(p2, total=40, current=2)))]
-        _, result = scan(script, ["1002"])
+    def test_full_page_keeps_appends_without_fetching_more_mains(self):
+        rows = [rate_row(f"f{n}", append={"appendedFeedback": "追评", "intervalDay": 1})
+                for n in range(20)]
+        fake, result = scan([token_reply(), reply(text=mtop(page_data(rows, total=40)))], ["1002"])
+        self.assertEqual(len(fake.calls), 2)
         self.assertEqual(result.coverage, "complete")
+        self.assertEqual(len(result.anchors), 20)
         self.assertEqual(len(result.reviews), 40)
+        self.assertEqual(sum(r.source["rate_type"] == "append" for r in result.reviews), 20)
 
 
 class OrderingAndCoverageTests(unittest.TestCase):
@@ -704,7 +690,7 @@ class EmptyPageEvidenceTests(unittest.TestCase):
         data = {"pageNo": 1, "pageSize": tb.PAGE_SIZE,
                 "result": {"rateList": [], "total": 8, "hasNext": False}}
         self.assertFalse(tb._confirmed_empty(data))
-        self.assertFalse(tb._valid_page([], 1, tb._totals(data), set(), "1001"))
+        self.assertFalse(tb._valid_page([], tb._totals(data), "1001"))
         with self.assertRaises(reviews.ReviewFailure) as ctx:
             scan([token_reply(), reply(text=mtop(data))], ["1001"])
         self.assertEqual(ctx.exception.code, "fetch_failed")

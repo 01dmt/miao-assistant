@@ -284,7 +284,7 @@ class TaobaoFallbackTests(unittest.TestCase):
                          (self.time(),))
         self.qn.fail("login")
         self.tb.load([taobao_review("tb-recover")])
-        self.service.scheduler_tick(self.now.replace(minute=25))
+        self.service.scheduler_tick((self.now + timedelta(hours=2)).replace(minute=25))
         self.wait_idle()
         after = reviews.get_config(self.path, "shop-a")
         self.assertIsNone(after["paused_reason"])
@@ -688,7 +688,7 @@ class TaobaoRotationTests(unittest.TestCase):
 
 
 class TaobaoGapTests(unittest.TestCase):
-    """官网锚点读取：首页锚点与上次成功观测完全不重叠（>40 新增 / 换页断档）→ coverage_gap。"""
+    """官网锚点读取：首页锚点与上次成功观测完全不重叠（≥20 新增 / 换页断档）→ coverage_gap。"""
 
     def setUp(self):
         tmp = self.enterContext(tempfile.TemporaryDirectory())
@@ -719,7 +719,7 @@ class TaobaoGapTests(unittest.TestCase):
         self.tb.load([taobao_review("tb-old", occurred_at=(self.now - timedelta(hours=5)).isoformat())],
                      anchors=[("1001", "tb-old")])
         self.fetch()
-        # 下次首页锚点完全不同（超过 40 条窗口 / 换页断档）→ coverage_gap，不是接上。
+        # 下次首页锚点完全不同（首页 20 条全部换新 / 换页断档）→ coverage_gap，不是接上。
         self.now += timedelta(minutes=5)
         self.tb.load([taobao_review("tb-fresh", occurred_at=self.now.isoformat())],
                      anchors=[("1001", "tb-fresh")])

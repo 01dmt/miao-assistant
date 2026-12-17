@@ -12,13 +12,11 @@ Contract
 ``scan_taobao(item_ids, *, instance_id=None) -> miao.reviews.Scan``
 
 * ``item_ids``: the shop's currently enabled 关注商品 IDs (each one becomes one
-  bounded read of the gateway's 最新页 — page 1, plus one optional page 2 when
-  page 1 is full; this is never a shop-wide claim).  The request carries
+  read of page 1 only, even when full). The request carries
   ``orderType="feedbackdate"``: measured live as the only value that returns
   the newest reviews first (``orderType=1``/``time``/``latest`` or omitting it
   returns a shuffled order).  So page 1 is the 最新页; a hot item's older
-  history beyond it is not read, and is not a failure.  Page 2 is a
-  best-effort extra: an invalid page 2 never downgrades a valid page 1.
+  history beyond it is not read, and is not a failure.
 * ``instance_id``: the bridge instance to pin to.  ``MIAO_REVIEW_TAOBAO_INSTANCE``
   (optional) names a dedicated buyer-side Chrome instance and wins over it.
   ``None`` anywhere lets the scanner admit the one instance that answers the
@@ -30,8 +28,6 @@ Contract
   ``anchors`` are ``(item_id, main feed_id)`` for every main review on each
   item's valid page 1 (the service layer compares all of them for same-day
   increments); ``scanned_first_page`` is true when at least one page was valid.
-  Reading page 2 (when page 1 is full) only adds extra reviews; it never
-  changes the anchor set.
 * ``Scan.empty_items``: the item IDs whose page 1 was a *confirmed* empty page
   (zero rows and explicit evidence: ``total == 0``, ``hasNext == false`` or
   ``totalPage == 0``).  A zero-row page without that evidence (a failed or
@@ -89,9 +85,8 @@ TOKEN_COOKIE = "_m_h5_tk"
 INSTANCE_ENV = "MIAO_REVIEW_TAOBAO_INSTANCE"   # 可选：指定专属淘宝（买家）浏览器实例号
 
 PAGE_SIZE = 20
-MAX_PAGES = 2            # 每个商品最多读最新 2 页（40 条）；「最新页」语义
 MAX_ITEMS = 30           # 单次扫描最多商品数，超出的按 partial 报告
-_MAX_REQUESTS = MAX_ITEMS * (MAX_PAGES + 1) + 6   # 请求硬上限（含令牌 / 引导）
+_MAX_REQUESTS = MAX_ITEMS + 3   # 每个商品一页，另计一次令牌读取、可选引导及重读
 
 _MAX_TEXT = 2000
 _MAX_TITLE = 200
@@ -188,7 +183,7 @@ def detail_job(item_id: str, current: int, token: str, timestamp: str) -> dict:
     """
     if not _taobao_item_id(item_id):
         raise ValueError("无效的商品 ID")
-    if type(current) is not int or not 1 <= current <= MAX_PAGES:
+    if type(current) is not int or current != 1:
         raise ValueError("无效的评价页码")
     data = _json({
         "auctionNumId": item_id, "itemId": item_id,
@@ -737,8 +732,7 @@ def _normalize_items(item_ids: object) -> list[str]:
     return out
 
 
-def _valid_page(rows: list, current: int, totals: tuple[int, ...], seen: set,
-                item_id: str | None = None) -> bool:
+def _valid_page(rows: list, totals: tuple[int, ...], item_id: str) -> bool:
     """A page is valid when its rows and the (cross-container) totals agree.
 
     ``totals`` is every total value the response containers carry (``_totals``).
@@ -748,51 +742,36 @@ def _valid_page(rows: list, current: int, totals: tuple[int, ...], seen: set,
         return False
     if len(set(totals)) > 1:
         return False
-    if current == 1 and not rows and any(total not in (None, 0) for total in totals):
+    # The total may be an upper bound, but cannot be smaller than the page.
+    if totals and (len(rows) > totals[0] or (not rows and totals[0] > 0)):
         return False
-    for total in totals:
-        # ``total`` may be an upper bound (a cap), so a shorter page is fine;
-        # but more rows than the remaining total cannot be this page's rows.
-        remaining = total - (current - 1) * PAGE_SIZE
-        if len(rows) > max(0, remaining):
-            return False
     page_ids = set()
     for entry in rows:
         if not isinstance(entry, dict):
             return False
         feed = _entry_feed(entry)
-        # seen 里存的是 (feed_id, rate_type) 元组；主评的键是 (feed, "main")
-        if feed is None or (feed, "main") in seen or feed in page_ids:
+        if feed is None or feed in page_ids:
             return False
         if _entry_stamp(entry) is None:
             # 一行读不出可信时间 = 丢行；宁可把这页降级为 partial，也不报 complete。
             return False
         page_ids.add(feed)
         # 行内若带商品 ID，必须就是这次请求的商品（跨商品串行 = 这页不可信）
-        if item_id is not None:
-            row_item = None
-            for name in ("auctionNumId", "itemId", "auctionId"):
-                value = entry.get(name)
-                if value is not None:
-                    row_item = _source_id(value)
-                    if row_item is not None:
-                        break
-            if row_item is not None and row_item != item_id:
-                return False
+        row_item = None
+        for name in ("auctionNumId", "itemId", "auctionId"):
+            value = entry.get(name)
+            if value is not None:
+                row_item = _source_id(value)
+                if row_item is not None:
+                    break
+        if row_item is not None and row_item != item_id:
+            return False
     return True
 
 
 def _scan_one(session: _Session, item_id: str, token: str,
               now_ms: str) -> tuple[str, list[Review], list[str]]:
-    """One item's 最新页 (page 1, plus optional page 2) -> (outcome, reviews,
-    anchor_feed_ids).
-
-    The gateway page requested with ``orderType=feedbackdate`` is the item's
-    最新页: a valid page 1 is already ``complete`` — a hot item having more
-    than one page of reviews is not a failure, it just means this read is
-    bounded to the newest page(s). When page 1 is full, page 2 is a
-    best-effort extra read for a few more reviews; an invalid page 2 only
-    shortens the extras and never downgrades a valid page 1.
+    """Read only the newest page, returning (outcome, reviews, anchor_feed_ids).
 
     ``anchor_feed_ids``: every main review on the valid page 1 (their real
     feed ids, in page order) — the service layer uses all of them to tell
@@ -804,7 +783,6 @@ def _scan_one(session: _Session, item_id: str, token: str,
     Risk / login / identity failures propagate and stop the whole scan.
     """
     collected: list[Review] = []
-    seen: set = set()
     anchors: list[str] = []
     try:
         data = session.page(item_id, 1, token, now_ms)
@@ -816,7 +794,7 @@ def _scan_one(session: _Session, item_id: str, token: str,
         rows = _window_rows(data)
     except ReviewFailure:
         return "failed", collected, anchors
-    if not _page_meta_ok(data, 1) or not _valid_page(rows, 1, _totals(data), seen, item_id):
+    if not _page_meta_ok(data, 1) or not _valid_page(rows, _totals(data), item_id):
         return "failed", collected, anchors
     if not rows:
         if not _confirmed_empty(data):
@@ -824,28 +802,13 @@ def _scan_one(session: _Session, item_id: str, token: str,
             return "failed", collected, anchors
         return "empty", collected, anchors
 
-    anchors = _take_rows(item_id, rows, collected, seen)
-
-    if len(rows) < PAGE_SIZE:
-        return "complete", collected, anchors   # 最新页已看见全部评价
-    if MAX_PAGES > 1:
-        try:
-            extra = session.page(item_id, 2, token, now_ms)
-        except ReviewFailure as exc:
-            if exc.code in _GLOBAL_CODES:
-                raise
-            return "complete", collected, anchors
-        try:
-            extra_rows = _window_rows(extra)
-        except ReviewFailure:
-            return "complete", collected, anchors
-        if _page_meta_ok(extra, 2) and _valid_page(extra_rows, 2, _totals(extra), seen, item_id):
-            _take_rows(item_id, extra_rows, collected, seen)
+    anchors = _take_rows(item_id, rows, collected)
     return "complete", collected, anchors
 
 
-def _take_rows(item_id: str, rows: list, collected: list[Review], seen: set) -> list[str]:
+def _take_rows(item_id: str, rows: list, collected: list[Review]) -> list[str]:
     """Parse rows once, add new reviews; return the main review feed ids in order."""
+    seen = set()
     mains: list[str] = []
     for entry in sorted(rows, key=_entry_time, reverse=True):
         decoded = _parse_row(item_id, entry)

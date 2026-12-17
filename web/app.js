@@ -74,8 +74,11 @@
     watchedAdsHourlyPlanId: "all",
     watchedAdsHourlyHour: "",
     reviewsItemId: "all", // "all" | <item_id>
-    reviewsFilter: "actionable", // "actionable" | "negative" | "media_review" | "pending" | "all"
+    reviewsFilter: "actionable", // "actionable" | "negative" | "media_review" | "pending" | "excluded" | "awaiting_order" | "all"
     reviewsHandled: "unhandled", // "unhandled" | "all"
+    reviewsHandledManual: false, // 用户是否在当前筛选下手动切过处理状态
+    reviewsNormalHandled: "unhandled", // 普通筛选下保存的处理状态，离开专属筛选时恢复
+    reviewsLastFilter: "", // 上一次已应用的评价筛选，用于识别筛选模式切换
     reviewsHideDefault: true, // 默认隐藏平台无媒体默认模板（显式发 hide_default=1/0）
     reviewsShop: "",
     reviewsItems: [],
@@ -95,6 +98,32 @@
     reviewsReclassifying: false,
     reviewsPollTimer: null,
     reviewsLastKnownUnhandledNeg: null,
+    reviewsExclusions: [],
+    reviewsExclusionsShop: "",
+    reviewsExclusionsLoaded: false,
+    reviewsExclusionsOpen: false,
+    reviewsExclusionsLoading: false,
+    reviewsExclusionsSaving: false,
+    reviewsExclusionsError: "",
+    reviewsExclusionDraft: "",
+    reviewsExclusionFormError: "",
+    reviewsExclusionNotice: "",
+    reviewsProductContextOpen: false,
+    reviewsProductContextShop: "",
+    reviewsProductContextItemId: "",
+    reviewsProductContextStrengths: "",
+    reviewsProductContextWeaknesses: "",
+    reviewsProductContextBaseStrengths: "",
+    reviewsProductContextBaseWeaknesses: "",
+    reviewsProductContextLoadedKey: "",
+    reviewsProductContextLoading: false,
+    reviewsProductContextSaving: false,
+    reviewsProductContextLoadError: "",
+    reviewsProductContextError: "",
+    reviewsProductContextNotice: "",
+    reviewsProductContextDirty: false,
+    reviewsProductContextDrafts: {},
+    reviewsProductContextCache: {},
     showWatchManager: false,
     showThresholdEditor: false,
     explorerDataset: "",
@@ -783,7 +812,7 @@
       Promise.resolve(p).then(() => {
         setTimeout(() => {
           const el = $(scrollToId);
-          if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
+          if (el) el.scrollIntoView?.({ behavior: "smooth", block: "start" });
         }, 60);
       });
     }
@@ -1052,6 +1081,7 @@
     actionsHtml = "",
     emptyText = "尚未配置关注商品，请点击「配置关注商品」添加。",
     renderSub,
+    renderFooter,
     allCard = null,
   }) {
     const list = items || [];
@@ -1069,7 +1099,9 @@
         const active = it.item_id === activeId;
         const sub = renderSub ? renderSub(it) : { left: `ID ${esc(it.item_id)}`, right: "" };
         const star = it.watched === false ? "" : "★ ";
-        return `<button type="button" class="watched-switch-card ${active ? "active" : ""}" ${dataAttr}="${esc(it.item_id)}">
+        const footer = renderFooter?.(it);
+        const cardClass = `watched-switch-card ${active ? "active" : ""}`;
+        const picker = `<button type="button" class="${footer ? "review-switch-pick" : cardClass}" ${dataAttr}="${esc(it.item_id)}">
           ${it.pict_url ? `<img class="item-thumb" src="${esc(it.pict_url)}" referrerpolicy="no-referrer" alt="" />` : ""}
           <div class="watched-switch-meta">
             <div class="watched-switch-title" title="${esc(it.title || it.item_id)}">${star}${it.alias ? `[${esc(it.alias)}] ` : ""}${esc(it.title || it.item_id)}</div>
@@ -1079,6 +1111,7 @@
             </div>
           </div>
         </button>`;
+        return footer ? `<div class="${cardClass} review-switch-product">${picker}${footer}</div>` : picker;
       }),
     ].filter(Boolean).join("");
 
@@ -3241,7 +3274,11 @@
     return { reorder, getItems: () => items };
   }
 
+  let syncAccountSeq = 0;
+  let syncAccountShop = "";
+
   async function renderSyncCenter() {
+    const seq = ++syncAccountSeq;
     const shop = state.shop;
     const startTab = state.tab;
     const [jobsData, statusData, watchData] = await Promise.all([
@@ -3250,6 +3287,16 @@
       api("/api/watched", { shop }),
     ]);
     if (state.tab !== startTab || state.shop !== shop) return;
+    const accountShop = String(shop || watchData.shop || state.meta?.active_shop || "").trim();
+    const reviewConfig = accountShop
+      ? await api("/api/reviews/config", { shop: accountShop }).catch(() => null)
+      : null;
+    if (seq !== syncAccountSeq || state.tab !== startTab || state.shop !== shop) return;
+    syncAccountShop = accountShop;
+    state.reviewsBindProbeData = null;
+    state.reviewsBindProbing = false;
+    state.reviewsBindingSaving = false;
+    const binding = reviewConfig?.binding;
     const jobs = jobsData.jobs || [];
     const caps = jobsData.capabilities || [];
     const scheduler = jobsData.scheduler || {};
@@ -3390,6 +3437,31 @@
     const manualJobs = jobs.filter((j) => !j.schedule_hourly);
 
     $("viewRoot").innerHTML = `
+      <section class="card sync-review-account" id="syncReviewAccount">
+        <div>
+          <div class="card-title">千牛账号
+            <span class="badge ${reviewConfig?.bound ? "green" : "amber"}">${!reviewConfig ? "状态未知" : reviewConfig.bound ? "已绑定" : "未绑定"}</span>
+            ${esc(accountShop || "未选择店铺")} ${binding?.uid_masked ? `· ${esc(binding.uid_masked)}` : ""}
+          </div>
+          <div class="card-sub">评价优先从千牛拉取。淘宝官网回退需要已登录的浏览器账号，只覆盖关注商品的公开评价。</div>
+        </div>
+        <button type="button" class="btn" id="syncReviewBindBtn" ${accountShop ? "" : "disabled"}>${reviewConfig?.bound ? "检测或重新绑定" : "检测并绑定千牛"}</button>
+      </section>
+      <dialog class="review-confirm-dialog review-bind-dialog" id="reviewBindDialog" aria-labelledby="reviewBindDialogTitle">
+        <div class="review-confirm-dialog-head">
+          <div class="review-confirm-dialog-title" id="reviewBindDialogTitle">连接并绑定当前千牛店铺</div>
+          <button type="button" class="btn btn-ghost" id="reviewBindCancelTop" aria-label="关闭">关闭</button>
+        </div>
+        <div class="review-confirm-dialog-body" id="reviewBindDialogBody">
+          <div class="review-bind-status-box is-loading">准备检测当前 Chrome 千牛取数桥状态...</div>
+        </div>
+        <div class="review-confirm-dialog-foot">
+          <button type="button" class="btn btn-ghost" id="reviewBindCancelBtn">取消</button>
+          <button type="button" class="btn" id="reviewBindReprobeBtn">重新检测</button>
+          <button type="button" class="btn btn-primary" id="reviewBindConfirmBtn" disabled>确认绑定</button>
+        </div>
+      </dialog>
+
       <div class="card">
         <div class="card-header">
           <div>
@@ -3547,6 +3619,16 @@
         ${runs.length && runs[0].log_text ? `<div style="margin-top:10px;"><div class="card-sub" style="margin-bottom:4px;">最近一次详细日志（${esc(runs[0].run_id)}）：</div><div class="code-block">${esc(runs[0].log_text)}</div></div>` : ""}
       </div>`;
 
+    const bindDialog = $("reviewBindDialog");
+    $("reviewBindCancelBtn")?.addEventListener("click", closeReviewBindDialog);
+    $("reviewBindCancelTop")?.addEventListener("click", closeReviewBindDialog);
+    bindDialog?.addEventListener("click", (e) => {
+      if (e.target === bindDialog) closeReviewBindDialog();
+    });
+    $("reviewBindReprobeBtn")?.addEventListener("click", () => probeReviewBinding());
+    $("reviewBindConfirmBtn")?.addEventListener("click", () => confirmReviewBinding());
+
+    $("syncReviewBindBtn")?.addEventListener("click", openReviewBindDialog);
     const chips = $("syncWatchChips");
     const watchedTargets = [...($("viewRoot").querySelectorAll("[data-watched-job-target]") || [])]
       .map((node) => ({ node, job: jobs.find((job) => job.job_id === node.dataset.watchedJobTarget) }))
@@ -5170,7 +5252,7 @@
       id: "review_sentiment",
       name: "评价情感严格判定",
       short: "评价文字语义判定 · 含图/视频也识别文字",
-      description: "对关注商品评价的有效文字进行严格语义判定（不发送图片/视频）；仅 100% 纯正向无转折免推，其余进待处理",
+      description: "对关注商品评价的有效文字做严格语义判定（含商品标题与本商品优劣势，不发送图片/视频）；仅 100% 纯正向无转折免推，其余进待处理",
       tone: "amber",
     };
     const prompt = cfg.prompts || {};
@@ -6430,7 +6512,7 @@
       const modal = openModal({
         title: reviewScene.name + " · 场景配置",
         icon: reviewSceneIcon,
-        note: "用于评价有效文字的严格情感判定：带图/视频的评价也识别文字（图片/视频不发给 AI），无有效文字或平台默认模板不调 AI",
+        note: "用于评价的严格情感判定：发送评价文字、商品标题与本商品优劣势（图片/视频不发给 AI）；运营备注仅作背景，不改变买家明确不满、反讽或混合评价的判定。",
         size: "ai-modal-wide",
         trigger,
         body: `
@@ -8640,6 +8722,10 @@
 
   let reviewsRenderSeq = 0;
   let reviewsPollSeq = 0;
+  let reviewsExclusionsSeq = 0;
+  let reviewsExclusionRefreshSeq = 0;
+  let reviewsProductContextSeq = 0;
+  let reviewsProductContextRevision = 0;
 
   function updateReviewsNavBadge(count) {
     const badge = $("reviewsNavBadge");
@@ -8656,6 +8742,93 @@
 
   function resolveReviewsShop(watchData = null) {
     return String(state.shop || state.meta?.active_shop || watchData?.shop || state.reviewsShop || "").trim();
+  }
+
+  function isOrderScopeReviewFilter(filter = state.reviewsFilter) {
+    const value = String(filter || "");
+    return value === "excluded" || value === "awaiting_order";
+  }
+
+  // 订单号排除状态：旧版后端不下发 order_status 时一律按 normal 处理，保持兼容行为不变。
+  function reviewOrderStatusOf(row) {
+    const raw = String(row?.order_status ?? "").trim().toLowerCase();
+    if (raw === "excluded" || raw === "awaiting_order") return raw;
+    return "normal";
+  }
+
+  function isReviewOrderInactive(row) {
+    return reviewOrderStatusOf(row) !== "normal";
+  }
+
+  function groupReviewOrderStatus(group) {
+    const rows = [group?.row, ...(Array.isArray(group?.appends) ? group.appends : [])].filter(Boolean);
+    if (rows.some((row) => reviewOrderStatusOf(row) === "excluded")) return "excluded";
+    if (rows.some((row) => reviewOrderStatusOf(row) === "awaiting_order")) return "awaiting_order";
+    return "normal";
+  }
+
+  // 前端与后端同规则校验：每行一个、去两端空白、1..32 位 ASCII 数字、批内去重、非法整批拒绝。
+  function parseReviewExclusionInput(raw) {
+    const text = String(raw ?? "");
+    const lines = text.split(/\r?\n/);
+    const valid = [];
+    const invalid = [];
+    const seen = new Set();
+    let duplicates = 0;
+    lines.forEach((line, index) => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      if (!/^[0-9]{1,32}$/.test(trimmed)) {
+        invalid.push({ line: index + 1, value: trimmed });
+        return;
+      }
+      if (seen.has(trimmed)) {
+        duplicates += 1;
+        return;
+      }
+      seen.add(trimmed);
+      valid.push(trimmed);
+    });
+    return { valid, invalid, duplicates };
+  }
+
+  function ensureReviewExclusionsShop(shop) {
+    const next = String(shop || "").trim();
+    if (state.reviewsExclusionsShop === next) return;
+    reviewsExclusionsSeq += 1;
+    reviewsExclusionRefreshSeq += 1;
+    const dialog = $("reviewExclusionsDialog");
+    if (dialog && dialog.open) {
+      try {
+        if (typeof dialog.close === "function") dialog.close();
+        else dialog.open = false;
+      } catch (_) {}
+    }
+    state.reviewsExclusionsShop = next;
+    state.reviewsExclusions = [];
+    state.reviewsExclusionsLoaded = false;
+    state.reviewsExclusionsOpen = false;
+    state.reviewsExclusionsLoading = false;
+    state.reviewsExclusionsSaving = false;
+    state.reviewsExclusionsError = "";
+    state.reviewsExclusionDraft = "";
+    state.reviewsExclusionFormError = "";
+    state.reviewsExclusionNotice = "";
+  }
+
+  function resetReviewExclusionsOnLeave() {
+    reviewsExclusionsSeq += 1;
+    reviewsExclusionRefreshSeq += 1;
+    state.reviewsExclusionsOpen = false;
+    state.reviewsExclusionsLoading = false;
+    state.reviewsExclusionsSaving = false;
+    const dialog = $("reviewExclusionsDialog");
+    if (dialog && dialog.open) {
+      try {
+        if (typeof dialog.close === "function") dialog.close();
+        else dialog.open = false;
+      } catch (_) {}
+    }
   }
 
   async function refreshReviewsNavBadge() {
@@ -8818,6 +8991,7 @@
 
   function isReviewActionable(row) {
     if (!row || typeof row !== "object") return false;
+    if (isReviewOrderInactive(row)) return false;
     if (isReviewDefault(row)) return reviewHasMedia(row);
     if (typeof row.needs_action === "boolean") return row.needs_action;
     if (row.alert_reason && row.alert_reason !== "none") return true;
@@ -8864,12 +9038,29 @@
     return Number(days) === 0 ? "当天追评" : `${Number(days)}天后追评`;
   }
 
-  function renderReviewBadges(row) {
+  function renderReviewBadges(row, options = {}) {
     const alertReason = String(row?.alert_reason || "").trim();
     const sentiment = reviewSentimentOf(row);
+    const suppressAction = options && typeof options.suppressAction === "boolean"
+      ? options.suppressAction
+      : isReviewOrderInactive(row);
     if (isReviewDefault(row)) {
-      return '<span class="badge">平台默认评价</span>' + (isReviewMediaReview(row)
+      return '<span class="badge">平台默认评价</span>' + (!suppressAction && isReviewMediaReview(row)
         ? '<span class="badge review-badge-media">带图/视频 · 待复核</span>' : "");
+    }
+    if (suppressAction) {
+      // 已排除 / 待补单号不呈现「待识别 / 待复核」等行动性标签，只保留真实历史判定。
+      if (isReviewNonPositive(row)) return `<span class="badge red">AI判定 · 非正面</span>`;
+      if (alertReason === "media") {
+        if (sentiment === "positive") return `<span class="badge green">文字正面</span>`;
+        if (sentiment === "empty") return `<span class="badge review-badge-empty">无有效文字</span>`;
+        return "";
+      }
+      if (sentiment === "positive") return `<span class="badge green">AI判定 · 纯好评</span>`;
+      if (sentiment === "pending") return "";
+      if (sentiment === "empty") return `<span class="badge review-badge-empty">无图无字</span>`;
+      if (sentiment === "neutral") return `<span class="badge">中性</span>`;
+      return `<span class="badge">未识别</span>`;
     }
     if (alertReason === "media_and_non_positive") {
       return `<span class="badge review-badge-media-nonpos">带图/视频 · 非正面 ⚠</span>`;
@@ -8932,7 +9123,7 @@
     } else if (Object.keys(perItemUnhandledNeg).length > 0) {
       unhandledActionable = Object.values(perItemUnhandledNeg).reduce((sum, v) => sum + v, 0);
     } else if ((filter === "actionable" || filter === "negative") && handled === "unhandled") {
-      const unhandledRows = rows.filter((r) => !r.handled);
+      const unhandledRows = rows.filter((r) => !r.handled && !isReviewOrderInactive(r));
       if (!activeItemId || activeItemId === "all") {
         unhandledActionable = unhandledRows.length;
         for (const r of unhandledRows) {
@@ -8955,9 +9146,9 @@
     if (isNum(counts?.unhandled_pending)) {
       unhandledPending = Math.max(0, Math.round(Number(counts.unhandled_pending)));
     } else if (filter === "pending" && handled === "unhandled") {
-      unhandledPending = rows.filter((r) => !r.handled).length;
+      unhandledPending = rows.filter((r) => !r.handled && !isReviewOrderInactive(r)).length;
     } else if ((filter === "actionable" || filter === "negative") && handled === "unhandled") {
-      unhandledPending = rows.filter((r) => !r.handled && isReviewPending(r)).length;
+      unhandledPending = rows.filter((r) => !r.handled && !isReviewOrderInactive(r) && isReviewPending(r)).length;
     }
 
     const unhandledMedia = isNum(counts?.unhandled_media)
@@ -8970,7 +9161,7 @@
     const unhandledMediaReview = isNum(counts?.unhandled_media_review)
       ? Math.max(0, Math.round(Number(counts.unhandled_media_review)))
       : (filter === "media_review" && handled === "unhandled"
-          ? rows.filter((r) => !r.handled && isReviewMediaReview(r)).length
+          ? rows.filter((r) => !r.handled && !isReviewOrderInactive(r) && isReviewMediaReview(r)).length
           : 0);
     // 被隐藏的无媒体默认评价数量（用于「已隐藏 N 条」提示）。
     const unhandledDefault = isNum(counts?.unhandled_default)
@@ -9017,7 +9208,7 @@
     if (count !== null) return count;
     if (typeof visiblePredicate === "function") {
       return rows.filter((row) => {
-        if (!row || row.handled) return false;
+        if (!row || row.handled || isReviewOrderInactive(row)) return false;
         if (isSingleItem && String(row.item_id || "") !== targetId) return false;
         return visiblePredicate(row);
       }).length;
@@ -9033,6 +9224,7 @@
 
   function adjustLocalReviewCounts(row, nextHandled) {
     if (!row) return;
+    if (isReviewOrderInactive(row)) return;
     const actionable = isReviewActionable(row);
     const pending = isReviewPending(row);
     const media = isReviewMediaAlert(row);
@@ -9111,6 +9303,7 @@
     const seen = new Set();
     for (const g of (Array.isArray(groups) ? groups : [])) {
       if (!g) continue;
+      if (groupReviewOrderStatus(g) !== "normal") continue;
       const rows = [g.row, ...(Array.isArray(g.appends) ? g.appends : [])];
       for (const row of rows) {
         if (!row || row.handled || !row.feed_id || !isReviewActionable(row)) continue;
@@ -9248,10 +9441,14 @@
 
   function buildReviewQueryParams(cursor = "", shopOverride = "") {
     const shop = shopOverride || resolveReviewsShop();
+    const filter = state.reviewsFilter || "actionable";
+    const handled = (isOrderScopeReviewFilter(filter) && !state.reviewsHandledManual)
+      ? "all"
+      : (state.reviewsHandled || "unhandled");
     const params = {
       shop,
-      filter: state.reviewsFilter || "actionable",
-      handled: state.reviewsHandled || "unhandled",
+      filter,
+      handled,
       // 默认隐藏没有图片或视频的平台占位评价。
       hide_default: state.reviewsHideDefault === false ? "0" : "1",
       limit: 20,
@@ -9261,6 +9458,1009 @@
     }
     if (cursor) params.cursor = cursor;
     return params;
+  }
+
+  function normalizeReviewFilterState() {
+    const filter = state.reviewsFilter || "actionable";
+    state.reviewsFilter = filter;
+    const prevFilter = state.reviewsLastFilter || "";
+    const prevDedicated = isOrderScopeReviewFilter(prevFilter);
+    const nextDedicated = isOrderScopeReviewFilter(filter);
+    if (!prevFilter) {
+      if (nextDedicated) {
+        state.reviewsHandled = "all";
+        state.reviewsHandledManual = false;
+      } else {
+        state.reviewsHandled = state.reviewsHandled === "all" ? "all" : "unhandled";
+        state.reviewsNormalHandled = state.reviewsHandled;
+      }
+    } else if (!nextDedicated) {
+      if (prevDedicated) {
+        state.reviewsHandled = state.reviewsNormalHandled === "all" ? "all" : "unhandled";
+        state.reviewsHandledManual = false;
+      } else {
+        state.reviewsHandled = state.reviewsHandled === "all" ? "all" : "unhandled";
+        state.reviewsNormalHandled = state.reviewsHandled;
+      }
+    } else if (!prevDedicated) {
+      state.reviewsNormalHandled = state.reviewsHandled === "all" ? "all" : "unhandled";
+      state.reviewsHandled = "all";
+      state.reviewsHandledManual = false;
+    } else if (prevFilter !== filter) {
+      state.reviewsHandled = "all";
+      state.reviewsHandledManual = false;
+    } else if (!state.reviewsHandledManual) {
+      state.reviewsHandled = "all";
+    }
+    state.reviewsLastFilter = filter;
+  }
+
+  function applyReviewExclusionsPayload(data, shop, fallbackIds = null) {
+    let ids = Array.isArray(data?.order_ids)
+      ? data.order_ids.map((v) => String(v ?? "").trim()).filter((v) => /^[0-9]{1,32}$/.test(v))
+      : (Array.isArray(fallbackIds) ? fallbackIds : state.reviewsExclusions);
+    ids = [...new Set(ids)];
+    state.reviewsExclusions = ids;
+    state.reviewsExclusionsShop = String(shop || "").trim();
+    state.reviewsExclusionsLoaded = true;
+  }
+
+  async function loadReviewExclusions() {
+    const shop = resolveReviewsShop();
+    ensureReviewExclusionsShop(shop);
+    const seq = ++reviewsExclusionsSeq;
+    if (!shop) {
+      state.reviewsExclusionsLoading = false;
+      state.reviewsExclusionsError = "未识别当前店铺，无法管理订单排除名单";
+      renderReviewExclusionsDialogContent();
+      return;
+    }
+    state.reviewsExclusionsLoading = true;
+    state.reviewsExclusionsError = "";
+    renderReviewExclusionsDialogContent();
+    try {
+      const data = await api("/api/reviews/exclusions", { shop });
+      if (seq !== reviewsExclusionsSeq || resolveReviewsShop() !== shop) return;
+      applyReviewExclusionsPayload(data, shop);
+      state.reviewsExclusionsLoading = false;
+      renderReviewExclusionsDialogContent();
+    } catch (err) {
+      if (seq !== reviewsExclusionsSeq || resolveReviewsShop() !== shop) return;
+      state.reviewsExclusionsLoading = false;
+      state.reviewsExclusionsError = "加载排除名单失败：" + formatApiError(err);
+      renderReviewExclusionsDialogContent();
+      showToast("加载订单排除名单失败：" + formatApiError(err), "error");
+    }
+  }
+
+  async function refreshReviewsAfterExclusionChange(shop, refreshSeq = reviewsExclusionRefreshSeq) {
+    const renderSeq = reviewsRenderSeq;
+    try {
+      const data = await api("/api/reviews", buildReviewQueryParams("", shop));
+      if (refreshSeq !== reviewsExclusionRefreshSeq
+        || renderSeq !== reviewsRenderSeq || resolveReviewsShop() !== shop || state.tab !== "watched_reviews") return;
+      state.reviewsItems = Array.isArray(data.items) ? data.items : [];
+      state.reviewsNextCursor = data.next_cursor || null;
+      if (data.sync) state.reviewsSync = { ...(state.reviewsSync || {}), ...data.sync };
+      if (data.counts !== undefined) state.reviewsCounts = data.counts;
+      renderWatchedReviewsDom();
+    } catch (err) {
+      if (refreshSeq === reviewsExclusionRefreshSeq
+        && renderSeq === reviewsRenderSeq && resolveReviewsShop() === shop && state.tab === "watched_reviews") {
+        showToast("排除名单已更新，但刷新评价列表失败：" + formatApiError(err), "error", 4600);
+      }
+    }
+  }
+
+  async function mutateReviewExclusions(action, rawIds, options = {}) {
+    if (state.reviewsExclusionsSaving) return;
+    const shop = resolveReviewsShop();
+    const ids = [...new Set((Array.isArray(rawIds) ? rawIds : []).map((v) => String(v ?? "").trim()).filter(Boolean))];
+    if (!shop) {
+      state.reviewsExclusionFormError = "未识别当前店铺，无法修改订单排除名单";
+      renderReviewExclusionsDialogContent();
+      return;
+    }
+    if (!ids.length || ids.length > 500) {
+      state.reviewsExclusionFormError = !ids.length
+        ? "请输入要添加的订单号（每行一个）"
+        : "单次最多操作 500 个订单号，请分批处理";
+      renderReviewExclusionsDialogContent();
+      return;
+    }
+    ensureReviewExclusionsShop(shop);
+    const seq = ++reviewsExclusionsSeq;
+    const refreshSeq = ++reviewsExclusionRefreshSeq;
+    state.reviewsExclusionsLoading = false;
+    const tab = state.tab;
+    const previousIds = new Set((state.reviewsExclusions || []).map(String));
+    const duplicateInputCount = Math.max(0, Number(options.duplicateInputCount) || 0);
+    state.reviewsExclusionsSaving = true;
+    state.reviewsExclusionFormError = "";
+    state.reviewsExclusionNotice = "";
+    renderReviewExclusionsDialogContent();
+    try {
+      const data = await postJson("/api/reviews/exclusions", { shop, action, order_ids: ids });
+      if (seq !== reviewsExclusionsSeq || resolveReviewsShop() !== shop
+        || state.tab !== tab || state.reviewsExclusionsShop !== shop) return;
+      let fallbackIds = null;
+      if (!Array.isArray(data?.order_ids)) {
+        fallbackIds = action === "add"
+          ? [...new Set([...(state.reviewsExclusions || []), ...ids])]
+          : (state.reviewsExclusions || []).filter((id) => !ids.includes(String(id)));
+      }
+      const changedFallback = action === "add"
+        ? ids.filter((id) => !previousIds.has(id)).length
+        : ids.filter((id) => previousIds.has(id)).length;
+      const changed = isNum(data?.changed) ? Math.max(0, Math.round(Number(data.changed))) : changedFallback;
+      applyReviewExclusionsPayload(data, shop, fallbackIds);
+      state.reviewsExclusionsSaving = false;
+      state.reviewsExclusionFormError = "";
+      if (action === "add") {
+        const dedupedCount = Math.max(0, ids.length - changed) + duplicateInputCount;
+        state.reviewsExclusionDraft = "";
+        state.reviewsExclusionNotice = changed > 0
+          ? `已添加 ${changed} 个订单号${dedupedCount > 0 ? `（已自动去重 ${dedupedCount} 个重复单号）` : ""}`
+          : `这些订单号均已在当前店铺的排除名单中，未新增${dedupedCount > 0 ? `（已自动去重 ${dedupedCount} 个重复单号）` : ""}`;
+      } else {
+        state.reviewsExclusionNotice = changed > 0
+          ? `已移除 ${changed} 个订单号，相关评价恢复正常判定`
+          : "该订单号已不在排除名单中";
+      }
+      renderReviewExclusionsDialogContent();
+      showToast(state.reviewsExclusionNotice, "success", 3600);
+      await refreshReviewsAfterExclusionChange(shop, refreshSeq);
+    } catch (err) {
+      if (seq !== reviewsExclusionsSeq || resolveReviewsShop() !== shop
+        || state.tab !== tab || state.reviewsExclusionsShop !== shop) return;
+      const verb = action === "add" ? "添加" : "移除";
+      state.reviewsExclusionFormError = `${verb}失败：${formatApiError(err)}`;
+      renderReviewExclusionsDialogContent();
+      showToast(`订单排除名单${verb}失败：${formatApiError(err)}`, "error", 4600);
+    } finally {
+      if (seq === reviewsExclusionsSeq && resolveReviewsShop() === shop
+        && state.tab === tab && state.reviewsExclusionsShop === shop) {
+        state.reviewsExclusionsSaving = false;
+        renderReviewExclusionsDialogContent();
+      }
+    }
+  }
+
+  function readReviewExclusionDraftFromDom() {
+    const domInput = $("reviewExclusionsInput");
+    const bodyInput = $("reviewExclusionsBody")?.querySelector?.("#reviewExclusionsInput");
+    if (bodyInput && typeof bodyInput.value === "string" && bodyInput.value !== "") return bodyInput.value;
+    if (domInput && typeof domInput.value === "string" && domInput.value !== "") return domInput.value;
+    return state.reviewsExclusionDraft || "";
+  }
+
+  async function addReviewExclusionsFromDraft() {
+    if (state.reviewsExclusionsSaving) return;
+    const raw = readReviewExclusionDraftFromDom();
+    state.reviewsExclusionDraft = raw;
+    state.reviewsExclusionNotice = "";
+    const parsed = parseReviewExclusionInput(raw);
+    if (!String(raw || "").trim()) {
+      state.reviewsExclusionFormError = "请输入要添加的订单号（每行一个）";
+      renderReviewExclusionsDialogContent();
+      return;
+    }
+    if (parsed.invalid.length) {
+      const sample = parsed.invalid.slice(0, 3).map((item) => {
+        const shown = item.value.length > 40 ? `${item.value.slice(0, 40)}…` : item.value;
+        return `第 ${item.line} 行「${shown}」`;
+      }).join("、");
+      state.reviewsExclusionFormError = `订单号格式无效（${sample}${parsed.invalid.length > 3 ? ` 等 ${parsed.invalid.length} 处` : ""}）：仅支持 1–32 位数字，可保留前导零；本次未添加任何订单号。`;
+      renderReviewExclusionsDialogContent();
+      return;
+    }
+    if (!parsed.valid.length) {
+      state.reviewsExclusionFormError = "请输入要添加的订单号（每行一个）";
+      renderReviewExclusionsDialogContent();
+      return;
+    }
+    if (parsed.valid.length > 500) {
+      state.reviewsExclusionFormError = `单次最多添加 500 个订单号（当前 ${parsed.valid.length} 个），请分批添加；本次未添加任何订单号。`;
+      renderReviewExclusionsDialogContent();
+      return;
+    }
+    state.reviewsExclusionFormError = "";
+    await mutateReviewExclusions("add", parsed.valid, { duplicateInputCount: parsed.duplicates });
+  }
+
+  async function removeReviewExclusion(orderId) {
+    const id = String(orderId ?? "").trim();
+    if (!id || state.reviewsExclusionsSaving) return;
+    await mutateReviewExclusions("remove", [id]);
+  }
+
+  function clearReviewExclusionDraft() {
+    if (state.reviewsExclusionsSaving) return;
+    state.reviewsExclusionDraft = "";
+    state.reviewsExclusionFormError = "";
+    state.reviewsExclusionNotice = "";
+    renderReviewExclusionsDialogContent();
+  }
+
+  function bindReviewExclusionsBodyEvents() {
+    const bodyEl = $("reviewExclusionsBody");
+    const bindClick = (el, handler) => {
+      if (!el || el._reviewExclusionsClickBound) return;
+      el._reviewExclusionsClickBound = true;
+      el.addEventListener("click", handler);
+    };
+    const bindInput = (el) => {
+      if (!el || el._reviewExclusionsInputBound) return;
+      el._reviewExclusionsInputBound = true;
+      el.addEventListener("input", (e) => {
+        state.reviewsExclusionDraft = String(e?.target?.value ?? el.value ?? "");
+      });
+    };
+    const bodyInput = bodyEl?.querySelector?.("#reviewExclusionsInput");
+    bindInput(bodyInput);
+    bindClick(bodyEl?.querySelector?.("#reviewExclusionsAddBtn"), () => addReviewExclusionsFromDraft());
+    bindClick(bodyEl?.querySelector?.("#reviewExclusionsClearDraftBtn"), () => clearReviewExclusionDraft());
+    bindClick(bodyEl?.querySelector?.("#reviewExclusionsRetryBtn"), () => loadReviewExclusions());
+    bodyEl?.querySelectorAll?.("[data-review-exclusion-remove]").forEach((btn) => {
+      if (!btn || btn._reviewExclusionsClickBound) return;
+      btn._reviewExclusionsClickBound = true;
+      btn.addEventListener("click", () => removeReviewExclusion(btn.dataset.reviewExclusionRemove || ""));
+    });
+    // 兼容单测/旧 DOM 环境按 id 直接取节点的场景（真实浏览器与 bodyEl 内是同一节点，幂等跳过）。
+    bindInput($("reviewExclusionsInput"));
+    bindClick($("reviewExclusionsAddBtn"), () => addReviewExclusionsFromDraft());
+    bindClick($("reviewExclusionsClearDraftBtn"), () => clearReviewExclusionDraft());
+    bindClick($("reviewExclusionsRetryBtn"), () => loadReviewExclusions());
+  }
+
+  function buildReviewExclusionsBodyHtml() {
+    const shop = resolveReviewsShop() || state.reviewsExclusionsShop;
+    const loaded = Boolean(state.reviewsExclusionsLoaded && state.reviewsExclusionsShop === shop);
+    const ids = Array.isArray(state.reviewsExclusions) ? state.reviewsExclusions : [];
+    const listHtml = state.reviewsExclusionsLoading
+      ? `<div class="review-exclusions-loading" id="reviewExclusionsLoading">正在加载当前店铺的排除名单...</div>`
+      : (state.reviewsExclusionsError
+          ? `<div class="review-exclusions-feedback is-error" id="reviewExclusionsLoadError" role="alert">${esc(state.reviewsExclusionsError)}<button type="button" class="btn btn-ghost review-exclusions-retry" id="reviewExclusionsRetryBtn">重试</button></div>`
+          : (loaded && ids.length
+              ? `<ul class="review-exclusions-list" id="reviewExclusionsList">${ids.map((id) => `
+                  <li class="review-exclusions-item">
+                    <code class="review-exclusions-id" title="${esc(id)}">${esc(id)}</code>
+                    <button type="button" class="btn review-exclusions-remove-btn" data-review-exclusion-remove="${esc(id)}"
+                      aria-label="移除订单号 ${esc(id)}" ${state.reviewsExclusionsSaving ? "disabled" : ""}>移除</button>
+                  </li>`).join("")}</ul>`
+              : `<div class="review-exclusions-empty" id="reviewExclusionsEmpty">当前店铺还没有排除任何订单号，粘贴后点击「添加排除」。</div>`));
+    return `
+      <div class="review-exclusions-policy" id="reviewExclusionsPolicy">
+        按店铺匹配主单号或子单号（保留前导零）；名单非空但评价及关联主评都无有效订单号时标为「待补单号」，暂缓 AI 和提醒，补齐后自动判定；移出名单不补发历史提醒。
+      </div>
+      <div class="review-exclusions-form">
+        <label class="review-exclusions-label" for="reviewExclusionsInput">批量添加订单号</label>
+        <textarea class="review-exclusions-input" id="reviewExclusionsInput" rows="4"
+          placeholder="每行一个订单号，例如：&#10;33000111222333&#10;20260000000000000001"
+          ${state.reviewsExclusionsSaving ? "disabled" : ""}>${esc(state.reviewsExclusionDraft)}</textarea>
+        <div class="review-exclusions-hint">每行一个；1–32 位数字（保留前导零）；自动去重；单次最多 500 个。</div>
+        ${state.reviewsExclusionFormError
+          ? `<div class="review-exclusions-feedback is-error" id="reviewExclusionsFormError" role="alert">${esc(state.reviewsExclusionFormError)}</div>`
+          : ""}
+        ${state.reviewsExclusionNotice
+          ? `<div class="review-exclusions-feedback is-success" id="reviewExclusionsNotice" role="status">${esc(state.reviewsExclusionNotice)}</div>`
+          : ""}
+        <div class="review-exclusions-actions">
+          <button type="button" class="btn btn-primary" id="reviewExclusionsAddBtn"
+            ${state.reviewsExclusionsSaving || state.reviewsExclusionsLoading || !shop ? "disabled" : ""}>${state.reviewsExclusionsSaving ? "处理中..." : "添加排除"}</button>
+          <button type="button" class="btn btn-ghost" id="reviewExclusionsClearDraftBtn" ${state.reviewsExclusionsSaving ? "disabled" : ""}>清空输入</button>
+        </div>
+      </div>
+      <div class="review-exclusions-list-section">
+        <div class="review-exclusions-list-head">
+          <span>当前已排除</span>
+          <span class="badge">${loaded ? ids.length : "—"}</span>
+        </div>
+        ${listHtml}
+      </div>`;
+  }
+
+  function renderReviewExclusionsDialogContent() {
+    const shop = resolveReviewsShop() || state.reviewsExclusionsShop;
+    const titleEl = $("reviewExclusionsDialogTitle");
+    if (titleEl) titleEl.textContent = `订单排除名单${shop ? ` · ${shop}` : ""}`;
+    const bodyEl = $("reviewExclusionsBody");
+    if (bodyEl) bodyEl.innerHTML = buildReviewExclusionsBodyHtml();
+    const inputNode = $("reviewExclusionsInput");
+    if (inputNode) inputNode.value = state.reviewsExclusionDraft || "";
+    const addNode = $("reviewExclusionsAddBtn");
+    if (addNode) addNode.disabled = Boolean(state.reviewsExclusionsSaving || state.reviewsExclusionsLoading || !shop);
+    bindReviewExclusionsBodyEvents();
+  }
+
+  async function openReviewExclusionsDialog() {
+    const shop = resolveReviewsShop();
+    ensureReviewExclusionsShop(shop);
+    state.reviewsExclusionsOpen = true;
+    state.reviewsExclusionDraft = "";
+    state.reviewsExclusionFormError = "";
+    state.reviewsExclusionNotice = "";
+    state.reviewsExclusionsError = "";
+    state.reviewsExclusionsLoading = true;
+    renderReviewExclusionsDialogContent();
+    const dialog = $("reviewExclusionsDialog");
+    if (dialog) {
+      if (typeof dialog.showModal === "function") {
+        if (!dialog.open) dialog.showModal();
+      } else {
+        dialog.open = true;
+      }
+    }
+    await loadReviewExclusions();
+  }
+
+  function closeReviewExclusionsDialog() {
+    state.reviewsExclusionsOpen = false;
+    const dialog = $("reviewExclusionsDialog");
+    if (!dialog) return;
+    if (typeof dialog.close === "function") dialog.close();
+    else dialog.open = false;
+  }
+
+  // ===== 评价页 · 商品优劣势（按店铺 + 关注商品） =====
+  const REVIEW_PRODUCT_CONTEXT_MAX = 500;
+
+  // 与后端 Python len(text.strip()) 对齐：按 Unicode 码点计数，忽略首尾空白。
+  function reviewProductContextTextLength(value) {
+    return Array.from(String(value ?? "").trim()).length;
+  }
+
+  function reviewProductContextOverLimit(strengths, weaknesses) {
+    return reviewProductContextTextLength(strengths) > REVIEW_PRODUCT_CONTEXT_MAX
+      || reviewProductContextTextLength(weaknesses) > REVIEW_PRODUCT_CONTEXT_MAX;
+  }
+
+  function reviewProductContextLimitMessage(strengths, weaknesses) {
+    const strengthsLen = reviewProductContextTextLength(strengths);
+    const weaknessesLen = reviewProductContextTextLength(weaknesses);
+    if (strengthsLen <= REVIEW_PRODUCT_CONTEXT_MAX && weaknessesLen <= REVIEW_PRODUCT_CONTEXT_MAX) return "";
+    return `优点、劣势各最多 ${REVIEW_PRODUCT_CONTEXT_MAX} 字（按 Unicode 码点计），当前优点 ${strengthsLen} 字、劣势 ${weaknessesLen} 字，已超出上限，请删减后再保存。`;
+  }
+
+  function reviewProductContextKey(shop, itemId) {
+    return `${String(shop || "").trim()}\u0000${String(itemId || "").trim()}`;
+  }
+
+  function reviewContextSummary(context) {
+    const lines = [["优点", context?.strengths], ["劣势", context?.weaknesses]]
+      .filter(([, value]) => value)
+      .map(([label, value]) => `<span class="review-context-line"><b>${label}</b><span>${esc(value)}</span></span>`);
+    if (!lines.length) return '<span class="review-context-add">＋ 添加商品优劣势</span>';
+    return `<span class="review-context-lines">${lines.join("")}</span><span class="review-context-edit">编辑</span>`;
+  }
+
+  function reviewContextFooter(it) {
+    if (!it.item_id || it.watched === false) return "";
+    const key = reviewProductContextKey(resolveReviewsShop(), it.item_id);
+    return `<button type="button" class="review-context-entry" data-review-context="${esc(it.item_id)}"
+      aria-haspopup="dialog" aria-label="编辑${esc(it.alias || it.title || it.item_id)}的商品优劣势">
+      ${reviewContextSummary(state.reviewsProductContextCache[key])}
+    </button>`;
+  }
+
+  function updateReviewContextCard(itemId, key, context) {
+    reviewsProductContextRevision += 1;
+    state.reviewsProductContextCache[key] = context;
+    $("viewRoot").querySelectorAll("[data-review-context]").forEach((btn) => {
+      if (btn.dataset.reviewContext === itemId) btn.innerHTML = reviewContextSummary(context);
+    });
+  }
+
+  function reviewProductContextItems() {
+    return (Array.isArray(state.reviewsWatchedItems) ? state.reviewsWatchedItems : [])
+      .filter((it) => it && String(it.item_id ?? "").trim() && it.watched !== false);
+  }
+
+  function reviewProductContextItemLabel(it) {
+    const id = String(it?.item_id ?? "").trim();
+    const title = String(it?.title ?? "").trim();
+    const alias = String(it?.alias ?? "").trim();
+    const main = title || id;
+    const idSuffix = title && id && title !== id ? `（ID ${id}）` : "";
+    return `${alias ? `[${alias}] ` : ""}${main}${idSuffix}`;
+  }
+
+  function reviewProductContextCurrentShop() {
+    return String(state.reviewsProductContextShop || resolveReviewsShop() || state.reviewsShop || "").trim();
+  }
+
+  function reviewProductContextCurrentItem() {
+    const itemId = String(state.reviewsProductContextItemId || "").trim();
+    if (!itemId) return null;
+    return reviewProductContextItems().find((it) => String(it.item_id) === itemId) || null;
+  }
+
+  function reviewProductContextLoaded() {
+    const shop = state.reviewsProductContextShop;
+    const itemId = state.reviewsProductContextItemId;
+    return Boolean(shop && itemId && state.reviewsProductContextLoadedKey === reviewProductContextKey(shop, itemId));
+  }
+
+  function reviewProductContextCanSave() {
+    return Boolean(
+      state.reviewsProductContextOpen
+      && state.reviewsProductContextShop
+      && state.reviewsProductContextItemId
+      && reviewProductContextCurrentItem()
+      && reviewProductContextLoaded()
+      && !state.reviewsProductContextLoading
+      && !state.reviewsProductContextSaving
+      && !state.reviewsProductContextLoadError
+      && !reviewProductContextOverLimit(
+        state.reviewsProductContextStrengths,
+        state.reviewsProductContextWeaknesses,
+      ),
+    );
+  }
+
+  function reviewProductContextIsDirty(strengths, weaknesses) {
+    return String(strengths ?? "") !== String(state.reviewsProductContextBaseStrengths ?? "")
+      || String(weaknesses ?? "") !== String(state.reviewsProductContextBaseWeaknesses ?? "");
+  }
+
+  function storeReviewProductContextDraft(shop, itemId, strengths, weaknesses) {
+    if (!shop || !itemId) return false;
+    const key = reviewProductContextKey(shop, itemId);
+    const dirty = reviewProductContextIsDirty(strengths, weaknesses);
+    if (dirty) {
+      state.reviewsProductContextDrafts[key] = {
+        strengths: String(strengths ?? ""),
+        weaknesses: String(weaknesses ?? ""),
+      };
+    } else {
+      delete state.reviewsProductContextDrafts[key];
+    }
+    return dirty;
+  }
+
+  function reviewProductContextBodyNode(id) {
+    return $("reviewProductContextBody")?.querySelector?.(`#${id}`) || null;
+  }
+
+  function setReviewProductContextNodeValue(node, value) {
+    if (!node) return;
+    const next = String(value ?? "");
+    if (node.value !== next) node.value = next;
+    node._reviewProductContextSynced = next;
+  }
+
+  function setReviewProductContextCount(id, value) {
+    const length = reviewProductContextTextLength(value);
+    const label = `${length} / ${REVIEW_PRODUCT_CONTEXT_MAX}`;
+    const over = length > REVIEW_PRODUCT_CONTEXT_MAX;
+    const domNode = $(id);
+    if (domNode) {
+      domNode.textContent = label;
+      domNode.classList?.toggle?.("is-over", over);
+    }
+    const bodyNode = reviewProductContextBodyNode(id);
+    if (bodyNode && bodyNode !== domNode) {
+      bodyNode.textContent = label;
+      bodyNode.classList?.toggle?.("is-over", over);
+    }
+  }
+
+  function syncReviewProductContextLimitUi() {
+    const message = reviewProductContextLimitMessage(
+      state.reviewsProductContextStrengths,
+      state.reviewsProductContextWeaknesses,
+    );
+    const sync = (node) => {
+      if (!node) return;
+      node.textContent = message;
+      node.hidden = !message;
+      if (node.style) node.style.display = message ? "" : "none";
+    };
+    const domNode = $("reviewProductContextLimitError");
+    sync(domNode);
+    const bodyNode = reviewProductContextBodyNode("reviewProductContextLimitError");
+    if (bodyNode && bodyNode !== domNode) sync(bodyNode);
+  }
+
+  function readReviewProductContextFields() {
+    const readOne = (id, stateValue) => {
+      const stateVal = String(stateValue ?? "");
+      const domNode = $(id);
+      if (domNode && typeof domNode.value === "string"
+        && domNode._reviewProductContextSynced !== undefined
+        && domNode.value !== domNode._reviewProductContextSynced) return domNode.value;
+      const bodyNode = reviewProductContextBodyNode(id);
+      if (bodyNode && typeof bodyNode.value === "string"
+        && bodyNode._reviewProductContextSynced !== undefined
+        && bodyNode.value !== bodyNode._reviewProductContextSynced) return bodyNode.value;
+      return stateVal;
+    };
+    return {
+      strengths: readOne("reviewProductContextStrengths", state.reviewsProductContextStrengths),
+      weaknesses: readOne("reviewProductContextWeaknesses", state.reviewsProductContextWeaknesses),
+    };
+  }
+
+  function syncReviewProductContextStateFromDom() {
+    if (!state.reviewsProductContextOpen) return;
+    const { strengths, weaknesses } = readReviewProductContextFields();
+    if (strengths === state.reviewsProductContextStrengths
+      && weaknesses === state.reviewsProductContextWeaknesses) return;
+    state.reviewsProductContextStrengths = strengths;
+    state.reviewsProductContextWeaknesses = weaknesses;
+    const shop = state.reviewsProductContextShop;
+    const itemId = state.reviewsProductContextItemId;
+    if (shop && itemId) {
+      state.reviewsProductContextDirty = storeReviewProductContextDraft(shop, itemId, strengths, weaknesses);
+    }
+  }
+
+  function buildReviewProductContextBodyHtml() {
+    const shop = reviewProductContextCurrentShop();
+    const items = reviewProductContextItems();
+    const itemId = String(state.reviewsProductContextItemId || "");
+    const selected = items.find((it) => String(it.item_id) === itemId) || null;
+    const loading = Boolean(state.reviewsProductContextLoading);
+    const saving = Boolean(state.reviewsProductContextSaving);
+    const loaded = reviewProductContextLoaded();
+    const loadFailed = Boolean(state.reviewsProductContextLoadError);
+    const formDisabled = Boolean(!shop || !selected || loading || saving || !loaded || loadFailed);
+    const selectDisabled = Boolean(!items.length || saving || !shop);
+    const strengths = String(state.reviewsProductContextStrengths ?? "");
+    const weaknesses = String(state.reviewsProductContextWeaknesses ?? "");
+    const strengthsLen = reviewProductContextTextLength(strengths);
+    const weaknessesLen = reviewProductContextTextLength(weaknesses);
+    const limitMessage = reviewProductContextLimitMessage(strengths, weaknesses);
+    const optionsHtml = items.length
+      ? items.map((it) => {
+        const id = String(it.item_id);
+        const selectedAttr = id === itemId ? " selected" : "";
+        return `<option value="${esc(id)}"${selectedAttr}>${esc(reviewProductContextItemLabel(it))}</option>`;
+      }).join("")
+      : `<option value="">暂无关注商品</option>`;
+    const selectionNote = items.length
+      ? `<div class="review-product-context-note" id="reviewProductContextSelectionNote">仅保存当前所选商品的设置</div>`
+      : "";
+    const emptyHtml = !items.length
+      ? `<div class="review-product-context-empty" id="reviewProductContextEmpty">尚未配置关注商品，请先到「采集中心」添加关注商品后再填写。</div>`
+      : "";
+    const loadingHtml = loading
+      ? `<div class="review-product-context-loading" id="reviewProductContextLoading" role="status">正在加载该商品的优劣势...</div>`
+      : "";
+    const loadErrorHtml = loadFailed
+      ? `<div class="review-product-context-feedback is-error" id="reviewProductContextLoadError" role="alert">${esc(state.reviewsProductContextLoadError)}<button type="button" class="btn btn-ghost review-product-context-retry" id="reviewProductContextRetryBtn" ${saving ? "disabled" : ""}>重试</button></div>`
+      : "";
+    const errorHtml = state.reviewsProductContextError
+      ? `<div class="review-product-context-feedback is-error" id="reviewProductContextError" role="alert">${esc(state.reviewsProductContextError)}</div>`
+      : "";
+    const noticeHtml = state.reviewsProductContextNotice
+      ? `<div class="review-product-context-feedback is-success" id="reviewProductContextNotice" role="status">${esc(state.reviewsProductContextNotice)}</div>`
+      : "";
+    return `
+      <div class="review-product-context-policy" id="reviewProductContextPolicy">
+        识别时，AI 会参考商品标题和你填写的优劣势。保存不影响已判定的评价。
+      </div>
+      ${emptyHtml}
+      <div class="review-product-context-form">
+        <div class="review-product-context-field">
+          <label class="review-product-context-label" for="reviewProductContextItem">关注商品</label>
+          <select class="select review-product-context-select" id="reviewProductContextItem" ${selectDisabled ? "disabled" : ""}>
+            ${optionsHtml}
+          </select>
+          ${selectionNote}
+        </div>
+        ${loadingHtml}
+        ${loadErrorHtml}
+        <div class="review-product-context-field">
+          <div class="review-product-context-label-row">
+            <label class="review-product-context-label" for="reviewProductContextStrengths">优点（可选）</label>
+            <span class="review-product-context-count${strengthsLen > REVIEW_PRODUCT_CONTEXT_MAX ? " is-over" : ""}" id="reviewProductContextStrengthsCount">${strengthsLen} / ${REVIEW_PRODUCT_CONTEXT_MAX}</span>
+          </div>
+          <textarea class="review-product-context-textarea" id="reviewProductContextStrengths" rows="3"
+            placeholder="例：风力大、噪音小、档位多"
+            ${formDisabled ? "disabled" : ""}>${esc(strengths)}</textarea>
+        </div>
+        <div class="review-product-context-field">
+          <div class="review-product-context-label-row">
+            <label class="review-product-context-label" for="reviewProductContextWeaknesses">劣势（可选）</label>
+            <span class="review-product-context-count${weaknessesLen > REVIEW_PRODUCT_CONTEXT_MAX ? " is-over" : ""}" id="reviewProductContextWeaknessesCount">${weaknessesLen} / ${REVIEW_PRODUCT_CONTEXT_MAX}</span>
+          </div>
+          <textarea class="review-product-context-textarea" id="reviewProductContextWeaknesses" rows="3"
+            placeholder="例：电源线偏短、配件较少、包装简单"
+            ${formDisabled ? "disabled" : ""}>${esc(weaknesses)}</textarea>
+        </div>
+        <div class="review-product-context-hint">两项都留空保存可清除该商品的备注。</div>
+        <div class="review-product-context-feedback is-error" id="reviewProductContextLimitError" role="alert"${limitMessage ? "" : " hidden"}>${esc(limitMessage)}</div>
+        ${errorHtml}
+        ${noticeHtml}
+      </div>`;
+  }
+
+  function updateReviewProductContextLiveUi() {
+    const strengths = String(state.reviewsProductContextStrengths ?? "");
+    const weaknesses = String(state.reviewsProductContextWeaknesses ?? "");
+    setReviewProductContextCount("reviewProductContextStrengthsCount", strengths);
+    setReviewProductContextCount("reviewProductContextWeaknessesCount", weaknesses);
+    syncReviewProductContextLimitUi();
+    const saveBtn = $("reviewProductContextSaveBtn");
+    if (saveBtn) saveBtn.disabled = !reviewProductContextCanSave();
+    const errorEl = $("reviewProductContextError");
+    if (errorEl && !state.reviewsProductContextError) {
+      errorEl.textContent = "";
+      errorEl.style.display = "none";
+    }
+    const noticeEl = $("reviewProductContextNotice");
+    if (noticeEl && !state.reviewsProductContextNotice) {
+      noticeEl.textContent = "";
+      noticeEl.style.display = "none";
+    }
+  }
+
+  function handleReviewProductContextInput(which, value) {
+    const next = String(value ?? "");
+    if (which === "strengths") state.reviewsProductContextStrengths = next;
+    else state.reviewsProductContextWeaknesses = next;
+    state.reviewsProductContextError = "";
+    state.reviewsProductContextNotice = "";
+    const shop = state.reviewsProductContextShop;
+    const itemId = state.reviewsProductContextItemId;
+    if (shop && itemId) {
+      state.reviewsProductContextDirty = storeReviewProductContextDraft(
+        shop, itemId, state.reviewsProductContextStrengths, state.reviewsProductContextWeaknesses,
+      );
+    }
+    const id = which === "strengths" ? "reviewProductContextStrengths" : "reviewProductContextWeaknesses";
+    const domNode = $(id);
+    const bodyNode = reviewProductContextBodyNode(id);
+    setReviewProductContextNodeValue(domNode, next);
+    if (bodyNode && bodyNode !== domNode) setReviewProductContextNodeValue(bodyNode, next);
+    updateReviewProductContextLiveUi();
+  }
+
+  function bindReviewProductContextBodyEvents() {
+    const bodyEl = $("reviewProductContextBody");
+    const bindInput = (el, which) => {
+      if (!el || el._reviewProductContextInputBound) return;
+      el._reviewProductContextInputBound = true;
+      el.addEventListener("input", (e) => {
+        const value = e?.target && typeof e.target.value === "string" ? e.target.value : (el.value ?? "");
+        handleReviewProductContextInput(which, value);
+      });
+    };
+    const bindSelect = (el) => {
+      if (!el || el._reviewProductContextChangeBound) return;
+      el._reviewProductContextChangeBound = true;
+      el.addEventListener("change", (e) => {
+        const value = e?.target && typeof e.target.value === "string" ? e.target.value : (el.value ?? "");
+        return switchReviewProductContextItem(value);
+      });
+    };
+    const bindRetry = (el) => {
+      if (!el || el._reviewProductContextClickBound) return;
+      el._reviewProductContextClickBound = true;
+      el.addEventListener("click", () => retryReviewProductContextLoad());
+    };
+    bindSelect(bodyEl?.querySelector?.("#reviewProductContextItem"));
+    bindSelect($("reviewProductContextItem"));
+    bindInput(bodyEl?.querySelector?.("#reviewProductContextStrengths"), "strengths");
+    bindInput(bodyEl?.querySelector?.("#reviewProductContextWeaknesses"), "weaknesses");
+    bindInput($("reviewProductContextStrengths"), "strengths");
+    bindInput($("reviewProductContextWeaknesses"), "weaknesses");
+    bindRetry(bodyEl?.querySelector?.("#reviewProductContextRetryBtn"));
+    bindRetry($("reviewProductContextRetryBtn"));
+  }
+
+  function renderReviewProductContextDialogContent() {
+    const shop = reviewProductContextCurrentShop();
+    const titleEl = $("reviewProductContextTitle");
+    if (titleEl) titleEl.textContent = `商品优劣势${shop ? ` · ${shop}` : ""}`;
+    const bodyEl = $("reviewProductContextBody");
+    if (bodyEl) bodyEl.innerHTML = buildReviewProductContextBodyHtml();
+
+    const items = reviewProductContextItems();
+    const itemId = String(state.reviewsProductContextItemId || "");
+    const selectDisabled = Boolean(!items.length || state.reviewsProductContextSaving || !shop);
+    const syncSelect = (node) => {
+      if (!node) return;
+      if (node.value !== itemId) node.value = itemId;
+      node.disabled = selectDisabled;
+    };
+    syncSelect($("reviewProductContextItem"));
+    syncSelect(reviewProductContextBodyNode("reviewProductContextItem"));
+
+    const loaded = reviewProductContextLoaded();
+    const formDisabled = Boolean(
+      !shop || !reviewProductContextCurrentItem() || state.reviewsProductContextLoading
+      || state.reviewsProductContextSaving || !loaded || state.reviewsProductContextLoadError,
+    );
+    const syncField = (id, value) => {
+      const domNode = $(id);
+      const bodyNode = reviewProductContextBodyNode(id);
+      setReviewProductContextNodeValue(domNode, value);
+      if (bodyNode && bodyNode !== domNode) setReviewProductContextNodeValue(bodyNode, value);
+      if (domNode) domNode.disabled = formDisabled;
+      if (bodyNode && bodyNode !== domNode) bodyNode.disabled = formDisabled;
+    };
+    syncField("reviewProductContextStrengths", state.reviewsProductContextStrengths || "");
+    syncField("reviewProductContextWeaknesses", state.reviewsProductContextWeaknesses || "");
+    setReviewProductContextCount("reviewProductContextStrengthsCount", state.reviewsProductContextStrengths || "");
+    setReviewProductContextCount("reviewProductContextWeaknessesCount", state.reviewsProductContextWeaknesses || "");
+    syncReviewProductContextLimitUi();
+
+    const saveBtn = $("reviewProductContextSaveBtn");
+    if (saveBtn) {
+      saveBtn.disabled = !reviewProductContextCanSave();
+      saveBtn.textContent = state.reviewsProductContextSaving ? "保存中..." : "保存";
+    }
+    const cancelBtn = $("reviewProductContextCancelBtn");
+    if (cancelBtn) cancelBtn.disabled = Boolean(state.reviewsProductContextSaving);
+    bindReviewProductContextBodyEvents();
+  }
+
+  async function loadReviewProductContext(shop, itemId) {
+    const targetShop = String(shop || "").trim();
+    const targetItem = String(itemId || "").trim();
+    if (!targetShop || !targetItem) return;
+    const seq = ++reviewsProductContextSeq;
+    const key = reviewProductContextKey(targetShop, targetItem);
+    state.reviewsProductContextLoading = true;
+    state.reviewsProductContextLoadError = "";
+    state.reviewsProductContextError = "";
+    state.reviewsProductContextNotice = "";
+    renderReviewProductContextDialogContent();
+    try {
+      const data = await api("/api/reviews/product-context", { shop: targetShop, item_id: targetItem });
+      if (seq !== reviewsProductContextSeq || !state.reviewsProductContextOpen
+        || state.reviewsProductContextShop !== targetShop
+        || state.reviewsProductContextItemId !== targetItem
+        || state.tab !== "watched_reviews"
+        || resolveReviewsShop() !== targetShop) return;
+      if ((data?.shop && String(data.shop).trim() !== targetShop)
+        || (data?.item_id && String(data.item_id).trim() !== targetItem)) {
+        throw new Error("返回的商品与当前选择不一致");
+      }
+      const serverStrengths = String(data?.strengths ?? "");
+      const serverWeaknesses = String(data?.weaknesses ?? "");
+      updateReviewContextCard(targetItem, key, { strengths: serverStrengths, weaknesses: serverWeaknesses });
+      state.reviewsProductContextBaseStrengths = serverStrengths;
+      state.reviewsProductContextBaseWeaknesses = serverWeaknesses;
+      state.reviewsProductContextLoadedKey = key;
+      const draft = state.reviewsProductContextDrafts[key];
+      if (draft) {
+        state.reviewsProductContextStrengths = draft.strengths;
+        state.reviewsProductContextWeaknesses = draft.weaknesses;
+        const dirty = reviewProductContextIsDirty(draft.strengths, draft.weaknesses);
+        state.reviewsProductContextDirty = dirty;
+        if (!dirty) {
+          delete state.reviewsProductContextDrafts[key];
+          state.reviewsProductContextNotice = "";
+        } else {
+          state.reviewsProductContextNotice = "已恢复该商品未保存的草稿";
+        }
+      } else {
+        state.reviewsProductContextStrengths = serverStrengths;
+        state.reviewsProductContextWeaknesses = serverWeaknesses;
+        state.reviewsProductContextDirty = false;
+        state.reviewsProductContextNotice = "";
+      }
+      state.reviewsProductContextLoading = false;
+      state.reviewsProductContextLoadError = "";
+      renderReviewProductContextDialogContent();
+    } catch (err) {
+      if (seq !== reviewsProductContextSeq || !state.reviewsProductContextOpen
+        || state.reviewsProductContextShop !== targetShop
+        || state.reviewsProductContextItemId !== targetItem
+        || state.tab !== "watched_reviews"
+        || resolveReviewsShop() !== targetShop) return;
+      state.reviewsProductContextLoading = false;
+      state.reviewsProductContextLoadedKey = "";
+      state.reviewsProductContextLoadError = "加载商品优劣势失败：" + formatApiError(err);
+      renderReviewProductContextDialogContent();
+      showToast("加载商品优劣势失败：" + formatApiError(err), "error", 4600);
+    }
+  }
+
+  function retryReviewProductContextLoad() {
+    if (state.reviewsProductContextLoading || state.reviewsProductContextSaving) return;
+    const shop = state.reviewsProductContextShop;
+    const itemId = state.reviewsProductContextItemId;
+    if (!shop || !itemId) return;
+    return loadReviewProductContext(shop, itemId);
+  }
+
+  function switchReviewProductContextItem(nextItemId) {
+    const shop = state.reviewsProductContextShop;
+    const items = reviewProductContextItems();
+    const nextId = String(nextItemId || "").trim();
+    const nextItem = items.find((it) => String(it.item_id) === nextId);
+    if (!shop || !nextItem || state.reviewsProductContextSaving) return;
+    const prevItemId = String(state.reviewsProductContextItemId || "").trim();
+    if (prevItemId === nextId) return;
+    const current = readReviewProductContextFields();
+    state.reviewsProductContextStrengths = current.strengths;
+    state.reviewsProductContextWeaknesses = current.weaknesses;
+    if (prevItemId) {
+      storeReviewProductContextDraft(shop, prevItemId, current.strengths, current.weaknesses);
+    }
+    const key = reviewProductContextKey(shop, nextId);
+    const draft = state.reviewsProductContextDrafts[key] || null;
+    const cached = state.reviewsProductContextCache[key] || null;
+    state.reviewsProductContextItemId = nextId;
+    state.reviewsProductContextStrengths = draft ? draft.strengths : (cached ? cached.strengths : "");
+    state.reviewsProductContextWeaknesses = draft ? draft.weaknesses : (cached ? cached.weaknesses : "");
+    state.reviewsProductContextBaseStrengths = cached ? cached.strengths : "";
+    state.reviewsProductContextBaseWeaknesses = cached ? cached.weaknesses : "";
+    state.reviewsProductContextLoadedKey = cached ? key : "";
+    state.reviewsProductContextDirty = Boolean(draft);
+    state.reviewsProductContextLoadError = "";
+    state.reviewsProductContextError = "";
+    state.reviewsProductContextNotice = draft ? "已恢复该商品未保存的草稿" : "";
+    state.reviewsProductContextLoading = true;
+    renderReviewProductContextDialogContent();
+    return loadReviewProductContext(shop, nextId);
+  }
+
+  async function openReviewProductContextDialog(targetItemId) {
+    const shop = String(resolveReviewsShop() || state.reviewsShop || "").trim();
+    const items = reviewProductContextItems();
+    if (!items.length) {
+      showToast("尚未配置关注商品，请先到采集中心添加关注商品", "error");
+      return;
+    }
+    if (!shop) {
+      showToast("未识别当前店铺，无法编辑商品优劣势", "error");
+      return;
+    }
+    ensureReviewProductContextShop(shop);
+    const picked = items.find((it) => String(it.item_id) === targetItemId);
+    if (!picked) return;
+    const itemId = String(picked.item_id);
+    const key = reviewProductContextKey(shop, itemId);
+    const draft = state.reviewsProductContextDrafts[key] || null;
+    const cached = state.reviewsProductContextCache[key] || null;
+    state.reviewsProductContextOpen = true;
+    state.reviewsProductContextShop = shop;
+    state.reviewsProductContextItemId = itemId;
+    state.reviewsProductContextStrengths = draft ? draft.strengths : (cached ? cached.strengths : "");
+    state.reviewsProductContextWeaknesses = draft ? draft.weaknesses : (cached ? cached.weaknesses : "");
+    state.reviewsProductContextBaseStrengths = cached ? cached.strengths : "";
+    state.reviewsProductContextBaseWeaknesses = cached ? cached.weaknesses : "";
+    state.reviewsProductContextLoadedKey = cached ? key : "";
+    state.reviewsProductContextDirty = Boolean(draft);
+    state.reviewsProductContextLoadError = "";
+    state.reviewsProductContextError = "";
+    state.reviewsProductContextNotice = draft ? "已恢复该商品未保存的草稿" : "";
+    state.reviewsProductContextLoading = true;
+    renderReviewProductContextDialogContent();
+    const dialog = $("reviewProductContextDialog");
+    if (dialog) {
+      if (typeof dialog.showModal === "function") {
+        if (!dialog.open) dialog.showModal();
+      } else {
+        dialog.open = true;
+      }
+    }
+    await loadReviewProductContext(shop, itemId);
+  }
+
+  function closeReviewProductContextDialog(options = {}) {
+    const keepDrafts = options && options.keepDrafts === true;
+    const shop = state.reviewsProductContextShop;
+    reviewsProductContextSeq += 1;
+    if (!keepDrafts && shop) {
+      for (const key of Object.keys(state.reviewsProductContextDrafts || {})) {
+        if (key.startsWith(`${shop}\u0000`)) delete state.reviewsProductContextDrafts[key];
+      }
+    }
+    state.reviewsProductContextOpen = false;
+    state.reviewsProductContextLoading = false;
+    state.reviewsProductContextSaving = false;
+    state.reviewsProductContextLoadError = "";
+    state.reviewsProductContextError = "";
+    state.reviewsProductContextNotice = "";
+    state.reviewsProductContextDirty = false;
+    const dialog = $("reviewProductContextDialog");
+    if (dialog && dialog.open) {
+      try {
+        if (typeof dialog.close === "function") dialog.close();
+        else dialog.open = false;
+      } catch (_) {}
+    }
+  }
+
+  async function saveReviewProductContext() {
+    if (state.reviewsProductContextSaving) return;
+    const shop = String(state.reviewsProductContextShop || "").trim();
+    const itemId = String(state.reviewsProductContextItemId || "").trim();
+    if (!shop || !itemId) return;
+    const key = reviewProductContextKey(shop, itemId);
+    const current = readReviewProductContextFields();
+    state.reviewsProductContextStrengths = current.strengths;
+    state.reviewsProductContextWeaknesses = current.weaknesses;
+    if (state.reviewsProductContextLoading || state.reviewsProductContextLoadError
+      || state.reviewsProductContextLoadedKey !== key) {
+      state.reviewsProductContextError = "商品优劣势尚未加载成功，请先重试加载后再保存";
+      renderReviewProductContextDialogContent();
+      return;
+    }
+    const strengths = String(current.strengths ?? "").trim();
+    const weaknesses = String(current.weaknesses ?? "").trim();
+    if (reviewProductContextOverLimit(strengths, weaknesses)) {
+      renderReviewProductContextDialogContent();
+      return;
+    }
+    const seq = ++reviewsProductContextSeq;
+    state.reviewsProductContextSaving = true;
+    state.reviewsProductContextError = "";
+    state.reviewsProductContextNotice = "";
+    renderReviewProductContextDialogContent();
+    try {
+      const data = await postJson("/api/reviews/product-context", {
+        shop, item_id: itemId, strengths, weaknesses,
+      });
+      if (seq !== reviewsProductContextSeq || !state.reviewsProductContextOpen
+        || state.reviewsProductContextShop !== shop
+        || state.reviewsProductContextItemId !== itemId
+        || state.tab !== "watched_reviews"
+        || resolveReviewsShop() !== shop) return;
+      const savedStrengths = String(data?.strengths ?? strengths);
+      const savedWeaknesses = String(data?.weaknesses ?? weaknesses);
+      updateReviewContextCard(itemId, key, { strengths: savedStrengths, weaknesses: savedWeaknesses });
+      state.reviewsProductContextBaseStrengths = savedStrengths;
+      state.reviewsProductContextBaseWeaknesses = savedWeaknesses;
+      state.reviewsProductContextStrengths = savedStrengths;
+      state.reviewsProductContextWeaknesses = savedWeaknesses;
+      state.reviewsProductContextLoadedKey = key;
+      state.reviewsProductContextSaving = false;
+      state.reviewsProductContextDirty = false;
+      delete state.reviewsProductContextDrafts[key];
+      const item = reviewProductContextItems().find((it) => String(it.item_id) === itemId);
+      const name = item
+        ? (String(item.alias || "").trim() || String(item.title || "").trim() || itemId)
+        : itemId;
+      const cleared = !savedStrengths && !savedWeaknesses;
+      showToast(cleared ? `已清除「${name}」的商品优劣势` : `已保存「${name}」的商品优劣势`, "success");
+      closeReviewProductContextDialog({ keepDrafts: true });
+    } catch (err) {
+      if (seq !== reviewsProductContextSeq || state.reviewsProductContextShop !== shop
+        || state.reviewsProductContextItemId !== itemId || state.tab !== "watched_reviews"
+        || resolveReviewsShop() !== shop) return;
+      state.reviewsProductContextSaving = false;
+      state.reviewsProductContextError = "保存失败：" + formatApiError(err);
+      state.reviewsProductContextDirty = storeReviewProductContextDraft(
+        shop, itemId, state.reviewsProductContextStrengths, state.reviewsProductContextWeaknesses,
+      );
+      renderReviewProductContextDialogContent();
+      showToast("保存商品优劣势失败：" + formatApiError(err), "error", 4600);
+    }
+  }
+
+  function ensureReviewProductContextShop(shop) {
+    const next = String(shop || "").trim();
+    if (state.reviewsProductContextShop === next) return;
+    reviewsProductContextSeq += 1;
+    closeReviewProductContextDialog({ keepDrafts: true });
+    state.reviewsProductContextShop = next;
+    state.reviewsProductContextOpen = false;
+    state.reviewsProductContextItemId = "";
+    state.reviewsProductContextStrengths = "";
+    state.reviewsProductContextWeaknesses = "";
+    state.reviewsProductContextBaseStrengths = "";
+    state.reviewsProductContextBaseWeaknesses = "";
+    state.reviewsProductContextLoadedKey = "";
+    state.reviewsProductContextLoading = false;
+    state.reviewsProductContextSaving = false;
+    state.reviewsProductContextLoadError = "";
+    state.reviewsProductContextError = "";
+    state.reviewsProductContextNotice = "";
+    state.reviewsProductContextDirty = false;
+  }
+
+  function resetReviewProductContextOnLeave() {
+    reviewsProductContextSeq += 1;
+    if (state.reviewsProductContextOpen) closeReviewProductContextDialog({ keepDrafts: true });
+    state.reviewsProductContextLoading = false;
+    state.reviewsProductContextSaving = false;
   }
 
   function mergeReviewItems(existing, incoming) {
@@ -9303,6 +10503,10 @@
     }
   }
 
+  function goToReviewAccount() {
+    switchToTab("sync", "syncReviewAccount");
+  }
+
   function closeReviewBindDialog() {
     const dialog = $("reviewBindDialog");
     if (!dialog) return;
@@ -9314,14 +10518,14 @@
     const bodyEl = $("reviewBindDialogBody");
     const confirmBtn = $("reviewBindConfirmBtn");
     const reprobeBtn = $("reviewBindReprobeBtn");
-    const shop = resolveReviewsShop();
+    const shop = syncAccountShop;
     if (reprobeBtn) reprobeBtn.disabled = Boolean(loading || state.reviewsBindingSaving);
     if (!bodyEl) return;
 
     if (loading) {
       if (confirmBtn) {
         confirmBtn.disabled = true;
-        confirmBtn.textContent = "确认绑定并立即刷新";
+        confirmBtn.textContent = "确认绑定";
       }
       bodyEl.innerHTML = `
         <div class="review-bind-status-box is-loading">
@@ -9352,7 +10556,7 @@
 
     if (confirmBtn) {
       confirmBtn.disabled = !matched || Boolean(state.reviewsBindingSaving);
-      confirmBtn.textContent = state.reviewsBindingSaving ? "绑定中..." : "确认绑定并立即刷新";
+      confirmBtn.textContent = state.reviewsBindingSaving ? "绑定中..." : "确认绑定";
     }
 
     bodyEl.innerHTML = `
@@ -9368,7 +10572,7 @@
       ${matched
         ? `<div class="review-bind-status-box is-matched">
              <span class="badge green">校验通过</span>
-             <span>已匹配当前店铺「${esc(detectedShop || shop || "目标店铺")}」，点击下方按钮确认绑定并立即拉取最新评价。</span>
+             <span>已匹配当前店铺「${esc(detectedShop || shop || "目标店铺")}」，确认后会保存当前浏览器的账号绑定。</span>
            </div>`
         : `<div class="review-bind-status-box is-error">
              <span class="badge red">未就绪</span>
@@ -9377,15 +10581,19 @@
   }
 
   async function probeReviewBinding() {
-    if (state.reviewsBindProbing) return;
+    if (state.tab !== "sync" || !syncAccountShop || state.reviewsBindProbing || state.reviewsBindingSaving) return;
+    const seq = syncAccountSeq;
+    const shop = syncAccountShop;
     state.reviewsBindProbing = true;
     state.reviewsBindProbeData = null;
     renderReviewBindDialogContent({ loading: true });
     try {
-      const res = await postJson("/api/reviews/bind/probe", { shop: resolveReviewsShop() });
+      const res = await postJson("/api/reviews/bind/probe", { shop });
+      if (seq !== syncAccountSeq || state.tab !== "sync") return;
       state.reviewsBindProbeData = res || {};
       renderReviewBindDialogContent({ probe: state.reviewsBindProbeData });
     } catch (err) {
+      if (seq !== syncAccountSeq || state.tab !== "sync") return;
       const fallbackProbe = err?.data && typeof err.data === "object" ? err.data : {};
       state.reviewsBindProbeData = { ...fallbackProbe, matched: false };
       renderReviewBindDialogContent({
@@ -9394,9 +10602,11 @@
         errorMessage: fallbackProbe.message || fallbackProbe.error || err?.message || "",
       });
     } finally {
-      state.reviewsBindProbing = false;
-      const reprobeBtn = $("reviewBindReprobeBtn");
-      if (reprobeBtn) reprobeBtn.disabled = Boolean(state.reviewsBindingSaving);
+      if (seq === syncAccountSeq && state.tab === "sync") {
+        state.reviewsBindProbing = false;
+        const reprobeBtn = $("reviewBindReprobeBtn");
+        if (reprobeBtn) reprobeBtn.disabled = Boolean(state.reviewsBindingSaving);
+      }
     }
   }
 
@@ -9413,28 +10623,15 @@
   }
 
   async function confirmReviewBinding() {
-    if (state.reviewsBindingSaving || !state.reviewsBindProbeData?.matched) return;
+    if (state.tab !== "sync" || !syncAccountShop || state.reviewsBindingSaving || !state.reviewsBindProbeData?.matched) return;
+    const seq = syncAccountSeq;
+    const shop = syncAccountShop;
     state.reviewsBindingSaving = true;
     renderReviewBindDialogContent({ probe: state.reviewsBindProbeData });
     try {
-      const res = await postJson("/api/reviews/bind", { shop: resolveReviewsShop() });
-      const probe = state.reviewsBindProbeData || {};
-      const nextBinding = res?.binding || res?.sync?.binding || {
-        uid_masked: res?.uid_masked || probe.uid_masked || "",
-        shop_name: res?.shop_name || probe.detected_shop || probe.shop_name || resolveReviewsShop(),
-      };
-      state.reviewsSync = {
-        ...(state.reviewsSync || {}),
-        ...(res?.sync || {}),
-        bound: true,
-        binding: nextBinding,
-      };
-      state.reviewsBindingSaving = false;
-      closeReviewBindDialog();
-      renderWatchedReviewsDom();
-      showToast("千牛店铺绑定成功，正在刷新最新评价...", "success");
-      await triggerReviewsFetch();
+      await postJson("/api/reviews/bind", { shop });
     } catch (err) {
+      if (seq !== syncAccountSeq || state.tab !== "sync") return;
       state.reviewsBindingSaving = false;
       const code = err?.code || err?.data?.code || "probe_failed";
       const msg = reviewStatusMessage(code, reviewStatusMessage(err?.data?.error || err?.message || "", "绑定失败，请稍后重试"));
@@ -9445,7 +10642,13 @@
         errorMessage: err?.data?.message || err?.data?.error || "",
       });
       showToast("绑定千牛店铺失败：" + msg, "error");
+      return;
     }
+    if (seq !== syncAccountSeq || state.tab !== "sync") return;
+    state.reviewsBindingSaving = false;
+    closeReviewBindDialog();
+    showToast("千牛店铺绑定成功", "success");
+    await renderSyncCenter();
   }
 
   function startReviewsPolling(notifyOnDone = false, expectedRunId = "", { maxAttempts = 60 } = {}) {
@@ -9572,7 +10775,6 @@
           return;
         }
         showToast(reviewStatusMessage("binding_required"), "error");
-        await openReviewBindDialog();
         return;
       }
       renderWatchedReviewsDom();
@@ -9585,25 +10787,34 @@
     }
   }
 
-  async function toggleReviewsAutoMonitor(nextEnabled) {
+  async function toggleReviewsAutoMonitor(nextEnabled, intervalMinutes = null) {
     if (state.reviewsConfigSaving) return;
+    const shop = resolveReviewsShop();
     const enabled = Boolean(nextEnabled);
+    const intervalOnly = intervalMinutes !== null;
+    if (intervalOnly && (!Number.isInteger(intervalMinutes) || intervalMinutes < 5 || intervalMinutes > 1440)) {
+      showToast("请输入 5 到 1440 之间的整数分钟数", "error");
+      return;
+    }
     state.reviewsConfigSaving = true;
     renderWatchedReviewsDom();
     try {
-      const res = await postJson("/api/reviews/config", {
-        shop: resolveReviewsShop(),
-        enabled,
-      });
+      const res = await postJson("/api/reviews/config", intervalOnly
+        ? { shop, interval_minutes: intervalMinutes } : { shop, enabled });
+      state.reviewsConfigSaving = false;
+      if (state.tab !== "watched_reviews" || resolveReviewsShop() !== shop) return;
       state.reviewsConfig = res || { enabled };
       state.reviewsSync = {
         ...(state.reviewsSync || {}),
         ...(res || {}),
         enabled: typeof res?.enabled === "boolean" ? res.enabled : enabled,
       };
-      state.reviewsConfigSaving = false;
       renderWatchedReviewsDom();
-      if (state.reviewsSync.enabled) {
+      if (intervalOnly) {
+        showToast(`监控间隔已保存，每 ${intervalMinutes} 分钟一次`, "success");
+      } else if (state.reviewsSync.enabled && res?.scheduler_enabled === false) {
+        showToast("监控设置已保存，本机未启用定时采集", "info");
+      } else if (state.reviewsSync.enabled) {
         const unboundTaobao = state.reviewsSync.bound === false
           && state.reviewsSync.taobao_available === true;
         if (unboundTaobao) {
@@ -9616,6 +10827,7 @@
       }
     } catch (err) {
       state.reviewsConfigSaving = false;
+      if (state.tab !== "watched_reviews" || resolveReviewsShop() !== shop) return;
       renderWatchedReviewsDom();
       showToast("更新自动监控状态失败：" + formatApiError(err), "error");
     }
@@ -9623,6 +10835,10 @@
 
   async function handleReviewToggle(group) {
     const rows = [group.row, ...group.appends];
+    if (rows.some((row) => isReviewOrderInactive(row))) {
+      showToast("已排除或待补单号的评价不参与处理，请先移出名单或补齐订单号", "info", 3600);
+      return;
+    }
     const nextHandled = !rows.every((row) => row.handled);
     const targets = rows.filter((row) => Boolean(row.handled) !== nextHandled);
     const shop = resolveReviewsShop();
@@ -9659,7 +10875,14 @@
   }
 
   async function handleAllVisibleReviews(keys) {
-    const batchKeys = (Array.isArray(keys) ? keys : []).slice(0, 100);
+    const inactiveKeySet = new Set(
+      (state.reviewsItems || [])
+        .filter((row) => isReviewOrderInactive(row))
+        .map((row) => `${row?.rate_type || "main"}:${row?.feed_id || ""}`),
+    );
+    const batchKeys = (Array.isArray(keys) ? keys : [])
+      .filter((k) => !inactiveKeySet.has(`${k?.rate_type || "main"}:${k?.feed_id || ""}`))
+      .slice(0, 100);
     if (!batchKeys.length || state.reviewsHandlingAll) return;
     const shop = resolveReviewsShop();
     const tab = state.tab;
@@ -9772,6 +10995,10 @@
 
   async function triggerReviewsReclassify() {
     if (state.reviewsReclassifying) return;
+    if (isOrderScopeReviewFilter(state.reviewsFilter)) {
+      showToast("已排除 / 待补单号评价不参与 AI 重判，请先移出名单或补齐订单号", "info", 3600);
+      return;
+    }
     const shop = resolveReviewsShop();
     const tab = state.tab;
     const itemId = state.reviewsItemId && state.reviewsItemId !== "all" ? String(state.reviewsItemId) : "";
@@ -9825,6 +11052,15 @@
   }
 
   function renderWatchedReviewsDom() {
+    if (state.reviewsProductContextOpen) {
+      const contextItems = reviewProductContextItems();
+      if (!contextItems.length
+        || !contextItems.some((it) => String(it.item_id) === String(state.reviewsProductContextItemId))) {
+        closeReviewProductContextDialog({ keepDrafts: true });
+      } else {
+        syncReviewProductContextStateFromDom();
+      }
+    }
     const watchedList = state.reviewsWatchedItems || [];
     const watchedMap = new Map(watchedList.map((w) => [String(w.item_id), w]));
     const items = state.reviewsItems || [];
@@ -9839,6 +11075,8 @@
 
     const isSyncing = Boolean(state.reviewsFetching || sync.running);
     const autoEnabled = Boolean(sync.enabled);
+    const schedulerOff = sync.scheduler_enabled === false;
+    const interval = sync.interval_minutes || 60;
     const baselineAt = sync.baseline_at || state.reviewsConfig?.baseline_at || "";
     const hasCoverageGap = sync.coverage === "partial" || Boolean(sync.coverage_gap);
     const coverageDetail = typeof sync.coverage_gap === "string" && sync.coverage_gap.trim()
@@ -9916,10 +11154,11 @@
 
     const switcherHtml = renderProductSwitcherCard({
       title: `关注商品评价（共 ${watchedList.length} 款）`,
-      subtitle: "按关注商品切换查看待处理评价、带图实拍与 AI 严格判定结果",
+      subtitle: "点商品切换评价，点优劣势编辑 AI 识别参考信息。",
       items: watchedList,
       activeId: activeItemId,
       dataAttr: "data-review-pick-item",
+      renderFooter: reviewContextFooter,
       allCard: {
         title: "全部关注商品",
         leftHtml: `共 ${watchedList.length} 款`,
@@ -9988,8 +11227,13 @@
     const visibleUnhandledKeys = collectVisibleUnhandledReviewKeys(groups, 100);
     const batchCount = visibleUnhandledKeys.length;
     const canHandleAll = batchCount > 0 && !state.reviewsHandlingAll;
-    const pendingCount = resolveScopedPendingCount(state.reviewsCounts, items, activeItemId, filter);
-    const showReclassifyBtn = pendingCount > 0 || state.reviewsReclassifying;
+    const isOrderScopeFilter = isOrderScopeReviewFilter(filter);
+    const pendingCount = isOrderScopeFilter
+      ? 0
+      : resolveScopedPendingCount(state.reviewsCounts, items, activeItemId, filter);
+    const showReclassifyBtn = isOrderScopeFilter || pendingCount > 0 || state.reviewsReclassifying;
+    const hasInactiveOrderRows = items.some((row) => isReviewOrderInactive(row))
+      || groups.some((g) => groupReviewOrderStatus(g) !== "normal");
 
     const cardEntries = groups.map((g, index) => {
       const row = g.row;
@@ -10015,10 +11259,17 @@
       const anyMediaAlert = allRows.some((r) => isReviewMediaAlert(r));
       const anyMediaReview = allRows.some((r) => isReviewMediaReview(r));
       const anyPending = allRows.some((r) => isReviewPending(r));
+      const orderStatus = groupReviewOrderStatus(g);
+      const isOrderInactive = orderStatus !== "normal";
       const isHandled = allRows.every((review) => review.handled);
-      const cardToneClass = anyNonPositive
-        ? "is-non-positive is-negative"
-        : (anyMediaAlert || anyMediaReview ? "is-media is-media-review" : (anyPending ? "is-pending" : ""));
+      const cardToneClass = isOrderInactive
+        ? ""
+        : (anyNonPositive
+            ? "is-non-positive is-negative"
+            : (anyMediaAlert || anyMediaReview ? "is-media is-media-review" : (anyPending ? "is-pending" : "")));
+      const orderStatusClass = orderStatus === "excluded"
+        ? "is-order-excluded"
+        : (orderStatus === "awaiting_order" ? "is-order-awaiting" : "");
 
       const displayTime = formatReviewTime(
         main?.occurred_at,
@@ -10048,20 +11299,27 @@
           ${renderMediaRow(ap.media, `${shortName} · 追评实拍`)}
           ${renderReply(ap)}
           <div class="review-append-meta">
-            ${renderReviewBadges(ap)}
+            ${renderReviewBadges(ap, { suppressAction: isOrderInactive })}
             ${ap.occurred_at ? `<span class="review-time">${esc(formatReviewTime(ap.occurred_at, { dateOnlyIfMidnight: true }))}</span>` : ""}
           </div>
         </div>`).join("");
 
       const card = `
-        <article class="review-card ${cardToneClass} ${isHandled ? "is-handled" : ""}" data-review-card="${esc(primaryRow.feed_id)}">
+        <article class="review-card ${cardToneClass} ${orderStatusClass} ${isHandled ? "is-handled" : ""}"
+          data-review-card="${esc(primaryRow.feed_id)}" data-review-order-status="${esc(orderStatus)}">
           <div class="review-card-head">
             <div class="review-product-info">
               ${thumbUrl
                 ? `<img class="item-thumb" src="${esc(thumbUrl)}" referrerpolicy="no-referrer" alt="" />`
                 : `<span class="review-thumb-placeholder" aria-hidden="true">🛍</span>`}
               <span class="review-product-name" title="${esc(fullTitle)}">${esc(shortName)}</span>
-              ${!isStandaloneAppend ? renderReviewBadges(row) : main?.is_default ? '<span class="badge">平台默认评价</span>' : ""}
+              ${!isStandaloneAppend ? renderReviewBadges(row, { suppressAction: isOrderInactive }) : main?.is_default ? '<span class="badge">平台默认评价</span>' : ""}
+              ${orderStatus === "excluded"
+                ? `<span class="badge review-order-status-badge is-excluded" title="匹配当前店铺排除名单，不参与待处理、批量、AI 和提醒">已排除</span>`
+                : ""}
+              ${orderStatus === "awaiting_order"
+                ? `<span class="badge review-order-status-badge is-awaiting" title="排除名单非空但暂无有效订单号，补齐后自动判定">待补单号</span>`
+                : ""}
               ${isHandled ? `<span class="badge review-handled-badge">✓ 已通过</span>` : ""}
             </div>
             ${main?.occurred_at ? `<span class="review-time">${esc(displayTime)}</span>` : ""}
@@ -10076,10 +11334,16 @@
               ${orderNo ? `
                 <span>订单：<code class="review-order-no">${esc(orderNo)}</code></span>
                 <button type="button" class="btn review-copy-btn" data-copy-order="${esc(orderNo)}">复制单号</button>` : ""}
+              ${orderStatus === "awaiting_order"
+                ? `<span class="review-order-status-hint is-awaiting">补齐订单号后自动判定</span>`
+                : (orderStatus === "excluded"
+                    ? `<span class="review-order-status-hint is-excluded">移出名单后恢复</span>`
+                    : "")}
             </div>
             <div class="review-foot-actions">
               <button type="button" class="btn review-handle-btn ${isHandled ? "is-done" : ""}"
-                data-review-handle="${index}">
+                data-review-handle="${index}" ${isOrderInactive ? "disabled" : ""}
+                ${isOrderInactive ? `title="${orderStatus === "excluded" ? "移出排除名单后可处理" : "补齐订单号后可处理"}"` : ""}>
                 ${isHandled ? "撤销通过" : "✓ 通过"}
               </button>
               ${qnUrl
@@ -10093,6 +11357,7 @@
 
     // 默认待处理页：首屏最上方给「非正面」独立分区（服务端已全局非正面优先，这里只负责视觉分隔）。
     const zoneOf = (group) => {
+      if (groupReviewOrderStatus(group) !== "normal") return "other";
       const rows = [group.row, ...(Array.isArray(group.appends) ? group.appends : [])];
       if (rows.some((r) => isReviewNonPositive(r))) return "non_positive";
       if (rows.some((r) => isReviewMediaReview(r))) return "media_review";
@@ -10158,6 +11423,10 @@
       emptyHint = "尚未配置关注商品，请先前往「采集中心」添加需要监控的关注商品";
     } else if (blockedByBinding) {
       emptyHint = "当前店铺尚未绑定千牛取数账号，请先完成绑定后再拉取最新评价";
+    } else if (filter === "excluded") {
+      emptyHint = "暂无已排除评价";
+    } else if (filter === "awaiting_order") {
+      emptyHint = "暂无待补单号评价";
     } else if (!sync.last_sync_at) {
       emptyHint = "暂无评价记录，点击下方按钮立即拉取最新评价";
     } else if (filter === "negative" && handled === "unhandled") {
@@ -10174,7 +11443,7 @@
 
     const emptyActionBtnHtml = watchedList.length
       ? (blockedByBinding
-          ? `<button type="button" class="btn btn-primary reviews-empty-action-btn" id="reviewsEmptyActionBtn" data-reviews-empty-action="bind">🔗 先绑定千牛店铺</button>`
+          ? `<button type="button" class="btn btn-primary reviews-empty-action-btn" id="reviewsEmptyActionBtn" data-reviews-empty-action="bind">去采集中心配置千牛</button>`
           : `<button type="button" class="btn btn-primary reviews-empty-action-btn" id="reviewsEmptyActionBtn" data-reviews-empty-action="refresh" ${isSyncing ? "disabled" : ""}>${isSyncing ? "同步中..." : "↻ 立即刷新评价"}</button>`)
       : "";
 
@@ -10195,7 +11464,7 @@
              <span class="badge amber">未绑定千牛</span>
              <span>当前店铺尚未绑定千牛取数账号，绑定后即可一键拉取最新评价</span>
            </div>
-           <button type="button" class="btn btn-primary" id="reviewsBindBannerBtn">🔗 连接并绑定当前千牛店铺</button>
+           <button type="button" class="btn btn-primary" id="reviewsBindBannerBtn">去采集中心配置千牛</button>
          </div>`
       : (isUnbound && canUseTaobao
           ? `<div class="reviews-bind-banner is-optional" id="reviewsBindBanner" role="region" aria-label="千牛店铺绑定（可选）">
@@ -10203,7 +11472,7 @@
                  <span class="badge blue">未绑定千牛</span>
                  <span>未绑定千牛：可按本店关注的商品从淘宝官网采集公开评价（有限覆盖）。绑定千牛可切换为全店覆盖。</span>
                </div>
-               <button type="button" class="btn" id="reviewsBindBannerBtn">🔗 绑定千牛店铺（可选）</button>
+               <button type="button" class="btn" id="reviewsBindBannerBtn">去采集中心配置千牛</button>
              </div>`
           : "");
 
@@ -10215,6 +11484,12 @@
          </div>`
       : "";
 
+    const orderStatusHintHtml = filter === "excluded"
+      ? `<div class="reviews-order-status-hint" id="reviewsOrderStatusHint">已排除：匹配当前店铺排除名单，不计入待处理，也不参与批量通过、AI 重判和提醒；移出名单后恢复。</div>`
+      : (filter === "awaiting_order"
+          ? `<div class="reviews-order-status-hint" id="reviewsOrderStatusHint">待补单号：排除名单非空，但评价及关联主评都没有有效订单号；补齐后自动重新判定。</div>`
+          : "");
+
     $("viewRoot").innerHTML = `
       ${switcherHtml}
 
@@ -10224,9 +11499,15 @@
             <label class="ios-switch ${state.reviewsConfigSaving ? "is-busy" : ""}" for="reviewsAutoMonitorChk">
               <input type="checkbox" class="ios-switch-input" id="reviewsAutoMonitorChk" ${autoEnabled ? "checked" : ""} ${state.reviewsConfigSaving ? "disabled" : ""} />
               <span class="ios-switch-track" aria-hidden="true"></span>
-              <span class="ios-switch-label">自动监控（每 60 分钟）</span>
-              <span class="badge ${autoEnabled ? "green" : ""}">${autoEnabled ? "已开启" : "未开启"}</span>
+              <span class="ios-switch-label">自动监控</span>
+              <span class="badge ${autoEnabled && !schedulerOff ? "green" : ""}">${autoEnabled ? (schedulerOff ? "已设置" : "已开启") : "未开启"}</span>
             </label>
+            <form class="review-interval" id="reviewsIntervalForm">
+              <label>每 <input id="reviewsInterval" type="number" inputmode="numeric" min="5" max="1440" step="1" required
+                value="${interval}" aria-label="监控间隔（分钟）" title="5 到 1440 分钟" ${state.reviewsConfigSaving ? "disabled" : ""}> 分钟</label>
+              <button class="btn" type="submit" id="reviewsIntervalSave" disabled>保存</button>
+            </form>
+            ${schedulerOff ? '<span class="reviews-status-item">本机未启用定时采集</span>' : ""}
             ${autoHintHtml}
             <span class="reviews-status-divider"></span>
             ${countsInfo.recentTotal !== null
@@ -10247,7 +11528,7 @@
               ? `<span class="reviews-status-divider"></span><span class="reviews-status-item reviews-source-pill ${lastSource === "taobao" ? "is-taobao" : "is-qianniu"}" id="reviewsSourceInfo" title="${esc(lastSource === "taobao" ? "最近一次成功采集来自淘宝官网（有限覆盖）" : "最近一次成功采集来自千牛全店")}">来源 <strong>${esc(sourceLabel)}</strong></span>`
               : ""}
             ${sync.bound === true
-              ? `<span class="reviews-status-divider"></span><span class="reviews-status-item reviews-binding-pill" id="reviewsBindingInfo" title="${esc(boundTitle)}">已绑定${boundUidMasked ? ` <strong>${esc(boundUidMasked)}</strong>` : ""}</span>`
+              ? `<span class="reviews-status-divider"></span><button type="button" class="reviews-status-item reviews-binding-pill" id="reviewsBindingInfo" aria-label="前往采集中心管理千牛账号" title="${esc(boundTitle)}">已绑定${boundUidMasked ? ` <strong>${esc(boundUidMasked)}</strong>` : ""}</button>`
               : ""}
             ${isSyncing ? `<span class="badge amber">同步中...</span>` : ""}
           </div>
@@ -10255,13 +11536,20 @@
             <button type="button" class="btn" id="reviewsRefreshBtn" ${isSyncing ? "disabled" : ""}>
               ${isSyncing ? "同步中..." : "↻ 立即刷新评价"}
             </button>
+            <button type="button" class="btn reviews-exclusions-btn" id="reviewsExclusionsBtn"
+              title="管理当前店铺的订单排除名单">订单排除名单</button>
             ${showReclassifyBtn
-              ? `<button type="button" class="btn reviews-reclassify-btn ${state.reviewsReclassifying ? "is-busy" : ""}" id="reviewsReclassifyBtn" ${state.reviewsReclassifying ? "disabled" : ""}>
-                  ${state.reviewsReclassifying ? "AI 识别中..." : `✨ AI 补识别 (${pendingCount})`}
+              ? `<button type="button" class="btn reviews-reclassify-btn ${state.reviewsReclassifying ? "is-busy" : ""}" id="reviewsReclassifyBtn"
+                  ${state.reviewsReclassifying || isOrderScopeFilter ? "disabled" : ""}
+                  ${isOrderScopeFilter ? 'title="当前筛选不参与 AI 重判"' : ""}>
+                  ${state.reviewsReclassifying
+                    ? "AI 识别中..."
+                    : (isOrderScopeFilter ? "✨ AI 补识别" : `✨ AI 补识别 (${pendingCount})`)}
                 </button>`
               : ""}
             <button type="button" class="btn btn-primary reviews-handle-all-btn ${canHandleAll ? "" : "is-empty"}"
-              id="reviewsHandleAllBtn" ${canHandleAll ? "" : "disabled"}>
+              id="reviewsHandleAllBtn" ${canHandleAll ? "" : "disabled"}
+              ${isOrderScopeFilter || hasInactiveOrderRows ? 'title="已排除 / 待补单号评价不参与批量通过"' : ""}>
               ${state.reviewsHandlingAll ? "处理中..." : `✓ 全部通过 (${batchCount})`}
             </button>
           </div>
@@ -10287,6 +11575,8 @@
             <button type="button" class="pill ${filter === "pending" ? "active" : ""}" data-review-filter="pending">
               待识别${tabs.unhandledPending > 0 ? ` <span class="reviews-seg-badge is-blue">${tabs.unhandledPending}</span>` : ""}
             </button>
+            <button type="button" class="pill ${filter === "excluded" ? "active" : ""}" data-review-filter="excluded">已排除</button>
+            <button type="button" class="pill ${filter === "awaiting_order" ? "active" : ""}" data-review-filter="awaiting_order">待补单号</button>
             <button type="button" class="pill ${filter === "all" ? "active" : ""}" data-review-filter="all">全部最新</button>
           </div>
         </div>
@@ -10305,6 +11595,8 @@
           </div>
         </div>
       </div>
+
+      ${orderStatusHintHtml}
 
       ${feedHtml}
       ${loadMoreHtml}
@@ -10332,22 +11624,32 @@
         </div>
       </dialog>
 
-      <dialog class="review-confirm-dialog review-bind-dialog" id="reviewBindDialog" aria-labelledby="reviewBindDialogTitle">
+      <dialog class="review-confirm-dialog review-exclusions-dialog" id="reviewExclusionsDialog" aria-labelledby="reviewExclusionsDialogTitle">
         <div class="review-confirm-dialog-head">
-          <div class="review-confirm-dialog-title" id="reviewBindDialogTitle">连接并绑定当前千牛店铺</div>
-          <button type="button" class="btn btn-ghost" id="reviewBindCancelTop" aria-label="关闭">关闭</button>
+          <div class="review-confirm-dialog-title" id="reviewExclusionsDialogTitle">订单排除名单${(state.reviewsShop || resolveReviewsShop()) ? ` · ${esc(state.reviewsShop || resolveReviewsShop())}` : ""}</div>
+          <button type="button" class="btn btn-ghost review-exclusions-close-icon" id="reviewExclusionsCloseTop" aria-label="关闭" title="关闭">×</button>
         </div>
-        <div class="review-confirm-dialog-body" id="reviewBindDialogBody">
-          <div class="review-bind-status-box is-loading">准备检测当前 Chrome 千牛取数桥状态...</div>
-        </div>
+        <div class="review-confirm-dialog-body review-exclusions-body" id="reviewExclusionsBody">${buildReviewExclusionsBodyHtml()}</div>
         <div class="review-confirm-dialog-foot">
-          <button type="button" class="btn btn-ghost" id="reviewBindCancelBtn">取消</button>
-          <button type="button" class="btn" id="reviewBindReprobeBtn">重新检测</button>
-          <button type="button" class="btn btn-primary" id="reviewBindConfirmBtn" disabled>确认绑定并立即刷新</button>
+          <button type="button" class="btn btn-ghost" id="reviewExclusionsCloseBtn">关闭</button>
+        </div>
+      </dialog>
+
+      <dialog class="review-confirm-dialog review-product-context-dialog" id="reviewProductContextDialog" aria-labelledby="reviewProductContextTitle">
+        <div class="review-confirm-dialog-head">
+          <div class="review-confirm-dialog-title" id="reviewProductContextTitle">商品优劣势${(state.reviewsProductContextShop || resolveReviewsShop()) ? ` · ${esc(state.reviewsProductContextShop || resolveReviewsShop())}` : ""}</div>
+          <button type="button" class="btn btn-ghost review-product-context-close-icon" id="reviewProductContextCloseTop" aria-label="关闭" title="关闭">×</button>
+        </div>
+        <div class="review-confirm-dialog-body review-product-context-body" id="reviewProductContextBody">${buildReviewProductContextBodyHtml()}</div>
+        <div class="review-confirm-dialog-foot">
+          <button type="button" class="btn btn-ghost" id="reviewProductContextCancelBtn">取消</button>
+          <button type="button" class="btn btn-primary" id="reviewProductContextSaveBtn" ${reviewProductContextCanSave() ? "" : "disabled"}>保存</button>
         </div>
       </dialog>`;
 
     const root = $("viewRoot");
+    renderReviewExclusionsDialogContent();
+    renderReviewProductContextDialogContent();
 
     root.querySelectorAll("[data-review-pick-item]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -10372,6 +11674,10 @@
         const nextHandled = btn.dataset.reviewHandled || "unhandled";
         if (nextHandled === state.reviewsHandled) return;
         state.reviewsHandled = nextHandled;
+        state.reviewsHandledManual = true;
+        if (!isOrderScopeReviewFilter(state.reviewsFilter)) {
+          state.reviewsNormalHandled = nextHandled;
+        }
         renderWatchedReviews();
       });
     });
@@ -10384,6 +11690,14 @@
       renderWatchedReviews();
     });
 
+    $("reviewsInterval")?.addEventListener("input", (event) => {
+      $("reviewsIntervalSave").disabled = state.reviewsConfigSaving || Number(event.target.value) === interval;
+    });
+    $("reviewsIntervalForm")?.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const minutes = Number($("reviewsInterval").value);
+      if (minutes !== interval) return toggleReviewsAutoMonitor(autoEnabled, minutes);
+    });
     $("reviewsAutoMonitorChk")?.addEventListener("change", (e) => {
       const checked = Boolean(e?.target?.checked ?? $("reviewsAutoMonitorChk")?.checked);
       return toggleReviewsAutoMonitor(checked);
@@ -10393,24 +11707,63 @@
     if (showReclassifyBtn) {
       const reclassifyBtn = $("reviewsReclassifyBtn");
       if (reclassifyBtn) {
-        reclassifyBtn.disabled = Boolean(state.reviewsReclassifying);
+        reclassifyBtn.disabled = Boolean(state.reviewsReclassifying || isOrderScopeFilter);
         reclassifyBtn.addEventListener("click", () => triggerReviewsReclassify());
       }
     }
-    $("reviewsBindBannerBtn")?.addEventListener("click", () => openReviewBindDialog());
+    root.querySelectorAll("[data-review-context]").forEach((btn) => {
+      btn.addEventListener("click", () => openReviewProductContextDialog(btn.dataset.reviewContext));
+    });
+    $("reviewsExclusionsBtn")?.addEventListener("click", () => openReviewExclusionsDialog());
+    const handleAllBtn = $("reviewsHandleAllBtn");
+    if (handleAllBtn) handleAllBtn.disabled = !canHandleAll;
+    $("reviewsBindBannerBtn")?.addEventListener("click", goToReviewAccount);
+    $("reviewsBindingInfo")?.addEventListener("click", goToReviewAccount);
     $("reviewsEmptyActionBtn")?.addEventListener("click", () => {
-      if (blockedByBinding) return openReviewBindDialog();
+      if (blockedByBinding) return goToReviewAccount();
       return triggerReviewsFetch();
     });
 
-    const bindDialog = $("reviewBindDialog");
-    $("reviewBindCancelBtn")?.addEventListener("click", closeReviewBindDialog);
-    $("reviewBindCancelTop")?.addEventListener("click", closeReviewBindDialog);
-    bindDialog?.addEventListener("click", (e) => {
-      if (e.target === bindDialog) closeReviewBindDialog();
+    const exclusionsDialog = $("reviewExclusionsDialog");
+    $("reviewExclusionsCloseBtn")?.addEventListener("click", closeReviewExclusionsDialog);
+    $("reviewExclusionsCloseTop")?.addEventListener("click", closeReviewExclusionsDialog);
+    exclusionsDialog?.addEventListener("click", (e) => {
+      if (e.target === exclusionsDialog) closeReviewExclusionsDialog();
     });
-    $("reviewBindReprobeBtn")?.addEventListener("click", () => probeReviewBinding());
-    $("reviewBindConfirmBtn")?.addEventListener("click", () => confirmReviewBinding());
+    exclusionsDialog?.addEventListener("close", () => {
+      const current = $("reviewExclusionsDialog");
+      if (!current || current === exclusionsDialog || current.open !== true) {
+        state.reviewsExclusionsOpen = false;
+      }
+    });
+    if (state.reviewsExclusionsOpen && exclusionsDialog) {
+      if (typeof exclusionsDialog.showModal === "function") {
+        if (!exclusionsDialog.open) exclusionsDialog.showModal();
+      } else {
+        exclusionsDialog.open = true;
+      }
+    }
+
+    const productContextDialog = $("reviewProductContextDialog");
+    $("reviewProductContextCloseTop")?.addEventListener("click", () => closeReviewProductContextDialog());
+    $("reviewProductContextCancelBtn")?.addEventListener("click", () => closeReviewProductContextDialog());
+    $("reviewProductContextSaveBtn")?.addEventListener("click", () => saveReviewProductContext());
+    productContextDialog?.addEventListener("click", (e) => {
+      if (e.target === productContextDialog) closeReviewProductContextDialog();
+    });
+    productContextDialog?.addEventListener("close", () => {
+      const current = $("reviewProductContextDialog");
+      if (!current || current === productContextDialog || current.open !== true) {
+        if (state.reviewsProductContextOpen) closeReviewProductContextDialog();
+      }
+    });
+    if (state.reviewsProductContextOpen && productContextDialog) {
+      if (typeof productContextDialog.showModal === "function") {
+        if (!productContextDialog.open) productContextDialog.showModal();
+      } else {
+        productContextDialog.open = true;
+      }
+    }
 
     let pendingBatchKeys = [];
     const confirmDialog = $("reviewHandleAllDialog");
@@ -10459,6 +11812,7 @@
 
     root.querySelectorAll("[data-review-handle]").forEach((btn) => {
       btn.addEventListener("click", async () => {
+        if (btn.disabled) return;
         btn.disabled = true;
         try {
           await handleReviewToggle(groups[Number(btn.dataset.reviewHandle)]);
@@ -10495,8 +11849,10 @@
 
   async function renderWatchedReviews() {
     const seq = ++reviewsRenderSeq;
+    const contextRevision = reviewsProductContextRevision;
     state.reviewsLoadingMore = false;
     stopReviewsPolling();
+    normalizeReviewFilterState();
 
     let watchData;
     let reviewsDataInitial;
@@ -10524,6 +11880,8 @@
     }
 
     state.reviewsShop = effectiveShop || reviewsDataInitial?.shop || "";
+    ensureReviewExclusionsShop(resolveReviewsShop() || state.reviewsShop);
+    ensureReviewProductContextShop(resolveReviewsShop() || state.reviewsShop);
     const watchedList = watchData.items || [];
     state.reviewsWatchedItems = watchedList;
 
@@ -10535,6 +11893,16 @@
       if (seq !== reviewsRenderSeq) return;
     }
 
+    // 轮询开始后若弹窗已读到或保存了更新的值，保留新值。
+    if (reviewsData.product_contexts && reviewsData.shop === resolveReviewsShop()
+        && contextRevision === reviewsProductContextRevision) {
+      for (const it of watchedList) {
+        const key = reviewProductContextKey(reviewsData.shop, it.item_id);
+        const context = reviewsData.product_contexts[it.item_id];
+        if (context) state.reviewsProductContextCache[key] = context;
+        else delete state.reviewsProductContextCache[key];
+      }
+    }
     state.reviewsItems = Array.isArray(reviewsData.items) ? reviewsData.items : [];
     state.reviewsNextCursor = reviewsData.next_cursor || null;
     state.reviewsConfig = configData || null;
@@ -10573,6 +11941,8 @@
     if (state.tab !== "watched_reviews") {
       reviewsRenderSeq++;
       stopReviewsPolling();
+      resetReviewExclusionsOnLeave();
+      resetReviewProductContextOnLeave();
     }
     $("pageTitle").textContent = TAB_TITLES[state.tab] || "喵助理";
     $("historyDateControls").classList.toggle("hidden", !["overview", "analysis", "explorer"].includes(state.tab));

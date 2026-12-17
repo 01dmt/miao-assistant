@@ -443,39 +443,41 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(self.sql("SELECT feed_id FROM watched_reviews ORDER BY feed_id"), [("new",), ("pending",)])
         self.assertIn("wide-18", self.anchors())
 
-    def test_three_page_catchup_gap_and_repeated_page_preserve_anchor(self):
+    def test_gap_reads_only_first_page_and_refreshes_anchors(self):
         self.enable()
         self.bridge.load([bulk("anchor")], total=80)
         self.run_fetch()
-        one = [row("fresh"), *bulk("one", 19)]
-        two = bulk("two")
-        three = bulk("three", 19) + [row("anchor-18", "unwatched")]
-        self.bridge.load([one, two, three], total=80)
-        self.assertEqual(self.run_fetch()[1]["coverage"], "complete")
-        self.assertEqual(self.bridge.calls, [1, 2, 3])
-        confirmed = self.anchors()
-
-        self.bridge.load([[row("gap-safe"), *bulk("gap", 19)], bulk("g2"), bulk("g3")], total=89)
+        first = [row("fresh"), *bulk("one", 19)]
+        second = [row("should-not-load"), *bulk("anchor", 19)]
+        self.bridge.load([first, second], total=80)
         gap = self.run_fetch()[1]
         self.assertEqual(gap["coverage"], "coverage_gap")
         self.assertTrue(gap["coverage_gap"])
-        self.assertEqual(self.bridge.calls, [1, 2, 3])
-        self.assertEqual(self.anchors(), confirmed)
+        self.assertEqual(self.bridge.calls, [1])
+        self.assertIn("fresh", self.anchors())
+        self.assertNotIn("anchor-00", self.anchors())
 
-        repeated = [row("dup-safe"), *bulk("dupe", 19)]
-        self.bridge.load([repeated, repeated], total=80)
+        self.bridge.load([first], total=80)
+        self.assertEqual(self.run_fetch()[1]["coverage"], "complete")
+        self.assertEqual(self.bridge.calls, [1])
+        self.assertEqual(self.sql("SELECT feed_id FROM watched_reviews"), [("fresh",)])
+
+    def test_duplicate_in_first_page_keeps_previous_anchors(self):
+        self.bridge.load([bulk("anchor")], total=80)
+        self.run_fetch()
+        confirmed = self.anchors()
+        self.bridge.load([[row("dup-safe"), row("dup-safe"), *bulk("dupe", 18)]], total=80)
         self.assertEqual(self.run_fetch()[1]["coverage"], "partial")
-        self.assertEqual(self.bridge.calls, [1, 2])
+        self.assertEqual(self.bridge.calls, [1])
         self.assertEqual(self.anchors(), confirmed)
-        self.assertEqual(self.sql("SELECT feed_id FROM watched_reviews ORDER BY feed_id"),
-                         [("dup-safe",), ("fresh",), ("gap-safe",)])
+        self.assertEqual(self.sql("SELECT feed_id FROM watched_reviews"), [("dup-safe",)])
 
     def test_end_empty_and_inconsistent_pagination(self):
         self.bridge.load([[row("anchor")]])
         self.run_fetch()
-        self.bridge.load([bulk("one"), bulk("end", 2)], total=22)
+        self.bridge.load([bulk("one")], total=20)
         self.assertEqual(self.run_fetch()[1]["coverage"], "complete")
-        self.assertEqual(self.bridge.calls, [1, 2])
+        self.assertEqual(self.bridge.calls, [1])
         self.bridge.load([[]], total=1)
         self.assertEqual(self.run_fetch()[1]["coverage"], "partial")
         self.assertIn("one-00", self.anchors())
@@ -811,9 +813,9 @@ class ReviewTests(unittest.TestCase):
         ):
             with self.subTest(drift=drift):
                 self.bridge.calls.clear()
-                self.bridge.pages = [first, reviews.PageReply(envelope(2, bulk("second"), 70), good, drift)]
+                self.bridge.pages = [reviews.PageReply(first.payload, good, drift, first.facts)]
                 self.assertEqual(self.run_fetch()[1]["last_error"], "identity_unverified")
-                self.assertEqual(self.bridge.calls, [1, 2])
+                self.assertEqual(self.bridge.calls, [1])
                 self.assertEqual(self.anchors(), initial_anchors)
                 self.assertEqual(self.sql("SELECT * FROM watched_reviews"), [])
                 self.assertEqual(self.events(), [])
@@ -903,7 +905,7 @@ class ReviewTests(unittest.TestCase):
         self.error_hook.assert_called_once_with(self.path, "shop-a", login_run, "login")
         self.assertEqual(self.bridge.calls, [1])
 
-        later = self.now.replace(minute=25)
+        later = (self.now + timedelta(hours=2)).replace(minute=25)
         self.service.scheduler_tick(later)
         self.wait_idle()
         # 旧版 login 暂停（千牛登录失效）在本店有关注商品时，定时仍按官网条件重试一次。
@@ -922,16 +924,13 @@ class ReviewTests(unittest.TestCase):
 
         self.bridge.calls.clear()
         fired.clear()
-        candidate = row("candidate", at=self.time())
         self.bridge.pages = [
-            reviews.PageReply(envelope(1, [candidate, *bulk("new", 19)], 75), good, good,
-                              {("candidate", "main"): reviews.ReviewFacts("negative")}),
             reviews.PageReply({"ret": ["FAIL_SYS_USER_VALIDATE::synthetic"]}, good, good),
         ]
         risk_run, paused = self.run_fetch()
         self.assertTrue(fired.wait(2))
         self.assertEqual(paused["paused_reason"], "risk")
-        self.assertEqual(self.bridge.calls, [1, 2])
+        self.assertEqual(self.bridge.calls, [1])
         self.assertEqual(self.sql("SELECT feed_id FROM watched_reviews"), [("verified",)])
         self.assertEqual(self.events(), [])
         self.assertEqual(self.error_hook.call_count, 2)
@@ -1118,6 +1117,75 @@ class ReviewTests(unittest.TestCase):
                 child.stdin.close()
                 self.assertEqual(child.wait(timeout=3), 0)
         self.assertEqual(self.bridge.opens, [])
+
+    def test_interval_api_preserves_monitor_baselines_and_shop_isolation(self):
+        http = self.start_http()
+        url = "/api/reviews/config"
+        self.assertEqual(http(url + "?shop=shop-a")[1]["interval_minutes"], 60)
+        self.enable()
+        with write_connection(self.path) as conn:
+            conn.execute("UPDATE review_sync_state SET baseline_at='base', taobao_baseline_at='tb', taobao_cursor=3")
+        before = self.sql("SELECT enabled_at, config_generation FROM review_sync_state")
+        for bad in [True, None, 4, 1441, 12.5, "15"]:
+            self.assertEqual(http(url, {"shop": "shop-a", "interval_minutes": bad})[0], 400)
+        for n in (5, 1440, 37):
+            status, data = http(url, {"shop": "shop-a", "interval_minutes": n})
+            self.assertEqual((status, data["enabled"], data["interval_minutes"]), (200, True, n))
+            self.assertIsInstance(data["scheduler_enabled"], bool)
+        self.assertEqual(self.sql("SELECT enabled_at, config_generation FROM review_sync_state"), before)
+        self.assertEqual(self.sql("SELECT baseline_at, taobao_baseline_at, taobao_cursor FROM review_sync_state"),
+                         [("base", "tb", 3)])
+        self.assertEqual(reviews.get_config(self.path, "shop-b")["interval_minutes"], 60)
+        self.assertEqual(reviews.set_config(self.path, "shop-a", False)["interval_minutes"], 37)
+        self.assertFalse(reviews.set_interval(self.path, "shop-a", 13)["enabled"])
+        self.assertEqual(self.sql("SELECT * FROM sync_runs"), [])
+
+    def test_interval_queue_busy_disable_and_manual_cooldown(self):
+        enabled = self.enable()
+        self.enable("shop-b")
+        for shop in ("shop-a", "shop-b"):
+            reviews.set_interval(self.path, shop, 7)
+        start = datetime.fromisoformat(enabled["enabled_at"])
+        now = start + timedelta(minutes=7, seconds=1)
+        def busy(*args, **kwargs):
+            raise reviews.CollectionBusy()
+        self.service.scheduler_tick(start + timedelta(minutes=6), submit=busy)
+        self.assertEqual(self.service._pending_shops, {})
+        for minute in [0, 1, 15, 16]:
+            self.service.scheduler_tick(now + timedelta(minutes=minute), submit=busy)
+            self.assertEqual(list(self.service._pending_shops), ["shop-a", "shop-b"])
+        pending = []
+        now += timedelta(minutes=17)
+        self.service.scheduler_tick(now, submit=lambda shop, slot: pending.append((shop, slot)))
+        self.assertEqual(len(pending), 2)
+        self.assertEqual(self.service._pending_shops, {})
+        self.now = now
+        reviews.set_config(self.path, "shop-b", False)
+        self.assertIsNone(self.service._accept("shop-b", "disabled", pending[1][1]))
+        reviews.set_interval(self.path, "shop-a", 120)
+        self.assertIsNone(self.service._accept("shop-a", "interval-changed", pending[0][1]))
+        reviews.set_interval(self.path, "shop-a", 7)
+        self.bridge.load([[]])
+        self.run_fetch()
+        self.assertIsNone(self.service._accept("shop-a", "no-duplicate", pending[0][1]))
+        pending.clear()
+        for minute in [0, 1, 6]:
+            self.service.scheduler_tick(now + timedelta(minutes=minute), submit=lambda shop, slot: pending.append(slot))
+        self.assertEqual(pending, [])
+        self.now = now + timedelta(minutes=7)
+        self.service.scheduler_tick(self.now)
+        self.wait_idle()
+        self.service.scheduler_tick(self.now + timedelta(seconds=20))
+        self.assertEqual(self.sql("SELECT COUNT(*) FROM sync_runs"), [(2,)])
+
+    def test_interval_upgrade_keeps_legacy_settings(self):
+        self.enable()
+        with write_connection(self.path) as conn:
+            conn.execute("ALTER TABLE review_sync_state DROP COLUMN interval_minutes")
+            schema.ensure_miao_schema(conn)
+            schema.ensure_miao_schema(conn)
+        self.assertEqual(self.sql("SELECT shop, enabled, interval_minutes FROM review_sync_state"),
+                         [("shop-a", 1, 60)])
 
     def test_scheduler_opt_in_offset_slot_recovery_and_other_shop_due(self):
         with patch.object(reviews.sys, "platform", "linux"):

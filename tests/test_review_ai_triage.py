@@ -156,7 +156,23 @@ class ReviewAiTriageTests(unittest.TestCase):
             time.sleep(0.01)
 
     def run_fetch(self):
-        run_id = self.service.start(SHOP)["run_id"]
+        # _worker 在 lease.close 之后才执行 process_pending / AI 识别，
+        # 仅等 collection_is_busy 消失可能提前返回，导致测试离开 mock 后后台仍在跑。
+        # 短暂包装真实 _worker，用 Event 精确等待它完整返回（不靠 sleep 猜测）。
+        done = threading.Event()
+        original_worker = self.service._worker
+
+        def wrapped_worker(*args, **kwargs):
+            try:
+                return original_worker(*args, **kwargs)
+            finally:
+                done.set()
+
+        with patch.object(self.service, "_worker", wrapped_worker):
+            started = self.service.start(SHOP)
+            self.assertIsNotNone(started, "review fetch was not accepted")
+            run_id = started["run_id"]
+            self.assertTrue(done.wait(5), "review worker did not finish")
         self.wait_idle()
         return run_id
 

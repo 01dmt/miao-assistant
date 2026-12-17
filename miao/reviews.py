@@ -3,14 +3,10 @@
 Live integration uses this repository's local Chrome bridge. Tenant evidence
 is required unless an operator explicitly provisions a dedicated single shop.
 
-Coverage QA: a good first page establishes the baseline without backfill. An
-overlap with any previous shop-wide first-page key stops pagination, even if
-there are younger-than-48-hour records beyond page 1. Only a missed confirmed
-anchor can extend the read, to at most three pages. Failed advancement preserves
-existing anchors and safe observations. The 48-hour alert rules apply to records
-the list exposed and cannot recover late classifications or appends to an older
-parent outside the pages read. A validated end or empty response covers the
-current list, even when none of the old keys remain visible.
+Each scan reads only the first page. A valid Qianniu page establishes a
+baseline or replaces the previous shop-wide anchors. Without overlap, report
+a gap unless the entire list fits on this page. A partial page never advances
+the anchors. Appends to older parents outside the page may be missed.
 """
 from __future__ import annotations
 
@@ -40,11 +36,13 @@ from .collection_lock import (
 )
 from .config import CN
 from .db import immediate_transaction, read_connection, write_connection
+from .review_exclusions import (
+    alert_eligible_sql, has_valid_order_sql, is_valid_order_id, order_status_sql,
+)
 from .schema import ensure_miao_schema
 
 JOB_ID = "reviews"
 PAGE_SIZE = 20
-MAX_PAGES = 3
 FRESH_WINDOW = timedelta(hours=48)
 DELIVERY_WINDOW = timedelta(minutes=90)
 ORDER_URL = "https://qn.taobao.com/home.htm/trade-platform/tp/sold"
@@ -73,15 +71,34 @@ _ACTIONABLE_TIER = f"(CASE WHEN {_NON_POSITIVE} THEN 0 WHEN {_HAS_MEDIA} THEN 1 
 # 待处理列表的游标排序：先 tier 再 (sort_at, feed_id, rate_type) 最新优先，跨页不漏不重。
 _TIERED_ORDER_BY = f"{_ACTIONABLE_TIER} ASC, r.sort_at DESC, r.feed_id DESC, r.rate_type DESC"
 _LATEST_ORDER_BY = "r.sort_at DESC, r.feed_id DESC, r.rate_type DESC"
+# 订单号排除名单（按 shop 独立）的动态判定：normal / excluded / awaiting_order。
+# 统一由 review_exclusions.order_status_sql 生成，列表 / 计数 / 批量 / AI / 提醒共用同一口径：
+# 名单为空时全部 normal（旧逻辑不变）；已排除与待补单号只允许在「全部」及各自专属筛选里查看，
+# 不进入待办计数、批量处理、AI 自动 / 手动或媒体 / 负面提醒。
+_ORDER_STATUS = order_status_sql("r")
+_ORDER_NORMAL = f"({_ORDER_STATUS}='normal')"
+_ORDER_EXCLUDED = f"({_ORDER_STATUS}='excluded')"
+_ORDER_AWAITING = f"({_ORDER_STATUS}='awaiting_order')"
+_ORDER_VALID = has_valid_order_sql("r")
+
+
+# 提醒资格在 normal 之上再叠加持久化的 alert_hold：
+# 曾被排除的行永久不再提醒；曾待补单号的行只有补到真实订单号后才恢复按新鲜度提醒；
+# 名单清空但依旧缺号的旧记录保持静默，不会批量补发。
+_ALERT_ELIGIBLE = alert_eligible_sql("r")
 _REVIEW_FILTER_SQL = {
     "all": "1",
-    "actionable": _ACTIONABLE,
-    "pending": _PENDING_TEXT,
-    "media": _HAS_MEDIA,
-    "negative": _NON_POSITIVE,
-    "media_append": f"(r.rate_type='append' OR {_HAS_MEDIA})",
-    "media_review": _MEDIA_REVIEW,
+    "actionable": f"({_ACTIONABLE} AND {_ORDER_NORMAL})",
+    "pending": f"({_PENDING_TEXT} AND {_ORDER_NORMAL})",
+    "media": f"({_HAS_MEDIA} AND {_ORDER_NORMAL})",
+    "negative": f"({_NON_POSITIVE} AND {_ORDER_NORMAL})",
+    "media_append": f"((r.rate_type='append' OR {_HAS_MEDIA}) AND {_ORDER_NORMAL})",
+    "media_review": f"({_MEDIA_REVIEW} AND {_ORDER_NORMAL})",
+    "excluded": _ORDER_EXCLUDED,
+    "awaiting_order": _ORDER_AWAITING,
 }
+# 可批量处理 / 进入待办的范围：必须同时是 normal 状态。
+_ACTIONABLE_NORMAL = f"({_ACTIONABLE} AND {_ORDER_NORMAL})"
 # 待处理（actionable）才用全局优先序；其余筛选都按最新排序（语义不变）。
 _TIERED_FILTERS = frozenset({"actionable"})
 LOGIN_CODES = {"FAIL_SYS_SESSION_EXPIRED", "FAIL_SYS_USER_NOT_LOGIN", "FAIL_SYS_SESSION_NOT_EXIST"}
@@ -97,7 +114,10 @@ LOG = logging.getLogger(__name__)
 _SENTIMENT_LOCKS: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
 _SENTIMENT_LOCKS_GUARD = threading.Lock()
 _SENTIMENT_FIELDS = """r.feed_id, r.rate_type, r.content, r.order_id, r.main_order_id, r.buyer_masked,
-                      r.ai_attempted_at, r.ai_model, r.ai_prompt_version"""
+                      r.ai_attempted_at, r.ai_model, r.ai_prompt_version, r.item_title,
+                      COALESCE(NULLIF(TRIM(w.title), ''), r.item_title) AS product_title,
+                      COALESCE(pc.strengths, '') AS product_strengths,
+                      COALESCE(pc.weaknesses, '') AS product_weaknesses"""
 
 
 def _sentiment_lock(db_path: Path, shop: str):
@@ -732,55 +752,38 @@ def _decode_row(value: object, facts: Mapping) -> tuple[tuple[str, str] | None, 
 
 def _scan(transport: ReviewTransport, binding: ShopBinding, old_anchors: set[tuple[str, str]],
           has_baseline: bool) -> Scan:
-    """Overlap can confirm continuity from any known shop-wide first-page anchor."""
+    """Read the shop-wide first page once, even when no old anchor remains."""
     initial = transport.identity()
     _verify_identity(initial, binding)
-    collected = []
-    first_anchors = []
-    seen = set()
-    first_total = None
-    coverage = "partial"
-    for current in range(1, MAX_PAGES + 1):
-        reply = transport.page(current)
-        _verify_identity(reply.before, binding, initial)
-        _verify_identity(reply.after, binding, initial)
-        try:
-            raw, total, valid = _response_page(reply.payload, current)
-        except InvalidPage:
-            coverage = "partial"
-            break
-        if current == 1:
-            first_total = total
-        else:
-            valid = valid and total == first_total
-
-        anchors = set()
-        for row in raw:
-            anchor, records, usable = _decode_row(row, reply.facts)
-            if anchor is None or anchor in seen or anchor in anchors:
-                valid = False
-                continue
-            anchors.add(anchor)
-            if current == 1:
-                first_anchors.append(anchor)
-            collected.extend(records)
-            valid = valid and usable
-
-        seen.update(anchors)
-        if not valid:
-            coverage = "partial"
-            break
-        exhausted = current * PAGE_SIZE >= total
-        if not has_baseline or exhausted or anchors & old_anchors:
-            coverage = "complete"
-            break
-        coverage = "coverage_gap"
-        if not old_anchors:
-            # A previous empty list supplied no feed anchor to miss. Keep the
-            # confirmed first-page keys without claiming coverage of later pages.
-            break
+    reply = transport.page(1)
+    _verify_identity(reply.before, binding, initial)
+    _verify_identity(reply.after, binding, initial)
     _verify_identity(transport.identity(), binding, initial)
-    return Scan(coverage, first_anchors, collected, first_total is not None)
+    try:
+        raw, total, valid = _response_page(reply.payload, 1)
+    except InvalidPage:
+        return Scan("partial", [], [], False)
+
+    collected = []
+    anchors = []
+    seen = set()
+    for row in raw:
+        anchor, records, usable = _decode_row(row, reply.facts)
+        if anchor is None or anchor in seen:
+            valid = False
+            continue
+        seen.add(anchor)
+        anchors.append(anchor)
+        collected.extend(records)
+        valid = valid and usable
+
+    if not valid:
+        coverage = "partial"
+    elif has_baseline and total > PAGE_SIZE and seen.isdisjoint(old_anchors):
+        coverage = "coverage_gap"
+    else:
+        coverage = "complete"
+    return Scan(coverage, anchors, collected, True)
 
 
 _UPSERT_REVIEW = """
@@ -821,6 +824,75 @@ def _review_row(conn: sqlite3.Connection, shop: str, feed_id: str, rate_type: st
     return conn.execute(
         "SELECT * FROM watched_reviews WHERE shop=? AND feed_id=? AND rate_type=?", (shop, feed_id, rate_type),
     ).fetchone()
+
+
+def _review_row_with_status(conn: sqlite3.Connection, shop: str, feed_id: str,
+                            rate_type: str) -> sqlite3.Row | None:
+    return conn.execute(f"""
+        SELECT r.*, {_ORDER_STATUS} AS order_status
+        FROM watched_reviews r WHERE r.shop=? AND r.feed_id=? AND r.rate_type=?
+    """, (shop, feed_id, rate_type)).fetchone()
+
+
+def _review_order_status(conn: sqlite3.Connection, shop: str, feed_id: str, rate_type: str) -> str:
+    row = conn.execute(f"""
+        SELECT {_ORDER_STATUS} FROM watched_reviews r
+        WHERE r.shop=? AND r.feed_id=? AND r.rate_type=?
+    """, (shop, feed_id, rate_type)).fetchone()
+    return row[0] if row is not None else "normal"
+
+
+def _apply_alert_hold(conn: sqlite3.Connection, shop: str, feed_id: str,
+                      rate_type: str) -> tuple[str, str | None, bool]:
+    """Update the row's persistent alert hold and return ``(order_status, silence_reason, released)``.
+
+    ``silence_reason`` is None only when the row is alert-eligible.  Excluded rows
+    are permanently held even after leaving the list; awaiting-order rows are held
+    until a real order is backfilled, so clearing the list alone does not replay
+    old missing-order alerts.  ``released`` is True only when an awaiting-order
+    hold just cleared because a valid order was backfilled.
+    """
+    row = conn.execute(f"""
+        SELECT {_ORDER_STATUS}, r.alert_hold, {_ORDER_VALID}
+        FROM watched_reviews r WHERE r.shop=? AND r.feed_id=? AND r.rate_type=?
+    """, (shop, feed_id, rate_type)).fetchone()
+    if row is None:
+        return "normal", None, False
+    order_status, hold, has_order = row[0], row[1], bool(row[2])
+    if order_status == "excluded":
+        new_hold = "excluded"
+    elif order_status == "awaiting_order":
+        new_hold = "excluded" if hold == "excluded" else "awaiting_order"
+    elif hold == "awaiting_order" and has_order:
+        new_hold = None
+    else:
+        new_hold = hold
+    if new_hold != hold:
+        conn.execute("""
+            UPDATE watched_reviews SET alert_hold=?
+            WHERE shop=? AND feed_id=? AND rate_type=?
+        """, (new_hold, shop, feed_id, rate_type))
+    if order_status == "excluded" or new_hold == "excluded":
+        silence = "excluded"
+    elif order_status == "awaiting_order":
+        silence = "awaiting_order"
+    elif new_hold == "awaiting_order" and not has_order:
+        silence = "awaiting_order"
+    else:
+        silence = None
+    released = hold == "awaiting_order" and new_hold is None and order_status == "normal"
+    return order_status, silence, released
+
+
+def _silence_inactive_alert(conn: sqlite3.Connection, shop: str, feed_id: str, rate_type: str,
+                            reason: str | None) -> None:
+    """把不再可投递的旧提醒事件静默，移出名单后也不批量重发。"""
+    if not reason:
+        return
+    conn.execute("""
+        UPDATE review_alert_events SET silent_reason=?
+        WHERE shop=? AND feed_id=? AND rate_type=? AND silent_reason IS NULL
+    """, (reason, shop, feed_id, rate_type))
 
 
 def _append_alias_row(conn: sqlite3.Connection, shop: str, item_id: str, parent_feed_id: str | None,
@@ -938,6 +1010,29 @@ def _media_silence(state: sqlite3.Row, scan: Scan, previous: sqlite3.Row | None,
     return None
 
 
+def _record_released_alert(conn: sqlite3.Connection, state: sqlite3.Row,
+                           previous: sqlite3.Row | None, shop: str, feed_id: str, rate_type: str,
+                           alert_reason: str | None, eligible_at: str | None, at: datetime,
+                           batch_key: str) -> bool:
+    """Create the one deferred alert when an awaiting-order hold clears.
+
+    Text reviews classified while awaiting were never given an event; after a
+    fresh valid order backfills, mirror the normal text-classification gate
+    (monitoring enabled, baseline, delivery window, handled state) so the
+    review can notify at most once and expired/handled rows stay silent.
+    """
+    if not alert_reason or previous is None or previous["handled_at"] or not state["enabled"]:
+        return False
+    baseline = _monitor_baseline(state)
+    if not baseline or not eligible_at:
+        return False
+    now = _stamp(at)
+    cutoff = _stamp(at - DELIVERY_WINDOW)
+    allowed = max(baseline, state["enabled_at"] or "") <= eligible_at and cutoff < eligible_at <= now
+    silence = None if allowed else "review_expired"
+    return _record_alert(conn, shop, feed_id, rate_type, batch_key, alert_reason, eligible_at, silence)
+
+
 def _persist_reviews(conn: sqlite3.Connection, state: sqlite3.Row, scan: Scan, run_id: str, at: datetime,
                      *, source: str = SOURCE_QIANNIU) -> None:
     """Persist watched reviews and queue eligible media before text classification.
@@ -962,6 +1057,7 @@ def _persist_reviews(conn: sqlite3.Connection, state: sqlite3.Row, scan: Scan, r
     for item_id, feed in (scan.anchors if source == SOURCE_TAOBAO else []):
         current_anchors.setdefault(item_id, []).append(feed)
     parents = {}
+    changed_main_parents: set[tuple[str, str]] = set()
     for review in scan.reviews:
         record = dict(review.source)
         if record["item_id"] not in watched:
@@ -1086,16 +1182,40 @@ def _persist_reviews(conn: sqlite3.Connection, state: sqlite3.Row, scan: Scan, r
             "append_absent_at": append_absent_at, "append_new_at": append_new_at,
             "is_default": is_default,
         })
-        if promoted:
+        # 订单号可能在本次采集里被补齐（例如淘宝回退合并千牛补号），必须在写入后按真实订单重新判定。
+        order_status, alert_silence, hold_released = _apply_alert_hold(conn, shop, feed_id, rate_type)
+        if alert_silence:
+            # 已排除 / 待补单号 / 历史 hold：保留评价、AI 结果与处理状态，但不生成提醒；旧的可投递事件静默。
+            _silence_inactive_alert(conn, shop, feed_id, rate_type, alert_silence)
+        if rate_type == "main":
+            if previous is None:
+                order_changed = (record.get("main_order_id") is not None
+                                 or record.get("order_id") is not None)
+            else:
+                # 与 _UPSERT_REVIEW 的 COALESCE 保持一致：本次为 NULL 时沿用旧订单号，实际未变不处理。
+                new_main_order = (record.get("main_order_id") if record.get("main_order_id") is not None
+                                  else previous["main_order_id"])
+                new_order = (record.get("order_id") if record.get("order_id") is not None
+                             else previous["order_id"])
+                order_changed = (new_main_order != previous["main_order_id"]
+                                 or new_order != previous["order_id"])
+            if order_changed:
+                # 仅重抓主评也会改变已有追评的动态排除状态：末尾按主键逐条同步，避免全店扫描。
+                changed_main_parents.add((record["item_id"], feed_id))
+        if promoted and order_status == "normal":
             # 资格是首次观测时定下的，冲突更新不会改它；单向提升要显式写入。
             conn.execute("""
                 UPDATE watched_reviews SET notify_eligible_at=?
                 WHERE shop=? AND feed_id=? AND rate_type=? AND notify_eligible_at IS NULL
             """, (eligible_at, shop, feed_id, rate_type))
-        if has_media:
+        if has_media and alert_silence is None:
             silence = _media_silence(state, scan, previous, eligible_at, at)
             _record_alert(conn, shop, feed_id, rate_type, run_id, alert_reason, eligible_at or now, silence)
-        if promoted:
+        if hold_released and alert_silence is None and alert_reason and not has_media:
+            # 缺号纯文本已在 hold 期间由 AI 判成非正面：补到有效号后按同一提醒窗口/状态补建唯一事件。
+            _record_released_alert(conn, state, previous, shop, feed_id, rate_type,
+                                   alert_reason, eligible_at, at, run_id)
+        if promoted and alert_silence is None:
             # 稳定事件：把旧的“证据不足”事件提升为本次可投递事件（换成本批 batch_key，detected_at=确认时间）。
             updated = conn.execute("""
                 UPDATE review_alert_events SET silent_reason=NULL, batch_key=?, detected_at=?, alert_reason=?
@@ -1105,11 +1225,30 @@ def _persist_reviews(conn: sqlite3.Connection, state: sqlite3.Row, scan: Scan, r
                 # 无图文本行在静默期已由 AI 判为非正面时还没有事件（当时没有通知资格，
                 # _store_sentiment 不会建事件，也不会重入自动队列）→ 本次资格提升补建唯一事件。
                 _record_alert(conn, shop, feed_id, rate_type, run_id, alert_reason, eligible_at, None)
+    for item_id, parent_feed_id in sorted(changed_main_parents):
+        append_rows = conn.execute("""
+            SELECT * FROM watched_reviews
+            WHERE shop=? AND item_id=? AND parent_feed_id=? AND rate_type='append'
+            ORDER BY feed_id
+        """, (shop, item_id, parent_feed_id)).fetchall()
+        for append in append_rows:
+            append_feed_id = append["feed_id"]
+            _, alert_silence, hold_released = _apply_alert_hold(
+                conn, shop, append_feed_id, "append")
+            if alert_silence:
+                _silence_inactive_alert(conn, shop, append_feed_id, "append", alert_silence)
+            elif hold_released and append["alert_reason"]:
+                # 未重抓的追评也可能在缺号期间已带媒体或已判非正面：正常补号后按
+                # 新鲜度、处理状态和监控开关补建唯一事件，重复采集保持幂等。
+                _record_released_alert(
+                    conn, state, append, shop, append_feed_id, "append",
+                    append["alert_reason"], append["notify_eligible_at"], at, run_id,
+                )
 
 
 def eligible_alert_events(conn: sqlite3.Connection, shop: str, batch_key: str) -> list[sqlite3.Row]:
     """Return active review events for a collection run or an AI classification batch."""
-    return conn.execute("""
+    return conn.execute(f"""
         SELECT e.shop, e.feed_id, e.rate_type, e.detected_at, e.batch_key,
                r.item_id, r.item_title, r.parent_feed_id, r.emotion, r.sentiment, e.alert_reason, r.labels_json,
                r.content, r.media_json, r.occurred_at, r.handled_at
@@ -1118,57 +1257,141 @@ def eligible_alert_events(conn: sqlite3.Connection, shop: str, batch_key: str) -
         JOIN review_sync_state s USING(shop)
         JOIN watched_items w ON w.shop=e.shop AND w.item_id=r.item_id
         WHERE e.shop=? AND e.batch_key=? AND e.silent_reason IS NULL AND e.alert_reason IS NOT NULL
+          AND {_ALERT_ELIGIBLE}
           AND r.handled_at IS NULL AND (r.is_default=0 OR r.media_json<>'[]')
           AND s.enabled=1 AND e.detected_at>=s.enabled_at AND w.enabled=1
         ORDER BY e.feed_id, e.rate_type
     """, (shop, batch_key)).fetchall()
 
 
-def _reserve_sentiment(conn: sqlite3.Connection, shop: str, rows: list[sqlite3.Row],
-                       model: str, at: datetime) -> tuple[list[tuple[sqlite3.Row, str]], int]:
-    claimed = []
-    byte_count = consumed = 0
+def _row_get(row: sqlite3.Row, key: str, default: object = "") -> object:
+    try:
+        return row[key]
+    except (IndexError, KeyError):
+        return default
+
+
+def _row_private_values(row: sqlite3.Row) -> tuple[str, ...]:
+    return tuple(
+        str(_row_get(row, key, "") or "").strip()
+        for key in ("order_id", "main_order_id", "buyer_masked")
+    )
+
+
+def _batch_private_values(rows: list[sqlite3.Row]) -> tuple[str, ...]:
+    values: list[str] = []
+    seen: set[str] = set()
     for row in rows:
-        text = ai.redact_review_text(row["content"] or "", (row["order_id"], row["main_order_id"], row["buyer_masked"]))
-        size = len(_json(text).encode("utf-8"))
+        for value in _row_private_values(row):
+            if len(value) >= 2 and value not in seen:
+                seen.add(value)
+                values.append(value)
+    return tuple(values)
+
+
+def _raw_review_product(row: sqlite3.Row) -> dict[str, str]:
+    return {
+        "title": str(_row_get(row, "product_title") or _row_get(row, "item_title") or ""),
+        "strengths": str(_row_get(row, "product_strengths") or ""),
+        "weaknesses": str(_row_get(row, "product_weaknesses") or ""),
+    }
+
+
+def _review_product_context(row: sqlite3.Row,
+                            private_values: tuple[str, ...] | None = None) -> dict[str, str]:
+    private = _row_private_values(row) if private_values is None else tuple(private_values)
+
+    def clean(value: object) -> str:
+        text = str(value or "").strip()
+        return ai.redact_review_text(text, private).strip() if text else ""
+
+    return {key: clean(value) for key, value in _raw_review_product(row).items()}
+
+
+def _reserve_sentiment(conn: sqlite3.Connection, shop: str, rows: list[sqlite3.Row],
+                       model: str, at: datetime, notes: str = "") -> tuple[list[tuple[sqlite3.Row, str]], int]:
+    claimed_rows: list[sqlite3.Row] = []
+    consumed = 0
+
+    def reserve(row: sqlite3.Row) -> bool:
         key = (shop, row["feed_id"], row["rate_type"])
-        if size > ai.REVIEW_BATCH_BYTES:
-            conn.execute("""
-                UPDATE watched_reviews SET ai_error_code='text_too_long'
-                WHERE shop=? AND feed_id=? AND rate_type=? AND sentiment='pending' AND is_default=0
-                  AND handled_at IS NULL AND content IS ? AND ai_attempted_at IS ?
+        reserved = conn.execute(f"""
+            UPDATE watched_reviews AS r SET ai_attempted_at=?, ai_model=?, ai_prompt_version=?
+            WHERE r.shop=? AND r.feed_id=? AND r.rate_type=? AND r.sentiment='pending' AND r.is_default=0
+              AND r.handled_at IS NULL AND r.content IS ? AND r.ai_attempted_at IS ?
+              AND {_ORDER_NORMAL}
+              AND EXISTS (SELECT 1 FROM watched_items w WHERE w.shop=r.shop AND w.item_id=r.item_id AND w.enabled=1)
+        """, (_stamp(at), model, ai.REVIEW_SENTIMENT_PROMPT_VERSION, *key, row["content"], row["ai_attempted_at"]))
+        return bool(reserved.rowcount)
+
+    for row in rows:
+        key = (shop, row["feed_id"], row["rate_type"])
+        minimal_payload = ai.build_review_sentiment_payload(
+            "", [(row["content"] or "", {})],
+            private_values=_row_private_values(row), trim=True,
+        )
+        if ai.review_sentiment_payload_bytes(minimal_payload) > ai.REVIEW_BATCH_BYTES:
+            conn.execute(f"""
+                UPDATE watched_reviews AS r SET ai_error_code='text_too_long'
+                WHERE r.shop=? AND r.feed_id=? AND r.rate_type=? AND r.sentiment='pending' AND r.is_default=0
+                  AND r.handled_at IS NULL AND r.content IS ? AND r.ai_attempted_at IS ?
+                  AND {_ORDER_NORMAL}
             """, (*key, row["content"], row["ai_attempted_at"]))
             consumed += 1
             continue
-        if byte_count + size > ai.REVIEW_BATCH_BYTES:
+        candidate_rows = claimed_rows + [row]
+        private_values = _batch_private_values(candidate_rows)
+        entries = [(candidate["content"] or "", _raw_review_product(candidate)) for candidate in candidate_rows]
+        full_payload = ai.build_review_sentiment_payload(
+            notes, entries, private_values=private_values, trim=False,
+        )
+        if ai.review_sentiment_payload_bytes(full_payload) <= ai.REVIEW_BATCH_BYTES:
+            if reserve(row):
+                claimed_rows.append(row)
+            consumed += 1
+            continue
+        if claimed_rows:
             break
-        reserved = conn.execute("""
-            UPDATE watched_reviews AS r SET ai_attempted_at=?, ai_model=?, ai_prompt_version=?
-            WHERE shop=? AND feed_id=? AND rate_type=? AND sentiment='pending' AND is_default=0
-              AND handled_at IS NULL AND content IS ? AND ai_attempted_at IS ?
-              AND EXISTS (SELECT 1 FROM watched_items w WHERE w.shop=r.shop AND w.item_id=r.item_id AND w.enabled=1)
-        """, (_stamp(at), model, ai.REVIEW_SENTIMENT_PROMPT_VERSION, *key, row["content"], row["ai_attempted_at"]))
+        # 单条正文本身仍可识别，但完整背景放不下：独占一批，分类时保留正文并
+        # 公平缩减 notes / 优劣势，避免反复领取或直接判 text_too_long。
+        reserved = reserve(row)
         consumed += 1
-        if reserved.rowcount:
-            claimed.append((row, text))
-            byte_count += size
+        if reserved:
+            claimed_rows.append(row)
+            break
+    if not claimed_rows:
+        return [], consumed
+    private_values = _batch_private_values(claimed_rows)
+    claimed = [
+        (row, ai.redact_review_text(row["content"] or "", private_values))
+        for row in claimed_rows
+    ]
     return claimed, consumed
 
 
-def _claim_sentiment(db_path: Path, shop: str, model: str, at: datetime) -> list[tuple[sqlite3.Row, str]]:
+def _claim_sentiment_with_consumed(
+    db_path: Path, shop: str, model: str, at: datetime,
+) -> tuple[list[tuple[sqlite3.Row, str]], int]:
     # 旧基线可能没有排队时间。识别与提醒分别判断，历史行只更新分类。
+    notes = ai.get_review_sentiment_notes(db_path)
     with write_connection(db_path, background=True, row_factory=sqlite3.Row) as conn, immediate_transaction(conn):
         rows = conn.execute(f"""
             SELECT {_SENTIMENT_FIELDS}
             FROM watched_reviews r
             JOIN watched_items w USING (shop, item_id)
+            LEFT JOIN review_product_context pc ON pc.shop = r.shop AND pc.item_id = r.item_id
             WHERE r.shop=? AND w.enabled=1
               AND r.sentiment='pending' AND r.handled_at IS NULL AND r.ai_attempted_at IS NULL
               AND r.ai_error_code IS NULL AND r.is_default=0
+              AND {_ORDER_NORMAL}
               AND TRIM(r.content, ' ' || char(9, 10, 11, 12, 13, 160, 12288))<>''
             ORDER BY r.ai_queued_at DESC, r.feed_id, r.rate_type LIMIT ?
         """, (shop, ai.REVIEW_BATCH_SIZE)).fetchall()
-        return _reserve_sentiment(conn, shop, rows, model, at)[0]
+        return _reserve_sentiment(conn, shop, rows, model, at, notes)
+
+
+def _claim_sentiment(db_path: Path, shop: str, model: str, at: datetime) -> list[tuple[sqlite3.Row, str]]:
+    return _claim_sentiment_with_consumed(db_path, shop, model, at)[0]
 
 
 def _store_sentiment(db_path: Path, shop: str, batch_key: str, claimed: list[tuple[sqlite3.Row, str]],
@@ -1182,9 +1405,22 @@ def _store_sentiment(db_path: Path, shop: str, batch_key: str, claimed: list[tup
         state = _state(conn, shop)
         for index, (original, _) in enumerate(claimed):
             key = (shop, original["feed_id"], original["rate_type"])
-            row = _review_row(conn, *key)
+            row = _review_row_with_status(conn, *key)
             if row is None or row["ai_attempted_at"] != claim:
                 continue
+            order_status = row["order_status"]
+            if order_status != "normal":
+                # 领取后进入排除名单 / 变回待补单号：丢弃在途结果、错误与统计，
+                # 恢复本次领取前的尝试信息（自动领取前通常为空），移出名单后可再次识别。
+                # 只在本次领取仍未被并发更新替换时恢复，避免覆盖其他写入。
+                conn.execute("""
+                    UPDATE watched_reviews
+                    SET ai_attempted_at=?, ai_model=?, ai_prompt_version=?
+                    WHERE shop=? AND feed_id=? AND rate_type=? AND ai_attempted_at=?
+                """, (original["ai_attempted_at"], original["ai_model"],
+                      original["ai_prompt_version"], *key, claim))
+                continue
+            _, alert_silence, _ = _apply_alert_hold(conn, *key)
             label = labels.get(index)
             if label not in ("positive", "non_positive") or row["content"] != original["content"]:
                 code = "content_changed" if row["content"] != original["content"] else error or "invalid_model_output"
@@ -1199,7 +1435,10 @@ def _store_sentiment(db_path: Path, shop: str, batch_key: str, claimed: list[tup
                 WHERE shop=? AND feed_id=? AND rate_type=?
             """, (label, reason, now, *key))
             counts[label] += 1
-            if reason == "media_and_non_positive":
+            if alert_silence:
+                # 曾被排除 / 曾待补单号且仍未补号：AI 结果与待办照常恢复，但历史评价不补发提醒。
+                _silence_inactive_alert(conn, *key, alert_silence)
+            elif reason == "media_and_non_positive":
                 # 带图待复核的行被 AI 判成非正面：优先非正面（同一条事件换成本因，绝不新增事件 / 重复提醒）。
                 conn.execute("""
                     UPDATE review_alert_events SET alert_reason='media_and_non_positive'
@@ -1207,7 +1446,8 @@ def _store_sentiment(db_path: Path, shop: str, batch_key: str, claimed: list[tup
                 """, key)
             eligible_at = row["notify_eligible_at"]
             baseline = _monitor_baseline(state) if state else None
-            if reason and not row["handled_at"] and state and state["enabled"] and baseline and eligible_at:
+            if (reason and alert_silence is None and not row["handled_at"]
+                    and state and state["enabled"] and baseline and eligible_at):
                 allowed = max(baseline, state["enabled_at"] or "") <= eligible_at and cutoff < eligible_at <= now
                 watched = conn.execute("SELECT enabled FROM watched_items WHERE shop=? AND item_id=?",
                                        (shop, row["item_id"])).fetchone()
@@ -1247,6 +1487,46 @@ def _scan_taobao_live(item_ids: list[str], *, instance_id: str | None = None) ->
 TaobaoFactory = Callable[..., Scan]
 
 
+def _scheduled_slot(state: sqlite3.Row, now: datetime) -> str | None:
+    """One due slot per shop. Never replay missed intervals after a long pause."""
+    if not state["enabled"]:
+        return None
+    minutes = state["interval_minutes"]
+    current = now.astimezone(CN)
+    last = state["last_scheduled_slot"]
+    # The original hourly schedule starts at :25. Preserve this first window for
+    # shops without an automatic run. Custom schedules start one interval after enable.
+    if not last and minutes == 60 and not state["last_start"]:
+        if not 25 <= current.minute <= 29:
+            return None
+        due = current.replace(minute=25, second=0, microsecond=0)
+    else:
+        raw = last or state["enabled_at"]
+        if not raw:
+            return None
+        anchor = datetime.fromisoformat(raw)
+        if anchor.tzinfo is None:
+            anchor = anchor.replace(tzinfo=CN)
+        anchor = anchor.astimezone(CN)
+        due = anchor + timedelta(minutes=minutes)
+    if state["last_start"]:
+        # Include manual refreshes and slow requests in the cooldown.
+        previous = datetime.fromisoformat(state["last_finish"] or state["last_start"])
+        due = max(due, previous.astimezone(CN) + timedelta(minutes=minutes))
+    if current < due:
+        return None
+    # Stable id during retries in the same window, even if the queue is busy.
+    due += ((current - due) // timedelta(minutes=minutes)) * timedelta(minutes=minutes)
+    return due.strftime("%Y-%m-%dT%H:%M")
+
+
+_SCHEDULE_QUERY = """
+    SELECT s.*, r.started_at AS last_start, r.finished_at AS last_finish,
+           EXISTS(SELECT 1 FROM review_shop_bindings b WHERE b.shop=s.shop) AS bound
+    FROM review_sync_state s LEFT JOIN sync_runs r ON r.run_id=s.last_run_id
+"""
+
+
 class ReviewService:
     def __init__(self, db_path: Path, *, transport_factory: TransportFactory = open_live_transport,
                  taobao_factory: TaobaoFactory | None = None,
@@ -1258,6 +1538,7 @@ class ReviewService:
         self.on_sync_failure = on_sync_failure
         self.on_run_complete = on_run_complete
         self.clock = clock or (lambda: datetime.now(CN))
+        self._pending_shops: dict[str, str] = {}
 
     def _taobao_scanner(self) -> TaobaoFactory | None:
         """官网采集能力：显式注入的工厂，或默认千牛取数通道时用真实官网采集。
@@ -1283,7 +1564,7 @@ class ReviewService:
         if not valid and not available:
             raise BindingRequired(shop)
 
-    def start(self, shop: str, *, slot: str | None = None) -> dict | None:
+    def start(self, shop: str, *, slot: str | None = None, scheduled_at: datetime | None = None) -> dict | None:
         """Acquire the DB-wide process lease before persisting/accepting a review run."""
         shop = _key(shop, "shop")
         self._require_binding(shop)
@@ -1294,7 +1575,7 @@ class ReviewService:
         try:
             with use_collection_lease(lease):
                 recover_interrupted_runs(self.db_path)
-                accepted = self._accept(shop, run_id, slot)
+                accepted = self._accept(shop, run_id, slot, scheduled_at=scheduled_at)
             if not accepted:
                 lease.close()
                 return None
@@ -1311,14 +1592,15 @@ class ReviewService:
             raise
         return {"accepted": True, "run_id": run_id, "shop": shop}
 
-    def _accept(self, shop: str, run_id: str, slot: str | None) -> sqlite3.Row | None:
+    def _accept(self, shop: str, run_id: str, slot: str | None, *, scheduled_at=None) -> sqlite3.Row | None:
         with write_connection(self.db_path, background=True, row_factory=sqlite3.Row) as conn, immediate_transaction(conn):
             _ensure_state(conn, shop)
             state = _state(conn, shop)
             if slot is not None:
                 bound = _valid_binding(_read_binding(conn, shop))
                 due = _schedule_due(state["paused_reason"], bound, _taobao_available(conn, shop))
-                if not state["enabled"] or not due or (state["last_scheduled_slot"] or "") >= slot:
+                scheduled = conn.execute(_SCHEDULE_QUERY + " WHERE s.shop=?", (shop,)).fetchone()
+                if not due or _scheduled_slot(scheduled, scheduled_at or self.clock()) != slot:
                     return None
             conn.execute("""
                 INSERT INTO sync_runs(run_id, job_id, trigger, started_at, status)
@@ -1370,13 +1652,14 @@ class ReviewService:
         if not self.on_run_complete:
             return
         with read_connection(self.db_path) as conn:
-            batches = conn.execute("""
+            batches = conn.execute(f"""
                 SELECT DISTINCT e.batch_key
                 FROM review_alert_events e
                 JOIN watched_reviews r USING (shop, feed_id, rate_type)
                 JOIN review_sync_state s USING (shop)
                 JOIN watched_items w USING (shop, item_id)
                 WHERE e.shop=? AND e.silent_reason IS NULL AND e.alert_reason IS NOT NULL
+                  AND {_ALERT_ELIGIBLE}
                   AND r.handled_at IS NULL AND w.enabled=1 AND s.enabled=1
                   AND e.detected_at>=s.enabled_at AND e.detected_at>?
                   AND e.batch_key<>?
@@ -1405,21 +1688,35 @@ class ReviewService:
 
     def _classify_pending(self, shop: str) -> None:
         # 3 pages contain at most 120 main/append records. Larger backlogs resume
-        # on the next collection or review-scene configuration save.
+        # on the next collection or review-scene configuration save. A batch
+        # that only marks over-limit rows as text_too_long still makes progress
+        # and may continue within the same eight-round cap.
         for _ in range(8):
             runtime = ai.get_review_sentiment_runtime(self.db_path)
             if not runtime["ai_ready"]:
                 return
             claimed_at = self.clock()
-            claimed = _claim_sentiment(self.db_path, shop, runtime["effective_model"], claimed_at)
-            if not claimed or self._classify_batch(shop, claimed, runtime, claimed_at) is None:
+            claimed, consumed = _claim_sentiment_with_consumed(
+                self.db_path, shop, runtime["effective_model"], claimed_at,
+            )
+            if claimed:
+                if self._classify_batch(shop, claimed, runtime, claimed_at) is None:
+                    return
+                continue
+            if consumed <= 0:
                 return
 
     def _classify_batch(self, shop: str, claimed: list[tuple[sqlite3.Row, str]],
                         runtime: dict, claimed_at: datetime, *, manual: bool = False) -> dict[str, int] | None:
         error = None
         try:
-            labels = ai.classify_review_sentiment(self.db_path, [text for _, text in claimed], runtime)
+            rows = [row for row, _ in claimed]
+            batch = ai.ReviewSentimentBatch(
+                [text for _, text in claimed],
+                [_raw_review_product(row) for row in rows],
+                private_values=_batch_private_values(rows),
+            )
+            labels = ai.classify_review_sentiment(self.db_path, batch, runtime)
         except ai.ReviewSentimentConfigChanged:
             with write_connection(self.db_path, background=True) as conn, immediate_transaction(conn):
                 conn.executemany("""
@@ -1428,6 +1725,8 @@ class ReviewService:
                 """, [(row["ai_attempted_at"], row["ai_model"], row["ai_prompt_version"],
                        shop, row["feed_id"], row["rate_type"], _stamp(claimed_at)) for row, _ in claimed])
             return None
+        except ai.ReviewPayloadTooLong:
+            labels, error = {}, "text_too_long"
         except Exception:
             labels, error = {}, "ai_request_failed"
         batch_key = "review-ai-" + uuid.uuid4().hex
@@ -1469,10 +1768,12 @@ class ReviewService:
             lock.release()
 
     def _reclassify_pending(self, shop: str, item_id: str, limit: int, runtime: dict) -> dict:
-        scope = """
+        scope = f"""
             FROM watched_reviews r JOIN watched_items w USING (shop, item_id)
+            LEFT JOIN review_product_context pc ON pc.shop = r.shop AND pc.item_id = r.item_id
             WHERE r.shop=? AND w.enabled=1 AND (?='' OR r.item_id=?)
               AND r.sentiment='pending' AND r.handled_at IS NULL AND r.is_default=0
+              AND {_ORDER_NORMAL}
               AND TRIM(r.content, ' ' || char(9, 10, 11, 12, 13, 160, 12288))<>''
         """
         params = (shop, item_id, item_id)
@@ -1484,11 +1785,13 @@ class ReviewService:
 
         totals = {"positive": 0, "non_positive": 0, "notified": 0}
         offset = 0
+        notes = ai.get_review_sentiment_notes(self.db_path)
         while offset < len(rows):
             claimed_at = self.clock()
             with write_connection(self.db_path, background=True) as conn, immediate_transaction(conn):
                 claimed, consumed = _reserve_sentiment(
-                    conn, shop, rows[offset:offset + ai.REVIEW_BATCH_SIZE], runtime["effective_model"], claimed_at,
+                    conn, shop, rows[offset:offset + ai.REVIEW_BATCH_SIZE],
+                    runtime["effective_model"], claimed_at, notes,
                 )
             offset += consumed
             if claimed:
@@ -1601,14 +1904,15 @@ class ReviewService:
             if (source == SOURCE_TAOBAO and report_coverage == "complete"
                     and _taobao_anchor_gap(_taobao_anchor_state(state["taobao_anchors_json"]),
                                            current_anchor_map)):
-                # 官网首页锚点与上次成功观测的首页锚点完全不重叠：断档（例如高峰超过 40 条窗口），
+                # 官网首页锚点与上次成功观测的首页锚点完全不重叠：断档（例如高峰超过 20 条窗口），
                 # 不能把这次当成“和上次接上”。
                 report_coverage = "coverage_gap"
                 complete = False
             _persist_reviews(conn, state, result, run_id, at, source=source)
             first_page = now if result.scanned_first_page else None
             if source == SOURCE_QIANNIU:
-                save_anchors = complete or (not anchors and result.coverage == "coverage_gap")
+                # 断档时仍以前后两次有效首页作比较，避免一直拿已翻出首页的旧评价判断。
+                save_anchors = complete or result.coverage == "coverage_gap"
                 conn.execute("""
                     UPDATE review_sync_state SET
                         baseline_at=CASE WHEN ? THEN COALESCE(baseline_at, ?) ELSE baseline_at END,
@@ -1680,33 +1984,34 @@ class ReviewService:
                                            fallback_reason=context.get("fallback_reason"))
         return None
 
-    def scheduler_tick(self, now: datetime) -> None:
-        local = now.astimezone(CN)
-        if not 25 <= local.minute <= 29:
-            return
-        slot = local.strftime("%Y-%m-%dT%H:25")
+    def scheduler_tick(self, now: datetime, *, submit=None) -> None:
         with read_connection(self.db_path, row_factory=sqlite3.Row) as conn:
-            rows = conn.execute("""
-                SELECT s.shop, s.paused_reason,
-                       EXISTS(SELECT 1 FROM review_shop_bindings b WHERE b.shop=s.shop) AS bound
-                FROM review_sync_state s
-                WHERE s.enabled=1 AND (s.last_scheduled_slot IS NULL OR s.last_scheduled_slot<?)
-                ORDER BY s.last_scheduled_slot, s.shop
-            """, (slot,)).fetchall()
-            # has_items 与 _accept 用同一判据：只有符合官网契约的商品 ID 才算可走官网（legacy 值不算）。
-            has_items = {row["shop"]: _taobao_available(conn, row["shop"]) for row in rows}
-        shops = [row["shop"] for row in rows if _schedule_due(row["paused_reason"], bool(row["bound"]),
-                                                              has_items[row["shop"]])]
-        for shop in shops:
+            rows = conn.execute(_SCHEDULE_QUERY + """
+                WHERE s.enabled=1 ORDER BY s.last_scheduled_slot, s.shop
+            """).fetchall()
+            due = {}
+            for row in rows:
+                slot = _scheduled_slot(row, now)
+                if slot and _schedule_due(row["paused_reason"], bool(row["bound"]),
+                                          _taobao_available(conn, row["shop"])):
+                    due[row["shop"]] = slot
+
+        # Preserve FIFO when the shared collection lease is busy. Keep at most
+        # one current intent per shop and drop disabled/paused/obsolete entries.
+        self._pending_shops = {shop: due[shop] for shop in self._pending_shops if shop in due}
+        self._pending_shops.update(due)
+        for shop, slot in list(self._pending_shops.items()):
             try:
-                if self.start(shop, slot=slot):
+                if submit is not None:
+                    submit(shop, slot=slot)
+                elif self.start(shop, slot=slot, scheduled_at=now):
+                    del self._pending_shops[shop]
                     return
             except BindingRequired:
-                # 绑定与关注商品在查询与受理之间被删掉：跳过这家店，别打断其他店的调度。
-                continue
+                pass
             except CollectionBusy:
-                # Leave the shop due inside this slot, without recording acceptance.
                 return
+            del self._pending_shops[shop]
 
 
 def review_scheduler_enabled(env: Mapping[str, str] = os.environ) -> bool:
@@ -1788,6 +2093,8 @@ def _sync_view(conn: sqlite3.Connection, shop: str) -> dict:
 def _config_view(conn: sqlite3.Connection, shop: str) -> dict:
     state = _state(conn, shop)
     return {"shop": shop, "enabled_at": state["enabled_at"] if state else None,
+            "interval_minutes": state["interval_minutes"] if state else 60,
+            "scheduler_enabled": review_scheduler_enabled(),
             "baseline_at": _monitor_baseline(state) if state else None, **_sync_view(conn, shop)}
 
 
@@ -1813,6 +2120,16 @@ def get_config(db_path: Path, shop: str) -> dict:
         return _config_view(conn, shop)
 
 
+def set_interval(db_path: Path, shop: str, interval_minutes: int) -> dict:
+    shop = _key(shop, "shop")
+    if type(interval_minutes) is not int or not 5 <= interval_minutes <= 1440:
+        raise ValueError("监控间隔须为 5 至 1440 分钟的整数")
+    with write_connection(db_path, row_factory=sqlite3.Row) as conn, immediate_transaction(conn):
+        _ensure_state(conn, shop)
+        conn.execute("UPDATE review_sync_state SET interval_minutes=? WHERE shop=?", (interval_minutes, shop))
+        return _config_view(conn, shop)
+
+
 def set_config(db_path: Path, shop: str, enabled: bool) -> dict:
     shop = _key(shop, "shop")
     if type(enabled) is not bool:
@@ -1820,7 +2137,7 @@ def set_config(db_path: Path, shop: str, enabled: bool) -> dict:
     with write_connection(db_path, row_factory=sqlite3.Row) as conn, immediate_transaction(conn):
         _ensure_state(conn, shop)
         conn.execute("""
-            UPDATE review_sync_state SET enabled=?, enabled_at=?, baseline_at=NULL, anchors_json='[]',
+            UPDATE review_sync_state SET enabled=?, enabled_at=?, last_scheduled_slot=NULL, baseline_at=NULL, anchors_json='[]',
                 taobao_baseline_at=NULL, taobao_anchors_json='[]', taobao_cursor=0,
                 config_generation=config_generation+1
             WHERE shop=? AND enabled<>?
@@ -1987,6 +2304,7 @@ def _review_counts(conn: sqlite3.Connection, shop: str) -> dict:
                COUNT(CASE WHEN {_HIDDEN_DEFAULT} THEN 1 END)
         FROM watched_items w
         LEFT JOIN watched_reviews r ON r.shop=w.shop AND r.item_id=w.item_id AND r.handled_at IS NULL
+            AND {_ORDER_NORMAL}
         WHERE w.shop=? AND w.enabled=1
         GROUP BY w.item_id ORDER BY w.item_id
     """, (shop,)).fetchall()
@@ -2027,7 +2345,7 @@ def handle_all(db_path: Path, body: object) -> dict:
         for (feed_id, rate_type), version in expected.items():
             row = conn.execute(f"""
                 SELECT r.item_id, r.review_version, r.handled_at, w.enabled,
-                       {_ACTIONABLE} AND ({_REVIEW_FILTER_SQL[view_filter]}) AS matches
+                       {_ACTIONABLE_NORMAL} AND ({_REVIEW_FILTER_SQL[view_filter]}) AS matches
                 FROM watched_reviews r LEFT JOIN watched_items w USING(shop, item_id)
                 WHERE r.shop=? AND r.feed_id=? AND r.rate_type=?
             """, (shop, feed_id, rate_type)).fetchone()
@@ -2102,12 +2420,34 @@ def _encode_cursor(scope: str, sort_at: str, feed_id: str, rate_type: str,
 
 
 def _api_item(row: sqlite3.Row) -> dict:
+    keys = row.keys()
+    main_order_id, order_id = row["main_order_id"], row["order_id"]
+    context_main = row["context_main_order_id"] if "context_main_order_id" in keys else None
+    context_order = row["context_order_id"] if "context_order_id" in keys else None
+    if row["rate_type"] == "append":
+        # 追评继承同店同商品关联主评的订单信息：自身字段缺失或为旧版采集写入的
+        # 无效占位值时，优先继承主评的有效订单号，保证复制单号与 SQL 口径一致。
+        if not is_valid_order_id(main_order_id):
+            if is_valid_order_id(context_main) or not main_order_id:
+                main_order_id = context_main
+        if not is_valid_order_id(order_id):
+            if is_valid_order_id(context_order) or not order_id:
+                order_id = context_order
     result = {field: row[field] for field in (
         "feed_id", "rate_type", "parent_feed_id", "item_id", "item_title", "content",
         "occurred_at", "append_days", "buyer_masked", "main_order_id", "order_id", "handled_at",
         "reply_content", "reply_at", "first_seen_at", "sentiment", "alert_reason", "review_version",
     )}
-    order = row["main_order_id"] or row["order_id"]
+    result.update(main_order_id=main_order_id, order_id=order_id)
+    order = main_order_id or order_id
+    if row["rate_type"] == "append" and not is_valid_order_id(order):
+        # 旧追评可能带非数字占位号：若主评侧有有效号码则优先复制有效号码，
+        # 否则保留旧行为（非数字值原样返回）以兼容历史数据与旧测试。
+        for candidate in (main_order_id, order_id, context_main, context_order):
+            if is_valid_order_id(candidate):
+                order = candidate
+                break
+    order_status = row["order_status"] if "order_status" in keys else "normal"
     if row["is_default"]:
         has_media = bool(json.loads(row["media_json"]))
         result.update(sentiment="not_applicable" if has_media else "empty",
@@ -2115,6 +2455,7 @@ def _api_item(row: sqlite3.Row) -> dict:
     return {
         **result, "labels": json.loads(row["labels_json"]), "media": json.loads(row["media_json"]),
         "emotion": {"non_positive": "negative", "positive": "positive", "pending": "pending"}.get(result["sentiment"]),
+        "order_status": order_status,
         "copy_order_no": order, "qianniu_order_url": ORDER_URL if order else None,
         "handled": row["handled_at"] is not None,
         "is_default": bool(row["is_default"]),
@@ -2135,6 +2476,10 @@ def list_reviews(db_path: Path, args: Mapping[str, list[str]]) -> dict:
 
     Defaults are actionable, unhandled, 20 rows and hide_default=1. media_append is
     independent of emotion and matches any append or a main rate with recognized media.
+    ``excluded`` / ``awaiting_order`` are dedicated filters for the shop's order-number
+    exclusion list; those rows stay visible in ``all`` but never enter counts, batch
+    handling, AI classification or alerts. Every item carries ``order_status``
+    (``normal`` / ``excluded`` / ``awaiting_order``).
     ``actionable`` is globally ordered non_positive → media_review → pending (then latest
     inside each tier), before SQL LIMIT, so a non-positive old review is never squeezed
     out of page 1 by newer media or pending rows. ``hide_default=1`` drops platform
@@ -2186,9 +2531,10 @@ def list_reviews(db_path: Path, args: Mapping[str, list[str]]) -> dict:
     with read_connection(db_path, row_factory=sqlite3.Row) as conn:
         conn.execute("BEGIN")
         rows = conn.execute(f"""
-            SELECT r.*{f', {_ACTIONABLE_TIER} AS tier_rank' if tiered else ''},
+            SELECT r.*, {_ORDER_STATUS} AS order_status{f', {_ACTIONABLE_TIER} AS tier_rank' if tiered else ''},
                    p.feed_id AS context_id, p.content AS context_content,
-                   p.occurred_at AS context_time, p.is_default AS context_default
+                   p.occurred_at AS context_time, p.is_default AS context_default,
+                   p.main_order_id AS context_main_order_id, p.order_id AS context_order_id
             FROM watched_reviews r JOIN watched_items w USING(shop, item_id)
             LEFT JOIN watched_reviews p ON r.rate_type='append' AND p.rate_type='main'
                 AND p.shop=r.shop AND p.item_id=r.item_id AND p.feed_id=r.parent_feed_id
@@ -2198,6 +2544,17 @@ def list_reviews(db_path: Path, args: Mapping[str, list[str]]) -> dict:
         """, (*params, page_size + 1)).fetchall()
         counts = _review_counts(conn, shop)
         sync = _sync_view(conn, shop)
+        # 商品切换卡始终展示本店所有关注商品，包括当前筛选下没有评价的商品。
+        contexts = {}
+        if "cursor" not in fields:
+            contexts = {
+                row["item_id"]: {"strengths": row["strengths"], "weaknesses": row["weaknesses"]}
+                for row in conn.execute("""
+                    SELECT pc.item_id, pc.strengths, pc.weaknesses
+                    FROM review_product_context pc JOIN watched_items w USING (shop, item_id)
+                    WHERE pc.shop=? AND w.enabled=1
+                """, (shop,))
+            }
 
     next_cursor = None
     if len(rows) > page_size:
@@ -2214,5 +2571,8 @@ def list_reviews(db_path: Path, args: Mapping[str, list[str]]) -> dict:
                 "is_default": bool(row["context_default"]),
             }
         items.append(item)
-    return {"shop": shop, "items": items, "next_cursor": next_cursor,
-            "sync": sync, "counts": counts}
+    result = {"shop": shop, "items": items, "next_cursor": next_cursor,
+              "sync": sync, "counts": counts}
+    if "cursor" not in fields:
+        result["product_contexts"] = contexts
+    return result
