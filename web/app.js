@@ -3904,6 +3904,29 @@
     }
   }
 
+  function platformCheckPanel(snapshot, shop, links) {
+    const check = (!shop || snapshot?.shop === shop) ? snapshot : null;
+    const names = { ...authLabels, qianniu: "千牛", taobao: "淘宝官网" };
+    const checked = authTime(check?.checked_at);
+    const rows = Object.entries(names).map(([key, label]) => {
+      const entry = check?.platforms?.[key];
+      const tone = entry?.ok ? "green" : !entry || entry.status === "skipped" ? "" :
+        ["unbound", "no_item", "fetch_failed", "bridge_unavailable"].includes(entry.status) ? "amber" : "red";
+      const browser = entry && [entry.browser || "浏览器未确认", entry.method].filter(Boolean).join(" · ");
+      const detail = [entry?.detail, entry?.uid_masked && ("账号 " + entry.uid_masked)].filter(Boolean).join(" · ");
+      return `<div class="auth-platform" data-platform-check="${key}">
+        <div><a target="_blank" rel="noreferrer" href="${esc(links[key])}">${label} ↗</a>
+          <span class="badge ${tone}" title="${esc(detail)}">${esc(entry?.summary || "待检测")}</span></div>
+        <span class="card-sub">${esc(browser || "检测后显示浏览器")}</span>
+      </div>`;
+    }).join("");
+    return `<section class="auth-platform-panel" aria-label="平台登录检测">
+      <div class="auth-heading"><strong>平台登录检测</strong><span class="card-sub">${esc(checked ? "上次检测 " + checked : "点击一键检测验证四个平台")}</span></div>
+      <div class="auth-platform-grid">${rows}</div>
+      <div class="card-sub">千牛和淘宝官网各只读一页评价，不写入看板。登录失效时，请在对应浏览器打开平台，登录后重新检测。</div>
+    </section>`;
+  }
+
   function authStatusText(key, connection) {
     return authLabels[key] + " · " + (connection?.ok === true ? "正常" : connection?.ok === false ? "失效" : "待检");
   }
@@ -3996,8 +4019,11 @@
     const binLabel = { edge: "Microsoft Edge", chrome: "Google Chrome", custom: "自定义浏览器" };
     const defaultNasUrl = resolveBuiltinBrowserUrl({ ...info.builtin_browser, enabled: true }, true);
     const nasUrl = authLink(cfg.browser_url || (local === "linux" ? info.builtin_browser.url : ""), defaultNasUrl);
-    const links = platform === "linux" ? { alimama: nasUrl, sycm: nasUrl }
-      : { alimama: "https://one.alimama.com/", sycm: "https://sycm.taobao.com/" };
+    const links = platform === "linux" ? { alimama: nasUrl, sycm: nasUrl, qianniu: nasUrl, taobao: nasUrl }
+      : { alimama: "https://one.alimama.com/", sycm: "https://sycm.taobao.com/",
+          qianniu: "https://qn.taobao.com/", taobao: "https://www.taobao.com/" };
+    const checkShop = String(state.shop || state.meta?.active_shop || cfg.shop || "");
+    const checkPlatforms = () => postJson("/api/auth/check", { shop: checkShop });
     const loginUrl = "https://login.taobao.com/";
     const disabled = isLocal ? "" : ' disabled title="仅在本机运行系统生效"';
     const modeNames = { auto: "自动（推荐）", cookies: "仅读 Chrome", extension: "浏览器插件" };
@@ -4234,11 +4260,12 @@
           : `<div class="auth-empty"><strong>${isLocal ? "还没有检测到店铺账号" : "账号状态在目标系统上检测"}</strong>
              ${isLocal ? "<span>点击「一键检测」读取当前登录，或点「+」添加账号。</span>" : ""}
              ${button("guide", "查看首次使用指南", "btn-ghost")}</div>`}
+        ${isLocal ? platformCheckPanel(last?.platform_checks, checkShop, links) : ""}
         <div class="toolbar auth-card-actions">
           <div class="toolbar">${button("check", "一键检测", "btn-primary", true)}
             <button data-auth-action="add" class="btn notify-add-btn" type="button" aria-label="添加店铺账号"${disabled}>+</button>
             ${!chromeOnly && rows.some((row) => row.saved !== false) ? button("probe", "批量查活", "", true) : ""}</div>
-          <div class="toolbar">${link(links.alimama, "万相台")}${link(links.sycm, "生意参谋")}</div>
+          ${isLocal ? "" : `<div class="toolbar">${link(links.alimama, "万相台")}${link(links.sycm, "生意参谋")}</div>`}
         </div>
         <div class="auth-feedback" id="authFeedback" role="status"></div>
       </section>
@@ -4246,7 +4273,7 @@
       ${keepAwakeCard}
       <section class="card auth-section auth-check-record">
         <details><summary class="ai-details-summary auth-record-summary">
-          <strong>最近一次检测记录</strong>
+          <strong>万相台与生意参谋连接记录</strong>
           ${checkTime ? `<span class="card-sub">${esc(checkTime)}</span>` : ""}
           <span class="badge ${checkTime ? last.ready ? "green" : "amber" : ""}">
             ${checkTime ? last.ready ? "已连通" : "部分异常" : "待检测"}</span>
@@ -4400,7 +4427,7 @@
             await renderFeedback(scanning ? "账号已保存，正在检测…" : result.output);
             if (scanning) {
               try {
-                await postJson("/api/auth/check", {});
+                await checkPlatforms();
                 await renderFeedback("账号已保存，检测已完成");
               } catch {
                 await renderFeedback("账号已保存，当前无法完成检测，请重试一键检测。");
@@ -4481,7 +4508,7 @@
           showRelogin({ ...account, active: true });
           return;
         }
-        await postJson("/api/auth/check", {});
+        await checkPlatforms();
         close();
         await renderFeedback("检测已完成");
       });
@@ -4495,7 +4522,7 @@
       wizard: showWizard,
       guide: () => openGuideModal(0),
       "copy-nas": (btn) => authCopy(nasUrl, btn),
-      check: async () => { await postJson("/api/auth/check", {}); await renderFeedback("检测已完成"); },
+      check: async () => { await checkPlatforms(); await renderFeedback("检测已完成"); },
       add: () => showAdd(),
       probe: async (_, account) => { const res = await accountOp("check", account?.name); await renderFeedback(res.output); },
       use: async (_, account) => { const res = await accountOp("use", account.name); await renderFeedback(res.output); },
@@ -12135,7 +12162,7 @@
           <ol class="guide-grid">
             ${cards([
               ["blue", "登录万相台与生意参谋", guideLoginSteps[platform]],
-              ["green", "一键检测变双绿", "到左侧「账号与连接」点 <strong>「一键检测」</strong>。账号卡片里 <strong>「万相台 · 正常」</strong>和<strong>「生意参谋 · 正常」</strong>两枚标签都变绿，即可开始采集。"],
+              ["green", "一键检测四个平台", "到左侧「账号与连接」点 <strong>「一键检测」</strong>。在平台登录检测中查看各平台的状态与浏览器。千牛需先在采集中心绑定，淘宝官网需至少一款关注商品。"],
               ["orange", "多账号点 + 智能管理", "在「账号与连接」点 <strong>「+」</strong>。浏览器里已登录且未收录的账号可直接「读取并保存为账号」，免重扫。新增第二个店铺时，喵助理会先备份并收起原号，再让你扫码。账号卡片支持一键查活和切号。"],
             ])}
           </ol>

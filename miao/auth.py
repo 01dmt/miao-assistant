@@ -19,7 +19,7 @@ from urllib.request import Request, urlopen
 
 from .collection_lock import collection_lock, session_operation
 from .db import read_connection, write_connection
-from . import browser as managed_browser
+from . import browser as managed_browser, platform_checks
 from .config import ALIMAMA_ROOT, CN, DEFAULT_DB, DEFAULT_EXTENSION_ID, ROOT, SYCM_ROOT
 from .schema import ensure_miao_schema
 
@@ -74,6 +74,14 @@ try:
         result = {"current": result["current"]["taobao"],
                   "accounts": result["scopes"].get("taobao", []),
                   "browser_binding": server.bound}
+        if server.bound and os.environ.get("MIAO_CHECK_BROWSER") == "1":
+            try:
+                # account.list does not include a browser label. Query only the selected instance.
+                response = server.submit({"journal": True}, 8, to=server.bound)
+                if response.get("instance") == server.bound:
+                    result["browser"] = response.get("browser")
+            except Exception:
+                pass
     elif op == "check":
         result = {"results": result}
     print(json.dumps(result, ensure_ascii=False))
@@ -208,6 +216,9 @@ def save_auth_config(
             data["updated_by_platform"][target] = now
             if target == local:
                 stamp = now
+                last, last_at = _read_setting(conn, "auth_last_check")
+                if last.pop("platform_checks", None) is not None:
+                    _write_setting(conn, "auth_last_check", last, last_at)
         if data != row:
             _write_setting(conn, "auth_config", data, stamp)
     return saved
@@ -795,7 +806,14 @@ def _doctor_result(platform_name: str, env: dict[str, str]) -> dict[str, Any]:
         detail = "取数工具未安装或无法启动。"
     else:
         detail = "请在取数用的浏览器打开对应平台、完成登录后重试。"
-    return {"checked_at": checked_at, "code": code, "ok": ok, "summary": summary, "detail": detail}
+    category = "ok"
+    if not ok:
+        from .collector import _failure_category
+        category = _failure_category(platform_name, output, code)
+    transport = ("extension" if "通过浏览器插件取数" in output else
+                 "cookies" if re.search(r"读到 [0-9]+ 个 (?:alimama/)?taobao 域 cookie", output) else None)
+    return {"checked_at": checked_at, "code": code, "ok": ok, "summary": summary, "detail": detail,
+            "transport": transport, "category": category}
 
 
 def _live_list(env: dict[str, str]) -> dict[str, Any]:
@@ -810,19 +828,22 @@ def _live_list(env: dict[str, str]) -> dict[str, Any]:
 
 
 @session_operation
-def check_auth_status(db_path: Path = DEFAULT_DB) -> dict[str, Any]:
-    """Run both platform checks against the selected browser's current account."""
+def check_auth_status(db_path: Path = DEFAULT_DB, *, shop: str = "") -> dict[str, Any]:
+    """Check reports and the selected shop's review sources under one lease."""
+    if not isinstance(shop, str) or len(shop) > 256:
+        raise ValueError("无效的店铺名")
     with _ACCOUNT_SESSION_LOCK:
-        return _check_auth_status(db_path)
+        return _check_auth_status(db_path, shop.strip())
 
 
-def _check_auth_status(db_path: Path) -> dict[str, Any]:
+def _check_auth_status(db_path: Path, shop: str) -> dict[str, Any]:
     started = datetime.now(CN).isoformat()
     cfg = get_auth_config(db_path)
     mgr = managed_browser.get_manager()
     wake = {"ready": True} if cfg["mode"] == "cookies" else mgr.ensure_ready_for_collection(db_path)
     env = build_tb_env(db_path)
     env.pop("TB_ACCOUNT", None)
+    env["MIAO_CHECK_BROWSER"] = "1"
     listed = {}
     try:
         if wake.get("ready"):
@@ -845,8 +866,11 @@ def _check_auth_status(db_path: Path) -> dict[str, Any]:
         pre_checks = get_account_checks(db_path)
         active_hint = (listed.get("current") or {}) if (listed.get("current") or {}).get("loggedIn") else {"name": cfg["shop"] or "当前浏览器"}
         avatar_meta = _ensure_account_avatar(db_path, active_hint, pre_checks, env)
+    diagnostics = platform_checks.check_platforms(
+        db_path, shop or cfg["shop"], doctors, env, wake.get("ready"), listed)
     stamp = datetime.now(CN).isoformat()
     result = {
+        "platform_checks": diagnostics,
         "checked_at": stamp, "config": cfg, "platform": current_platform(),
         "ready": all(value["ok"] for value in doctors.values()),
         "extension_path": str(ALIMAMA_ROOT / "extension" / "unpacked"),
@@ -984,6 +1008,7 @@ def _manage_account(db_path: Path, action: str, name: str) -> dict[str, Any]:
                    (current["loggedIn"] and not _same_account(before, current)))
         invalidate = changed or action == "fresh" or (action == "use" and not operated.get("already"))
         if invalidate:
+            last.pop("platform_checks", None)
             cfg_row, config_at = _read_setting(conn, "auth_config")
             cfg = _profile_row(cfg_row, config_at)
             cfg["updated_by_platform"][local] = stamp

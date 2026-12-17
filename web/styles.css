@@ -3849,3 +3849,18 @@ button.reviews-binding-pill {
   padding: 3px 8px; border-radius: 7px; cursor: pointer; font: inherit;
 }
 button.reviews-binding-pill:hover { border-color: var(--accent-2); }
+
+.auth-platform-panel { margin-top: 18px; border-top: 1px solid var(--border); padding-top: 16px; }
+.auth-platform-panel .auth-heading { font-size: 14px; }
+.auth-platform-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin: 10px 0; }
+.auth-platform { padding: 12px; border: 1px solid var(--border); border-radius: 10px; min-width: 0; }
+.auth-platform > div { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
+.auth-platform a { font-size: 14px; font-weight: 600; color: var(--text); text-decoration: none; }
+.auth-platform a:hover { color: var(--accent-2); text-decoration: underline; }
+.auth-platform .card-sub { display: block; margin-top: 7px; overflow-wrap: anywhere; }
+@media (max-width: 1140px) { .auth-platform-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 540px) {
+  .auth-platform-grid { grid-template-columns: 1fr; gap: 6px; }
+  .auth-platform { padding: 9px 12px; }
+  .auth-platform .card-sub { margin-top: 3px; }
+}

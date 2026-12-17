@@ -237,6 +237,7 @@ class _BridgeServer(ThreadingHTTPServer):
         self._cv = threading.Condition()
         self._job: dict | None = None
         self._result: dict | None = None
+        self.browser = None
         self._claimed = False
         self._bad_version = False
         self._closing = False
@@ -302,6 +303,7 @@ class _BridgeServer(ThreadingHTTPServer):
             if (self._job is None or not self._claimed or self._result is not None or self._bad_version
                     or result.get("id") != self._job["id"] or result.get("instance") != self.instance_id):
                 return False
+            self.browser = result.get("browser") or self.browser
             self._result = result
             self._cv.notify_all()
             return True

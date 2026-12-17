@@ -1205,7 +1205,7 @@ def make_handler(
                         "connections": auth.get_auth_connections(db_path),
                     })
                 elif path == "/api/auth/check":
-                    self._send_json(auth.check_auth_status(db_path))
+                    self._send_json(auth.check_auth_status(db_path, shop=body.get("shop", "")))
                 elif path == "/api/auth/account":
                     self._send_json(auth.manage_account(db_path, str(body.get("action") or ""), str(body.get("name") or "")))
                 elif path == "/api/browser/config":

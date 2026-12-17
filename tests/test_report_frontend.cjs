@@ -295,6 +295,7 @@ function app({
   assert.ok(source.includes(entry));
   const exports = [
     "state",
+    "platformCheckPanel",
     "renderWatchedDaily",
     "renderWatched",
     "renderWatchedReviews",
@@ -4962,4 +4963,25 @@ test("review interval changes preserve monitor state, require valid minutes and 
   assert.deepEqual(ui.requests.filter(r => r.method === "POST").map(r=>r.body), [{shop:"测试店铺", interval_minutes:15}]);
   assert.match(ui.html(), /id="reviewsInterval"[^>]*value="15"/);
   assert.equal(ui.state.reviewsSync.enabled, true);
+});
+
+test("account check panel separates browsers, escapes labels and hides evidence for another shop", () => {
+  const ui = app();
+  const links = { alimama: "https://one.alimama.com/", sycm: "https://sycm.taobao.com/",
+    qianniu: "https://qn.taobao.com/", taobao: "https://www.taobao.com/" };
+  const snapshot = { shop: "测试店", checked_at: "2026-12-17T13:45:21+08:00", platforms: {
+    alimama: {ok:true, browser:"Chrome",method:"直读",summary:"登录有效"},
+    sycm: {ok:true,browser:"Chrome",method:"直读",summary:"登录有效"},
+    qianniu: {ok:false,status:"login",browser:"Edge 146",method:"取数桥",summary:"需重新登录"},
+    taobao: {ok:true,browser:"Chrome 158",method:"取数桥",summary:"登录有效",uid_masked:"<script>"},
+  }};
+  const panel = ui.platformCheckPanel(snapshot, "测试店", links);
+  assert.equal(panel.match(/data-platform-check=/g).length, 4);
+  assert.match(panel, /千牛 ↗[\s\S]*需重新登录[\s\S]*Edge 146 · 取数桥/);
+  assert.match(panel, /淘宝官网 ↗[\s\S]*Chrome 158 · 取数桥/);
+  assert.match(panel, /Chrome · 直读/);
+  assert.doesNotMatch(panel, /<script>/);
+  const empty = ui.platformCheckPanel(snapshot, "另一家店", links);
+  assert.doesNotMatch(empty, /Chrome|Edge|登录有效/);
+  assert.equal(empty.match(/>待检测</g).length, 4);
 });
