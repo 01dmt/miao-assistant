@@ -20,7 +20,7 @@ import uuid
 from .collection_lock import CollectionBusy, INTERRUPTED_RUN, collection_lock, recover_interrupted_runs
 from .db import immediate_transaction, read_connection, write_connection
 from . import auth
-from . import browser as managed_browser
+from . import browser as managed_browser, login_recovery
 from ._base_query import _ambiguous_campaign_ids, _campaign_channel, _mapped_campaign_items, _promo_item_map
 from .auth import build_tb_env, build_tb_subprocess_spec, decode_subprocess_output, record_collection_auth
 from .config import ALIMAMA_ROOT, CN, DEFAULT_DB, DEFAULT_EXTENSION_ID, SYCM_ROOT
@@ -31,7 +31,7 @@ LOGIN_RE = re.compile(
     re.I,
 )
 RISK_RE = re.compile(
-    r"滑块|验证码|操作过于频繁|异常请求|风控|captcha|risk control|_____tmd_____|/punish\b|rgv587_flag",
+    r"扫码登录|扫码验证|滑块|验证码|操作过于频繁|异常请求|风控|captcha|risk control|_____tmd_____|/punish\b|rgv587_flag",
     re.I,
 )
 BRIDGE_RE = re.compile(
@@ -102,7 +102,7 @@ class _CollectionSession:
         profile_dir = managed_browser.get_profile_dir(self.db_path)
         instance = managed_browser.detect_profile_instance_id(profile_dir) if browser_cfg["enabled"] else ""
         return (
-            cfg, auth._get_setting(self.db_path, "auth_config"), browser_cfg, profile_dir,
+            cfg, auth.local_revision(self.db_path), browser_cfg, profile_dir,
             instance, managed_browser.get_manager().session_generation(self.db_path) if browser_cfg["enabled"] else (),
         )
 
@@ -119,21 +119,44 @@ class _CollectionSession:
         env = dict(_tb_env(self.db_path))
         # A collection command must never select a saved account itself.
         env.pop("TB_ACCOUNT", None)
-        if cfg["mode"] != "cookies":
-            listed = auth._live_list(env)
-            current = listed.get("current") or {}
-            if current.get("loggedIn") and listed.get("browser_binding"):
-                binding = str(listed["browser_binding"])
-                if env.get("TB_BROWSER") and binding != env["TB_BROWSER"]:
-                    self.reject("取数桥返回了不同的浏览器实例")
-                env.update(TB_BROWSER=binding, SYCM_MODE="extension", ALIMAMA_MODE="extension")
-            elif cfg["mode"] == "auto" and not env.get("TB_BROWSER"):
-                env.update(SYCM_MODE="cookies", ALIMAMA_MODE="cookies")
-            elif not env.get("TB_BROWSER"):
-                self.reject("取数桥未提供可冻结的浏览器实例，请先确认绑定")
-            if current.get("loggedIn"):
-                self.bridge_identity = {key: value for key, value in auth._account_identity(current).items() if value}
-        self.profile = auth._fetch_shop_profile(env)
+        shared = login_recovery.selected(self.db_path, self.shop)
+        if shared:
+            def operator():
+                listed = login_recovery.operator(shared)
+                if not listed:
+                    raise CollectionError("sycm", "login", "account", "共享账号未登录")
+                return listed
+            from . import reviews
+            listed = login_recovery.run(self.db_path, self.shop, "sycm", operator,
+                                        (CollectionError, reviews.ReviewFailure), None)
+            current = listed["current"]
+            self.bridge_identity = {"uid": shared.uid}
+            def shop_profile():
+                data = auth._fetch_shop_profile(env)
+                if not data:
+                    probe = auth._doctor_result("sycm", env)
+                    raise CollectionError("sycm", probe.get("category") if not probe["ok"] and
+                                          probe.get("category") in ("risk","login") else "bridge",
+                                          "account", "无法核实店铺")
+                return data
+            self.profile = login_recovery.run(self.db_path, self.shop, "sycm", shop_profile,
+                                              CollectionError, None)
+        else:
+            if cfg["mode"] != "cookies":
+                listed = auth._live_list(env)
+                current = listed.get("current") or {}
+                if current.get("loggedIn") and listed.get("browser_binding"):
+                    binding = str(listed["browser_binding"])
+                    if env.get("TB_BROWSER") and binding != env["TB_BROWSER"]:
+                        self.reject("取数桥返回了不同的浏览器实例")
+                    env.update(TB_BROWSER=binding, SYCM_MODE="extension", ALIMAMA_MODE="extension")
+                elif cfg["mode"] == "auto" and not env.get("TB_BROWSER"):
+                    env.update(SYCM_MODE="cookies", ALIMAMA_MODE="cookies")
+                elif not env.get("TB_BROWSER"):
+                    self.reject("取数桥未提供可冻结的浏览器实例，请先确认绑定")
+                if current.get("loggedIn"):
+                    self.bridge_identity = {key: value for key, value in auth._account_identity(current).items() if value}
+            self.profile = auth._fetch_shop_profile(env)
         if cfg["shop_uid"] and self.profile.get("main_user_id") != cfg["shop_uid"]:
             self.reject("当前账号 UID 与店铺绑定不符，请切换账号后重试")
         if not cfg["shop_uid"] and self.shop not in (None, "默认店铺"):
@@ -173,7 +196,8 @@ class _CollectionSession:
             ):
                 self.reject("采集期间生意参谋账号或店铺已变化")
             if self.bridge_identity:
-                listed = auth._live_list(self.env)
+                shared = login_recovery.selected(self.db_path, self.shop)
+                listed = (login_recovery.operator(shared) or {}) if shared else auth._live_list(self.env)
                 current = listed.get("current") or {}
                 identity = auth._account_identity(current)
                 if not current.get("loggedIn") or any(identity[key] != value for key, value in self.bridge_identity.items()):
@@ -249,6 +273,8 @@ def _safe_diagnostic(text: str) -> str:
 
 
 def _failure_category(platform: str, detail: str, code: int) -> str:
+    if RISK_RE.search(detail.replace("避免触发风控", "").replace("阶段：风控检查", "")):
+        return "risk"
     if LOGIN_RE.search(detail) or (platform == "sycm" and re.search(r"\bcode\s*=\s*5810\b", detail)):
         return "login"
     if PLATFORM_UNAVAILABLE_RE.search(detail):
@@ -259,7 +285,7 @@ def _failure_category(platform: str, detail: str, code: int) -> str:
         return "network"
     if code == 2:
         return "login"
-    if RISK_RE.search(detail) or code == 3:
+    if code == 3:
         return "risk"
     if DATA_ERROR_RE.search(detail):
         return "response"
@@ -275,6 +301,8 @@ def _record_collection_failure(
     target: str,
     exc: Exception,
 ) -> None:
+    if isinstance(exc, login_recovery.Paused):
+        raise exc
     if isinstance(exc, CollectionError):
         category, endpoint, detail = exc.category, exc.endpoint, exc.detail
     else:
@@ -529,10 +557,13 @@ def _call_json_cli(
                 if not wake.get("ready"):
                     raise CollectionError(platform, "bridge", endpoint, str(wake.get("error") or "专用后台浏览器未就绪"))
                 env = _tb_env(effective_db)
-            payload = _run_json_cli(
-                platform, argv_tail, dict(env), timeout=timeout, out_file=out_file,
-                max_retries=max_retries, retry_delay=retry_delay, on_retry=on_retry,
-            )
+            def request():
+                return _run_json_cli(
+                    platform, argv_tail, dict(env), timeout=timeout, out_file=out_file,
+                    max_retries=max_retries, retry_delay=retry_delay, on_retry=on_retry,
+                )
+            payload = login_recovery.run(effective_db, session.shop if session else None, platform,
+                                         request, CollectionError, None)
             if session is not None:
                 session.verify(payload)
     except CollectionError as exc:
@@ -645,10 +676,6 @@ def _run_json_cli(
         raise CollectionError(platform, "response", endpoint, "JSON 根节点应为对象或列表")
     if isinstance(payload, dict):
         message = _platform_message(payload)
-        if platform == "sycm" and str(payload.get("code")) == "5810":
-            raise CollectionError(platform, "login", endpoint, "平台要求重新登录（code=5810）")
-        if LOGIN_RE.search(message):
-            raise CollectionError(platform, "login", endpoint, message)
         if _is_punish_payload(payload):
             site = "生意参谋" if platform == "sycm" else "万相台"
             raise CollectionError(
@@ -659,6 +686,10 @@ def _run_json_cli(
             )
         if RISK_RE.search(message):
             raise CollectionError(platform, "risk", endpoint, message)
+        if platform == "sycm" and str(payload.get("code")) == "5810":
+            raise CollectionError(platform, "login", endpoint, "平台要求重新登录（code=5810）")
+        if LOGIN_RE.search(message):
+            raise CollectionError(platform, "login", endpoint, message)
     return payload
 
 

@@ -189,7 +189,11 @@ class BindingRefused(RuntimeError):
         super().__init__(str(payload.get("message") or "绑定未通过"))
 
 
-_BINDING_META_KEY = "review_binding_meta"
+def _binding_meta_key() -> str:
+    from . import auth
+    return auth.device_key("review_binding_meta")
+
+
 _PROBE_MESSAGES = {
     "bridge_busy": "本机取数桥正被其他采集任务占用，请稍后再试",
     "bridge_unavailable": "未检测到取数桥连接（请确认浏览器已打开并启用 taobao-cli 取数桥扩展）",
@@ -209,7 +213,7 @@ def _mask_uid(uid: object) -> str:
 
 
 def _binding_meta(conn: sqlite3.Connection) -> dict:
-    row = conn.execute("SELECT value_json FROM miao_settings WHERE key=?", (_BINDING_META_KEY,)).fetchone()
+    row = conn.execute("SELECT value_json FROM miao_settings WHERE key=?", (_binding_meta_key(),)).fetchone()
     if not row:
         return {}
     try:
@@ -235,7 +239,7 @@ def _record_bound_at(conn: sqlite3.Connection, shop: str, at: str) -> None:
     conn.execute(
         "INSERT INTO miao_settings(key, value_json, updated_at) VALUES(?, ?, ?) "
         "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at",
-        (_BINDING_META_KEY, _json(meta), at),
+        (_binding_meta_key(), _json(meta), at),
     )
 
 
@@ -409,6 +413,7 @@ def bind_shop(db_path: Path, *, shop: str, instance_id: str, tenant_id: str | No
     with collection_lock(db_path), write_connection(db_path) as conn:
         ensure_miao_schema(conn)
         with immediate_transaction(conn):
+            from . import auth
             current = _read_binding(conn, shop)
             if binding.uid is not None:
                 try:
@@ -419,19 +424,29 @@ def bind_shop(db_path: Path, *, shop: str, instance_id: str, tenant_id: str | No
                 (current.tenant_id is not None and current.tenant_id != binding.tenant_id)
                 or (binding.uid is not None and current.uid != binding.uid)
             )) or conn.execute(
-                "SELECT 1 FROM review_shop_bindings WHERE tenant_id=? AND shop<>?", (binding.tenant_id, shop),
+                """SELECT 1 FROM review_shop_bindings
+                   WHERE (tenant_id=? AND shop<>?)
+                      OR (shop=? AND tenant_id IS NOT NULL AND tenant_id IS NOT ?)""",
+                (binding.tenant_id, shop, shop, binding.tenant_id),
             ).fetchone():
                 raise ValueError("评价店铺已绑定其他店铺标识")
             conn.execute("""
-                INSERT INTO review_shop_bindings (shop, tenant_id, instance_id, uid) VALUES (?, ?, ?, ?)
-                ON CONFLICT(shop) DO UPDATE SET tenant_id=excluded.tenant_id,
+                INSERT INTO review_shop_bindings (platform, shop, tenant_id, instance_id, uid) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(platform, shop) DO UPDATE SET tenant_id=excluded.tenant_id,
                     instance_id=excluded.instance_id, uid=excluded.uid
-            """, (shop, binding.tenant_id, binding.instance_id, binding.uid))
+            """, (auth.current_platform(), shop, binding.tenant_id, binding.instance_id, binding.uid))
+            if current != binding:
+                last, stamp = auth._read_setting(conn, "auth_last_check")
+                if (last.get("platform_checks") or {}).get("shop") == shop:
+                    last.pop("platform_checks")
+                    auth._write_setting(conn, "auth_last_check", last, stamp)
             _record_bound_at(conn, shop, _stamp(datetime.now(CN)))
 
 
 def _read_binding(conn: sqlite3.Connection, shop: str) -> ShopBinding | None:
-    row = conn.execute("SELECT tenant_id, instance_id, uid FROM review_shop_bindings WHERE shop=?", (shop,)).fetchone()
+    from . import auth
+    row = conn.execute("SELECT tenant_id, instance_id, uid FROM review_shop_bindings WHERE platform=? AND shop=?",
+                       (auth.current_platform(), shop)).fetchone()
     return ShopBinding(*row) if row else None
 
 
@@ -599,6 +614,31 @@ def _monitor_baseline(state: sqlite3.Row) -> str | None:
     """
     values = [value for value in (state["baseline_at"], state["taobao_baseline_at"]) if value]
     return min(values) if values else None
+
+
+def _local_pause(row: sqlite3.Row) -> str | None:
+    from . import auth
+    if row["device_pauses"] is None:
+        return row["paused_reason"]
+    return json.loads(row["device_pauses"]).get(auth.current_platform(), [None])[0]
+
+
+def _set_pause(conn: sqlite3.Connection, shop: str, reason: str | None, at: str | None) -> None:
+    """Called in the same write transaction as the run. Mirror the latest edit for old readers."""
+    from . import auth
+    row = conn.execute("SELECT device_pauses, paused_reason FROM review_sync_state WHERE shop=?", (shop,)).fetchone()
+    if not row:
+        return
+    pauses = json.loads(row[0] or "{}")
+    system = auth.current_platform()
+    if reason:
+        pauses[system] = [reason, at]
+    elif system in pauses:
+        del pauses[system]
+    elif row[0] is not None or row[1] is None:
+        return
+    conn.execute("UPDATE review_sync_state SET device_pauses=?, paused_reason=?, paused_at=? WHERE shop=?",
+                 (_json(pauses), reason, at, shop))
 
 
 def _schedule_due(paused_reason: str | None, bound: bool, has_items: bool) -> bool:
@@ -1521,8 +1561,7 @@ def _scheduled_slot(state: sqlite3.Row, now: datetime) -> str | None:
 
 
 _SCHEDULE_QUERY = """
-    SELECT s.*, r.started_at AS last_start, r.finished_at AS last_finish,
-           EXISTS(SELECT 1 FROM review_shop_bindings b WHERE b.shop=s.shop) AS bound
+    SELECT s.*, r.started_at AS last_start, r.finished_at AS last_finish
     FROM review_sync_state s LEFT JOIN sync_runs r ON r.run_id=s.last_run_id
 """
 
@@ -1598,7 +1637,7 @@ class ReviewService:
             state = _state(conn, shop)
             if slot is not None:
                 bound = _valid_binding(_read_binding(conn, shop))
-                due = _schedule_due(state["paused_reason"], bound, _taobao_available(conn, shop))
+                due = _schedule_due(_local_pause(state), bound, _taobao_available(conn, shop))
                 scheduled = conn.execute(_SCHEDULE_QUERY + " WHERE s.shop=?", (shop,)).fetchone()
                 if not due or _scheduled_slot(scheduled, scheduled_at or self.clock()) != slot:
                     return None
@@ -1839,6 +1878,7 @@ class ReviewService:
             if valid_binding and binding.uid is not None:
                 _require_single_shop(conn, shop)
             targets = _taobao_targets(conn, shop)
+        from . import login_recovery
         scanner = self._taobao_scanner()
         result = None
         source = SOURCE_QIANNIU
@@ -1848,9 +1888,14 @@ class ReviewService:
         covered_all = True
         if valid_binding:
             anchors = {tuple(key) for key in json.loads(start_state["anchors_json"])}
-            try:
+            def read_seller():
                 with self.transport_factory(binding) as transport:
-                    result = _scan(transport, binding, anchors, start_state["baseline_at"] is not None)
+                    return _scan(transport, binding, anchors, start_state["baseline_at"] is not None)
+            try:
+                result = login_recovery.run(self.db_path, shop, SOURCE_QIANNIU, read_seller,
+                                            ReviewFailure, None)
+            except login_recovery.Paused as exc:
+                raise ReviewFailure("risk" if exc.reason in ("risk", "challenge") else "login") from None
             except ReviewFailure as exc:
                 # 登录失效 / 普通取数失败（含取数桥不可用）才能改走官网；风控与身份核验不回退。
                 if exc.code in TAOBAO_FALLBACK_CODES and targets and scanner is not None:
@@ -1873,7 +1918,17 @@ class ReviewService:
                            fallback_reason=fallback_code)
             batch, next_cursor, covered_all = _taobao_batch(targets, start_state["taobao_cursor"])
             try:
-                result = scanner(batch, instance_id=binding.instance_id if valid_binding else None)
+                def read_buyer():
+                    shared = login_recovery.selected(self.db_path, shop)
+                    if shared and scanner is _scan_taobao_live:
+                        from .review_taobao import scan_taobao
+                        return scan_taobao(batch, instance_id=shared.instance_id, expected_uid=shared.uid)
+                    return scanner(batch, instance_id=binding.instance_id if valid_binding else None)
+                result = login_recovery.run(self.db_path, shop, SOURCE_TAOBAO, read_buyer,
+                                            ReviewFailure, None)
+            except login_recovery.Paused as exc:
+                raise TaobaoFallbackFailure("risk" if exc.reason in ("risk", "challenge") else "login",
+                                            fallback_code) from None
             except ReviewFailure as exc:
                 raise TaobaoFallbackFailure(exc.code, fallback_code) from None
 
@@ -1918,12 +1973,10 @@ class ReviewService:
                         baseline_at=CASE WHEN ? THEN COALESCE(baseline_at, ?) ELSE baseline_at END,
                         anchors_json=CASE WHEN ? THEN ? ELSE anchors_json END,
                         last_sync_at=COALESCE(?, last_sync_at), coverage=?,
-                        paused_reason=CASE WHEN ? THEN NULL ELSE paused_reason END,
-                        paused_at=CASE WHEN ? THEN NULL ELSE paused_at END,
                         last_source='qianniu', fallback_reason=NULL, last_error_source=NULL
                     WHERE shop=?
                 """, (complete, now, save_anchors, _json(result.anchors), first_page,
-                      report_coverage, complete, complete, shop))
+                      report_coverage, shop))
             else:
                 # 官网只能覆盖本店启用的关注商品：不写千牛全店 anchors_json，也不设千牛全店基线。
                 # 官网的监控起始时间只要拿到有效页就建（受 30 商品上限轮转时永远不会 complete），
@@ -1939,15 +1992,15 @@ class ReviewService:
                         taobao_anchors_json=CASE WHEN ? THEN ? ELSE taobao_anchors_json END,
                         taobao_cursor=?,
                         last_sync_at=COALESCE(?, last_sync_at), coverage=?,
-                        paused_reason=CASE WHEN ? THEN NULL ELSE paused_reason END,
-                        paused_at=CASE WHEN ? THEN NULL ELSE paused_at END,
                         last_source='taobao', fallback_reason=?, last_error_source=NULL
                     WHERE shop=?
                 """, (result.scanned_first_page, now,
                       merged_anchors is not None, _json(merged_anchors) if merged_anchors is not None else None,
                       next_cursor, first_page, report_coverage,
-                      result.scanned_first_page, result.scanned_first_page,
                       fallback_code, shop))
+            clear_pause = complete if source == SOURCE_QIANNIU else result.scanned_first_page
+            if clear_pause:
+                _set_pause(conn, shop, None, None)
             _finish_run(conn, run_id, now, "ok" if complete else "partial", report_coverage)
         return report_coverage
 
@@ -1970,14 +2023,12 @@ class ReviewService:
                 # 回退也没成功：清掉旧的 fallback_reason，避免把上次的“已回退”当成本次结果。
                 conn.execute("UPDATE review_sync_state SET fallback_reason=NULL WHERE shop=?", (shop,))
             if current and code in ("login", "risk"):
-                previous_pause = state["paused_reason"]
+                previous_pause = _local_pause(state)
                 # 旧 login 暂停（千牛登录失效，定时会按官网条件重试）遇到风控必须升级为 risk，
                 # 否则会一直保持 login 被定时反复重试。风控也不降级回 login。
                 upgrade = code == "risk" and previous_pause == "login"
                 if not previous_pause or upgrade:
-                    conn.execute(
-                        "UPDATE review_sync_state SET paused_reason=?, paused_at=? WHERE shop=?", (code, now, shop),
-                    )
+                    _set_pause(conn, shop, code, now)
                     if state["enabled"]:
                         return SyncFailure(code, source=context.get("source"),
                                            fallback_attempted=bool(context.get("fallback_attempted")),
@@ -1985,6 +2036,9 @@ class ReviewService:
         return None
 
     def scheduler_tick(self, now: datetime, *, submit=None) -> None:
+        from . import login_recovery
+        if login_recovery.status(self.db_path)["paused"]:
+            return
         with read_connection(self.db_path, row_factory=sqlite3.Row) as conn:
             rows = conn.execute(_SCHEDULE_QUERY + """
                 WHERE s.enabled=1 ORDER BY s.last_scheduled_slot, s.shop
@@ -1992,7 +2046,7 @@ class ReviewService:
             due = {}
             for row in rows:
                 slot = _scheduled_slot(row, now)
-                if slot and _schedule_due(row["paused_reason"], bool(row["bound"]),
+                if slot and _schedule_due(_local_pause(row), _valid_binding(_read_binding(conn, row["shop"])),
                                           _taobao_available(conn, row["shop"])):
                     due[row["shop"]] = slot
 
@@ -2067,10 +2121,11 @@ def _sync_view(conn: sqlite3.Connection, shop: str) -> dict:
                 "taobao_available": available, "taobao_rotation": rotation,
                 "last_source": None, "fallback_reason": None}
 
+    pause = _local_pause(row)
     running = row["run_status"] == "running"
     if running:
         status = "running"
-    elif row["paused_reason"]:
+    elif pause:
         status = "paused"
     else:
         status = row["run_status"] or "idle"
@@ -2079,11 +2134,15 @@ def _sync_view(conn: sqlite3.Connection, shop: str) -> dict:
     if row["run_status"] == "error":
         summary = row["run_summary"]
         error = summary if summary in FAILURE_CODES else "interrupted"
+    if error in ("login", "risk") and not pause and row["device_pauses"] is not None:
+        # A different OS owns that failed login, or this one has already recovered.
+        error = None
+        status = "idle"
     # The frozen frontend reads coverage_gap separately to render its status note.
     gap = "本次评价与上次确认的评价未能接上" if row["coverage"] == "coverage_gap" else None
     return {"status": status, "running": running, "last_run_id": row["last_run_id"],
             "last_sync_at": row["last_sync_at"], "coverage": row["coverage"], "coverage_gap": gap,
-            "paused_reason": row["paused_reason"], "enabled": bool(row["enabled"]), "last_error": error,
+            "paused_reason": pause, "enabled": bool(row["enabled"]), "last_error": error,
             "last_error_source": row["last_error_source"] if error else None,
             "bound": binding is not None, "binding": binding,
             "taobao_available": available, "taobao_rotation": rotation,
@@ -2235,6 +2294,9 @@ def bind_shop_from_bridge(db_path: Path, shop: str) -> dict:
     前端传来的 uid 一律不采信；探测不通过就抛 BindingRefused（409），绝不写库。
     """
     shop = _key(shop, "shop")
+    from . import login_recovery
+    if login_recovery.status(db_path)["enabled"]:
+        raise ValueError("重新绑定前，请先在账号与连接关闭共享登录")
     facts, payload = _probe_bridge(shop)
     if facts is None:
         raise BindingRefused({

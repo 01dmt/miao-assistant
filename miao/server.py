@@ -32,7 +32,7 @@ from .collection_lock import (
 )
 from .db import initialize_journal, local_storage_confirmed, read_connection, write_connection
 from . import (
-    ab_test, ai, auth, backup, browser, collector, db, notify, query as mq, review_exclusions,
+    ab_test, ai, auth, backup, browser, collector, db, login_recovery, notify, query as mq, review_exclusions,
     review_product_context, reviews, sysops, tray, updater,
 )
 from .config import ALIMAMA_ROOT, CN, DEFAULT_DB, ROOT
@@ -468,6 +468,8 @@ def _notify_review_sync_failure(db_path: Path, shop: str, run_id: str, reason: s
     """Review outage entry hook. Route to the existing scene independently of hourly sync."""
     # reason 是 SyncFailure（字符串等价于固定码），带实际失败来源与是否尝试过回退；
     # 没有语境的旧调用按通用描述处理，不臆测是千牛还是官网失败。
+    if login_recovery.status(db_path)["paused"]:
+        return
     detail, action = _review_sync_failure_text(
         reason, getattr(reason, "source", None), bool(getattr(reason, "fallback_attempted", False)),
     )
@@ -668,6 +670,8 @@ def make_handler(
                         "last_check": auth.get_last_auth_check(db_path),
                         "connections": auth.get_auth_connections(db_path),
                         "account_checks": auth.get_account_checks(db_path),
+                        "login_recovery": login_recovery.status(db_path),
+                        "platform_history": auth.platform_history(db_path),
                         "extension_path": str(ALIMAMA_ROOT / "extension" / "unpacked"),
                         "builtin_browser": auth.get_builtin_browser_info(db_path),
                         "managed_browser": browser.get_manager().get_status(db_path, include_memory=True),
@@ -1204,8 +1208,15 @@ def make_handler(
                         "builtin_browser": auth.get_builtin_browser_info(db_path),
                         "connections": auth.get_auth_connections(db_path),
                     })
-                elif path == "/api/auth/check":
-                    self._send_json(auth.check_auth_status(db_path, shop=body.get("shop", "")))
+                elif path in ("/api/auth/check", "/api/auth/shared-login"):
+                    if not _same_origin_write(self.headers):
+                        self._send_json({"error": "跨源写请求被拒绝"}, HTTPStatus.FORBIDDEN)
+                        return
+                    if path == "/api/auth/shared-login":
+                        result = login_recovery.configure(db_path, body.get("shop"), body.get("enabled"))
+                    else:
+                        result = auth.check_auth_status(db_path, shop=body.get("shop", ""))
+                    self._send_json(result)
                 elif path == "/api/auth/account":
                     self._send_json(auth.manage_account(db_path, str(body.get("action") or ""), str(body.get("name") or "")))
                 elif path == "/api/browser/config":

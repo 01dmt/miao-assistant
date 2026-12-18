@@ -847,7 +847,8 @@ def _configured_instance(instance_id: str | None) -> str | None:
     return instance_id
 
 
-def scan_taobao(item_ids: list[str], *, instance_id: str | None = None) -> Scan:
+def scan_taobao(item_ids: list[str], *, instance_id: str | None = None,
+                expected_uid: str | None = None) -> Scan:
     """Read the official Taobao reviews of ``item_ids`` (read-only, buyer side)."""
     items = _normalize_items(item_ids)
     if not items:
@@ -865,6 +866,8 @@ def scan_taobao(item_ids: list[str], *, instance_id: str | None = None) -> Scan:
     any_page = False
 
     with _open_session(instance_id) as session:
+        if expected_uid:
+            session.uid = expected_uid
         token = session.token()
         if not token:
             session.bootstrap(items[0], str(int(time.time() * 1000)))

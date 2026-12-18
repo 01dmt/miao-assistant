@@ -3197,15 +3197,6 @@ ol.ai-details-body { padding-inline-start: 36px; }
 [data-theme="dark"] .reviews-handle-all-confirm {
   color: #052e16;
 }
-.reviews-binding-pill {
-  color: var(--muted);
-  font-size: 12px;
-}
-.reviews-binding-pill strong {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-weight: 600;
-  color: var(--text);
-}
 .reviews-source-pill {
   color: var(--muted);
   font-size: 12px;
@@ -3219,37 +3210,6 @@ ol.ai-details-body { padding-inline-start: 36px; }
 }
 .reviews-source-pill.is-qianniu strong {
   color: var(--green);
-}
-.reviews-bind-banner {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 12px 16px;
-  border-radius: var(--radius);
-  border: 1px solid rgba(217, 119, 6, 0.28);
-  background: var(--amber-soft);
-  box-shadow: var(--shadow);
-}
-[data-theme="dark"] .reviews-bind-banner {
-  border-color: rgba(251, 191, 36, 0.3);
-}
-.reviews-bind-banner.is-optional {
-  border-color: rgba(37, 99, 235, 0.26);
-  background: var(--blue-soft);
-}
-[data-theme="dark"] .reviews-bind-banner.is-optional {
-  border-color: rgba(96, 165, 250, 0.32);
-}
-.reviews-bind-banner-copy {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  font-size: 13px;
-  color: var(--text);
-  line-height: 1.45;
 }
 .reviews-empty-card {
   display: flex;
@@ -3708,10 +3668,6 @@ ol.ai-details-body { padding-inline-start: 36px; }
     width: 100%;
     justify-content: flex-end;
   }
-  .reviews-bind-banner {
-    flex-direction: column;
-    align-items: stretch;
-  }
 }
 
 /* 评价页窄屏（含 390px）：仅当评价页已渲染时收起侧栏为顶部横向导航，其他页面不受影响。
@@ -3754,8 +3710,6 @@ ol.ai-details-body { padding-inline-start: 36px; }
   .app-shell:has(.reviews-status-bar) .reviews-filter-group { flex-wrap: wrap; gap: 6px; }
   .app-shell:has(.reviews-status-bar) .ios-segmented { flex-wrap: wrap; max-width: 100%; }
   .app-shell:has(.reviews-status-bar) .ios-segmented .pill { padding: 5px 10px; }
-  .app-shell:has(.reviews-status-bar) .reviews-bind-banner-copy { font-size: 12.5px; }
-  .app-shell:has(.reviews-status-bar) .reviews-bind-banner .btn { width: 100%; }
   .app-shell:has(.reviews-status-bar) .review-card { padding: 12px 13px; }
   .app-shell:has(.reviews-status-bar) .review-card-head { flex-wrap: wrap; gap: 6px; }
   .app-shell:has(.reviews-status-bar) .reviews-empty-action-btn { width: 100%; min-width: 0; }
@@ -3832,35 +3786,53 @@ ol.ai-details-body { padding-inline-start: 36px; }
   }
 }
 
-.sync-review-account {
-  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px;
-  scroll-margin-top: 80px;
-}
-.sync-review-account .card-title { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
-.sync-review-account .card-sub { margin-top: 4px; }
 .review-interval { display: inline-flex; align-items: center; gap: 8px; }
 .review-interval input {
   width: 68px; border: 1px solid var(--border); background: var(--surface); color: var(--text);
   border-radius: 7px; padding: 5px 4px; font: inherit; text-align: center;
 }
 .review-interval .btn { padding: 5px 9px; font-size: 12px; }
-button.reviews-binding-pill {
-  background: var(--blue-soft); border: 1px solid transparent; color: var(--accent-2);
-  padding: 3px 8px; border-radius: 7px; cursor: pointer; font: inherit;
-}
-button.reviews-binding-pill:hover { border-color: var(--accent-2); }
 
-.auth-platform-panel { margin-top: 18px; border-top: 1px solid var(--border); padding-top: 16px; }
-.auth-platform-panel .auth-heading { font-size: 14px; }
-.auth-platform-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin: 10px 0; }
-.auth-platform { padding: 12px; border: 1px solid var(--border); border-radius: 10px; min-width: 0; }
-.auth-platform > div { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
-.auth-platform a { font-size: 14px; font-weight: 600; color: var(--text); text-decoration: none; }
-.auth-platform a:hover { color: var(--accent-2); text-decoration: underline; }
-.auth-platform .card-sub { display: block; margin-top: 7px; overflow-wrap: anywhere; }
-@media (max-width: 1140px) { .auth-platform-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-@media (max-width: 540px) {
-  .auth-platform-grid { grid-template-columns: 1fr; gap: 6px; }
-  .auth-platform { padding: 9px 12px; }
-  .auth-platform .card-sub { margin-top: 3px; }
+.auth-account-grid { align-items: start; }
+.auth-account { container-type: inline-size; }
+.auth-platform-panel { margin: 0 14px 10px; }
+.auth-platform-meta, .shared-login {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px;
 }
+.auth-platform-meta { font-size: 12px; color: var(--muted); margin-bottom: 9px; }
+.auth-platform-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.auth-platform {
+  position: relative; display: grid; grid-template-columns: 32px minmax(0, 1fr); gap: 5px 8px; align-items: center;
+  padding: 9px; border-radius: 9px; background: var(--surface-2); color: var(--text); text-decoration: none;
+}
+.auth-platform:hover, .auth-platform:focus-visible { background: var(--blue-soft); color: var(--accent-2); }
+.auth-platform:focus-visible { outline: 2px solid var(--accent-2); outline-offset: 1px; }
+.auth-platform-icon {
+  display: grid; place-items: center; width: 32px; height: 32px; background: white; border-radius: 9px;
+  box-shadow: 0 1px 3px rgb(15 23 42 / 8%);
+}
+.auth-platform-icon img { display: block; object-fit: contain; }
+.auth-platform-info { display: grid; gap: 2px; line-height: 1.4; overflow-wrap: anywhere; }
+.auth-platform-info strong { font-size: 13px; font-weight: 600; }
+.auth-platform-state { text-wrap: balance; display: flex; align-items: center; gap: 4px; color: var(--muted); font-size: 11.5px; }
+.auth-platform-state::before { content: ""; width: 5px; height: 5px; flex: none; border-radius: 50%; background: currentColor; }
+.auth-platform-state.green { color: var(--green); }
+.auth-platform-state.amber { color: var(--amber); }
+.auth-platform-state.red { color: var(--red); }
+:root:not([data-theme="dark"]) .auth-platform-state.green { color: #047857; }
+:root:not([data-theme="dark"]) .auth-platform-state.amber { color: #92400e; }
+:root:not([data-theme="dark"]) .auth-platform-state.red { color: #b91c1c; }
+.auth-platform-arrow { position: absolute; top: 8px; right: 8px; font-size: 12px; color: var(--muted); }
+.auth-platform:hover .auth-platform-arrow { color: var(--accent-2); }
+.auth-platform .card-sub { grid-column: 1 / -1; margin: 0; font-size: 11px; overflow-wrap: anywhere; }
+@container (max-width: 320px) {
+  .auth-platform { padding: 8px 7px; column-gap: 6px; }
+  .auth-platform-arrow { display: none; }
+}
+@container (max-width: 272px) {
+  .auth-platform-grid { grid-template-columns: minmax(0, 1fr); gap: 5px; }
+  .auth-platform-info { grid-template-columns: 1fr auto; align-items: center; gap: 6px; }
+}
+.shared-login { font-size: 12px; border-top: 1px solid var(--border); margin: 0 14px; padding: 7px 0; }
+.shared-login .btn { font-size: 12px; min-height: 28px; padding: 3px 6px; }
+.shared-login-warning { color: var(--red); flex-basis: 100%; overflow-wrap: anywhere; }

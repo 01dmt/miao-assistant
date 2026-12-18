@@ -91,9 +91,6 @@
     reviewsLoadingMore: false,
     reviewsFetching: false,
     reviewsActiveRunId: "",
-    reviewsBindProbing: false,
-    reviewsBindingSaving: false,
-    reviewsBindProbeData: null,
     reviewsHandlingAll: false,
     reviewsReclassifying: false,
     reviewsPollTimer: null,
@@ -3274,11 +3271,10 @@
     return { reorder, getItems: () => items };
   }
 
-  let syncAccountSeq = 0;
-  let syncAccountShop = "";
+  let syncRenderSeq = 0;
 
   async function renderSyncCenter() {
-    const seq = ++syncAccountSeq;
+    const seq = ++syncRenderSeq;
     const shop = state.shop;
     const startTab = state.tab;
     const [jobsData, statusData, watchData] = await Promise.all([
@@ -3286,17 +3282,7 @@
       api("/api/sync/status"),
       api("/api/watched", { shop }),
     ]);
-    if (state.tab !== startTab || state.shop !== shop) return;
-    const accountShop = String(shop || watchData.shop || state.meta?.active_shop || "").trim();
-    const reviewConfig = accountShop
-      ? await api("/api/reviews/config", { shop: accountShop }).catch(() => null)
-      : null;
-    if (seq !== syncAccountSeq || state.tab !== startTab || state.shop !== shop) return;
-    syncAccountShop = accountShop;
-    state.reviewsBindProbeData = null;
-    state.reviewsBindProbing = false;
-    state.reviewsBindingSaving = false;
-    const binding = reviewConfig?.binding;
+    if (seq !== syncRenderSeq || state.tab !== startTab || state.shop !== shop) return;
     const jobs = jobsData.jobs || [];
     const caps = jobsData.capabilities || [];
     const scheduler = jobsData.scheduler || {};
@@ -3437,31 +3423,6 @@
     const manualJobs = jobs.filter((j) => !j.schedule_hourly);
 
     $("viewRoot").innerHTML = `
-      <section class="card sync-review-account" id="syncReviewAccount">
-        <div>
-          <div class="card-title">千牛账号
-            <span class="badge ${reviewConfig?.bound ? "green" : "amber"}">${!reviewConfig ? "状态未知" : reviewConfig.bound ? "已绑定" : "未绑定"}</span>
-            ${esc(accountShop || "未选择店铺")} ${binding?.uid_masked ? `· ${esc(binding.uid_masked)}` : ""}
-          </div>
-          <div class="card-sub">评价优先从千牛拉取。淘宝官网回退需要已登录的浏览器账号，只覆盖关注商品的公开评价。</div>
-        </div>
-        <button type="button" class="btn" id="syncReviewBindBtn" ${accountShop ? "" : "disabled"}>${reviewConfig?.bound ? "检测或重新绑定" : "检测并绑定千牛"}</button>
-      </section>
-      <dialog class="review-confirm-dialog review-bind-dialog" id="reviewBindDialog" aria-labelledby="reviewBindDialogTitle">
-        <div class="review-confirm-dialog-head">
-          <div class="review-confirm-dialog-title" id="reviewBindDialogTitle">连接并绑定当前千牛店铺</div>
-          <button type="button" class="btn btn-ghost" id="reviewBindCancelTop" aria-label="关闭">关闭</button>
-        </div>
-        <div class="review-confirm-dialog-body" id="reviewBindDialogBody">
-          <div class="review-bind-status-box is-loading">准备检测当前 Chrome 千牛取数桥状态...</div>
-        </div>
-        <div class="review-confirm-dialog-foot">
-          <button type="button" class="btn btn-ghost" id="reviewBindCancelBtn">取消</button>
-          <button type="button" class="btn" id="reviewBindReprobeBtn">重新检测</button>
-          <button type="button" class="btn btn-primary" id="reviewBindConfirmBtn" disabled>确认绑定</button>
-        </div>
-      </dialog>
-
       <div class="card">
         <div class="card-header">
           <div>
@@ -3619,16 +3580,6 @@
         ${runs.length && runs[0].log_text ? `<div style="margin-top:10px;"><div class="card-sub" style="margin-bottom:4px;">最近一次详细日志（${esc(runs[0].run_id)}）：</div><div class="code-block">${esc(runs[0].log_text)}</div></div>` : ""}
       </div>`;
 
-    const bindDialog = $("reviewBindDialog");
-    $("reviewBindCancelBtn")?.addEventListener("click", closeReviewBindDialog);
-    $("reviewBindCancelTop")?.addEventListener("click", closeReviewBindDialog);
-    bindDialog?.addEventListener("click", (e) => {
-      if (e.target === bindDialog) closeReviewBindDialog();
-    });
-    $("reviewBindReprobeBtn")?.addEventListener("click", () => probeReviewBinding());
-    $("reviewBindConfirmBtn")?.addEventListener("click", () => confirmReviewBinding());
-
-    $("syncReviewBindBtn")?.addEventListener("click", openReviewBindDialog);
     const chips = $("syncWatchChips");
     const watchedTargets = [...($("viewRoot").querySelectorAll("[data-watched-job-target]") || [])]
       .map((node) => ({ node, job: jobs.find((job) => job.job_id === node.dataset.watchedJobTarget) }))
@@ -3904,27 +3855,213 @@
     }
   }
 
-  function platformCheckPanel(snapshot, shop, links) {
+  function platformCheckPanel(snapshot, shop, links, statuses = {}) {
     const check = (!shop || snapshot?.shop === shop) ? snapshot : null;
     const names = { ...authLabels, qianniu: "千牛", taobao: "淘宝官网" };
     const checked = authTime(check?.checked_at);
-    const rows = Object.entries(names).map(([key, label]) => {
+    const entries = Object.entries(names).map(([key, label]) => {
       const entry = check?.platforms?.[key];
-      const tone = entry?.ok ? "green" : !entry || entry.status === "skipped" ? "" :
-        ["unbound", "no_item", "fetch_failed", "bridge_unavailable"].includes(entry.status) ? "amber" : "red";
-      const browser = entry && [entry.browser || "浏览器未确认", entry.method].filter(Boolean).join(" · ");
-      const detail = [entry?.detail, entry?.uid_masked && ("账号 " + entry.uid_masked)].filter(Boolean).join(" · ");
-      return `<div class="auth-platform" data-platform-check="${key}">
-        <div><a target="_blank" rel="noreferrer" href="${esc(links[key])}">${label} ↗</a>
-          <span class="badge ${tone}" title="${esc(detail)}">${esc(entry?.summary || "待检测")}</span></div>
-        <span class="card-sub">${esc(browser || "检测后显示浏览器")}</span>
-      </div>`;
+      const live = statuses[key];
+      const newer = live?.checked_at && live.checked_at > (entry?.checked_at || check?.checked_at || "");
+      const status = newer ? live : entry;
+      const browser = entry?.browser && [entry.browser, entry.method].filter(Boolean).join(" · ");
+      return { key, label, entry, status, browser, newer };
+    });
+    const shared = entries[0].browser && entries.every(row => row.browser === entries[0].browser)
+      ? entries[0].browser : "";
+    const rows = entries.map(({ key, label, entry, status, browser, newer }) => {
+      const tone = status?.ok ? "green" : !status || status.status === "skipped" ? "" :
+        ["unbound", "no_item", "fetch_failed", "bridge_unavailable"].includes(status.status) ? "amber" : "red";
+      const summary = newer ? (status.ok ? "登录有效" : status.category === "login" ? "登录失效" : "连接异常")
+        : entry?.summary || "待检测";
+      const detail = [newer ? status.summary : entry?.detail, entry?.uid_masked && ("账号 " + entry.uid_masked),
+        status?.checked_at && shortTs(status.checked_at)].filter(Boolean).join(" · ");
+      const icon = key === "taobao" ? "taobao.ico" : key + ".png";
+      const tag = links ? "a" : "div";
+      const target = links ? `target="_blank" rel="noopener noreferrer" href="${esc(links[key])}"` : "";
+      return `<${tag} class="auth-platform" data-platform-check="${key}" ${target}
+          title="${esc(detail || (links ? "打开" + label : label))}">
+        <span class="auth-platform-icon"><img src="/icons/${icon}" width="24" height="24" alt="" /></span>
+        <span class="auth-platform-info">
+          <strong>${label}</strong>
+          <span class="auth-platform-state ${tone}">${esc(summary)}</span>
+        </span>
+        ${links ? '<span class="auth-platform-arrow" aria-hidden="true">↗</span>' : ""}
+        ${!shared && entry ? `<span class="card-sub">${esc(browser || entry.method || "浏览器未确认")}</span>` : ""}
+      </${tag}>`;
     }).join("");
     return `<section class="auth-platform-panel" aria-label="平台登录检测">
-      <div class="auth-heading"><strong>平台登录检测</strong><span class="card-sub">${esc(checked ? "上次检测 " + checked : "点击一键检测验证四个平台")}</span></div>
+      <div class="auth-platform-meta" title="千牛和淘宝官网各只读一页评价，不写入看板">
+        <span>${esc(shared || "平台登录检测")}</span>
+        <span>${esc(checked ? "上次检测 " + checked : "尚未检测")}</span>
+      </div>
       <div class="auth-platform-grid">${rows}</div>
-      <div class="card-sub">千牛和淘宝官网各只读一页评价，不写入看板。登录失效时，请在对应浏览器打开平台，登录后重新检测。</div>
     </section>`;
+  }
+
+  function wireQianniuBinding(shop) {
+    const dialog = $("reviewBindDialog");
+    const selectedShop = state.shop;
+    let probing = false;
+    let saving = false;
+    let probeData = null;
+    const current = () => state.tab === "auth" && state.shop === selectedShop
+      && $("reviewBindDialog") === dialog;
+
+    function closeReviewBindDialog() {
+      if (saving) return;
+      if (typeof dialog.close === "function") dialog.close();
+      else dialog.open = false;
+    }
+
+    function renderReviewBindDialogContent({ loading = false, probe = null, errorCode = "", errorMessage = "" } = {}) {
+      const bodyEl = $("reviewBindDialogBody");
+      const confirmBtn = $("reviewBindConfirmBtn");
+      const reprobeBtn = $("reviewBindReprobeBtn");
+      if (reprobeBtn) reprobeBtn.disabled = Boolean(loading || saving);
+      if (!bodyEl) return;
+
+      if (loading) {
+        if (confirmBtn) {
+          confirmBtn.disabled = true;
+          confirmBtn.textContent = "确认绑定";
+        }
+        bodyEl.innerHTML = `
+          <div class="review-bind-status-box is-loading">
+            <span class="badge blue">检测中</span>
+            <span>正在检测取数桥（最长约 30 秒），核验店铺「${esc(shop || "当前店铺")}」的千牛登录状态。</span>
+          </div>`;
+        return;
+      }
+
+      const version = probe?.bridge_version || probe?.extension_version || probe?.version || "";
+      const detectedShop = probe?.detected_shop || probe?.shop_name || probe?.qianniu_shop || probe?.login_shop || probe?.binding?.shop_name || "";
+      const detectedAccount = String(probe?.detected_account || "").trim();
+      const uidMasked = probe?.uid_masked || probe?.account_masked || probe?.binding?.uid_masked || "";
+      const matched = Boolean(probe?.matched);
+
+      let guideText = "";
+      if (!matched) {
+        const code = String(errorCode || probe?.code || probe?.reason || "").trim();
+        const rawMsg = String(errorMessage || probe?.message || probe?.error || "").trim();
+        const translatedCode = code ? reviewStatusMessage(code, "") : "";
+        const translatedRaw = rawMsg ? reviewStatusMessage(rawMsg, "") : "";
+        if (translatedCode && translatedRaw && translatedRaw !== translatedCode && !/^[a-z0-9_.-]+$/i.test(rawMsg)) {
+          guideText = `${translatedCode}（${translatedRaw}）`;
+        } else {
+          guideText = translatedCode || translatedRaw || reviewStatusMessage("probe_failed");
+        }
+      }
+
+      if (confirmBtn) {
+        confirmBtn.disabled = !matched || saving;
+        confirmBtn.textContent = saving ? "绑定中..." : "确认绑定";
+      }
+
+      bodyEl.innerHTML = `
+        <div class="review-bind-kv">
+          <div class="review-bind-kv-row"><span>看板目标店铺</span><strong>${esc(shop || "—")}</strong></div>
+          <div class="review-bind-kv-row"><span>取数桥扩展版本</span><strong>${esc(version || "未检测到")}</strong></div>
+          <div class="review-bind-kv-row"><span>检测到登录店铺</span><strong>${esc(detectedShop || "未检测到")}</strong></div>
+          ${detectedAccount && detectedAccount !== detectedShop
+            ? `<div class="review-bind-kv-row"><span>检测到登录账号</span><strong>${esc(detectedAccount)}</strong></div>`
+            : ""}
+          <div class="review-bind-kv-row"><span>脱敏账号</span><strong>${esc(uidMasked || "—")}</strong></div>
+        </div>
+        ${matched
+          ? `<div class="review-bind-status-box is-matched">
+               <span class="badge green">校验通过</span>
+               <span>已匹配当前店铺「${esc(detectedShop || shop || "目标店铺")}」，确认后会保存当前浏览器的账号绑定。</span>
+             </div>`
+          : `<div class="review-bind-status-box is-error">
+               <span class="badge red">未就绪</span>
+               <span>${esc(guideText)}</span>
+             </div>`}`;
+    }
+
+    async function probeReviewBinding() {
+      if (!current() || probing || saving) return;
+      probing = true;
+      probeData = null;
+      renderReviewBindDialogContent({ loading: true });
+      try {
+        const res = await postJson("/api/reviews/bind/probe", { shop });
+        if (!current()) return;
+        probeData = res || {};
+        renderReviewBindDialogContent({ probe: probeData });
+      } catch (err) {
+        if (!current()) return;
+        const fallbackProbe = err?.data && typeof err.data === "object" ? err.data : {};
+        probeData = { ...fallbackProbe, matched: false };
+        renderReviewBindDialogContent({
+          probe: probeData,
+          errorCode: err?.code || fallbackProbe.code || fallbackProbe.reason || "probe_failed",
+          errorMessage: fallbackProbe.message || fallbackProbe.error || err?.message || "",
+        });
+      } finally {
+        if (current()) {
+          probing = false;
+          const reprobeBtn = $("reviewBindReprobeBtn");
+          if (reprobeBtn) reprobeBtn.disabled = saving;
+        }
+      }
+    }
+
+    async function openReviewBindDialog() {
+      if (!current()) return;
+      if (typeof dialog.showModal === "function") {
+        if (!dialog.open) dialog.showModal();
+      } else dialog.open = true;
+      await probeReviewBinding();
+    }
+
+    async function confirmReviewBinding() {
+      if (!current() || !dialog.open || saving || !probeData?.matched) return;
+      saving = true;
+      renderReviewBindDialogContent({ probe: probeData });
+      try {
+        await postJson("/api/reviews/bind", { shop });
+      } catch (err) {
+        if (!current()) return;
+        saving = false;
+        const code = err?.code || err?.data?.code || "probe_failed";
+        const msg = reviewStatusMessage(code, reviewStatusMessage(err?.data?.error || err?.message || "", "绑定失败，请稍后重试"));
+        probeData = { ...probeData, ...err?.data, matched: false };
+        renderReviewBindDialogContent({
+          probe: probeData,
+          errorCode: code,
+          errorMessage: err?.data?.message || err?.data?.error || "",
+        });
+        showToast("绑定千牛店铺失败：" + msg, "error");
+        return;
+      }
+      if (!current()) return;
+      saving = false;
+      closeReviewBindDialog();
+      showToast("千牛店铺绑定成功，可点击一键检测核对登录状态", "success");
+      await renderAuth();
+    }
+
+    $("authQianniuBtn").addEventListener("click", openReviewBindDialog);
+    $("reviewBindCancelBtn").addEventListener("click", closeReviewBindDialog);
+    $("reviewBindCancelTop").addEventListener("click", closeReviewBindDialog);
+    dialog.addEventListener("cancel", (event) => { if (saving) event.preventDefault(); });
+    dialog.addEventListener("click", (event) => {
+      if (event.target === dialog) closeReviewBindDialog();
+    });
+    $("reviewBindReprobeBtn").addEventListener("click", probeReviewBinding);
+    $("reviewBindConfirmBtn").addEventListener("click", confirmReviewBinding);
+  }
+
+  function sharedLoginControl(recovery) {
+    if (!recovery) return "";
+    const hint = recovery.enabled ? "登录失效时尝试自动登录一次" : "先点击「配置千牛」核对店铺，需取数桥 0.10.3 或更高版本";
+    return `<div class="shared-login">
+      <span title="${esc(hint)}">四平台共享登录</span>
+      <button class="btn btn-ghost" type="button" data-auth-action="shared" aria-pressed="${Boolean(recovery.enabled)}"
+        title="${esc(hint)}">${recovery.enabled ? "关闭共享登录" : "开启共享登录"}</button>
+      ${recovery.paused ? `<div class="shared-login-warning" role="alert">${esc(recovery.platform)} · ${esc(recovery.message)}。完成后点击「一键检测」恢复队列。</div>` : ""}
+    </div>`;
   }
 
   function authStatusText(key, connection) {
@@ -4022,7 +4159,10 @@
     const links = platform === "linux" ? { alimama: nasUrl, sycm: nasUrl, qianniu: nasUrl, taobao: nasUrl }
       : { alimama: "https://one.alimama.com/", sycm: "https://sycm.taobao.com/",
           qianniu: "https://qn.taobao.com/", taobao: "https://www.taobao.com/" };
-    const checkShop = String(state.shop || state.meta?.active_shop || cfg.shop || "");
+    const snapshot = isLocal ? last?.platform_checks : info.platform_history?.[platform];
+    const checkShop = String((isLocal && (state.shop || state.meta?.active_shop)) || cfg.shop || snapshot?.shop || "").trim();
+    const recovery = isLocal ? info.login_recovery : null;
+    const canConfigureQianniu = isLocal && checkShop && !recovery?.enabled;
     const checkPlatforms = () => postJson("/api/auth/check", { shop: checkShop });
     const loginUrl = "https://login.taobao.com/";
     const disabled = isLocal ? "" : ' disabled title="仅在本机运行系统生效"';
@@ -4039,6 +4179,13 @@
       rows.unshift({ name: last.current_account, nick: last.current_nick, active: true, saved: false });
     }
 
+    // Platform probes belong to the tested shop and account, never to every saved login.
+    const shopMatches = !checkShop || snapshot?.shop === checkShop;
+    const owner = rows.find(account => account.active);
+    const uid = owner?.uid || last?.current_uid;
+    const accountMatches = !last?.tested_account?.uid || !uid || uid === last.tested_account.uid;
+    const showChecks = snapshot && shopMatches && accountMatches;
+    const sharedControl = sharedLoginControl(recovery);
     const cardHtml = rows.map((account, index) => {
       const autoTitle = account.shop_title && (!account.name || account.name === account.nick)
         ? account.shop_title
@@ -4053,7 +4200,8 @@
       const updated = [account.checked_at, ...Object.values(statuses).map((entry) => entry?.checked_at)]
         .filter(Boolean).sort().at(-1);
       const time = authTime(updated);
-      const subtitle = [nickname, unhealthy
+      const hasChecks = account.active && showChecks;
+      const subtitle = hasChecks && !unhealthy ? nickname : [nickname, unhealthy
         ? (failed.length === 1 ? authLabels[failed[0]] + "已失效" : "登录状态异常")
         : (time ? time + (Object.values(statuses).some((entry) => entry?.ok) ? " 有效" : " 已检测")
           : (chromeOnly ? "Chrome 实时登录" : authTime(account.saved_at) && authTime(account.saved_at) + " 已缓存"))]
@@ -4074,12 +4222,13 @@
               ${subtitle ? `<div class="notify-ch-type" title="${esc(subtitle)}">${esc(subtitle)}</div>` : ""}
             </div>
           </div>
-          <div class="auth-account-platforms">${Object.keys(authLabels).map((key) => {
+          ${hasChecks ? platformCheckPanel(snapshot, checkShop, links, statuses) : `<div class="auth-account-platforms">${Object.keys(authLabels).map((key) => {
             const connection = statuses[key];
             return `<span class="badge auth-status ${connection?.ok === true ? "green" : connection?.ok === false ? "red" : ""}"
               ${account.active && !account[key] ? `data-auth-connection="${key}"` : ""}
               title="${esc(connection?.summary || "")}">${authStatusText(key, connection)}</span>`;
-          }).join("")}</div>
+          }).join("")}</div>`}
+          ${account.active ? sharedControl : ""}
           <div class="notify-ch-foot" data-auth-index="${index}">
             <span class="notify-status-dot ${badgeTone}"><i></i>${status}</span>
             <div class="auth-account-controls">
@@ -4255,19 +4404,39 @@
               data-auth-action="platform" data-platform="${key}">${esc(data.name)}${key === local ? '<small>本机</small>' : ""}</button>`).join("")}
           </div>
         </header>
-        ${isLocal ? "" : `<div class="auth-note">预览「${esc(meta[platform].name)}」配置（本机为 ${esc(meta[local].name)}，保存配置互不覆盖；实时检测、切号与进程控制仅在目标系统生效）</div>`}
-        ${rows.length ? `<div class="auth-account-grid">${cardHtml}</div>`
+        ${isLocal ? "" : `<div class="auth-note">预览「${esc(meta[platform].name)}」配置。这里仅显示本数据库保存的检测记录，请在目标系统登录或重新检测。</div>`}
+        ${rows.length || showChecks ? `<div class="auth-account-grid">${cardHtml}
+          ${!owner && showChecks ? `<article class="notify-ch-card auth-account">
+            <div class="notify-ch-top"><strong>${esc(snapshot.shop || "当前店铺")}</strong></div>
+            ${platformCheckPanel(snapshot, checkShop, isLocal ? links : null)}${sharedControl}
+          </article>` : ""}</div>`
           : `<div class="auth-empty"><strong>${isLocal ? "还没有检测到店铺账号" : "账号状态在目标系统上检测"}</strong>
              ${isLocal ? "<span>点击「一键检测」读取当前登录，或点「+」添加账号。</span>" : ""}
              ${button("guide", "查看首次使用指南", "btn-ghost")}</div>`}
-        ${isLocal ? platformCheckPanel(last?.platform_checks, checkShop, links) : ""}
+        ${!owner && !showChecks ? sharedControl : ""}
         <div class="toolbar auth-card-actions">
           <div class="toolbar">${button("check", "一键检测", "btn-primary", true)}
             <button data-auth-action="add" class="btn notify-add-btn" type="button" aria-label="添加店铺账号"${disabled}>+</button>
+            ${canConfigureQianniu ? '<button class="btn" type="button" id="authQianniuBtn" aria-haspopup="dialog" aria-controls="reviewBindDialog">配置千牛</button>' : ""}
             ${!chromeOnly && rows.some((row) => row.saved !== false) ? button("probe", "批量查活", "", true) : ""}</div>
           ${isLocal ? "" : `<div class="toolbar">${link(links.alimama, "万相台")}${link(links.sycm, "生意参谋")}</div>`}
         </div>
         <div class="auth-feedback" id="authFeedback" role="status"></div>
+        ${canConfigureQianniu ? `
+      <dialog class="review-confirm-dialog review-bind-dialog" id="reviewBindDialog" aria-labelledby="reviewBindDialogTitle">
+        <div class="review-confirm-dialog-head">
+          <div class="review-confirm-dialog-title" id="reviewBindDialogTitle">连接并绑定当前千牛店铺</div>
+          <button type="button" class="btn btn-ghost" id="reviewBindCancelTop" aria-label="关闭">关闭</button>
+        </div>
+        <div class="review-confirm-dialog-body" id="reviewBindDialogBody">
+          <div class="review-bind-status-box is-loading">准备检测当前 Chrome 千牛取数桥状态...</div>
+        </div>
+        <div class="review-confirm-dialog-foot">
+          <button type="button" class="btn btn-ghost" id="reviewBindCancelBtn">取消</button>
+          <button type="button" class="btn" id="reviewBindReprobeBtn">重新检测</button>
+          <button type="button" class="btn btn-primary" id="reviewBindConfirmBtn" disabled>确认绑定</button>
+        </div>
+      </dialog>` : ""}
       </section>
       ${connectionCard}
       ${keepAwakeCard}
@@ -4287,6 +4456,7 @@
     updateAuthConnections(info.connections || {});
 
     const view = $("viewRoot");
+    if (canConfigureQianniu) wireQianniuBinding(checkShop);
     view.querySelectorAll(".auth-avatar-img").forEach((img) => {
       img.addEventListener("error", () => {
         img.closest(".auth-avatar")?.classList.remove("has-img");
@@ -4522,7 +4692,15 @@
       wizard: showWizard,
       guide: () => openGuideModal(0),
       "copy-nas": (btn) => authCopy(nasUrl, btn),
-      check: async () => { await checkPlatforms(); await renderFeedback("检测已完成"); },
+      shared: async () => {
+        await postJson("/api/auth/shared-login", {shop: checkShop, enabled: !recovery.enabled});
+        await renderFeedback(recovery.enabled ? "已关闭共享登录" : "已启用共享登录，可点击一键检测核对四个平台");
+      },
+      check: async () => {
+        try { await checkPlatforms(); }
+        catch (error) { await renderFeedback(formatApiError(error)); return; }
+        await renderFeedback("检测已完成");
+      },
       add: () => showAdd(),
       probe: async (_, account) => { const res = await accountOp("check", account?.name); await renderFeedback(res.output); },
       use: async (_, account) => { const res = await accountOp("use", account.name); await renderFeedback(res.output); },
@@ -4539,7 +4717,7 @@
         const index = btn.closest("[data-auth-index]")?.dataset.authIndex;
         const feedback = $("authFeedback");
         const action = btn.dataset.authAction;
-        const pending = ["mode", "check", "probe", "use", "show", "hide", "start_hidden", "stop"].includes(action);
+        const pending = ["mode", "check", "shared", "probe", "use", "show", "hide", "start_hidden", "stop"].includes(action);
         if (pending) {
           if (feedback) feedback.textContent = "正在处理…";
           view.querySelectorAll("[data-auth-action]:not(:disabled)").forEach((item) => { item.dataset.authBusy = ""; item.disabled = true; });
@@ -9361,7 +9539,7 @@
     login: "千牛登录已失效，请重新登录后手动刷新",
     risk: "千牛触发风控，请确认页面状态后重试",
     identity_unverified: "店铺身份未核验，请确认账号绑定后重试",
-    binding_required: "当前店铺尚未绑定千牛取数账号，请先完成绑定后再刷新评价",
+    binding_required: "当前店铺尚未绑定千牛取数账号，请到「账号与连接」配置后再刷新评价",
     binding_conflict: "千牛绑定与现有店铺配置冲突，请核对当前店铺和已有绑定后重试",
     bridge_busy: "本机取数桥正被其他采集任务占用，请稍后再试",
     bridge_unavailable: "未检测到 Chrome 千牛取数桥连接，请确认浏览器已打开并启用喵助理取数扩展",
@@ -10530,154 +10708,6 @@
     }
   }
 
-  function goToReviewAccount() {
-    switchToTab("sync", "syncReviewAccount");
-  }
-
-  function closeReviewBindDialog() {
-    const dialog = $("reviewBindDialog");
-    if (!dialog) return;
-    if (typeof dialog.close === "function") dialog.close();
-    else dialog.open = false;
-  }
-
-  function renderReviewBindDialogContent({ loading = false, probe = null, errorCode = "", errorMessage = "" } = {}) {
-    const bodyEl = $("reviewBindDialogBody");
-    const confirmBtn = $("reviewBindConfirmBtn");
-    const reprobeBtn = $("reviewBindReprobeBtn");
-    const shop = syncAccountShop;
-    if (reprobeBtn) reprobeBtn.disabled = Boolean(loading || state.reviewsBindingSaving);
-    if (!bodyEl) return;
-
-    if (loading) {
-      if (confirmBtn) {
-        confirmBtn.disabled = true;
-        confirmBtn.textContent = "确认绑定";
-      }
-      bodyEl.innerHTML = `
-        <div class="review-bind-status-box is-loading">
-          <span class="badge blue">检测中</span>
-          <span>正在检测取数桥（最长约 30 秒），核验店铺「${esc(shop || "当前店铺")}」的千牛登录状态。</span>
-        </div>`;
-      return;
-    }
-
-    const version = probe?.bridge_version || probe?.extension_version || probe?.version || "";
-    const detectedShop = probe?.detected_shop || probe?.shop_name || probe?.qianniu_shop || probe?.login_shop || probe?.binding?.shop_name || "";
-    const detectedAccount = String(probe?.detected_account || "").trim();
-    const uidMasked = probe?.uid_masked || probe?.account_masked || probe?.binding?.uid_masked || "";
-    const matched = Boolean(probe?.matched);
-
-    let guideText = "";
-    if (!matched) {
-      const code = String(errorCode || probe?.code || probe?.reason || "").trim();
-      const rawMsg = String(errorMessage || probe?.message || probe?.error || "").trim();
-      const translatedCode = code ? reviewStatusMessage(code, "") : "";
-      const translatedRaw = rawMsg ? reviewStatusMessage(rawMsg, "") : "";
-      if (translatedCode && translatedRaw && translatedRaw !== translatedCode && !/^[a-z0-9_.-]+$/i.test(rawMsg)) {
-        guideText = `${translatedCode}（${translatedRaw}）`;
-      } else {
-        guideText = translatedCode || translatedRaw || reviewStatusMessage("probe_failed");
-      }
-    }
-
-    if (confirmBtn) {
-      confirmBtn.disabled = !matched || Boolean(state.reviewsBindingSaving);
-      confirmBtn.textContent = state.reviewsBindingSaving ? "绑定中..." : "确认绑定";
-    }
-
-    bodyEl.innerHTML = `
-      <div class="review-bind-kv">
-        <div class="review-bind-kv-row"><span>看板目标店铺</span><strong>${esc(shop || "—")}</strong></div>
-        <div class="review-bind-kv-row"><span>取数桥扩展版本</span><strong>${esc(version || "未检测到")}</strong></div>
-        <div class="review-bind-kv-row"><span>检测到登录店铺</span><strong>${esc(detectedShop || "未检测到")}</strong></div>
-        ${detectedAccount && detectedAccount !== detectedShop
-          ? `<div class="review-bind-kv-row"><span>检测到登录账号</span><strong>${esc(detectedAccount)}</strong></div>`
-          : ""}
-        <div class="review-bind-kv-row"><span>脱敏账号</span><strong>${esc(uidMasked || "—")}</strong></div>
-      </div>
-      ${matched
-        ? `<div class="review-bind-status-box is-matched">
-             <span class="badge green">校验通过</span>
-             <span>已匹配当前店铺「${esc(detectedShop || shop || "目标店铺")}」，确认后会保存当前浏览器的账号绑定。</span>
-           </div>`
-        : `<div class="review-bind-status-box is-error">
-             <span class="badge red">未就绪</span>
-             <span>${esc(guideText)}</span>
-           </div>`}`;
-  }
-
-  async function probeReviewBinding() {
-    if (state.tab !== "sync" || !syncAccountShop || state.reviewsBindProbing || state.reviewsBindingSaving) return;
-    const seq = syncAccountSeq;
-    const shop = syncAccountShop;
-    state.reviewsBindProbing = true;
-    state.reviewsBindProbeData = null;
-    renderReviewBindDialogContent({ loading: true });
-    try {
-      const res = await postJson("/api/reviews/bind/probe", { shop });
-      if (seq !== syncAccountSeq || state.tab !== "sync") return;
-      state.reviewsBindProbeData = res || {};
-      renderReviewBindDialogContent({ probe: state.reviewsBindProbeData });
-    } catch (err) {
-      if (seq !== syncAccountSeq || state.tab !== "sync") return;
-      const fallbackProbe = err?.data && typeof err.data === "object" ? err.data : {};
-      state.reviewsBindProbeData = { ...fallbackProbe, matched: false };
-      renderReviewBindDialogContent({
-        probe: state.reviewsBindProbeData,
-        errorCode: err?.code || fallbackProbe.code || fallbackProbe.reason || "probe_failed",
-        errorMessage: fallbackProbe.message || fallbackProbe.error || err?.message || "",
-      });
-    } finally {
-      if (seq === syncAccountSeq && state.tab === "sync") {
-        state.reviewsBindProbing = false;
-        const reprobeBtn = $("reviewBindReprobeBtn");
-        if (reprobeBtn) reprobeBtn.disabled = Boolean(state.reviewsBindingSaving);
-      }
-    }
-  }
-
-  async function openReviewBindDialog() {
-    const dialog = $("reviewBindDialog");
-    if (dialog) {
-      if (typeof dialog.showModal === "function") {
-        if (!dialog.open) dialog.showModal();
-      } else {
-        dialog.open = true;
-      }
-    }
-    await probeReviewBinding();
-  }
-
-  async function confirmReviewBinding() {
-    if (state.tab !== "sync" || !syncAccountShop || state.reviewsBindingSaving || !state.reviewsBindProbeData?.matched) return;
-    const seq = syncAccountSeq;
-    const shop = syncAccountShop;
-    state.reviewsBindingSaving = true;
-    renderReviewBindDialogContent({ probe: state.reviewsBindProbeData });
-    try {
-      await postJson("/api/reviews/bind", { shop });
-    } catch (err) {
-      if (seq !== syncAccountSeq || state.tab !== "sync") return;
-      state.reviewsBindingSaving = false;
-      const code = err?.code || err?.data?.code || "probe_failed";
-      const msg = reviewStatusMessage(code, reviewStatusMessage(err?.data?.error || err?.message || "", "绑定失败，请稍后重试"));
-      state.reviewsBindProbeData = { ...state.reviewsBindProbeData, ...err?.data, matched: false };
-      renderReviewBindDialogContent({
-        probe: state.reviewsBindProbeData,
-        errorCode: code,
-        errorMessage: err?.data?.message || err?.data?.error || "",
-      });
-      showToast("绑定千牛店铺失败：" + msg, "error");
-      return;
-    }
-    if (seq !== syncAccountSeq || state.tab !== "sync") return;
-    state.reviewsBindingSaving = false;
-    closeReviewBindDialog();
-    showToast("千牛店铺绑定成功", "success");
-    await renderSyncCenter();
-  }
-
   function startReviewsPolling(notifyOnDone = false, expectedRunId = "", { maxAttempts = 60 } = {}) {
     stopReviewsPolling();
     const myPollSeq = reviewsPollSeq;
@@ -10798,7 +10828,7 @@
         renderWatchedReviewsDom();
         if (errTaobao === true) {
           // 极少见：后端明确说有关注商品可走官网，却仍是 409（例如刚被清空）。如实说明，不谎称已采集。
-          showToast("未绑定千牛，本次刷新未受理；请稍后重试或绑定千牛店铺", "info");
+          showToast("本次刷新未受理，请稍后重试或在「账号与连接」检查登录状态", "info");
           return;
         }
         showToast(reviewStatusMessage("binding_required"), "error");
@@ -10845,7 +10875,7 @@
         const unboundTaobao = state.reviewsSync.bound === false
           && state.reviewsSync.taobao_available === true;
         if (unboundTaobao) {
-          showToast("已开启自动评价监控（未绑定千牛，按关注商品走淘宝官网采集，仅覆盖关注商品公开评价）", "success");
+          showToast("已开启自动评价监控，淘宝官网仅覆盖关注商品的公开评价", "success");
         } else {
           showToast("已开启自动评价监控，首次同步将建立基线不补发旧差评", "success");
         }
@@ -11432,24 +11462,12 @@
       ? `${nonPositiveZoneHtml}${restZoneHtml}`
       : cardEntries.map((entry) => entry.html).join("");
 
-    const isUnbound = sync.bound === false;
-    // 未绑千牛但关注商品可用于官网采集：可刷新/启用监控，不再强制先绑定。
-    const canUseTaobao = taobaoAvailable && watchedList.length > 0;
-    const blockedByBinding = isUnbound && !canUseTaobao;
-    const boundUidMasked = sync.bound === true && sync.binding?.uid_masked
-      ? String(sync.binding.uid_masked).trim()
-      : "";
-    const boundShop = sync.binding?.shop || sync.binding?.shop_name || "";
-    const boundTitle = [
-      boundShop ? `已绑定千牛店铺：${boundShop}` : "已绑定千牛取数账号",
-      sync.binding?.bound_at ? `绑定时间 ${formatReviewTime(sync.binding.bound_at)}` : "",
-    ].filter(Boolean).join(" · ");
-
+    const needsAccount = sync.bound === false && !taobaoAvailable;
     let emptyHint = "当前筛选条件下暂无最新评价";
     if (!watchedList.length) {
       emptyHint = "尚未配置关注商品，请先前往「采集中心」添加需要监控的关注商品";
-    } else if (blockedByBinding) {
-      emptyHint = "当前店铺尚未绑定千牛取数账号，请先完成绑定后再拉取最新评价";
+    } else if (needsAccount) {
+      emptyHint = "请先在「账号与连接」配置店铺，再刷新评价";
     } else if (filter === "excluded") {
       emptyHint = "暂无已排除评价";
     } else if (filter === "awaiting_order") {
@@ -11469,8 +11487,8 @@
     }
 
     const emptyActionBtnHtml = watchedList.length
-      ? (blockedByBinding
-          ? `<button type="button" class="btn btn-primary reviews-empty-action-btn" id="reviewsEmptyActionBtn" data-reviews-empty-action="bind">去采集中心配置千牛</button>`
+      ? (needsAccount
+          ? `<button type="button" class="btn btn-primary reviews-empty-action-btn" id="reviewsEmptyActionBtn" data-reviews-empty-action="auth">前往账号与连接</button>`
           : `<button type="button" class="btn btn-primary reviews-empty-action-btn" id="reviewsEmptyActionBtn" data-reviews-empty-action="refresh" ${isSyncing ? "disabled" : ""}>${isSyncing ? "同步中..." : "↻ 立即刷新评价"}</button>`)
       : "";
 
@@ -11483,25 +11501,6 @@
     const feedHtml = groups.length
       ? `<div class="reviews-feed" id="reviewsFeed">${cardsHtml}</div>`
       : `<div class="card"><div class="empty-state reviews-empty-card"><div class="reviews-empty-text">${esc(emptyHint)}</div>${hiddenDefaultHint}${emptyActionBtnHtml}</div></div>`;
-
-    // 未绑千牛但可走官网时：横幅改为说明 + 可选绑定入口，不阻断刷新/自动监控。
-    const bindBannerHtml = blockedByBinding
-      ? `<div class="reviews-bind-banner" id="reviewsBindBanner" role="region" aria-label="千牛店铺绑定引导">
-           <div class="reviews-bind-banner-copy">
-             <span class="badge amber">未绑定千牛</span>
-             <span>当前店铺尚未绑定千牛取数账号，绑定后即可一键拉取最新评价</span>
-           </div>
-           <button type="button" class="btn btn-primary" id="reviewsBindBannerBtn">去采集中心配置千牛</button>
-         </div>`
-      : (isUnbound && canUseTaobao
-          ? `<div class="reviews-bind-banner is-optional" id="reviewsBindBanner" role="region" aria-label="千牛店铺绑定（可选）">
-               <div class="reviews-bind-banner-copy">
-                 <span class="badge blue">未绑定千牛</span>
-                 <span>未绑定千牛：可按本店关注的商品从淘宝官网采集公开评价（有限覆盖）。绑定千牛可切换为全店覆盖。</span>
-               </div>
-               <button type="button" class="btn" id="reviewsBindBannerBtn">去采集中心配置千牛</button>
-             </div>`
-          : "");
 
     const loadMoreHtml = state.reviewsNextCursor
       ? `<div class="reviews-load-more-wrap">
@@ -11554,9 +11553,6 @@
             ${sourceLabel
               ? `<span class="reviews-status-divider"></span><span class="reviews-status-item reviews-source-pill ${lastSource === "taobao" ? "is-taobao" : "is-qianniu"}" id="reviewsSourceInfo" title="${esc(lastSource === "taobao" ? "最近一次成功采集来自淘宝官网（有限覆盖）" : "最近一次成功采集来自千牛全店")}">来源 <strong>${esc(sourceLabel)}</strong></span>`
               : ""}
-            ${sync.bound === true
-              ? `<span class="reviews-status-divider"></span><button type="button" class="reviews-status-item reviews-binding-pill" id="reviewsBindingInfo" aria-label="前往采集中心管理千牛账号" title="${esc(boundTitle)}">已绑定${boundUidMasked ? ` <strong>${esc(boundUidMasked)}</strong>` : ""}</button>`
-              : ""}
             ${isSyncing ? `<span class="badge amber">同步中...</span>` : ""}
           </div>
           <div class="toolbar reviews-status-actions">
@@ -11583,8 +11579,6 @@
         </div>
         ${statusAlertsHtml}
       </div>
-
-      ${bindBannerHtml}
 
       <div class="reviews-filter-bar">
         <div class="reviews-filter-group reviews-filter-group-primary">
@@ -11744,10 +11738,11 @@
     $("reviewsExclusionsBtn")?.addEventListener("click", () => openReviewExclusionsDialog());
     const handleAllBtn = $("reviewsHandleAllBtn");
     if (handleAllBtn) handleAllBtn.disabled = !canHandleAll;
-    $("reviewsBindBannerBtn")?.addEventListener("click", goToReviewAccount);
-    $("reviewsBindingInfo")?.addEventListener("click", goToReviewAccount);
     $("reviewsEmptyActionBtn")?.addEventListener("click", () => {
-      if (blockedByBinding) return goToReviewAccount();
+      if (needsAccount) {
+        authPlatform = null;
+        return switchToTab("auth");
+      }
       return triggerReviewsFetch();
     });
 
@@ -12162,7 +12157,7 @@
           <ol class="guide-grid">
             ${cards([
               ["blue", "登录万相台与生意参谋", guideLoginSteps[platform]],
-              ["green", "一键检测四个平台", "到左侧「账号与连接」点 <strong>「一键检测」</strong>。在平台登录检测中查看各平台的状态与浏览器。千牛需先在采集中心绑定，淘宝官网需至少一款关注商品。"],
+              ["green", "一键检测四个平台", "到左侧「账号与连接」点 <strong>「一键检测」</strong>。在当前店铺卡片中查看各平台的状态与浏览器。首次使用千牛时点「配置千牛」核对店铺。淘宝官网需至少一款关注商品。"],
               ["orange", "多账号点 + 智能管理", "在「账号与连接」点 <strong>「+」</strong>。浏览器里已登录且未收录的账号可直接「读取并保存为账号」，免重扫。新增第二个店铺时，喵助理会先备份并收起原号，再让你扫码。账号卡片支持一键查活和切号。"],
             ])}
           </ol>

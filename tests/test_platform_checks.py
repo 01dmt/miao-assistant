@@ -12,6 +12,7 @@ from miao.schema import ensure_miao_schema
 
 class PlatformChecksTest(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(auth, "current_platform", return_value="macos"))
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.db = Path(temp.name) / "accounts.sqlite3"
@@ -36,7 +37,6 @@ class PlatformChecksTest(unittest.TestCase):
         self.qn = start(patch.object(review_bridge, "open_transport", return_value=nullcontext(self.seller)))
         self.tb = start(patch.object(review_taobao, "_open_session", return_value=nullcontext(self.buyer)))
         self.scan = start(patch.object(review_taobao, "_scan_one", return_value=("complete", [], [])))
-        start(patch.object(auth, "current_platform", return_value="macos"))
         start(patch.object(auth, "_fetch_shop_profile", return_value={}))
         start(patch.object(auth, "_ensure_account_avatar", return_value={}))
         start(patch.object(auth, "_run_tb", side_effect=lambda key,*a,**k:

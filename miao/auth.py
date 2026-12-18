@@ -114,7 +114,16 @@ def in_docker() -> bool:
     return Path("/.dockerenv").exists()
 
 
-def _read_setting(conn: sqlite3.Connection, key: str) -> tuple[dict[str, Any], str]:
+DEVICE_SETTINGS = ("auth_last_check", "auth_account_checks", "auth_collection_alimama",
+                   "auth_collection_sycm", "review_binding_meta")
+
+
+def device_key(key: str, platform_name: str | None = None) -> str:
+    return f"{key}:{platform_name or current_platform()}" if key in DEVICE_SETTINGS else key
+
+
+def _read_setting(conn: sqlite3.Connection, key: str, platform_name: str | None = None) -> tuple[dict[str, Any], str]:
+    key = device_key(key, platform_name)
     try:
         row = conn.execute("SELECT value_json, updated_at FROM miao_settings WHERE key = ?", (key,)).fetchone()
         if row:
@@ -125,7 +134,9 @@ def _read_setting(conn: sqlite3.Connection, key: str) -> tuple[dict[str, Any], s
     return {}, ""
 
 
-def _write_setting(conn: sqlite3.Connection, key: str, value: dict[str, Any], stamp: str) -> None:
+def _write_setting(conn: sqlite3.Connection, key: str, value: dict[str, Any], stamp: str,
+                   platform_name: str | None = None) -> None:
+    key = device_key(key, platform_name)
     conn.execute(
         """INSERT INTO miao_settings(key, value_json, updated_at) VALUES (?, ?, ?)
            ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at""",
@@ -163,6 +174,41 @@ def _profile_row(saved: dict[str, Any], stamp: str) -> dict[str, Any]:
         if profile["mode"] not in PLATFORMS_META[key]["modes"]:
             profile["mode"] = PLATFORM_DEFAULT_AUTH_CONFIG[key]["mode"]
     return {"version": 2, "profiles": profiles, "updated_by_platform": updated}
+
+
+def _config_at(conn: sqlite3.Connection) -> str:
+    return _profile_row(*_read_setting(conn, "auth_config"))["updated_by_platform"][current_platform()]
+
+
+def local_revision(db_path: Path) -> str:
+    if not db_path.is_file():
+        return ""
+    with read_connection(db_path) as conn:
+        return _config_at(conn)
+
+
+def platform_history(db_path: Path) -> dict[str, Any]:
+    """Preview only saved diagnostics, never remote account controls or identifiers."""
+    history = {}
+    if not db_path.is_file():
+        return history
+    fields = ("ok", "status", "summary", "browser", "method", "checked_at")
+    with read_connection(db_path) as conn:
+        for system in SUPPORTED_PLATFORMS:
+            last, _ = _read_setting(conn, "auth_last_check", system)
+            snap = last.get("platform_checks")
+            if last.get("platform", system) != system or not isinstance(snap, dict):
+                continue
+            rows = snap.get("platforms")
+            if not isinstance(rows, dict):
+                continue
+            history[system] = {
+                "shop": snap.get("shop"), "checked_at": snap.get("checked_at"),
+                "platforms": {key: {field: row[field] for field in fields if field in row}
+                              for key, row in rows.items() if isinstance(row, dict)
+                              and key in ("alimama", "sycm", "qianniu", "taobao")},
+            }
+    return history
 
 
 def get_auth_profiles(db_path: Path = DEFAULT_DB) -> dict[str, dict[str, str]]:
@@ -211,14 +257,17 @@ def save_auth_config(
         if mode not in PLATFORMS_META[target]["modes"]:
             raise ValueError("取数模式仅支持 extension / cookies / auto")
         if saved != previous:
+            from . import login_recovery
+            if login_recovery.status(db_path, target)["enabled"]:
+                raise ValueError("更换连接设置前，请先关闭四平台共享登录")
             now = datetime.now(CN).isoformat()
             data["profiles"][target] = saved
             data["updated_by_platform"][target] = now
             if target == local:
                 stamp = now
-                last, last_at = _read_setting(conn, "auth_last_check")
-                if last.pop("platform_checks", None) is not None:
-                    _write_setting(conn, "auth_last_check", last, last_at)
+            last, last_at = _read_setting(conn, "auth_last_check", target)
+            if last.pop("platform_checks", None) is not None:
+                _write_setting(conn, "auth_last_check", last, last_at, target)
         if data != row:
             _write_setting(conn, "auth_config", data, stamp)
     return saved
@@ -268,20 +317,14 @@ def get_auth_connections(db_path: Path) -> dict[str, dict[str, Any]]:
     if not db_path.is_file():
         return {}
     with read_connection(db_path) as conn:
-        rows = {
-            key: (value, updated) for key, value, updated in conn.execute(
-                """SELECT key, value_json, updated_at FROM miao_settings
-                   WHERE key IN ('auth_config', 'auth_last_check', 'auth_collection_alimama', 'auth_collection_sycm')"""
-            )
-        }
-    config_at = rows.get("auth_config", ("", ""))[1]
-    last = json.loads(rows.get("auth_last_check", ("{}", ""))[0]) or {}
+        config_at = _config_at(conn)
+        last, _ = _read_setting(conn, "auth_last_check")
+        rows = {key: _read_setting(conn, f"auth_collection_{key}") for key in _PLATFORMS}
     if last.get("platform", current_platform()) != current_platform():
         last = {}
     connections = {}
     for platform in _PLATFORMS:
-        collection, collection_at = rows.get(f"auth_collection_{platform}", ("{}", ""))
-        collection = json.loads(collection)
+        collection, collection_at = rows[platform]
         if collection.get("platform", current_platform()) != current_platform():
             collection_at = ""
         manual = last.get(platform)
@@ -312,15 +355,10 @@ def record_collection_auth(db_path: Path, platform: str, category: str, checked_
     }
     try:
         with write_connection(db_path, background=True) as conn:
-            conn.execute(
-                """INSERT INTO miao_settings(key, value_json, updated_at)
-                   SELECT ?, ?, ? WHERE NOT EXISTS (
-                       SELECT 1 FROM miao_settings WHERE key = 'auth_config' AND updated_at > ?
-                   )
-                   ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at
-                   WHERE excluded.updated_at >= miao_settings.updated_at""",
-                (f"auth_collection_{platform}", json.dumps(value, ensure_ascii=False), checked_at, checked_at),
-            )
+            conn.execute("BEGIN IMMEDIATE")
+            key = f"auth_collection_{platform}"
+            if checked_at >= max(_config_at(conn), _read_setting(conn, key)[1]):
+                _write_setting(conn, key, value, checked_at)
     except sqlite3.OperationalError as exc:
         logging.getLogger(__name__).warning("无法保存采集连接状态：%s", exc)
 
@@ -351,6 +389,8 @@ def build_tb_env(db_path: Path = DEFAULT_DB) -> dict[str, str]:
         binding = managed_browser.get_manager().get_effective_binding(db_path)
         if binding:
             env["TB_BROWSER"] = binding
+    from . import login_recovery
+    login_recovery.pin(db_path, env)
     return env
 
 
@@ -669,7 +709,7 @@ def _download_shop_avatar(db_path: Path, avatar_uid: str) -> str:
 
 def _fetch_shop_profile(env: dict[str, str]) -> dict[str, str]:
     try:
-        code, output = _run_tb("sycm", ["sycm", "api", "/custom/menu/getPersonalView.json"], env, timeout=15)
+        code, output = _run_tb("sycm", ["sycm", "api", "/custom/menu/getPersonalView.json"], env, timeout=45 if env.get("TB_BROWSER") else 15)
     except (Exception, StopIteration):
         return {}
     if code != 0 or not output:
@@ -832,11 +872,21 @@ def check_auth_status(db_path: Path = DEFAULT_DB, *, shop: str = "") -> dict[str
     """Check reports and the selected shop's review sources under one lease."""
     if not isinstance(shop, str) or len(shop) > 256:
         raise ValueError("无效的店铺名")
+    from . import login_recovery
     with _ACCOUNT_SESSION_LOCK:
-        return _check_auth_status(db_path, shop.strip())
+        try:
+            account = login_recovery.before_check(db_path, shop.strip())
+            result = _check_auth_status(db_path, shop.strip(), account)
+            account = login_recovery.check_completed(db_path, result["platform_checks"])
+            if account:
+                result = _check_auth_status(db_path, shop.strip(), account)
+                login_recovery.check_completed(db_path, result["platform_checks"], retry=False)
+            return result
+        except login_recovery.Paused as exc:
+            raise ValueError(str(exc)) from None
 
 
-def _check_auth_status(db_path: Path, shop: str) -> dict[str, Any]:
+def _check_auth_status(db_path: Path, shop: str, account=None) -> dict[str, Any]:
     started = datetime.now(CN).isoformat()
     cfg = get_auth_config(db_path)
     mgr = managed_browser.get_manager()
@@ -845,13 +895,26 @@ def _check_auth_status(db_path: Path, shop: str) -> dict[str, Any]:
     env.pop("TB_ACCOUNT", None)
     env["MIAO_CHECK_BROWSER"] = "1"
     listed = {}
+    from . import login_recovery
+    shared = login_recovery.selected(db_path, shop)
+    challenged = False
     try:
         if wake.get("ready"):
             if cfg["mode"] != "cookies":
-                listed = _live_list(env)
+                listed = account if shared else _live_list(env)
+                if shared and (listed.get("browser_binding") != shared.instance_id or
+                               str((listed.get("current") or {}).get("uid") or "") != shared.uid):
+                    raise login_recovery.Paused("identity")
                 if listed.get("browser_binding") and (listed.get("current") or {}).get("loggedIn"):
                     env.update(TB_BROWSER=str(listed["browser_binding"]), ALIMAMA_MODE="extension", SYCM_MODE="extension")
-            doctors = {key: _doctor_result(key, env) for key in _PLATFORMS}
+            doctors = {}
+            for key in _PLATFORMS:
+                if challenged:
+                    doctors[key] = {"ok": False, "code": 1, "checked_at": started,
+                                    "summary": "已跳过", "detail": "请先完成人工验证"}
+                else:
+                    doctors[key] = _doctor_result(key, env)
+                    challenged = bool(shared and doctors[key].get("category") == "risk")
         else:
             doctors = {
                 key: {"ok": False, "code": 1, "checked_at": started, "summary": "专用后台浏览器未就绪",
@@ -862,12 +925,12 @@ def _check_auth_status(db_path: Path, shop: str) -> dict[str, Any]:
         if cfg["mode"] != "cookies":
             mgr.mark_activity()
     avatar_meta: dict[str, str] = {}
-    if wake.get("ready") and doctors["sycm"]["ok"]:
+    if not challenged and wake.get("ready") and doctors["sycm"]["ok"]:
         pre_checks = get_account_checks(db_path)
         active_hint = (listed.get("current") or {}) if (listed.get("current") or {}).get("loggedIn") else {"name": cfg["shop"] or "当前浏览器"}
         avatar_meta = _ensure_account_avatar(db_path, active_hint, pre_checks, env)
     diagnostics = platform_checks.check_platforms(
-        db_path, shop or cfg["shop"], doctors, env, wake.get("ready"), listed)
+        db_path, shop or cfg["shop"], doctors, env, wake.get("ready") and not challenged, listed)
     stamp = datetime.now(CN).isoformat()
     result = {
         "platform_checks": diagnostics,
@@ -881,7 +944,7 @@ def _check_auth_status(db_path: Path, shop: str) -> dict[str, Any]:
         conn.execute("BEGIN IMMEDIATE")
         checks, _ = _read_setting(conn, "auth_account_checks")
         last, last_at = _read_setting(conn, "auth_last_check")
-        _, config_at = _read_setting(conn, "auth_config")
+        config_at = _config_at(conn)
         if last.get("platform", result["platform"]) != result["platform"]:
             last = {}
         identified = bool((listed.get("current") or {}).get("loggedIn"))
@@ -906,6 +969,7 @@ def _check_auth_status(db_path: Path, shop: str) -> dict[str, Any]:
             active = next((row for row in state["saved_accounts"] if row["active"]), state["current"])
             updates: dict[str, Any] = {**avatar_meta}
             if identified:
+                updates["platform_checks"] = diagnostics
                 updates.update({key: {field: row[field] for field in ("ok", "summary", "checked_at")} for key, row in doctors.items()})
             if updates:
                 _update_account_record(checks, active, updates)
@@ -956,6 +1020,9 @@ def manage_account(db_path: Path, action: str, name: str = "") -> dict[str, Any]
 
 
 def _manage_account(db_path: Path, action: str, name: str) -> dict[str, Any]:
+    from . import login_recovery
+    if action in ("fresh", "use") and login_recovery.status(db_path)["enabled"]:
+        raise ValueError("切换账号前，请先关闭四平台共享登录")
     fail = {"ok": False, "action": action, "code": 1}
     if get_auth_config(db_path)["mode"] == "cookies":
         return {**fail, "output": "仅读 Chrome 模式不支持多账号管理，请先启用自动或浏览器插件模式。"}

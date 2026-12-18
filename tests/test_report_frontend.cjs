@@ -227,6 +227,7 @@ function app({
   MockURL.createObjectURL = (blob) => { pendingBlob = blob; return "blob:report"; };
   MockURL.revokeObjectURL = noOp;
   const context = vm.createContext({
+    window: { location: { hostname: "localhost" } },
     Blob,
     URLSearchParams,
     URL: MockURL,
@@ -296,6 +297,7 @@ function app({
   const exports = [
     "state",
     "platformCheckPanel",
+    "renderAuth",
     "renderWatchedDaily",
     "renderWatched",
     "renderWatchedReviews",
@@ -311,7 +313,6 @@ function app({
     "reviewFallbackMessage",
     "reviewFailureSource",
     "formatReviewTime",
-    "openReviewBindDialog",
     "startReviewsPolling",
     "groupReviewsForDisplay",
     "resolveReviewCounts",
@@ -594,6 +595,8 @@ test("sync center renders scheduled + manual jobs, watched reorder cards, and pa
   ui.state.shop = "测试店铺";
   await ui.renderSyncCenter();
   const syncHtml = ui.html();
+  assert.doesNotMatch(syncHtml, /syncReviewAccount|syncReviewBindBtn|reviewBindDialog|千牛账号/);
+  assert.ok(!ui.requests.some(r => r.endpoint === "/api/reviews/config"));
   assert.match(syncHtml, /自动整点调度任务/);
   assert.match(syncHtml, /仅手动触发任务/);
   assert.match(syncHtml, /关注商品深度快照/);
@@ -2218,7 +2221,7 @@ test("AI V3.3 scene modal dropdown linkage, channel-switch reset, legacy custom 
   assert.doesNotMatch(modal.querySelector("#mAiReviewSceneResult").textContent, /（渠道默认）/);
 });
 
-test("watched reviews unbound banner, sync center bind dialog (probe/bind without triggering a fetch), 409 binding_required, and empty-card primary button", async () => {
+test("watched reviews account setup redirects to account center (probe/bind without triggering a fetch), 409 binding_required, and empty-card primary button", async () => {
   let bound = false;
   let probeMatched = false;
   let bridgeBusy = false;
@@ -2231,6 +2234,14 @@ test("watched reviews unbound banner, sync center bind dialog (probe/bind withou
     interactiveDom: true,
     watched: [{ item_id: "1001", title: "主推商品A", alias: "A款" }],
     fetchOverride: async ({ endpoint, method, body }) => {
+      if (endpoint === "/api/auth/config") {
+        return { ok: true, status: 200, json: async () => ({
+          current_platform: "macos", profiles: {macos: {mode: "extension"}},
+          platforms_meta: {macos: {name: "macOS"}}, connections: {}, builtin_browser: {},
+          login_recovery: {enabled: false},
+        }) };
+      }
+      if (endpoint === "/api/system/status") return {ok:true, status:200, json:async () => null};
       if (endpoint === "/api/reviews" && method === "GET") {
         return {
           ok: true,
@@ -2323,18 +2334,15 @@ test("watched reviews unbound banner, sync center bind dialog (probe/bind withou
   ui.state.tab = "watched_reviews";
   await ui.renderWatchedReviews();
 
-  // Unbound state shows guide banner and empty-card bind button (never "右上角")
-  const unboundHtml = ui.html();
-  assert.match(unboundHtml, /id="reviewsBindBanner"/);
-  assert.match(unboundHtml, /去采集中心配置千牛/);
-  assert.doesNotMatch(unboundHtml, /id="reviewBindDialog"/);
-  await ui.node("reviewsBindBannerBtn").handlers.click();
+  assert.doesNotMatch(ui.html(), /reviewsBindBanner|reviewsBindingInfo|reviewBindDialog|去采集中心配置千牛/);
+  assert.match(ui.html(), /前往账号与连接/);
+  await ui.node("reviewsEmptyActionBtn").handlers.click();
   await new Promise((r) => setImmediate(r));
-  assert.equal(ui.state.tab, "sync");
-  assert.match(ui.html(), /id="syncReviewBindBtn"/);
+  assert.equal(ui.state.tab, "auth");
+  assert.match(ui.html(), /id="authQianniuBtn"/);
   assert.equal(ui.requests.some((r) => r.endpoint === "/api/reviews/bind/probe"), false);
   const timersBefore = ui.pendingTimers.length;
-  const probing = ui.node("syncReviewBindBtn").handlers.click();
+  const probing = ui.node("authQianniuBtn").handlers.click();
   assert.match(ui.node("reviewBindDialogBody").innerHTML, /正在检测取数桥（最长约 30 秒）/);
   assert.equal(ui.node("reviewBindConfirmBtn").disabled, true);
   assert.equal(ui.pendingTimers.length, timersBefore);
@@ -2370,13 +2378,13 @@ test("watched reviews unbound banner, sync center bind dialog (probe/bind withou
   assert.equal(ui.node("reviewBindConfirmBtn").disabled, true);
   assert.ok(!ui.requests.some((r) => r.endpoint === "/api/reviews/fetch"));
 
-  // Confirmation stays in the collection center and never triggers a refresh.
+  // Confirmation stays in the account center and never triggers a refresh.
   bindConflict = false;
   await ui.node("reviewBindReprobeBtn").handlers.click();
   await ui.node("reviewBindConfirmBtn").handlers.click();
   assert.equal(ui.node("reviewBindDialog").open, false);
-  assert.match(ui.html(), /已绑定[^]*22…5579/);
-  assert.match(ui.html(), /检测或重新绑定/);
+  assert.equal(ui.state.tab, "auth");
+  assert.match(ui.html(), /id="authQianniuBtn"/);
   assert.ok(ui.requests.some((r) => r.endpoint === "/api/reviews/bind" && r.method === "POST"));
   assert.ok(!ui.requests.some((r) => r.endpoint === "/api/reviews/fetch"));
   ui.state.tab = "watched_reviews";
@@ -2386,6 +2394,7 @@ test("watched reviews unbound banner, sync center bind dialog (probe/bind withou
   ui.state.reviewsFetching = false;
   ui.state.reviewsSync = { ...ui.state.reviewsSync, running: false, bound: true, binding: { uid_masked: "22…5579" } };
   await ui.renderWatchedReviews();
+  assert.doesNotMatch(ui.html(), /reviewsBindingInfo|reviewBindDialog|reviewsBindBanner|22…5579/);
   assert.match(ui.html(), /id="reviewsEmptyActionBtn"[\s\S]*?↻ 立即刷新评价/);
   assert.doesNotMatch(ui.html(), /右上角/);
   const fetchCountBefore = ui.requests.filter((r) => r.endpoint === "/api/reviews/fetch").length;
@@ -2979,10 +2988,9 @@ test("watched reviews: unbound but taobao_available can refresh and enable auto-
   ui.state.tab = "watched_reviews";
   await ui.renderWatchedReviews();
 
-  // Banner is optional (not blocking) and does not use the old forced-bind copy
+  // Public reviews do not require a separate binding banner.
   const html = ui.html();
-  assert.match(html, /class="reviews-bind-banner is-optional" id="reviewsBindBanner"/);
-  assert.match(html, /去采集中心配置千牛/);
+  assert.doesNotMatch(html, /reviewsBindBanner|去采集中心配置千牛/);
   assert.doesNotMatch(html, /先绑定千牛店铺/);
   assert.doesNotMatch(html, /请先完成绑定后再拉取最新评价/);
   // Empty state primary button is refresh, not bind
@@ -3001,14 +3009,11 @@ test("watched reviews: unbound but taobao_available can refresh and enable auto-
   assert.deepEqual(cfgReq.body, { shop: "测试店铺", enabled: true });
   assert.ok(ui.toasts.some((t) => t.className.includes("is-success") && t.html.includes("淘宝官网")));
 
-  await ui.node("reviewsBindBannerBtn").handlers.click();
-  await new Promise((r) => setImmediate(r));
-  assert.equal(ui.state.tab, "sync");
-  assert.match(ui.html(), /id="syncReviewBindBtn"/);
+  assert.equal(ui.state.tab, "watched_reviews");
   assert.ok(!ui.requests.some(r => r.endpoint === "/api/reviews/bind/probe"));
 });
 
-test("watched reviews: unbound and no watched items (taobao_available=false) keeps legacy bind-first flow", async () => {
+test("watched reviews: unbound and no watched items (taobao_available=false) guides the user to watch a product", async () => {
   const ui = app({
     interactiveDom: true,
     watched: [],
@@ -3029,7 +3034,7 @@ test("watched reviews: unbound and no watched items (taobao_available=false) kee
   assert.doesNotMatch(html, /有限覆盖/);
 });
 
-test("watched reviews: 409 binding_required with taobao_available:false links to sync center and never claims fetched", async () => {
+test("watched reviews: 409 binding_required with taobao_available:false points to account settings and never claims fetched", async () => {
   const ui = app({
     interactiveDom: true,
     watched: [{ item_id: "1001", title: "主推商品A", alias: "A款" }],
@@ -3055,14 +3060,15 @@ test("watched reviews: 409 binding_required with taobao_available:false links to
   ui.state.tab = "watched_reviews";
   await ui.renderWatchedReviews();
   await ui.triggerReviewsFetch();
-  // 409 表示未受理：引导到采集中心，且不能出现「已开始刷新 / 已采集」类成功提示
+  // 409 表示未受理：引导到账号与连接，且不能出现「已开始刷新 / 已采集」类成功提示
   assert.doesNotMatch(ui.html(), /id="reviewBindDialog"/);
   assert.ok(!ui.toasts.some((t) => /已开始刷新|已采集|已刷新|走淘宝官网采集/.test(t.html)));
   assert.ok(ui.toasts.some((t) => t.html.includes("未绑定千牛")));
   // 409 的 taobao_available:false 覆盖了旧缓存 true，页面不再声称可走官网
   assert.equal(ui.state.reviewsSync.taobao_available, false);
   assert.doesNotMatch(ui.html(), /id="reviewsTaobaoScopeNote"/);
-  assert.match(ui.html(), /id="reviewsBindBanner"[^>]*aria-label="千牛店铺绑定引导"/);
+  assert.doesNotMatch(ui.html(), /reviewsBindBanner|reviewBindDialog/);
+  assert.ok(ui.toasts.some(t => t.html.includes("账号与连接")));
 });
 
 test("watched reviews: 409 binding_required without taobao_available refetches config and drops stale taobao cache", async () => {
@@ -3186,7 +3192,7 @@ test("watched reviews: unbound direct-to-Taobao (fallback_reason=binding_require
   const scopeNoteMatches = html.match(/仅覆盖本店启用的关注商品公开评价，非全店覆盖/g) || [];
   assert.equal(scopeNoteMatches.length, 1);
   assert.match(html, /id="reviewsTaobaoScopeNote"/);
-  assert.match(html, /class="reviews-bind-banner is-optional"[^>]*id="reviewsBindBanner"/);
+  assert.doesNotMatch(html, /reviewsBindBanner/);
   assert.match(html, /来源 <strong>淘宝官网<\/strong>/);
 });
 
@@ -3408,7 +3414,7 @@ test("watched reviews: active error hides the stale 已回退官网 note from th
   assert.match(okUi.html(), /千牛登录失效，已改用淘宝官网采集/);
 });
 
-test("watched reviews: unbound optional banner describes capability, never claims already collected", async () => {
+test("watched reviews: unbound shop has no binding controls or false collection claim", async () => {
   const ui = app({
     interactiveDom: true,
     watched: [{ item_id: "1001", title: "主推商品A", alias: "A款" }],
@@ -3427,8 +3433,8 @@ test("watched reviews: unbound optional banner describes capability, never claim
   ui.state.tab = "watched_reviews";
   await ui.renderWatchedReviews();
   const html = ui.html();
-  assert.match(html, /class="reviews-bind-banner is-optional"/);
-  assert.match(html, /可按本店关注的商品从淘宝官网采集/);
+  assert.doesNotMatch(html, /reviews-bind-banner|reviewsBindingInfo|去采集中心配置千牛/);
+  assert.match(html, /立即刷新评价/);
   assert.doesNotMatch(html, /已按本店启用的关注商品/);
   assert.doesNotMatch(html, /已采集/);
 });
@@ -4977,11 +4983,94 @@ test("account check panel separates browsers, escapes labels and hides evidence 
   }};
   const panel = ui.platformCheckPanel(snapshot, "测试店", links);
   assert.equal(panel.match(/data-platform-check=/g).length, 4);
-  assert.match(panel, /千牛 ↗[\s\S]*需重新登录[\s\S]*Edge 146 · 取数桥/);
-  assert.match(panel, /淘宝官网 ↗[\s\S]*Chrome 158 · 取数桥/);
+  for (const key of Object.keys(links)) {
+    const tile = panel.match(new RegExp(`<a [^>]*data-platform-check="${key}"[^>]*>[\\s\\S]*?</a>`))?.[0];
+    assert.ok(tile?.includes(`href="${links[key]}"`));
+    const icon = key === "taobao" ? "taobao.ico" : key + ".png";
+    assert.ok(tile.includes(`src="/icons/${icon}"`));
+    assert.ok(fs.statSync(path.join(__dirname, "../web/icons", icon)).size > 0);
+  }
+  assert.match(panel, /千牛[\s\S]*需重新登录[\s\S]*Edge 146 · 取数桥/);
+  assert.match(panel, /淘宝官网[\s\S]*Chrome 158 · 取数桥/);
   assert.match(panel, /Chrome · 直读/);
   assert.doesNotMatch(panel, /<script>/);
   const empty = ui.platformCheckPanel(snapshot, "另一家店", links);
   assert.doesNotMatch(empty, /Chrome|Edge|登录有效/);
   assert.equal(empty.match(/>待检测</g).length, 4);
+});
+
+test("only the tested shop card owns the four platform checks and shared login", async () => {
+  const stamp = "2026-12-17T13:45:21+08:00";
+  const platform = { ok: true, summary: "登录有效", browser: "Chrome 159", method: "取数桥", checked_at: stamp };
+  const last = {
+    current_uid: "123", current_account: "当前店", current_logged_in: true, tested_account: { uid: "123" },
+    saved_accounts: [{ name: "缓存店", uid: "456" }, { name: "当前店", uid: "123", active: true }],
+    platform_checks: { shop: "当前店", checked_at: stamp, platforms: {
+      alimama: platform, sycm: platform, qianniu: platform, taobao: platform,
+    } },
+  };
+  const info = {
+    current_platform: "macos", profiles: { macos: { mode: "extension" } },
+    platforms_meta: { macos: { name: "macOS" } }, last_check: last,
+    connections: {}, managed_browser: {}, builtin_browser: {},
+    login_recovery: { enabled: true, shop: "当前店" },
+  };
+  const ui = app({ interactiveDom: true, fetchOverride: ({endpoint}) => ({
+    ok: true, status: 200, json: async () => endpoint === "/api/auth/config" ? info : null,
+  }) });
+  ui.state.tab = "auth";
+  ui.state.shop = "当前店";
+  await ui.renderAuth();
+  const html = ui.node("viewRoot").innerHTML;
+  const cards = html.match(/<article class="[^"]*auth-account[^"]*">[\s\S]*?<\/article>/g);
+  assert.equal(cards.length, 2);
+  assert.doesNotMatch(cards[0], /data-platform-check|Chrome 159|data-auth-action="shared"/);
+  assert.equal(cards[1].match(/data-platform-check=/g).length, 4);
+  assert.equal(cards[1].match(/Chrome 159 · 取数桥/g).length, 1);
+  assert.match(cards[1], /上次检测 .*13:45/);
+  assert.match(cards[1], /data-auth-action="shared"/);
+  assert.doesNotMatch(cards[1], /auth-account-platforms/);
+  assert.equal(html.match(/auth-platform-panel/g).length, 1);
+  assert.doesNotMatch(html, /authQianniuBtn|reviewBindDialog/);
+  info.connections.sycm = { ok: false, category: "login", checked_at: "2026-12-17T14:20:00+08:00" };
+  await ui.renderAuth();
+  assert.match(ui.node("viewRoot").innerHTML, /data-platform-check="sycm"[\s\S]*?>登录失效</);
+  ui.state.shop = "另一店";
+  await ui.renderAuth();
+  assert.doesNotMatch(ui.node("viewRoot").innerHTML, /data-platform-check|Chrome 159/);
+  ui.state.shop = "当前店";
+  last.tested_account.uid = "456";
+  await ui.renderAuth();
+  assert.doesNotMatch(ui.node("viewRoot").innerHTML, /data-platform-check|Chrome 159/);
+});
+
+test("system tabs show saved four-platform history without borrowing local actions or status", async () => {
+  const profiles = { macos: { mode: "extension" }, windows: { mode: "extension" }, linux: { mode: "extension" } };
+  const info = {
+    current_platform: "macos", profiles, platforms_meta: { macos: {name:"Mac"}, windows: {name:"Windows"}, linux: {name:"NAS"} },
+    connections: {}, managed_browser: {}, builtin_browser: {},
+    login_recovery: { enabled: true, shop: "本机店" },
+    platform_history: { windows: { shop: "另端店", checked_at: "2026-12-17T13:45:21+08:00",
+      platforms: Object.fromEntries(["qianniu","taobao","sycm","alimama"].map(key =>
+        [key, { ok: true, summary: "登录有效", browser: "Edge 152", method: "取数桥" }])) } },
+  };
+  const ui = app({ interactiveDom: true, fetchOverride: ({endpoint}) => ({
+    ok: true, status: 200, json: async () => endpoint === "/api/auth/config" ? info : null,
+  }) });
+  ui.state.tab = "auth";
+  ui.state.shop = "本机店";
+  await ui.renderAuth();
+  const view = ui.node("viewRoot");
+  const select = (system) => view.querySelector('[data-platform="' + system + '"]').onclick();
+  assert.doesNotMatch(view.innerHTML, /Edge 152/);
+  await select("windows");
+  assert.match(view.innerHTML, /另端店/);
+  assert.match(view.innerHTML, /Edge 152 · 取数桥/);
+  assert.equal(view.innerHTML.match(/data-platform-check=/g).length, 4);
+  assert.doesNotMatch(view.innerHTML, /<a class="auth-platform"|data-auth-action="shared"/);
+  await select("linux");
+  assert.doesNotMatch(view.innerHTML, /另端店|Edge 152|data-platform-check|data-auth-action="shared"/);
+  await select("macos");
+  assert.doesNotMatch(view.innerHTML, /Edge 152/);
+  assert.match(view.innerHTML, /data-auth-action="shared"/);
 });

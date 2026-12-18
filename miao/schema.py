@@ -536,6 +536,50 @@ def _ensure_review_product_context(conn: sqlite3.Connection) -> None:
     _run_schema(conn, REVIEW_PRODUCT_CONTEXT_SCHEMA)
 
 
+def _ensure_device_state(conn: sqlite3.Connection) -> None:
+    """Assign legacy browser evidence to one OS, never clone it to other devices."""
+    from . import auth
+
+    if "platform" in _columns(conn, "review_shop_bindings"):
+        return
+
+    def origin(key, default):
+        row = conn.execute("SELECT value_json FROM miao_settings WHERE key=?", (key,)).fetchone()
+        try:
+            data = json.loads(row[0]) if row else {}
+        except (ValueError, TypeError):
+            return default
+        tag = data.get("platform") if isinstance(data, dict) else None
+        return tag if tag in auth.SUPPORTED_PLATFORMS else default
+
+    owner = origin("auth_last_check", auth.current_platform())
+    assert owner in auth.SUPPORTED_PLATFORMS
+    conn.execute("ALTER TABLE review_shop_bindings RENAME TO review_shop_bindings_legacy")
+    conn.execute(f"""
+        CREATE TABLE review_shop_bindings (
+            platform TEXT NOT NULL DEFAULT '{owner}' CHECK(platform IN ('macos', 'windows', 'linux')),
+            shop TEXT NOT NULL,
+            tenant_id TEXT,
+            instance_id TEXT NOT NULL,
+            uid TEXT,
+            PRIMARY KEY (platform, shop),
+            UNIQUE (platform, tenant_id),
+            CHECK ((tenant_id IS NULL) <> (uid IS NULL))
+        ) WITHOUT ROWID
+    """)
+    conn.execute("""INSERT INTO review_shop_bindings(platform, shop, tenant_id, instance_id, uid)
+                    SELECT ?, shop, tenant_id, instance_id, uid FROM review_shop_bindings_legacy""", (owner,))
+    conn.execute("DROP TABLE review_shop_bindings_legacy")
+    for key in auth.DEVICE_SETTINGS:
+        target = origin(key, owner) if key.startswith("auth_collection_") else owner
+        conn.execute("UPDATE miao_settings SET key=? WHERE key=?", (auth.device_key(key, target), key))
+    conn.execute("ALTER TABLE review_sync_state ADD COLUMN device_pauses TEXT")
+    for shop, reason, at in conn.execute(
+            "SELECT shop, paused_reason, paused_at FROM review_sync_state WHERE paused_reason IS NOT NULL").fetchall():
+        conn.execute("UPDATE review_sync_state SET device_pauses=? WHERE shop=?",
+                     (json.dumps({owner: [reason, at]}), shop))
+
+
 def ensure_miao_schema(conn: sqlite3.Connection) -> None:
     """Initialize or upgrade the warehouse in a single durable transaction."""
     version = conn.execute("PRAGMA user_version").fetchone()[0]
@@ -546,10 +590,12 @@ def ensure_miao_schema(conn: sqlite3.Connection) -> None:
         missing = {"taobao_cursor", "last_error_source", "interval_minutes"} - _columns(conn, "review_sync_state")
         review_missing = {"alias_feed_id", "is_default", "alert_hold"} - _columns(conn, "watched_reviews")
         exclusions_missing = not _table_exists(conn, "review_order_exclusions")
+        device_missing = "platform" not in _columns(conn, "review_shop_bindings")
         product_context_missing = not _table_exists(conn, "review_product_context")
-        if missing or review_missing or exclusions_missing or product_context_missing:
+        if missing or device_missing or review_missing or exclusions_missing or product_context_missing:
             with immediate_transaction(conn):
                 _ensure_review_columns(conn)
+                _ensure_device_state(conn)
                 if exclusions_missing:
                     _ensure_review_exclusions(conn)
                 if product_context_missing:
@@ -594,6 +640,7 @@ def ensure_miao_schema(conn: sqlite3.Connection) -> None:
         conn.execute("PRAGMA user_version=7")
         _ensure_review_exclusions(conn)
         _ensure_review_product_context(conn)
+        _ensure_device_state(conn)
 
 
 def _migrate_initial(conn: sqlite3.Connection) -> None:
