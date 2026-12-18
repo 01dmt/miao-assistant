@@ -1,11 +1,11 @@
 {
-  "version": "1.0.42",
-  "released_at": "2026-12-15",
-  "notes": "评价页新增「✨ AI 补识别」，可直接分批补判首次同步的旧评和识别失败的待识别评价，无需调用千牛取数桥。基线旧评和已超出推送时限的评价只更新分类，不补发历史通知。",
+  "version": "1.0.43",
+  "released_at": "2026-12-18",
+  "notes": "支持万相台、生意参谋、千牛、淘宝官网共用登录，按系统保存检测记录，登录失效暂停队列并尝试恢复。新增评价双源采集、订单排除和商品优劣势。Windows 绿色版更新后请在实际取数的浏览器中重新加载取数桥至 0.10.3，再到「账号与连接」一键检测。",
   "repo": "01dmt/miao-assistant",
   "branch": "main",
-  "components_rev": "2026-12-08-1",
-  "components_zip_url": "https://github.com/01dmt/miao-assistant/releases/download/v1.0.36/miao-components-v1.0.36.zip",
+  "components_rev": "2026-12-18-1",
+  "components_zip_url": "https://github.com/01dmt/miao-assistant/releases/download/v1.0.43/miao-components-v1.0.43.zip",
   "mirrors": [
     "https://ghfast.top/",
     "https://gh-proxy.com/"

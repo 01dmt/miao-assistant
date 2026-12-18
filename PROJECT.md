@@ -8,10 +8,10 @@
   - 广告成交统一区分万相台「直接成交笔数 (`alipayDirNum`)」与总归因成交，搜索渠道默认聚焦「手淘搜索-商品及其他」。
 - **技术栈**：核心查询、采集调度、本地 Web 服务均使用 Python 标准库 + SQLite（零重型依赖），MCP 服务复用同一套语义查询层 `miao/query.py`。
 
-## 当前基线（截至 v1.0.42）
+## 当前基线（截至 v1.0.43）
 
-- **版本**：`version.json` = `1.0.42`；发布由 `./scripts/publish.sh <版本> "<说明>" --push` 打 tag 并推送 `01dmt/miao-assistant`。
-- **数据库**：`miao/schema.py` 的 `SCHEMA_VERSION = 6`，服务启动时自动迁移。
+- 当前版本为 `1.0.43`。更新器读取 `main` 的 `version.json`。若包含新版组件，先上传对应版本的组件包并验证下载，再推送版本号。发布脚本不会自动创建 Git 标签。
+- **数据库**：`miao/schema.py` 的 `SCHEMA_VERSION = 7`，服务启动时自动迁移。
 - **生产库保持 `delete` 模式，不强开 WAL**：Unraid NAS 的 `/mnt/user/appdata` 位于 `fuse.shfs`，容器内 SQLite 为 `3.46.1`，既不满足「数据库与全部读写进程同机本地文件系统」，也不满足 WAL-reset 修复版本要求，因此 NAS 上不设 `MIAO_SQLITE_LOCAL_STORAGE`、不切 WAL（见下方「SQLite 与采集账号绑定」）。
 - **Mac 测试端 LaunchAgent**：`~/Library/LaunchAgents/com.miao.assistant.server.plist` 必须同时设置 `MIAO_ENABLE_HOURLY_SCHEDULER=0`、`MIAO_ENABLE_DAILY_SCHEDULER=0`、`MIAO_ENABLE_BACKUP=0`；另外 `sys.platform == "darwin"` 时评价自动调度（`MIAO_ENABLE_REVIEW_SCHEDULER`）强制关闭，防止与 NAS 生产端重复采集与重复通知。
 
@@ -22,6 +22,12 @@
   - 开发调试采集功能时仅按需手动触发单次采集，不启用无人值守定时跑数。
 - **Unraid NAS（`codex-unraid` / `10.10.10.3`）**：作为 24 小时生产端，目录 `/mnt/user/appdata/miao-assistant`，运行 `miao-chromium`（`:4321` HTTPS）+ `miao-assistant`（`:4320`），承担整点采集、09:05/12:05 自动日结与 Bark 推送。
 - **发布流程**：新功能先在 Mac 本地测试验证通过后，再通过 `./scripts/publish.sh <版本> "<说明>" --push` 发布给共享朋友，并通过 `./scripts/deploy_nas.sh`（或在 NAS 网页点「一键更新」）上线到 NAS 生产端（严格不覆盖 NAS `data/`）。`deploy_nas.sh` 同时把 `../alimama/extension/unpacked` 同步到 NAS 的取数桥扩展目录，扩展升级后需在 NAS Chrome 里重新加载取数桥。
+
+### Windows 绿色版升级到 1.0.43
+
+- 备份 `miao-assistant/data`，待队列空闲后点击更新并重启服务。保留同级的 `alimama`、`sycm-cli` 和 `runtime` 目录。更新程序跳过带有 `.git` 的组件目录。
+- 组件包同时更新两个工具的 `extension/unpacked`。在实际采集的 Chrome 或 Edge 配置里重新加载已安装的取数桥，确认版本为 `0.10.3`，再到「账号与连接」检测。外部复制的扩展目录需单独更新。需要四平台共用登录时先配置千牛并核对店铺，再开启共享登录。
+- 自动评价采集需要服务进程启用 `MIAO_ENABLE_REVIEW_SCHEDULER=1`，且未关闭小时调度。仅在一个采集端启用，另需打开店铺自动监控并在通知渠道订阅「评价待审提醒」。
 
 ## SQLite 与采集账号绑定
 
@@ -39,7 +45,7 @@
 - **明确不做（已决定，勿反复提）**：小时报暂不做 CSV 导出；局域网内安全加固（NAS `MIAO_PASSWORD`、端口鉴权等）暂缓；应用内热备只落 `data/backups/`，不写宿主机备份脚本、不做异地备份。
 - **指标口径**：总 ROI = 各渠道付费归因成交额合计 ÷ 推广花费合计；渠道 ROI = 该渠道付费归因成交额 ÷ 该渠道推广花费；费比 = 推广花费 ÷ 商品支付金额（百分比）。详见 `docs/product/miao-product-map.md`。
 
-## 评价监控（v1.0.39 ~ v1.0.42）
+## 评价监控（v1.0.39 ~ v1.0.43）
 
 - 「账号与连接 → 一键检测」调用 `POST /api/auth/check`，可传当前 `shop`。返回的 `platform_checks` 单独记录四个平台的检测时间、结果、浏览器与取数方式，旧的顶层 `ready` 仍用于万相台和生意参谋。千牛在已绑定实例读取一次评价首页，淘宝官网用一个启用的关注商品验证首页，缺少绑定或商品时给出对应提示。各项串行执行，检测不保存评价。页面刷新只展示上次结果，切换账号或本机连接设置后需重新检测。浏览器名称来自取数桥回报或直读 Chrome 配置，未能确认时不猜测。看板不读取保存的密码或代为提交登录表单。
 - macOS、Windows 和 Linux/NAS 各保存一份账号配置、千牛浏览器实例、四平台检测记录和登录暂停状态。账号页切到其他系统时只能预览本数据库中该系统的历史检测结果，登录、验证和开启共享登录需在对应系统完成。各端不会同步浏览器密码或 Cookie。更换浏览器只清除该端当前店铺的检测展示，修改连接配置只使目标系统的检测结果失效。
