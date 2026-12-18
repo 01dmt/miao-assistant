@@ -36,24 +36,24 @@ class ReviewTransportTests(unittest.TestCase):
         return bridge, review_bridge._Transport(bridge, BINDING, token_launch)
 
     def test_form_and_known_mtop_signature(self):
-        job = review_bridge._list_job(2, "sampleToken", "1730000000000")
+        job = review_bridge._list_job(1, "sampleToken", "1730000000000")
         url = urlsplit(job["url"])
         self.assertEqual((url.scheme, url.netloc, url.path), (
             "https", "h5api.m.taobao.com", "/h5/mtop.rm.sellercenter.list.data.pc/1.0/",
         ))
         self.assertEqual(parse_qs(url.query), {
             "jsv": ["2.7.2"], "appKey": ["12574478"], "t": ["1730000000000"],
-            "sign": ["594a444ab2e3a0062dd2143326f3a2e2"], "api": ["mtop.rm.sellercenter.list.data.pc"],
+            "sign": ["c9e14ebe770b01efffeb9d52566526c1"], "api": ["mtop.rm.sellercenter.list.data.pc"],
             "v": ["1.0"], "type": ["originaljson"], "dataType": ["json"],
         })
         form = parse_qs(job["body"])
         self.assertEqual(list(form), ["data"])
         self.assertEqual(json.loads(form["data"][0]), {
-            "jsonBody": '{"pageType":"rateWait4PC","pagination":{"current":2,"pageSize":20}}',
+            "jsonBody": '{"pageType":"rateWait4PC","pagination":{"current":1,"pageSize":20}}',
         })
         self.assertEqual({k: job[k] for k in ("launch", "method", "form", "noRetry")},
                          {"launch": review_bridge._QN, "method": "POST", "form": True, "noRetry": True})
-        for invalid in (0, 4, True, "1"):
+        for invalid in (0, 2, 4, True, "1"):
             with self.assertRaises(ValueError):
                 review_bridge._list_job(invalid, "sampleToken", "1730000000000")
 
@@ -206,7 +206,7 @@ class ReviewTransportTests(unittest.TestCase):
         bridge, transport = self.transport(EMPTY_TOKEN, bootstrap, TOKEN, result(), EMPTY_TOKEN)
         transport.page(1)
         with self.assertRaisesRegex(reviews.ReviewFailure, "^login$"):
-            transport.page(2)
+            transport.page(1)
         self.assertEqual([call.args[0].get("method") for call in bridge.submit.call_args_list],
                          [None, "POST", None, "POST", None])
 

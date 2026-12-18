@@ -21,7 +21,7 @@ import sys
 import threading
 import time
 from typing import Any, Callable
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlparse, urlsplit
 from urllib.request import urlopen
 import uuid
 import webbrowser
@@ -30,7 +30,10 @@ from .collection_lock import (
     CollectionBusy, collection_is_busy, collection_lock,
 )
 from .db import initialize_journal, local_storage_confirmed, read_connection, write_connection
-from . import ab_test, ai, auth, backup, browser, collector, db, notify, query as mq, reviews, sysops, tray, updater
+from . import (
+    ab_test, ai, auth, backup, browser, collector, db, login_recovery, notify, query as mq, review_exclusions,
+    review_product_context, reviews, sysops, tray, updater,
+)
 from .config import ALIMAMA_ROOT, CN, DEFAULT_DB, ROOT
 from .schema import ensure_miao_schema
 from .task_queue import QueueError, Task, TaskSpec, encode_summary, get_queue
@@ -245,6 +248,52 @@ def _first(qs: dict[str, list[str]], key: str, default: str | None = None) -> st
     return v if v else default
 
 
+def _reject_duplicate_json_keys(pairs):
+    """Build a JSON object while refusing duplicate keys (strict new routes only)."""
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError("请求包含重复字段")
+        obj[key] = value
+    return obj
+
+
+def _same_origin_write(headers) -> bool:
+    """Reject cross-origin browser writes on the review exclusion POST route.
+
+    Browsers attach ``Origin`` to POST requests and ``Sec-Fetch-Site`` to modern
+    requests.  A present but mismatched origin (or ``Origin: null``) is refused;
+    clients without those headers (CLI/tests) remain compatible.  Other POST
+    routes keep their existing behavior unchanged.
+    """
+    site = (headers.get("Sec-Fetch-Site") or "").strip().lower()
+    if site and site not in ("same-origin", "none"):
+        return False
+    origin = headers.get("Origin")
+    if origin is None:
+        return True
+    origin = origin.strip()
+    if not origin or origin.lower() == "null":
+        return False
+    host_header = (headers.get("Host") or "").strip()
+    if not host_header:
+        return False
+    try:
+        origin_parts = urlsplit(origin)
+        host_parts = urlsplit(f"//{host_header}")
+        if origin_parts.scheme not in ("http", "https") or not origin_parts.hostname:
+            return False
+        if not host_parts.hostname or origin_parts.hostname.lower() != host_parts.hostname.lower():
+            return False
+        origin_port = origin_parts.port or (443 if origin_parts.scheme == "https" else 80)
+        host_port = host_parts.port
+        if host_port is None:
+            host_port = 443 if origin_parts.scheme == "https" else 80
+        return origin_port == host_port
+    except ValueError:
+        return False
+
+
 def _int_param(qs: dict[str, list[str]], key: str, default: int) -> int:
     raw = _first(qs, key)
     if raw is None:
@@ -420,10 +469,6 @@ def _submit_review_fetch(queue, service, shop, *, slot=None, legacy=False):
 
     def prepare(task):
         slot = task.spec.slot
-        if slot is not None:
-            local = service.clock().astimezone(CN)
-            if not 25 <= local.minute <= 29 or slot != local.strftime("%Y-%m-%dT%H:25"):
-                return None
         run_id = uuid.uuid4().hex
         state = service._accept(shop, run_id, slot, expected=expected)
         if state is not None:
@@ -470,11 +515,30 @@ def _submit_review_fetch(queue, service, shop, *, slot=None, legacy=False):
     return queue.accepted_response(task)
 
 
+def _review_sync_failure_text(reason: str, source: str | None, fallback_attempted: bool) -> tuple[str, str]:
+    """暂停通知文案：按实际失败来源（千牛 / 淘宝官网）与是否真的回退过分情况，绝不张冠李戴。"""
+    what = {"login": "登录状态已失效", "risk": "遇到风控或拦截"}[reason]
+    if source == "taobao":
+        if fallback_attempted:
+            return f"千牛取数失败后已自动改用淘宝官网采集关注商品评价，但淘宝官网{what}。", \
+                   "请确认千牛与淘宝登录状态后手动采集。"
+        return f"淘宝官网采集关注商品评价时{what}。", "请确认淘宝登录状态后手动采集。"
+    if source == "qianniu":
+        return f"千牛全店评价采集{what}。", "请确认千牛登录状态与页面后手动采集。"
+    return f"评价采集{what}。", "请确认登录状态与页面后手动采集。"
+
+
 def _notify_review_sync_failure(db_path: Path, shop: str, run_id: str, reason: str) -> None:
     """Review outage entry hook. Route to the existing scene independently of hourly sync."""
-    detail = {"login": "千牛登录已失效。", "risk": "千牛返回风控或拦截。"}[reason]
+    # reason 是 SyncFailure（字符串等价于固定码），带实际失败来源与是否尝试过回退；
+    # 没有语境的旧调用按通用描述处理，不臆测是千牛还是官网失败。
+    if login_recovery.status(db_path)["paused"]:
+        return
+    detail, action = _review_sync_failure_text(
+        reason, getattr(reason, "source", None), bool(getattr(reason, "fallback_attempted", False)),
+    )
     notify.dispatch_notification(
-        db_path, "评价采集已暂停", detail + "请确认千牛页面状态后手动采集。",
+        db_path, "评价采集已暂停", detail + action,
         level="timeSensitive", event="sync_failure", scene="sync_failure",
     )
 
@@ -564,9 +628,11 @@ def make_handler(
                 with _track_inflight_fetch():
                     yield observation
 
-        def _read_json(self) -> dict:
+        def _read_json(self, *, reject_duplicate_keys: bool = False) -> dict:
             length = int(self.headers.get("Content-Length") or "0")
             raw = self.rfile.read(min(length, 131072)).decode("utf-8") if length > 0 else "{}"
+            if reject_duplicate_keys:
+                return json.loads(raw, object_pairs_hook=_reject_duplicate_json_keys)
             return json.loads(raw)
 
         def _task_control_body(self, parsed):
@@ -653,9 +719,26 @@ def make_handler(
                 if path == "/api/tasks/detail":
                     self._send_json(queue.detail())
                     return
+                if path == "/api/reviews/exclusions":
+                    try:
+                        args = parse_qs(parsed.query, keep_blank_values=True, errors="strict", max_num_fields=1)
+                        self._send_json(review_exclusions.list_exclusions(db_path, args))
+                    except ValueError as exc:
+                        self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                    return
+                if path == "/api/reviews/product-context":
+                    try:
+                        # GET 仅允许 shop / item_id 各出现一次；重复、缺失、多余或乱码参数一律 400。
+                        args = parse_qs(parsed.query, keep_blank_values=True, errors="strict", max_num_fields=2)
+                        self._send_json(review_product_context.get_product_context(db_path, args))
+                    except ValueError as exc:
+                        self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                    return
                 if path in ("/api/reviews", "/api/reviews/config"):
                     try:
-                        review_args = parse_qs(parsed.query, keep_blank_values=True, errors="strict", max_num_fields=6)
+                        # 评价列表 GET 的 7 个允许参数：shop / item_id / filter / handled / limit / cursor / hide_default。
+                        review_args = parse_qs(parsed.query, keep_blank_values=True, errors="strict",
+                                               max_num_fields=7 if path == "/api/reviews" else 6)
                         if path == "/api/reviews/config":
                             fields = reviews.query_fields(review_args, {"shop"})
                             self._send_json(reviews.get_config(db_path, fields["shop"]))
@@ -702,6 +785,8 @@ def make_handler(
                         "platforms_meta": auth.PLATFORMS_META,
                         **auth.get_auth_snapshot(db_path),
                         "account_checks": auth.get_account_checks(db_path),
+                        "login_recovery": login_recovery.status(db_path),
+                        "platform_history": auth.platform_history(db_path),
                         "extension_path": str(ALIMAMA_ROOT / "extension" / "unpacked"),
                         "builtin_browser": auth.get_builtin_browser_info(db_path),
                         "managed_browser": browser.get_manager().get_status(db_path, include_memory=True),
@@ -1041,10 +1126,17 @@ def make_handler(
                     self._send_json(result, 202 if action in {"cancel", "skip", "retry"} else 200)
                     return
                 if path in ("/api/reviews/fetch", "/api/reviews/handle", "/api/reviews/handle_all", "/api/reviews/config",
-                            "/api/reviews/bind", "/api/reviews/bind/probe", "/api/reviews/reclassify"):
+                            "/api/reviews/bind", "/api/reviews/bind/probe", "/api/reviews/reclassify",
+                            "/api/reviews/exclusions", "/api/reviews/product-context"):
+                    if (path in ("/api/reviews/exclusions", "/api/reviews/product-context")
+                            and not _same_origin_write(self.headers)):
+                        self._send_json({"error": "跨源写请求被拒绝"}, HTTPStatus.FORBIDDEN)
+                        return
                     if parsed.query or not 0 < int(self.headers.get("Content-Length") or "0") <= 131072:
                         raise ValueError("无效的评价请求")
-                    body = self._read_json()
+                    body = self._read_json(
+                        reject_duplicate_keys=path == "/api/reviews/product-context"
+                    )
                     if path == "/api/reviews/fetch":
                         fields = reviews.body_fields(body, {"shop"})
                         self._send_json(_submit_review_fetch(queue, review_service, fields["shop"], legacy=not queue_mode),
@@ -1063,6 +1155,13 @@ def make_handler(
                     elif path == "/api/reviews/reclassify":
                         self._send_json(_submit_review_ai(queue, review_service, body=body, legacy=not queue_mode),
                                         HTTPStatus.ACCEPTED if queue_mode else HTTPStatus.OK)
+                    elif path == "/api/reviews/exclusions":
+                        self._send_json(review_exclusions.update_exclusions(db_path, body))
+                    elif path == "/api/reviews/product-context":
+                        self._send_json(review_product_context.update_product_context(db_path, body))
+                    elif isinstance(body, dict) and "interval_minutes" in body:
+                        fields = reviews.body_fields(body, {"shop", "interval_minutes"})
+                        self._send_json(reviews.set_interval(db_path, **fields))
                     else:
                         fields = reviews.body_fields(body, {"shop", "enabled"})
                         self._send_json(reviews.set_config(db_path, **fields))
@@ -1238,8 +1337,16 @@ def make_handler(
                         "builtin_browser": auth.get_builtin_browser_info(db_path),
                         "connections": auth.get_auth_connections(db_path),
                     })
-                elif path == "/api/auth/check":
-                    self._send_json(auth.check_auth_status(db_path))
+                elif path in ("/api/auth/check", "/api/auth/shared-login"):
+                    if not _same_origin_write(self.headers):
+                        self._send_json({"error": "跨源写请求被拒绝"}, HTTPStatus.FORBIDDEN)
+                        return
+                    if path == "/api/auth/shared-login":
+                        result = login_recovery.configure(db_path, body.get("shop"), body.get("enabled"))
+                    else:
+                        result = auth.check_auth_status(db_path, shop=body.get("shop", ""))
+                    queue.pump()
+                    self._send_json(result)
                 elif path == "/api/auth/account":
                     self._send_json(auth.manage_account(db_path, str(body.get("action") or ""), str(body.get("name") or "")))
                 elif path == "/api/browser/config":
@@ -1382,7 +1489,9 @@ def make_handler(
             except reviews.ReviewNotFound as exc:
                 self._send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
             except reviews.BindingRequired as exc:
-                self._send_json({"error": str(exc), "code": exc.code, "shop": exc.shop}, HTTPStatus.CONFLICT)
+                # taobao_available=False：没绑定千牛、也没有可走官网的关注商品（前端据此才弹绑定）。
+                self._send_json({"error": str(exc), "code": exc.code, "shop": exc.shop,
+                                 "taobao_available": False}, HTTPStatus.CONFLICT)
             except reviews.BindingRefused as exc:
                 self._send_json(exc.payload, HTTPStatus.CONFLICT)
             except reviews.ReclassifyRefused as exc:

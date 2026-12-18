@@ -38,6 +38,22 @@ class QueueTest(unittest.TestCase):
         return self.queue.control(action, {"epoch": self.queue.epoch,
                                            "request_id": str(next(self.requests)), **kwargs})
 
+    def test_review_queue_keeps_only_one_refresh_per_shop(self):
+        self.control("pause")
+        calls = []
+        def submit(shop, slot=None):
+            spec = TaskSpec("review_fetch", "schedule" if slot else "ui", "reviews", shop, slot=slot)
+            return self.queue.submit(spec, lambda task: calls.append(task.spec.shop))
+        first = submit("a")
+        for n in range(15):
+            self.assertIs(submit("a", str(n)), first)
+            self.assertIs(submit("a"), first)
+        submit("b", "1")
+        self.assertEqual(self.queue.summary()["queued_count"], 2)
+        with patch("miao.task_queue.threading.Thread", InlineThread):
+            self.control("resume")
+        self.assertEqual(calls, ["a", "b"])
+
     def test_registry_fifo_concurrent_admission(self):
         self.assertIs(get_queue(self.path), get_queue(self.path.parent / "." / self.path.name))
         self.control("pause")

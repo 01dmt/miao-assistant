@@ -64,6 +64,40 @@ class HttpHarness(unittest.TestCase):
         })
 
 class TaskHttpTest(HttpHarness):
+    def test_review_fetch_queues_text_classification_even_when_monitoring_off(self):
+        from tests.test_review_ai_triage import MockTransport, row, with_media
+        from miao import schema
+        from miao.db import write_connection
+
+        transport = MockTransport()
+        self.service.transport_factory = transport.open
+        with write_connection(self.path) as conn:
+            schema.ensure_miao_schema(conn)
+            conn.execute("INSERT INTO watched_items(shop,item_id,enabled,added_at) VALUES('A','1001',1,'2025-01-01')")
+        reviews.bind_shop(self.path, shop="A", tenant_id="tenant-a", instance_id="chrome-a")
+        transport.load([[row("plain", content="挺好"), with_media(row("pic", content="拉链坏了")),
+                         with_media(row("good", content="合适")), row("default", content="该用户未填写评价内容")]])
+
+        def classify(_db, texts, _runtime):
+            return {i: "non_positive" if text == "拉链坏了" else "positive" for i, text in enumerate(texts)}
+
+        with patch.object(ai, "get_review_sentiment_runtime", return_value={"ai_ready": True, "effective_model": "test"}), \
+                patch.object(ai, "classify_review_sentiment", side_effect=classify) as model:
+            status, _, result = self.request("/api/reviews/fetch", {"shop": "A"}, mode=True)
+            self.assertEqual(status, 202)
+            deadline = time.monotonic() + 5
+            while self.queue.summary()["terminal_seq"] < 2 and time.monotonic() < deadline:
+                time.sleep(.01)
+            self.assertEqual(self.queue.summary()["terminal_seq"], 2)
+            child = next(t for t in self.queue.detail()["recent"] if t["kind"] == "review_ai")
+            self.assertEqual((child["parent_id"], child["state"]), (result["task_id"], "done"))
+            model.assert_called_once()
+            self.assertCountEqual(model.call_args.args[1], ["挺好", "拉链坏了", "合适"])
+        page = self.request("/api/reviews?shop=A&limit=1")[2]
+        self.assertEqual(page["items"][0]["feed_id"], "pic")
+        self.assertEqual(page["counts"]["unhandled_media_review"], 1)
+        self.assertEqual(page["counts"]["unhandled_default"], 1)
+
     def test_dismiss_failure_controls_and_snapshot_boundary(self):
         with self.queue.observe("sku") as first:
             first.fail("第一项失败")
@@ -177,6 +211,61 @@ class TaskHttpTest(HttpHarness):
         self.assertTrue(server.try_begin_restart(self.path, now=datetime(2026, 12, 16, 8, 20, tzinfo=CN))[0])
         self.assertEqual(self.request("/api/sync/trigger", {})[2]["code"], "restarting")
         self.assertEqual(self.request("/api/sku/fetch", {"item_id": "1"})[0], 503)
+
+    def test_queued_monitor_rechecks_interval_and_disable_before_dispatch(self):
+        from datetime import timedelta
+        with sqlite3.connect(self.path) as conn:
+            conn.execute("INSERT INTO watched_items(shop,item_id,enabled,added_at) VALUES ('A','1001',1,?)",
+                         (datetime.now(CN).isoformat(),))
+        reviews.set_config(self.path, "A", True)
+        reviews.set_interval(self.path, "A", 11)
+        now = datetime.now(CN) + timedelta(minutes=12)
+        self.service.clock = lambda: now
+        def tick():
+            self.service.scheduler_tick(now, submit=lambda shop, slot: server._submit_review_fetch(
+                self.queue, self.service, shop, slot=slot))
+        self.control("pause")
+        tick()
+        tick()
+        self.assertEqual(len(self.queue.waiting), 1)
+        task = self.queue.waiting[0]
+        reviews.set_config(self.path, "A", False)
+        with patch("miao.review_taobao.scan_taobao") as scan:
+            self.control("resume")
+            self.assertTrue(task.completion.wait(4))
+            self.assertIsNone(task.error)
+            scan.assert_not_called()
+        self.assertIsNone(reviews.get_config(self.path, "A")["last_run_id"])
+        reviews.set_config(self.path, "A", True)
+        now += timedelta(minutes=12)
+        self.control("pause")
+        tick()
+        task = self.queue.waiting[0]
+        with patch("miao.review_taobao.scan_taobao", return_value=reviews.Scan(
+                "complete", [], [], True, empty_items=("1001",))) as scan:
+            self.control("resume")
+            self.assertTrue(task.completion.wait(4))
+            tick()
+            scan.assert_called_once()
+        self.assertEqual(reviews.get_config(self.path, "A")["status"], "ok")
+
+    def test_queued_taobao_without_seller_binding(self):
+        with sqlite3.connect(self.path) as conn:
+            conn.execute("INSERT INTO watched_items(shop,item_id,enabled,added_at) VALUES ('A','1001',1,?)",
+                         (datetime.now(CN).isoformat(),))
+        self.control("pause")
+        with patch("miao.review_taobao.scan_taobao", return_value=reviews.Scan(
+                "complete", [], [], True, empty_items=("1001",))) as scan:
+            status, _, result = self.request("/api/reviews/fetch", {"shop":"A"}, mode=True)
+            self.assertEqual(status, 202)
+            with self.queue.lock:
+                task = self.queue.waiting[0]
+            self.assertEqual(result["task_id"], task.id)
+            self.control("resume")
+            self.assertTrue(task.completion.wait(4))
+            scan.assert_called_once_with(["1001"], instance_id=None)
+            config = self.request("/api/reviews/config?shop=A")[2]
+            self.assertEqual((config["last_source"], config["status"], config["bound"]), ("taobao", "ok", False))
 
     def test_review_submission_modes(self):
         self.assertEqual(self.request("/api/reviews/fetch", {"shop": "A"}, mode=True)[0], 409)

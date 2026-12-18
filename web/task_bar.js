@@ -219,7 +219,7 @@
     optional(summaryNodes.status, status);
     optional(summaryNodes.name, current?.name || (active && !s.paused && !s.blocked ? "等待派发" : ""));
     const currentStage = stage(current);
-    optional(summaryNodes.stage, s?.blocked === "collection_busy" && !current?.intent ? "等待采集锁" :
+    optional(summaryNodes.stage, s?.blocked === "login" ? "等待账号验证" : s?.blocked === "collection_busy" && !current?.intent ? "等待采集锁" :
       [currentStage, current?.state === "observed" ? "单品 · 只读" : ""].filter(Boolean).join(" · "));
     progress(summaryNodes, current);
     optional(summaryNodes.count, active || s?.paused ? `等待 ${s.queued_count}` : "");
@@ -253,7 +253,7 @@
     set(clearCompleted, "disabled", locked || !d?.recent.some((task) => task.resolved || !isFailure(task)));
 
     optional(note, snapshot.offline ? "连接中断，正在重试" : !d ? "正在读取任务详情..." :
-      d.blocked === "collection_busy" ? "等待采集锁" : "");
+      d.blocked === "login" ? "请到账号与连接完成验证" : d.blocked === "collection_busy" ? "等待采集锁" : "");
     optional(error, snapshot.detailError);
     for (const group of [running, waiting, recent]) set(group.root, "hidden", !d);
     set(runningHelp, "hidden", !d?.running.some((task) => task.state !== "observed"));

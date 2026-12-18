@@ -717,6 +717,34 @@ test("one terminal notification fires once per growth even when several tasks fi
   assert.equal(terminal.length, 2);
 });
 
+test("terminal event detail carries last.kind for review_ai/review_fetch so the review page can auto-refresh", async () => {
+  const { store, requests, terminal, drain, tick } = setup();
+  store.start();
+  requests[0].reply(summary({ rev: 1, terminal_seq: 0, running_count: 1, current: runningTask() }));
+  await drain();
+  await tick(1000);
+  // Manual AI 补识别 finished in the Mac async queue: last.kind = review_ai, state = done.
+  requests.at(-1).reply(summary({
+    rev: 2, terminal_seq: 1, running_count: 0,
+    last_terminal: { id: "ai", kind: "review_ai", state: "done", name: "评价补识别", ended_at: 2 },
+  }));
+  await drain();
+  assert.equal(terminal.length, 1);
+  assert.equal(terminal[0].last.kind, "review_ai");
+  assert.equal(terminal[0].last.state, "done");
+  // Collection finished and its auto AI (after_collection) also finished between two polls: delta > 1 while
+  // last_terminal only names the most recent one; the app then consults the detail snapshot's recent list.
+  await tick(8000);
+  requests.at(-1).reply(summary({
+    rev: 3, terminal_seq: 3, running_count: 0,
+    last_terminal: { id: "fetch2", kind: "review_fetch", state: "done", name: "评价采集", ended_at: 3 },
+  }));
+  await drain();
+  assert.equal(terminal.length, 2);
+  assert.equal(terminal[1].delta, 2);
+  assert.equal(terminal[1].last.kind, "review_fetch");
+});
+
 test("out-of-order detail and summary responses are discarded and cannot resurrect stale state", async () => {
   const { store, requests, drain, tick } = setup();
   store.start();

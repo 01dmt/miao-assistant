@@ -18,6 +18,7 @@ from .collection_lock import (
     CollectionBusy, recover_interrupted_runs, try_acquire_collection_lock, use_collection_lease,
 )
 from .db import read_connection
+from . import login_recovery
 from .task_control import TaskCancelled, cancel_log, clean, display_text
 
 LOG = logging.getLogger(__name__)
@@ -254,7 +255,15 @@ class TaskQueue:
     def _admit(self, tasks, immediate, parallel):
         if self.closing:
             raise QueueError("restarting", 503)
+        if len(tasks) == 1 and tasks[0].spec.kind == "review_fetch" and not immediate:
+            spec = tasks[0].spec
+            for existing in (*self.active.values(), *self.waiting):
+                if existing.spec.kind == "review_fetch" and existing.spec.shop == spec.shop:
+                    # A slow bridge or paused queue must not collect a backlog of refreshes.
+                    return [], existing
         if immediate:
+            if tasks[0].spec.kind in _LEASED and login_recovery.status(self.db_path)["paused"]:
+                raise QueueError("queue_paused")
             if self.paused:
                 raise QueueError("queue_paused")
             if parallel and any(t.spec.kind == "review_ai" and t.spec.shop == tasks[0].spec.shop
@@ -382,11 +391,23 @@ class TaskQueue:
             if self.closing:
                 return
             self._admit_deferred_scan()
+            hold = login_recovery.status(self.db_path)["paused"]
+            if not hold and self.blocked == "login":
+                self.blocked = None
+                self._change()
             if self.paused or self.active or not self.waiting:
                 return
-            if self._wake is not None and self.waiting[0].spec.kind in _LEASED:
+            index = 0
+            if hold:
+                index = next((i for i, t in enumerate(self.waiting) if t.spec.kind not in _LEASED), None)
+                if index is None:
+                    if self.blocked != "login":
+                        self.blocked = "login"
+                        self._change()
+                    return
+            if self._wake is not None and self.waiting[index].spec.kind in _LEASED:
                 return
-            task = self.waiting.pop(0)
+            task = self.waiting.pop(index)
             self._start(task)
             if task.spec.kind in _LEASED:
                 self._lease_candidate = task.id
@@ -558,6 +579,28 @@ class TaskQueue:
 
     def finish(self, task, result=None, error=None, *, pump=True):
         data = result if isinstance(result, dict) else {}
+        if (isinstance(error, login_recovery.Paused) or
+                (task.spec.kind == "review_fetch" and data.get("reason") in ("login", "risk"))):
+            if login_recovery.status(self.db_path)["paused"]:
+                with self.lock:
+                    if task.id not in self.active:
+                        return
+                    requeued = not task.intent and len(self.waiting) < 100
+                    if requeued:
+                        self.active.pop(task.id)
+                        task.state = "queued"
+                        task.started_at = task.started_mono = task.run_id = None
+                        task.stage = "等待账号验证"
+                        task.commit_sealed = False
+                        if task.spec.kind == "review_fetch" and task.spec.slot:
+                            task.spec = replace(task.spec, slot=None)
+                        self.waiting.insert(0, task)
+                        self.blocked = "login"
+                        self._change(waiting=True)
+                if requeued:
+                    if pump:
+                        self.pump()
+                    return
         if isinstance(error, TaskCancelled):
             state = "skipped" if error.intent == "skip" else "cancelled"
         elif error is not None or data.get("status") == "error" or data.get("ok") is False:

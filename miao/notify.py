@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+from contextlib import ExitStack
 from datetime import datetime, timedelta
 import hashlib
 import hmac
@@ -20,6 +21,7 @@ import uuid
 from .db import immediate_transaction, read_connection, write_connection
 from . import query as mq
 from . import reviews
+from .review_exclusions import order_status_sql, shop_exclusion_lock
 from .collector import FAILURE_LABELS, PLATFORM_LABELS, _infer_shop, daily_batch_coverage
 from .config import CN, DEFAULT_DB
 from .report_metrics import calculate_paid_metrics, round_roi
@@ -924,6 +926,9 @@ _REVIEW_ORDER_RE = re.compile(r"(?<!\d)\d{16,20}(?!\d)")
 _REVIEW_RESIDUAL_RE = re.compile(r"(?<!\d)\d{11,}(?!\d)")
 BOARD_URL = "http://127.0.0.1:4320/"
 _Message = tuple[str, str, str, Optional[str]]
+# 与 reviews 模块同一份动态 SQL：已排除 / 待补单号的行不参与提醒、派发或重试。
+_REVIEW_ORDER_STATUS = order_status_sql("r")
+_REVIEW_ORDER_NORMAL = f"({_REVIEW_ORDER_STATUS}='normal')"
 
 
 def _review_window_open(detected_at: str | None) -> bool:
@@ -956,13 +961,14 @@ def _delivery_window_open(scene: str, day: str, key: str, *, review: dict[str, s
 
 def _review_window_map(conn: sqlite3.Connection, shop: str, event_key: str) -> dict[str, str]:
     """Use the latest still eligible event to decide whether a batch may be claimed."""
-    return dict(conn.execute("""
+    return dict(conn.execute(f"""
         SELECT batch_key, MAX(detected_at)
         FROM review_alert_events e
         JOIN watched_reviews r USING (shop, feed_id, rate_type)
         JOIN review_sync_state s USING (shop)
         JOIN watched_items w USING (shop, item_id)
         WHERE e.shop=? AND e.alert_reason IS NOT NULL AND e.silent_reason IS NULL
+          AND {_REVIEW_ORDER_NORMAL}
           AND r.handled_at IS NULL AND s.enabled=1 AND e.detected_at>=s.enabled_at AND w.enabled=1
           AND (batch_key=? OR EXISTS (
             SELECT 1 FROM notification_delivery d
@@ -1058,6 +1064,7 @@ def _dispatch_automatic(
                 "scene": scene, "business_date": day, "event_key": key,
             }
             claimed = False
+            claim_payload = payload
             if state in ("pending", "failed") and window_open(scene, day, key):
                 # A writer can wait for SQLite's lock until after the cutoff.
                 # Read the clock after taking the lock and recheck inside the UPDATE.
@@ -1067,7 +1074,7 @@ def _dispatch_automatic(
                     if scene == _REVIEW_SCENE and refreshed is None:
                         review_windows.pop(key, None)
                     if refreshed is not None:
-                        payload = json.dumps(refreshed, ensure_ascii=False)
+                        claim_payload = json.dumps(refreshed, ensure_ascii=False)
                     claimed = conn.execute(
                         """
                         UPDATE notification_delivery
@@ -1077,31 +1084,75 @@ def _dispatch_automatic(
                           AND delivery_window_open(scene, business_date, event_key)
                         """,
                         (claim_time.timestamp() + _DELIVERY_LEASE_SECONDS,
-                         claim_time.isoformat(timespec="seconds"), payload, *identity, attempts),
+                         claim_time.isoformat(timespec="seconds"), claim_payload, *identity, attempts),
                     ).rowcount
-            if claimed:
-                title, subtitle, body, level = json.loads(payload)
-                if scene == _REVIEW_SCENE and key == event_key:
-                    messages[scene] = (title, subtitle, body, level)
-                try:
-                    result = _send_instance(inst, title, body, subtitle=subtitle, level=level)
-                except Exception:
-                    result = {"ok": False, "uncertain": True, "error": "发送异常，无法确认渠道是否已接收"}
-                state = "sent" if result.get("ok") else ("uncertain" if result.get("uncertain") else "failed")
-                with conn:
-                    conn.execute(
-                        """
-                        UPDATE notification_delivery
-                        SET state = ?, result_json = ?, lease_until = NULL, updated_at = ?
-                        WHERE (shop, business_date, scene, event_key, instance_id) = (?, ?, ?, ?, ?)
-                          AND attempts = ?
-                        """,
-                        (state, json.dumps(result, ensure_ascii=False),
-                         datetime.now(CN).isoformat(timespec="seconds"), *identity, attempts + 1),
-                    )
-                results.append({**result, **attributes, "state": state})
-                changed = True
-                continue
+            with ExitStack() as claim_stack:
+                if claimed and scene == _REVIEW_SCENE:
+                    # 领取提交后再持店铺锁做最终核验；锁覆盖到通道调用结束，
+                    # 但不持有 SQLite 写事务（排除名单提交必须先拿同一把锁）。
+                    claim_stack.enter_context(shop_exclusion_lock(db_path, shop))
+                    while True:
+                        refreshed = _fresh_review_message(conn, shop, key)
+                        if refreshed is None:
+                            with immediate_transaction(conn):
+                                released = conn.execute(
+                                    """
+                                    UPDATE notification_delivery
+                                    SET state = ?, attempts = ?, lease_until = ?, payload_json = ?, updated_at = ?
+                                    WHERE (shop, business_date, scene, event_key, instance_id) = (?, ?, ?, ?, ?)
+                                      AND state = 'sending' AND attempts = ?
+                                    """,
+                                    (state, attempts, lease_until, payload,
+                                     datetime.now(CN).isoformat(timespec="seconds"), *identity, attempts + 1),
+                                ).rowcount
+                            if released:
+                                review_windows.pop(key, None)
+                            claimed = False
+                            break
+                        refreshed_payload = json.dumps(refreshed, ensure_ascii=False)
+                        if refreshed_payload == claim_payload:
+                            break
+                        with immediate_transaction(conn):
+                            updated = conn.execute(
+                                """
+                                UPDATE notification_delivery
+                                SET payload_json = ?, updated_at = ?
+                                WHERE (shop, business_date, scene, event_key, instance_id) = (?, ?, ?, ?, ?)
+                                  AND state = 'sending' AND attempts = ?
+                                """,
+                                (refreshed_payload, datetime.now(CN).isoformat(timespec="seconds"),
+                                 *identity, attempts + 1),
+                            ).rowcount
+                        if not updated:
+                            claimed = False
+                            break
+                        claim_payload = refreshed_payload
+                        # 事务提交后可能有同线程回调立即更新名单/处理状态，
+                        # 循环重新读取当前可投递内容，直到与账本 payload 一致。
+                if claimed:
+                    payload = claim_payload
+                    title, subtitle, body, level = json.loads(payload)
+                    if scene == _REVIEW_SCENE and key == event_key:
+                        messages[scene] = (title, subtitle, body, level)
+                    try:
+                        result = _send_instance(inst, title, body, subtitle=subtitle, level=level)
+                    except Exception:
+                        result = {"ok": False, "uncertain": True, "error": "发送异常，无法确认渠道是否已接收"}
+                    state = "sent" if result.get("ok") else ("uncertain" if result.get("uncertain") else "failed")
+                    with conn:
+                        conn.execute(
+                            """
+                            UPDATE notification_delivery
+                            SET state = ?, result_json = ?, lease_until = NULL, updated_at = ?
+                            WHERE (shop, business_date, scene, event_key, instance_id) = (?, ?, ?, ?, ?)
+                              AND attempts = ?
+                            """,
+                            (state, json.dumps(result, ensure_ascii=False),
+                             datetime.now(CN).isoformat(timespec="seconds"), *identity, attempts + 1),
+                        )
+                    results.append({**result, **attributes, "state": state})
+                    changed = True
+                    continue
 
             if state == "sending" and lease_until is not None and lease_until <= current.timestamp():
                 lost = {"ok": False, "uncertain": True, "error": "发送占用已超时，无法确认渠道是否已接收"}
@@ -1701,13 +1752,13 @@ def _review_preview_rows(db_path: Path, shop: str) -> list[Any]:
     try:
         with read_connection(db_path, row_factory=sqlite3.Row) as conn:
             return conn.execute(
-                """
+                f"""
                 SELECT r.item_id, r.item_title, r.feed_id, r.rate_type, r.content, r.media_json,
                        r.occurred_at, COALESCE(r.negative_first_seen_at, r.first_seen_at) AS detected_at,
                        r.alert_reason, w.alias AS alias
                 FROM watched_reviews r
                 JOIN watched_items w USING (shop, item_id)
-                WHERE r.shop=? AND w.enabled=1 AND r.alert_reason IS NOT NULL
+                WHERE r.shop=? AND w.enabled=1 AND r.alert_reason IS NOT NULL AND {_REVIEW_ORDER_NORMAL}
                 ORDER BY COALESCE(r.occurred_at, r.first_seen_at) DESC
                 LIMIT ?
                 """,

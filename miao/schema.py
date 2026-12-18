@@ -314,6 +314,7 @@ CREATE TABLE watched_reviews (
     reply_at TEXT,
     append_absent_at TEXT,
     append_new_at TEXT,
+    alert_hold TEXT CHECK(alert_hold IN ('excluded', 'awaiting_order')),
     PRIMARY KEY (shop, feed_id, rate_type)
 ) WITHOUT ROWID;
 CREATE INDEX watched_reviews_latest ON watched_reviews(shop, sort_at DESC, feed_id DESC, rate_type DESC);
@@ -376,7 +377,95 @@ CREATE INDEX watched_reviews_unhandled ON watched_reviews(shop, item_id)
     WHERE handled_at IS NULL;
 """
 
-SCHEMA_VERSION = 4
+# v1.0.43：评价采集可回退淘宝官网（按本店启用的关注商品）。千牛全店锚点（anchors_json）
+# 与官网锚点（taobao_anchors_json）分开保存，互不覆盖；官网采集有自己的基线时间，
+# 不冒充千牛全店基线。last_source / fallback_reason 只记录固定码，不存原始错误文本。
+REVIEW_SOURCE_SCHEMA = """
+ALTER TABLE review_sync_state ADD COLUMN last_source TEXT CHECK(last_source IN ('qianniu', 'taobao'));
+ALTER TABLE review_sync_state ADD COLUMN fallback_reason TEXT
+    CHECK(fallback_reason IN ('binding_required', 'login', 'fetch_failed', 'bridge_unavailable',
+                              'bridge_upgrade_required'));
+ALTER TABLE review_sync_state ADD COLUMN taobao_baseline_at TEXT;
+ALTER TABLE review_sync_state ADD COLUMN taobao_anchors_json TEXT NOT NULL DEFAULT '[]'
+    CHECK(json_valid(taobao_anchors_json));
+-- 官网单次扫描最多 MAX_ITEMS (30) 个商品：服务层按本游标轮转分批，避免超额商品永远采不到。
+ALTER TABLE review_sync_state ADD COLUMN taobao_cursor INTEGER NOT NULL DEFAULT 0;
+-- 最近一次失败来自哪条采集路径（千牛 / 淘宝官网）；成功清空。不能靠 last_source 推断本轮失败来源。
+ALTER TABLE review_sync_state ADD COLUMN last_error_source TEXT
+    CHECK(last_error_source IN ('qianniu', 'taobao'));
+-- 无独立 ID 追评（官网 主评 ID + append 代用键）第一次归并时记下的独立追评 ID；
+-- 之后只与同一独立 ID 归并，另一个不同 ID 按独立记录入库，不覆盖已归并的那条。
+ALTER TABLE watched_reviews ADD COLUMN alias_feed_id TEXT;
+"""
+
+# v6 为平台占位句加标记，同时允许旧版带媒体的真实正文进入识别队列。
+REVIEW_AI_TRIAGE_SCHEMA = """
+ALTER TABLE watched_reviews ADD COLUMN is_default INTEGER NOT NULL DEFAULT 0 CHECK(is_default IN (0, 1));
+CREATE INDEX IF NOT EXISTS watched_reviews_default ON watched_reviews(shop, is_default) WHERE is_default=1;
+"""
+
+# 评价管理按店铺独立的订单号排除名单。订单号是字符串（保留前导零），由服务层按
+# 1..32 位 ASCII 数字校验；这里再做一层 CHECK 兜底。主键 (shop, order_id) 同时
+# 覆盖「本店名单是否为空」和「本店是否包含某订单号」两种索引查找。
+# 表只新增、不改旧数据；保持 SCHEMA_VERSION=7，由 ensure_miao_schema 幂等补建，
+# 旧 v7 库无需升版本也能在启动时自动获得此表。
+REVIEW_EXCLUSIONS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS review_order_exclusions (
+    shop TEXT NOT NULL,
+    order_id TEXT NOT NULL CHECK(length(order_id) BETWEEN 1 AND 32 AND order_id NOT GLOB '*[^0-9]*'),
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (shop, order_id)
+) WITHOUT ROWID;
+"""
+
+# 评价管理按店铺 + 关注商品保存运营手工补充的优缺点，供 AI 理解商品语境。
+# 只新增、不改旧数据；保持 SCHEMA_VERSION=7，由 ensure_miao_schema 幂等补建，
+# 旧 v7 库无需升版本也能在启动时自动获得此表。没有记录视为优缺点均为空。
+REVIEW_PRODUCT_CONTEXT_SCHEMA = """
+CREATE TABLE IF NOT EXISTS review_product_context (
+    shop TEXT,
+    item_id TEXT,
+    strengths TEXT NOT NULL,
+    weaknesses TEXT NOT NULL,
+    PRIMARY KEY (shop, item_id)
+);
+"""
+
+SCHEMA_VERSION = 7
+
+
+def _mark_default_reviews(conn: sqlite3.Connection) -> None:
+    from .review_text import is_default_review_text
+
+    conn.create_function("miao_is_default_review", 1, is_default_review_text)
+    try:
+        conn.execute("""
+            UPDATE watched_reviews SET is_default=1
+            WHERE is_default=0 AND miao_is_default_review(content)
+        """)
+    finally:
+        conn.create_function("miao_is_default_review", 1, None)
+
+
+def _migrate_review_ai_triage(conn: sqlite3.Connection) -> None:
+    """schema v5 → v6 的数据迁移（在同一个事务里调用）。
+
+    * ``is_default`` 用 Python 侧 ``review_text.is_default_review_text`` 精确判定（与运行时同一函数）；
+    * 历史 ``not_applicable``（旧规则：带图一律不送 AI）且有有效文字的未处理行 → ``pending`` 待识别，
+      ``ai_queued_at`` 记成最早可用的时间（保留原队列时间，没有就用资格时间 / 发生时间 / 首次看到时间），
+      ``ai_attempted_at`` / ``ai_error_code`` 清空（旧规则下它们从未被送过 AI）。
+    * 已有真实判定、处理状态、通知去重全部保留；不在这里调用任何模型。
+    """
+    _mark_default_reviews(conn)
+    conn.execute("""
+        UPDATE watched_reviews SET
+            sentiment='pending',
+            ai_queued_at=COALESCE(ai_queued_at, notify_eligible_at, occurred_at, first_seen_at),
+            ai_attempted_at=NULL, ai_error_code=NULL
+        WHERE sentiment='not_applicable' AND is_default=0
+          AND TRIM(COALESCE(content, ''), ' ' || char(9, 10, 11, 12, 13, 160, 12288))<>''
+          AND handled_at IS NULL
+    """)
 
 
 def _run_schema(conn: sqlite3.Connection, schema: str) -> None:
@@ -394,10 +483,125 @@ def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
     return {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
 
 
+def _ensure_review_columns(conn: sqlite3.Connection) -> None:
+    """Repair older installations inside the caller's write transaction."""
+    state = _columns(conn, "review_sync_state")
+    if "interval_minutes" not in state:
+        conn.execute("""
+            ALTER TABLE review_sync_state ADD COLUMN interval_minutes INTEGER NOT NULL DEFAULT 60
+                CHECK(interval_minutes BETWEEN 5 AND 1440)
+        """)
+    if "taobao_cursor" not in state:
+        conn.execute("ALTER TABLE review_sync_state ADD COLUMN taobao_cursor INTEGER NOT NULL DEFAULT 0")
+    if "last_error_source" not in state:
+        conn.execute("""
+            ALTER TABLE review_sync_state ADD COLUMN last_error_source TEXT
+                CHECK(last_error_source IN ('qianniu', 'taobao'))
+        """)
+    reviews = _columns(conn, "watched_reviews")
+    if "alias_feed_id" not in reviews:
+        conn.execute("ALTER TABLE watched_reviews ADD COLUMN alias_feed_id TEXT")
+    if "is_default" not in reviews:
+        _run_schema(conn, REVIEW_AI_TRIAGE_SCHEMA)
+    if "alert_hold" not in reviews:
+        conn.execute("""
+            ALTER TABLE watched_reviews ADD COLUMN alert_hold TEXT
+                CHECK(alert_hold IN ('excluded', 'awaiting_order'))
+        """)
+        if not _table_exists(conn, "review_order_exclusions"):
+            _ensure_review_exclusions(conn)
+        _backfill_alert_hold(conn)
+
+
+def _backfill_alert_hold(conn: sqlite3.Connection) -> None:
+    """Mark rows already excluded / awaiting when upgrading an older database."""
+    from .review_exclusions import sync_alert_hold
+
+    sync_alert_hold(conn)
+
+
+def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+    ).fetchone() is not None
+
+
+def _ensure_review_exclusions(conn: sqlite3.Connection) -> None:
+    """Create the per-shop review order exclusion table if it is missing (idempotent)."""
+    _run_schema(conn, REVIEW_EXCLUSIONS_SCHEMA)
+
+
+def _ensure_review_product_context(conn: sqlite3.Connection) -> None:
+    """Create the per-shop watched-item product context table if missing (idempotent)."""
+    _run_schema(conn, REVIEW_PRODUCT_CONTEXT_SCHEMA)
+
+
+def _ensure_device_state(conn: sqlite3.Connection) -> None:
+    """Assign legacy browser evidence to one OS, never clone it to other devices."""
+    from . import auth
+
+    if "platform" in _columns(conn, "review_shop_bindings"):
+        return
+
+    def origin(key, default):
+        row = conn.execute("SELECT value_json FROM miao_settings WHERE key=?", (key,)).fetchone()
+        try:
+            data = json.loads(row[0]) if row else {}
+        except (ValueError, TypeError):
+            return default
+        tag = data.get("platform") if isinstance(data, dict) else None
+        return tag if tag in auth.SUPPORTED_PLATFORMS else default
+
+    owner = origin("auth_last_check", auth.current_platform())
+    assert owner in auth.SUPPORTED_PLATFORMS
+    conn.execute("ALTER TABLE review_shop_bindings RENAME TO review_shop_bindings_legacy")
+    conn.execute(f"""
+        CREATE TABLE review_shop_bindings (
+            platform TEXT NOT NULL DEFAULT '{owner}' CHECK(platform IN ('macos', 'windows', 'linux')),
+            shop TEXT NOT NULL,
+            tenant_id TEXT,
+            instance_id TEXT NOT NULL,
+            uid TEXT,
+            PRIMARY KEY (platform, shop),
+            UNIQUE (platform, tenant_id),
+            CHECK ((tenant_id IS NULL) <> (uid IS NULL))
+        ) WITHOUT ROWID
+    """)
+    conn.execute("""INSERT INTO review_shop_bindings(platform, shop, tenant_id, instance_id, uid)
+                    SELECT ?, shop, tenant_id, instance_id, uid FROM review_shop_bindings_legacy""", (owner,))
+    conn.execute("DROP TABLE review_shop_bindings_legacy")
+    for key in auth.DEVICE_SETTINGS:
+        target = origin(key, owner) if key.startswith("auth_collection_") else owner
+        conn.execute("UPDATE miao_settings SET key=? WHERE key=?", (auth.device_key(key, target), key))
+    conn.execute("ALTER TABLE review_sync_state ADD COLUMN device_pauses TEXT")
+    for shop, reason, at in conn.execute(
+            "SELECT shop, paused_reason, paused_at FROM review_sync_state WHERE paused_reason IS NOT NULL").fetchall():
+        conn.execute("UPDATE review_sync_state SET device_pauses=? WHERE shop=?",
+                     (json.dumps({owner: [reason, at]}), shop))
+
+
 def ensure_miao_schema(conn: sqlite3.Connection) -> None:
     """Initialize or upgrade the warehouse in a single durable transaction."""
     version = conn.execute("PRAGMA user_version").fetchone()[0]
     if version == SCHEMA_VERSION:
+        # 同版本补列（幂等、只加不删，不碰 version）：v5 补过 taobao_cursor / last_error_source / alias_feed_id，
+        # v6 补 is_default（v6 迁移前的库不会有它；真的缺时补列并回填默认模板标记）。
+        # 评价订单号排除名单表同样在旧 v7 库上按需补建。
+        missing = {"taobao_cursor", "last_error_source", "interval_minutes"} - _columns(conn, "review_sync_state")
+        review_missing = {"alias_feed_id", "is_default", "alert_hold"} - _columns(conn, "watched_reviews")
+        exclusions_missing = not _table_exists(conn, "review_order_exclusions")
+        device_missing = "platform" not in _columns(conn, "review_shop_bindings")
+        product_context_missing = not _table_exists(conn, "review_product_context")
+        if missing or device_missing or review_missing or exclusions_missing or product_context_missing:
+            with immediate_transaction(conn):
+                _ensure_review_columns(conn)
+                _ensure_device_state(conn)
+                if exclusions_missing:
+                    _ensure_review_exclusions(conn)
+                if product_context_missing:
+                    _ensure_review_product_context(conn)
+                if "is_default" in review_missing:
+                    _mark_default_reviews(conn)
         return
     with immediate_transaction(conn):
         version = conn.execute("PRAGMA user_version").fetchone()[0]
@@ -420,6 +624,23 @@ def ensure_miao_schema(conn: sqlite3.Connection) -> None:
         if version == 3:
             _run_schema(conn, REVIEW_SENTIMENT_SCHEMA)
             conn.execute("PRAGMA user_version=4")
+            version = 4
+        if version == 4:
+            _run_schema(conn, REVIEW_SOURCE_SCHEMA)
+            conn.execute("PRAGMA user_version=5")
+            version = 5
+        if version in (5, 6):
+            _ensure_review_columns(conn)
+        if version == 5:
+            _migrate_review_ai_triage(conn)
+            conn.execute("PRAGMA user_version=6")
+        # 从旧版逐级升级时，v5 迁移已经使用最新模板标记过正文。
+        if version == 6:
+            _mark_default_reviews(conn)
+        conn.execute("PRAGMA user_version=7")
+        _ensure_review_exclusions(conn)
+        _ensure_review_product_context(conn)
+        _ensure_device_state(conn)
 
 
 def _migrate_initial(conn: sqlite3.Connection) -> None:
