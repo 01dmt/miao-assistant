@@ -152,6 +152,7 @@
     watched_title: "关注商品 · 标题与选词",
     watched_ads: "关注商品 · 投流",
     watched_reviews: "关注商品 · 评价",
+    competitors: "竞品监控 · 淘宝与天猫商品",
     ab_test: "A/B测试 · 改动效果对比与复盘",
     sync: "采集中心 · 自定义任务与能力边界",
     auth: "账号与连接",
@@ -1020,6 +1021,7 @@
     activeId,
     dataAttr = "data-pick-item",
     actionsHtml = "",
+    contextHtml = "",
     emptyText = "尚未配置关注商品，请点击「配置关注商品」添加。",
     renderSub,
     renderFooter,
@@ -1065,12 +1067,16 @@
           </div>
           ${actionsHtml ? `<div class="toolbar">${actionsHtml}</div>` : ""}
         </div>
+        ${contextHtml || ""}
         ${(list.length || allCard) ? `<div class="watched-switcher-grid">${cardsHtml}</div>` : `<div class="empty-state" style="padding:18px 0;">${esc(emptyText)}</div>`}
       </div>`;
   }
 
   async function renderWatchedTitle() {
-    const watchData = await api("/api/watched", { shop: state.shop });
+    const [watchData] = await Promise.all([
+      api("/api/watched", { shop: state.shop }),
+      fetchShopSources(),
+    ]);
     const watchedList = watchData.items || [];
     if (!state.hourlyFocusItemId || !watchedList.some((w) => w.item_id === state.hourlyFocusItemId)) {
       state.hourlyFocusItemId = watchedList.length ? watchedList[0].item_id : "";
@@ -1420,6 +1426,7 @@
       activeId: state.hourlyFocusItemId,
       dataAttr: "data-title-pick-item",
       actionsHtml: `<button class="btn" id="titleGotoWatchBtn">配置关注商品 (${watchedList.length})</button>`,
+      contextHtml: shopSourceBannerHtml(watchData.shop || state.shop, { compact: true }),
       renderSub: (w) => ({ left: `ID ${esc(w.item_id)}`, right: w.item_id === state.hourlyFocusItemId ? "<strong>当前查看</strong>" : "" }),
     });
 
@@ -2008,6 +2015,7 @@
     });
     $("fetchMarketRankBtn")?.addEventListener("click", () => triggerMarketRankFetch(true));
     $("emptyFetchMarketRankBtn")?.addEventListener("click", () => triggerMarketRankFetch(true));
+    bindShopSourceLinks($("viewRoot"));
   }
 
   function _isoDaysAgo(daysAgo) {
@@ -2043,7 +2051,10 @@
   }
 
   async function renderWatchedSku() {
-    const watchData = await api("/api/watched", { shop: state.shop });
+    const [watchData] = await Promise.all([
+      api("/api/watched", { shop: state.shop }),
+      fetchShopSources(),
+    ]);
     const watchedList = watchData.items || [];
     if (!state.hourlyFocusItemId || !watchedList.some((w) => w.item_id === state.hourlyFocusItemId)) {
       state.hourlyFocusItemId = watchedList.length ? watchedList[0].item_id : "";
@@ -2082,6 +2093,7 @@
       activeId: state.hourlyFocusItemId,
       dataAttr: "data-sku-pick-item",
       actionsHtml: `<button class="btn" id="skuGotoWatchBtn">配置关注商品 (${watchedList.length})</button>`,
+      contextHtml: shopSourceBannerHtml(watchData.shop || state.shop, { compact: true }),
       renderSub: (w) => ({ left: `ID ${esc(w.item_id)}`, right: w.item_id === state.hourlyFocusItemId ? "<strong>当前查看</strong>" : "" }),
     });
 
@@ -2261,12 +2273,14 @@
     };
     $("fetchSkuBtn")?.addEventListener("click", (e) => doFetch(e.currentTarget));
     $("emptyFetchSkuBtn")?.addEventListener("click", (e) => doFetch(e.currentTarget));
+    bindShopSourceLinks($("viewRoot"));
   }
 
   async function renderWatchedDaily() {
     const [data, watchData] = await Promise.all([
       api("/api/watched_daily", { shop: state.shop }),
       api("/api/watched", { shop: state.shop }),
+      fetchShopSources(),
     ]);
     const board = data.link_daily_board || [];
     const watchedList = watchData.items || [];
@@ -2315,6 +2329,7 @@
       activeId: state.hourlyFocusItemId,
       dataAttr: "data-daily-pick-item",
       actionsHtml: `<button class="btn" id="dailyGotoWatchBtn">配置关注商品 (${watchedList.length})</button>`,
+      contextHtml: shopSourceBannerHtml(watchData.shop || data.shop || state.shop, { compact: true }),
       renderSub: (b) => {
         const bRows = b.rows || [];
         const latest = bRows.length ? bRows[bRows.length - 1] : null;
@@ -2538,12 +2553,14 @@
       state.dailyPaidDate = tr.dataset.dailyPaidDate;
       renderWatchedDaily();
     }));
+    bindShopSourceLinks($("viewRoot"));
   }
 
   async function renderWatched() {
     const [data, watchData] = await Promise.all([
       api("/api/hourly", { shop: state.shop, date: state.hourlyDate, all_snapshots: state.hourlyAllSnapshots ? "1" : "0" }),
       api("/api/watched", { shop: state.shop }),
+      fetchShopSources(),
     ]);
     state.hourlyDate = data.report_date || "";
     const board = data.link_hourly_board || [];
@@ -2646,6 +2663,7 @@
         activeId: state.hourlyFocusItemId,
         dataAttr: "data-hourly-pick-item",
         actionsHtml: `<button class="btn" id="gotoSyncWatchBtn">配置关注商品 (${watchedList.length})</button>`,
+        contextHtml: shopSourceBannerHtml(watchData.shop || data.shop || state.shop, { compact: true }),
         renderSub: (b) => {
           const validRows = (b.rows || []).filter((r) => !r.missing);
           const latest = validRows.length ? validRows[validRows.length - 1] : null;
@@ -2897,6 +2915,7 @@
       state.showThresholdEditor = false;
       renderWatched();
     });
+    bindShopSourceLinks($("viewRoot"));
   }
 
   function watchedCardsMarkup() {
@@ -2912,6 +2931,7 @@
           </div>
           <button class="btn btn-primary" type="button" data-watch-action="add">+ 添加关注商品</button>
         </div>
+        <div class="ss-banner-slot" id="watchedShopSourceBanner"></div>
         <div class="watched-card-grid"></div>
         <p class="watched-status" role="status"></p>
       </section>
@@ -2922,6 +2942,7 @@
           <form method="dialog"><button class="btn" aria-label="关闭添加关注商品">关闭</button></form>
         </div>
         <form class="watch-dialog-body watch-add-form" id="watchAddForm">
+          <div class="ss-banner-slot" id="watchAddShopSourceBanner"></div>
           <label>从本店主档选择
             <select class="select" id="watchCandidateSel"></select>
           </label>
@@ -2959,10 +2980,25 @@
     let dragSource = null;
     let dragTarget = null;
     const resolveShop = () => (shop || data.shop || undefined);
+    const watchedSourceBanner = $("watchedShopSourceBanner");
+    const addSourceBanner = $("watchAddShopSourceBanner");
+
+    function renderWatchedSourceBanners() {
+      const currentShop = resolveShop() || state.shop || state.meta?.active_shop || "";
+      if (watchedSourceBanner) {
+        watchedSourceBanner.innerHTML = shopSourceBannerHtml(currentShop, { contextLabel: "添加和采集将按该店铺关联账号执行" });
+        bindShopSourceLinks(watchedSourceBanner, () => dialog?.close?.());
+      }
+      if (addSourceBanner) {
+        addSourceBanner.innerHTML = shopSourceBannerHtml(currentShop, { contextLabel: "新关注商品将归属此店铺" });
+        bindShopSourceLinks(addSourceBanner, () => dialog?.close?.());
+      }
+    }
 
     function renderCards(focusId, focusAction) {
       title.textContent = `关注商品卡（${items.length} 款）`;
       renderSummary(items);
+      renderWatchedSourceBanners();
       const cannotAdd = busy || editing !== null;
       const addHeaderBtn = section.querySelector('[data-watch-action="add"]');
       if (addHeaderBtn) addHeaderBtn.disabled = cannotAdd;
@@ -3064,6 +3100,10 @@
             .join("");
         }
         dialog?.showModal?.();
+        renderWatchedSourceBanners();
+        fetchShopSources().then(() => {
+          if (section.isConnected !== false) renderWatchedSourceBanners();
+        });
         return;
       }
       const card = button.closest("[data-watch-id]");
@@ -3223,6 +3263,7 @@
       api("/api/jobs"),
       api("/api/sync/status"),
       api("/api/watched", { shop }),
+      fetchShopSources(),
     ]);
     if (seq !== syncRenderSeq || state.tab !== startTab || state.shop !== shop) return;
     const jobs = jobsData.jobs || [];
@@ -3775,7 +3816,9 @@
 
   const authLabels = { alimama: "万相台", sycm: "生意参谋" };
   let authPlatform = null;
+  let openShopSourcesOnEntry = false;
   let renderedAuthConnections = "";
+  let renderedRecovery = "";
   let authRenderId = 0;
 
   function authTime(value) {
@@ -3795,24 +3838,81 @@
     }
   }
 
+  function platformEvidence(snapshot, key, live) {
+    const entry = snapshot?.platforms?.[key];
+    return !entry || (live?.checked_at && live.checked_at > (entry.checked_at || snapshot.checked_at || ""))
+      ? live : entry;
+  }
+
+  function authIssueHint(key, status) {
+    if (!status || status.ok !== false || status.status === "skipped") return "";
+    const code = status.status || status.category;
+    const label = { ...authLabels, qianniu: "千牛", taobao: "淘宝官网" }[key];
+    const action = {
+      login: "请重新登录后检测",
+      risk: "请在浏览器完成人工验证",
+      identity_unverified: "请核对当前店铺与登录账号",
+      bridge_upgrade_required: "请更新取数桥后重新检测",
+      bridge_unavailable: "请打开对应浏览器并确认取数桥已启用",
+      bridge: "请打开对应浏览器并确认取数桥已启用",
+      no_item: "请先启用一款关注商品",
+      unbound: "请先配置千牛并绑定当前店铺",
+      fetch_failed: "请检查网络和访问权限后重试",
+    }[code];
+    return `<div class="auth-issue"><strong>${esc(label)}</strong><span>${esc(action || status.summary || "连接异常，请重新检测")}</span></div>`;
+  }
+
+  function shopCardHealth(account, snapshot, recovery) {
+    const keys = snapshot ? ["alimama", "sycm", "qianniu", "taobao"] : Object.keys(authLabels);
+    const evidence = keys.map(key => platformEvidence(snapshot, key, account[key]));
+    const failures = evidence.filter(row => row?.ok === false && row.status !== "skipped");
+    const codes = failures.map(row => row.status || row.category);
+    const paused = account.active && recovery?.paused;
+    const reason = paused && recovery.reason;
+    const time = evidence.map(row => row?.checked_at || snapshot?.checked_at).filter(Boolean).sort().at(-1);
+    const probe = !time || (account.checked_at && account.checked_at >= time);
+    const issue = (label, relogin = false) => ({ label, relogin, unhealthy: true });
+    if (reason === "identity" || codes.includes("identity_unverified")) return issue("账号不符");
+    if (["challenge", "risk"].includes(reason) || codes.includes("risk")) return issue("需人工验证");
+    if (reason === "verifying") return { label: "核验中" };
+    if (reason === "bridge" || codes.some(code => ["bridge", "bridge_unavailable"].includes(code))) return issue("取数桥未连接");
+    if (["manual", "cooldown"].includes(reason)) return issue("需登录", true);
+    if (paused) return issue("采集已暂停");
+    if (probe && account.expired && account.alive !== true) return issue("缓存已过期", true);
+    if (probe && account.checked_at && account.alive == null && account.how) return { label: "查活结果未知" };
+    if (probe && account.alive === false) {
+      if (account.how?.includes("还在")) return issue("部分平台需登录", true);
+      const expired = /掉线|登录失效|重新登录/.test(account.how || "");
+      return issue(expired ? "需登录" : "查活未通过", expired);
+    }
+    if (codes.includes("login")) return issue(evidence.some(row => row?.ok) ? "部分平台需登录" : "需登录", true);
+    if (codes.some(code => ["unbound", "no_item"].includes(code)) && codes.every(code => ["unbound", "no_item"].includes(code))) return { label: "待配置" };
+    if (failures.length) return issue("连接异常");
+    if (evidence.every(row => row?.ok === true) || (!snapshot && probe && account.alive === true && account.checked_at)) {
+      return { label: account.active ? "上次检测正常" : "上次查活正常", healthy: true };
+    }
+    return { label: account.active ? "待检测" : "待查活" };
+  }
+
   function platformCheckPanel(snapshot, shop, links, statuses = {}) {
     const check = (!shop || snapshot?.shop === shop) ? snapshot : null;
     const names = { ...authLabels, qianniu: "千牛", taobao: "淘宝官网" };
-    const checked = authTime(check?.checked_at);
     const entries = Object.entries(names).map(([key, label]) => {
       const entry = check?.platforms?.[key];
       const live = statuses[key];
-      const newer = live?.checked_at && live.checked_at > (entry?.checked_at || check?.checked_at || "");
-      const status = newer ? live : entry;
+      const status = platformEvidence(check, key, live);
+      const newer = Boolean(status && status !== entry);
       const browser = entry?.browser && [entry.browser, entry.method].filter(Boolean).join(" · ");
       return { key, label, entry, status, browser, newer };
     });
+    const checked = authTime([check?.checked_at, ...entries.map(({ status }) => status?.checked_at)]
+      .filter(Boolean).sort().at(-1));
     const shared = entries[0].browser && entries.every(row => row.browser === entries[0].browser)
       ? entries[0].browser : "";
     const rows = entries.map(({ key, label, entry, status, browser, newer }) => {
       const tone = status?.ok ? "green" : !status || status.status === "skipped" ? "" :
         ["unbound", "no_item", "fetch_failed", "bridge_unavailable"].includes(status.status) ? "amber" : "red";
-      const summary = newer ? (status.ok ? "登录有效" : status.category === "login" ? "登录失效" : "连接异常")
+      const summary = newer ? (status.ok ? "登录有效" : ({ login: "登录失效", risk: "需人工验证", bridge: "取数桥未连接" }[status.category] || "连接异常"))
         : entry?.summary || "待检测";
       const detail = [newer ? status.summary : entry?.detail, entry?.uid_masked && ("账号 " + entry.uid_masked),
         status?.checked_at && shortTs(status.checked_at)].filter(Boolean).join(" · ");
@@ -3836,6 +3936,7 @@
         <span>${esc(checked ? "上次检测 " + checked : "尚未检测")}</span>
       </div>
       <div class="auth-platform-grid">${rows}</div>
+      ${entries.map(({key, status}) => authIssueHint(key, status)).join("")}
     </section>`;
   }
 
@@ -3995,17 +4096,17 @@
 
   function sharedLoginControl(recovery) {
     if (!recovery) return "";
-    const hint = recovery.enabled ? "登录失效时尝试自动登录一次" : "先点击「配置千牛」核对店铺，需取数桥 0.10.3 或更高版本";
+    const hint = recovery.enabled ? "共享店铺" + (recovery.shop ? "「" + recovery.shop + "」" : "") + "登录失效时尝试自动登录一次" : "先点击「配置千牛」核对店铺，需取数桥 0.10.3 或更高版本";
     return `<div class="shared-login">
-      <span title="${esc(hint)}">四平台共享登录</span>
+      <span title="${esc(hint)}">四平台共享登录 · ${recovery.enabled ? "已开启" : "未开启"}</span>
       <button class="btn btn-ghost" type="button" data-auth-action="shared" aria-pressed="${Boolean(recovery.enabled)}"
         title="${esc(hint)}">${recovery.enabled ? "关闭共享登录" : "开启共享登录"}</button>
-      ${recovery.paused ? `<div class="shared-login-warning" role="alert">${esc(recovery.platform)} · ${esc(recovery.message)}。完成后点击「一键检测」恢复队列。</div>` : ""}
+      <div class="card-sub">${esc(hint)}</div>
     </div>`;
   }
 
   function authStatusText(key, connection) {
-    const failed = connection?.category === "login" ? "登录失效" : "异常";
+    const failed = connection?.category === "login" ? "登录失效" : connection?.category === "risk" ? "需人工验证" : "异常";
     return authLabels[key] + " · " + (connection?.ok === true ? "正常" : connection?.ok === false ? failed : "待检");
   }
 
@@ -4017,16 +4118,25 @@
     return live && (!recorded || live.checked_at > (recordedAt || "")) ? live : recorded;
   }
 
-  function updateAuthConnections(connections) {
+  function updateAuthConnections(connections, buyer, recovery) {
     const warning = $("authNavWarning");
     const failures = Object.values(connections).filter((connection) => connection.ok === false);
-    warning?.classList.toggle("hidden", !failures.length);
-    if (warning) warning.title = failures.map(authEvidenceTitle).join("；");
+    const messages = failures.map(authEvidenceTitle);
+    if (recovery?.paused) messages.push("店铺账号 · " + (recovery.message || "采集已暂停"));
+    if (buyer?.instance_id) {
+      const status = competitorBuyerStatusInfo(buyer);
+      if (["amber", "red"].includes(status.tone)) messages.push("个人账号 · " + status.label);
+    }
+    warning?.classList.toggle("hidden", !messages.length);
+    if (warning) warning.title = messages.join("；");
   }
 
   function canRefreshAuthView() {
     const view = $("viewRoot");
     return state.tab === "auth" && Boolean(view?.querySelector("#authView"))
+      && !competitorBuyerState.saving && !competitorBuyerState.reading && !competitorBuyerState.clearing
+      && !competitorBuyerState.discover.loading && !shopSourcesState.saving && !shopSourcesState.disablingShop
+      && !view.querySelector(".cb-settings input:focus")
       && !view.querySelector("dialog[open]") && !view.querySelector("[data-auth-busy]");
   }
 
@@ -4036,8 +4146,12 @@
       const info = await api("/api/auth/status");
       if (renderId !== authRenderId) return;
       const connections = info.connections || {};
-      updateAuthConnections(connections);
-      if (JSON.stringify(connections) !== renderedAuthConnections && canRefreshAuthView()) await renderAuth(true);
+      updateAuthConnections(connections, info.buyer, info.login_recovery);
+      const changed = JSON.stringify(connections) !== renderedAuthConnections
+        || (info.login_recovery && JSON.stringify(info.login_recovery) !== renderedRecovery)
+        || (info.buyer && competitorBuyerState.isLocal && (competitorBuyerState.error ||
+          JSON.stringify(normalizeCompetitorBuyerData({ binding: info.buyer }).binding) !== JSON.stringify(competitorBuyerState.binding)));
+      if (changed && canRefreshAuthView()) await renderAuth(true);
     } catch {
       // Retain the last known connection state until the next refresh.
     }
@@ -4086,6 +4200,1080 @@
     }).finally(() => buttons.forEach((button) => { button.disabled = false; }));
   }
 
+  const shopSourcesState = {
+    loaded: false,
+    unavailable: false,
+    error: "",
+    platform: "",
+    shops: [],
+    saving: false,
+    disablingShop: "",
+    feedback: "",
+    feedbackTone: "",
+  };
+  let shopSourcesSeq = 0;
+
+  function normalizeShopSourceRecord(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const shop = String(raw.shop || "").trim();
+    if (!shop) return null;
+    const shopUid = String(raw.shop_uid || "").trim();
+    const operatorUid = String(raw.operator_uid || "").trim();
+    const instanceId = String(raw.instance_id || "").trim();
+    const accountSourceId = String(raw.account_source_id || "").trim();
+    const rawVersion = Number(raw.version);
+    const version = Number.isInteger(rawVersion) && rawVersion > 0 ? rawVersion : 0;
+    const rawWatched = Number(raw.watched_count);
+    const watchedCount = Number.isFinite(rawWatched) && rawWatched >= 0 ? Math.trunc(rawWatched) : 0;
+    const egressProfileId = String(raw.egress_profile_id || "default").trim() || "default";
+    const enabled = raw.enabled === true;
+    const verifiedAt = String(raw.verified_at || "").trim();
+    const nickname = String(raw.nickname || "").trim();
+    const safeShopUid = /^\d{1,32}$/.test(shopUid) ? shopUid : "";
+    const avatarUrl = safeShopUid && raw.avatar_url === "/api/auth/avatar?uid=" + safeShopUid
+      ? raw.avatar_url
+      : "";
+    return {
+      shop,
+      shop_uid: shopUid,
+      operator_uid: operatorUid,
+      instance_id: instanceId,
+      account_source_id: accountSourceId,
+      version,
+      egress_profile_id: egressProfileId,
+      enabled,
+      verified_at: verifiedAt,
+      nickname,
+      watched_count: watchedCount,
+      avatar_url: avatarUrl,
+    };
+  }
+
+  function normalizeShopSourcesResponse(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw) || !Array.isArray(raw.shops)) {
+      return { valid: false, platform: "", shops: [] };
+    }
+    return {
+      valid: true,
+      platform: String(raw.platform || "").trim(),
+      shops: raw.shops.map(normalizeShopSourceRecord).filter(Boolean),
+    };
+  }
+
+  function applyShopSourcesData(raw) {
+    const parsed = normalizeShopSourcesResponse(raw);
+    if (!parsed.valid) return false;
+    shopSourcesSeq += 1;
+    shopSourcesState.loaded = true;
+    shopSourcesState.unavailable = false;
+    shopSourcesState.error = "";
+    shopSourcesState.platform = parsed.platform;
+    shopSourcesState.shops = parsed.shops;
+    return true;
+  }
+
+  async function fetchShopSources() {
+    const seq = ++shopSourcesSeq;
+    try {
+      const res = await api("/api/auth/sources");
+      if (seq !== shopSourcesSeq) return shopSourcesState;
+      const parsed = normalizeShopSourcesResponse(res);
+      if (!parsed.valid) {
+        shopSourcesState.loaded = false;
+        shopSourcesState.unavailable = false;
+        shopSourcesState.shops = [];
+        shopSourcesState.platform = "";
+        shopSourcesState.error = "多店授权接口返回格式异常，无法确认绑定状态（不视为未绑定）";
+        return shopSourcesState;
+      }
+      shopSourcesState.loaded = true;
+      shopSourcesState.unavailable = false;
+      shopSourcesState.error = "";
+      shopSourcesState.platform = parsed.platform;
+      shopSourcesState.shops = parsed.shops;
+    } catch (err) {
+      if (seq !== shopSourcesSeq) return shopSourcesState;
+      const status = Number(err?.status || 0);
+      const isUnavailable = status === 404 || status === 405 || status === 501 || !status;
+      shopSourcesState.loaded = false;
+      shopSourcesState.unavailable = isUnavailable;
+      shopSourcesState.shops = [];
+      shopSourcesState.platform = "";
+      shopSourcesState.error = isUnavailable
+        ? "多店授权接口暂不可用，无法确认绑定状态（不视为未绑定，保留原页面与原配置）"
+        : formatApiError(err, "读取多店授权列表失败（不视为未绑定）");
+    }
+    return shopSourcesState;
+  }
+
+  function findShopSource(shop) {
+    const name = String(shop || "").trim();
+    if (!name || !shopSourcesState.loaded || shopSourcesState.unavailable) return null;
+    return shopSourcesState.shops.find((row) => row.shop === name) || null;
+  }
+
+  function resolveShopSourceAvatar(source, savedAccounts = []) {
+    const shopUid = String(source?.shop_uid || "").trim();
+    if (!/^\d{1,32}$/.test(shopUid)) return "";
+    const expected = "/api/auth/avatar?uid=" + shopUid;
+    if (source.avatar_url === expected) return expected;
+    if (!Array.isArray(savedAccounts)) return "";
+    const match = savedAccounts.find((row) => {
+      if (!row || row.avatar_uid !== shopUid || row.avatar_url !== expected) return false;
+      const mainUid = String(row.main_user_id || "").trim();
+      const loginUid = String(row.uid || "").trim();
+      return mainUid === shopUid || (!mainUid && loginUid === shopUid);
+    });
+    return match ? expected : "";
+  }
+
+  function formatShopSourceUidText(uid) {
+    const raw = String(uid || "").trim();
+    if (!raw) return "未记录";
+    return maskedAccountId(raw) || raw;
+  }
+
+  function shopSourceAccountSummary(shop, sourceState = shopSourcesState) {
+    const name = String(shop || "").trim();
+    const shopLabel = name || "当前默认店铺";
+    const row = name && sourceState.loaded && !sourceState.unavailable
+      ? sourceState.shops.find((item) => item.shop === name) || null
+      : null;
+    if (row && row.enabled) {
+      const masterText = formatShopSourceUidText(row.shop_uid);
+      const opDistinct = Boolean(row.operator_uid && row.operator_uid !== row.shop_uid);
+      const opText = !row.operator_uid
+        ? "操作员未记录"
+        : opDistinct
+          ? `操作员 ${formatShopSourceUidText(row.operator_uid)}`
+          : "操作员同主账号";
+      const nick = row.nickname && row.nickname !== row.shop ? `${row.nickname} · ` : "";
+      const verified = row.verified_at ? shortTs(row.verified_at) : "尚无记录";
+      return {
+        state: "bound",
+        tone: "green",
+        badge: "已授权",
+        shopLabel,
+        accountText: `${nick}主账号 ${masterText} · ${opText}`,
+        detailText: `最近核验 ${verified}（非实时在线）`,
+      };
+    }
+    if (row && !row.enabled) {
+      return {
+        state: "disabled",
+        tone: "red",
+        badge: "授权已停用",
+        shopLabel,
+        accountText: "原账号已停用，不会自动改用其他账号",
+        detailText: "请前往「账号与连接」重新启用。",
+      };
+    }
+    if (!sourceState.loaded && sourceState.error && !sourceState.unavailable) {
+      return {
+        state: "error",
+        tone: "red",
+        badge: "授权查询失败",
+        shopLabel,
+        accountText: "暂无法读取授权状态，不能视为未绑定",
+        detailText: sourceState.error,
+      };
+    }
+    if (!sourceState.loaded && sourceState.unavailable) {
+      return {
+        state: "unavailable",
+        tone: "",
+        badge: "授权状态未知",
+        shopLabel,
+        accountText: "暂无法连接授权接口，无法确认是否已绑定",
+        detailText: "",
+      };
+    }
+    if (!sourceState.loaded) {
+      return {
+        state: "loading",
+        tone: "",
+        badge: "读取中",
+        shopLabel,
+        accountText: "正在确认店铺授权状态",
+        detailText: "",
+      };
+    }
+    return {
+      state: "legacy",
+      tone: "amber",
+      badge: "未绑定",
+      shopLabel,
+      accountText: "沿用原店铺配置，尚未完成独立授权",
+      detailText: "",
+    };
+  }
+
+  function shopSourceBannerHtml(shop, { compact = false, showAction = true, contextLabel = "" } = {}) {
+    const info = shopSourceAccountSummary(shop);
+    const metaParts = [info.accountText, compact ? "" : info.detailText].filter(Boolean);
+    const tipParts = [info.accountText, info.detailText, contextLabel].filter(Boolean);
+    return `<div class="ss-banner is-${info.state}${compact ? " is-compact" : ""}" data-ss-banner="${info.state}" title="${esc(tipParts.join(" · "))}">
+      <div class="ss-banner-main">
+        <span class="ss-banner-shop">所属店铺：<strong>${esc(info.shopLabel)}</strong></span>
+        <span class="badge ${info.tone}">${esc(info.badge)}</span>
+        <span class="ss-banner-account">${esc(metaParts.join(" · "))}</span>
+        ${compact && info.state === "bound" ? `<span class="ss-banner-caveat">非实时在线</span>` : ""}
+        ${contextLabel && !compact ? `<span class="ss-banner-caveat">${esc(contextLabel)}</span>` : ""}
+      </div>
+      ${showAction ? `<button type="button" class="btn btn-ghost ss-banner-action" data-goto-auth>管理账号</button>` : ""}
+    </div>`;
+  }
+
+  function bindShopSourceLinks(root, beforeNavigate = null) {
+    if (!root || typeof root.querySelectorAll !== "function") return;
+    root.querySelectorAll("[data-goto-auth]").forEach((btn) => {
+      btn.onclick = () => {
+        if (typeof beforeNavigate === "function") beforeNavigate();
+        authPlatform = null;
+        openShopSourcesOnEntry = true;
+        switchToTab("auth");
+      };
+    });
+  }
+
+  function shopSourceUidControl(label, rawUid, rowIndex, fieldName) {
+    const value = String(rawUid || "").trim();
+    if (!value) return `<span class="ss-id-empty">${esc(label)}：未记录</span>`;
+    const masked = maskedAccountId(value);
+    if (!masked) return `<span class="account-id">${esc(label)} <span class="account-id-value">${esc(value)}</span></span>`;
+    return `<span class="account-id">${esc(label)} <span class="account-id-value" data-masked="${esc(masked)}">${esc(masked)}</span>
+      <button class="account-id-toggle" type="button" data-ss-uid-toggle="${esc(fieldName)}" data-ss-row="${rowIndex}"
+        data-label="${esc(label)}" aria-label="查看完整${esc(label)}" aria-expanded="false">查看</button></span>`;
+  }
+
+  function shopSourcesCardContent(isLocal, platformName, savedAccounts = []) {
+    if (!isLocal) {
+      return `<header class="card-header">
+          <div>
+            <div class="auth-heading">
+              <div class="card-title" id="shopSourcesTitle">多店授权列表</div>
+              <span class="badge">仅本机管理</span>
+            </div>
+            <div class="card-sub">多店授权绑定仅保存在各自运行系统本机。当前预览「${esc(platformName)}」时不会读取或修改本机授权，也不可编辑。</div>
+          </div>
+        </header>`;
+    }
+    const st = shopSourcesState;
+    if (!st.loaded) {
+      const msg = st.error || (st.unavailable
+        ? "暂无法连接授权接口，无法确认是否已绑定，已保留原页面。"
+        : "读取授权列表失败，不能视为未绑定，请稍后重试。");
+      return `<header class="card-header">
+          <div>
+            <div class="auth-heading">
+              <div class="card-title" id="shopSourcesTitle">多店授权列表</div>
+              <span class="badge ${st.unavailable ? "" : "red"}">${st.unavailable ? "接口不可用" : "授权查询失败"}</span>
+            </div>
+            <div class="card-sub">查询异常不会视为未绑定，原账号页与配置保持不变。</div>
+          </div>
+          <div class="toolbar">
+            <button type="button" class="btn" data-ss-retry>重试</button>
+          </div>
+        </header>
+        <div class="auth-note${st.unavailable ? "" : " is-error"}" role="${st.unavailable ? "status" : "alert"}">${esc(msg)}</div>`;
+    }
+    const rows = st.shops;
+    const busy = st.saving || Boolean(st.disablingShop);
+    const itemsHtml = rows.length
+      ? `<div class="ss-list">${rows.map((row, index) => {
+          const opDistinct = Boolean(row.operator_uid && row.operator_uid !== row.shop_uid);
+          const avatarUrl = resolveShopSourceAvatar(row, savedAccounts);
+          const verifiedLabel = row.verified_at ? shortTs(row.verified_at) : "尚无记录";
+          const nick = row.nickname && row.nickname !== row.shop ? row.nickname : "";
+          const disabling = st.disablingShop === row.shop;
+          const techItems = [
+            row.instance_id ? `<span class="cb-mono">实例 ${esc(row.instance_id)}</span>` : "",
+            row.account_source_id ? `<span class="cb-mono">来源 ID ${esc(row.account_source_id)}</span>` : "",
+            row.version ? `<span>版本 v${row.version}</span>` : "",
+            `<span>出口 ${esc(row.egress_profile_id || "default")}</span>`,
+          ].filter(Boolean).join("");
+          return `<article class="ss-item${row.enabled ? "" : " is-disabled"}" data-ss-shop="${esc(row.shop)}">
+            <div class="ss-item-head">
+              ${accountAvatar(row.shop || nick || "店", row.enabled ? "blue" : "red", avatarUrl)}
+              <div class="ss-item-title-block">
+                <div class="ss-item-title-row">
+                  <strong class="ss-item-name">${esc(row.shop)}</strong>
+                  ${nick ? `<span class="ss-item-nick" title="账号昵称">${esc(nick)}</span>` : ""}
+                  <span class="badge ${row.enabled ? "green" : "red"}">${row.enabled ? "已启用" : "已停用"}</span>
+                  <span class="badge blue">关注 ${row.watched_count} 款</span>
+                </div>
+                <div class="ss-item-meta">
+                  <span>最近核验 ${esc(verifiedLabel)}<span class="ss-nowrap">（非实时在线）</span></span>
+                </div>
+              </div>
+            </div>
+            <div class="ss-id-grid">
+              <div class="ss-id-cell">
+                <span class="ss-role-tag is-master">主号</span>
+                ${shopSourceUidControl("主账号 UID", row.shop_uid, index, "shop_uid")}
+              </div>
+              <div class="ss-id-cell">
+                <span class="ss-role-tag${opDistinct ? " is-operator" : ""}">操作员</span>
+                ${!row.operator_uid
+                  ? `<span class="ss-id-empty">未记录</span>`
+                  : opDistinct
+                    ? `${shopSourceUidControl("操作员 UID", row.operator_uid, index, "operator_uid")}<span class="badge amber ss-diff-badge">子账号</span>`
+                    : `<span class="ss-id-same">同主账号</span>`}
+              </div>
+            </div>
+            ${!row.enabled ? `<div class="ss-disabled-warn" role="status">已停用，不会自动改用其他账号。</div>` : ""}
+            <div class="ss-item-foot">
+              <details class="ss-tech-details">
+                <summary>连接详情</summary>
+                <div class="ss-tech-body">${techItems}</div>
+              </details>
+              <div class="ss-item-actions">
+                <button type="button" class="btn ${row.enabled ? "" : "btn-primary"}" data-ss-reverify="${index}" ${busy ? "disabled" : ""}>${row.enabled ? "重新核验" : "重新启用"}</button>
+                ${row.enabled ? `<button type="button" class="btn btn-ghost ss-disable-btn" data-ss-disable="${index}" ${busy ? "disabled" : ""}>${disabling ? "停用中..." : "停用"}</button>` : ""}
+              </div>
+            </div>
+          </article>`;
+        }).join("")}</div>`
+      : `<div class="cb-empty" data-ss-empty>暂无多店授权记录。点击右上角「添加店铺授权」即可绑定。</div>`;
+
+    return `<header class="card-header">
+        <div>
+          <div class="auth-heading">
+            <div class="card-title" id="shopSourcesTitle">多店授权列表</div>
+            <span class="badge ${rows.length ? "blue" : ""}">${rows.length} 家</span>
+            <span class="badge">${esc(platformName || st.platform || "本机")}</span>
+          </div>
+          <div class="card-sub">各店铺独立绑定主账号与操作员；核验时间不代表实时在线，绑定不会切换当前账号。</div>
+        </div>
+        <div class="toolbar">
+          <button type="button" class="btn btn-primary" data-ss-add ${busy ? "disabled" : ""}>+ 添加店铺授权</button>
+        </div>
+      </header>
+      <div class="cb-feedback ${st.feedbackTone ? "is-" + st.feedbackTone : ""}" data-ss-feedback
+        role="${st.feedbackTone === "error" ? "alert" : "status"}" ${st.feedback ? "" : "hidden"}>${esc(st.feedback)}</div>
+      ${itemsHtml}`;
+  }
+
+  function formatShopSourceError(err, fallback = "操作失败，请稍后重试") {
+    if (isCollectionBusyError(err)) return COLLECTION_BUSY_MSG;
+    if (err?.status === 404 || err?.status === 405 || err?.status === 501) {
+      return "多店授权接口暂不可用，请确认服务版本后重试";
+    }
+    return formatApiError(err, fallback);
+  }
+
+  const COMPETITOR_BUYER_ERRORS = {
+    invalid_buyer_instance: "请选择或填写有效的浏览器实例 ID（不含空格，最长 128 个字符）",
+    buyer_instance_required: "请先选择或填写独立买家浏览器实例 ID",
+    buyer_identity_required: "请重新保存并核验买家账号",
+    buyer_changed: "当前登录的个人账号与绑定不符，请登录原账号后重新核验。",
+    buyer_identity_conflict: "该 Chrome 已用于店铺账号或店铺取数，请换用只登录淘宝买家账号的独立 Chrome",
+    identity_conflict: "该 Chrome 已用于店铺账号或店铺取数，请换用只登录淘宝买家账号的独立 Chrome",
+    conflict: "该 Chrome 已用于店铺账号或店铺取数，请换用只登录淘宝买家账号的独立 Chrome",
+    shop_account_conflict: "该 Chrome 已用于店铺账号或店铺取数，请换用只登录淘宝买家账号的独立 Chrome",
+    identity_unverified: "买家身份未通过核验，请确认独立 Chrome 已登录淘宝买家账号",
+    login: "该 Chrome 尚未登录淘宝买家账号，请先登录后重新发现或核验",
+    login_required: "该 Chrome 尚未登录淘宝买家账号，请先登录后重新发现或核验",
+    not_logged_in: "该 Chrome 尚未登录淘宝买家账号，请先登录后重新发现或核验",
+    risk: "独立 Chrome 遇到平台验证，请先在浏览器中人工完成验证",
+    permission_denied: "该买家账号无权访问，请检查账号权限后重试",
+    not_found: "未找到对应的浏览器实例，请确认独立 Chrome 和取数桥已启动",
+    bridge_unavailable: "未检测到取数桥，请先安装并启动独立 Chrome 的取数桥后重试",
+    bridge_not_installed: "未检测到取数桥，请先安装并启动独立 Chrome 的取数桥后重试",
+    bridge_missing: "未检测到取数桥，请先安装并启动独立 Chrome 的取数桥后重试",
+    extension_missing: "未检测到取数桥，请先安装并启动独立 Chrome 的取数桥后重试",
+    not_installed: "未检测到取数桥，请先安装并启动独立 Chrome 的取数桥后重试",
+    browser_missing: "未检测到可用的独立 Chrome，请先安装并启动浏览器后重试",
+    bridge_upgrade_required: "取数桥版本过低，请更新取数桥后重试",
+    source_unavailable: "竞品采集组件暂不可用，请确认本机服务已更新并重启",
+    fetch_failed: "读取失败，请稍后重试；持续失败请检查独立 Chrome 与取数桥连接",
+    parse_failed: "页面解析失败，请稍后重试",
+    source_conflict: "页面跳转到了其他商品，请确认商品链接后重试",
+    config_changed: "配置已变更，请刷新后重试",
+    collection_busy: "当前正在采集中，请等待采集结束后再操作",
+    network_error: "无法连接本机服务，请确认喵助理正在运行",
+  };
+  const competitorBuyerState = {
+    loaded: false,
+    isLocal: true,
+    error: "",
+    pendingRead: false,
+    reading: false,
+    binding: { instance_id: "", label: "", status: "", verified_at: "", last_error: "" },
+    coverage: null,
+    discover: { loading: false, loaded: false, error: "", instances: [] },
+    selected: "",
+    manual: "",
+    note: "",
+    noteTouched: false,
+    saving: false,
+    checking: false,
+    clearing: false,
+    feedback: "",
+    feedbackTone: "",
+  };
+
+  function competitorBuyerErrorText(err, fallback = "操作失败") {
+    const code = String(err?.code || "").trim();
+    if (code && COMPETITOR_BUYER_ERRORS[code]) return COMPETITOR_BUYER_ERRORS[code];
+    if (isCollectionBusyError(err)) return COLLECTION_BUSY_MSG;
+    const msg = String(err?.message || "").trim();
+    if (msg && /[\u4e00-\u9fff]/.test(msg)) return msg.length > 160 ? msg.slice(0, 160) + "…" : msg;
+    return fallback;
+  }
+
+  function competitorBuyerLastErrorText(value) {
+    const raw = String(value || "").trim();
+    if (!raw) return "";
+    if (Object.hasOwn(COMPETITOR_BUYER_ERRORS, raw)) return COMPETITOR_BUYER_ERRORS[raw];
+    if (/[\u4e00-\u9fff]/.test(raw)) return raw.length > 160 ? raw.slice(0, 160) + "…" : raw;
+    return "上次核验未通过，请重新保存并核验";
+  }
+
+  function accountAvatar(title, tone, url) {
+    const src = /^\/api\/auth\/avatar\?(?:uid=\d{1,32}|buyer=[a-f0-9]{32})$/.test(url) ? url : "";
+    return `<div class="notify-ch-icon auth-avatar ${tone}${src ? " has-img" : ""}" aria-hidden="true">
+      ${src ? `<img src="${esc(src)}" alt="" class="auth-avatar-img" loading="lazy" />` : ""}
+      <span class="auth-avatar-fallback">${esc(Array.from(title)[0])}</span>
+    </div>`;
+  }
+
+  function bindAvatarFallbacks(root) {
+    root.querySelectorAll(".auth-avatar-img").forEach(img => {
+      const fallback = () => {
+        img.closest(".auth-avatar")?.classList.remove("has-img");
+        img.remove();
+      };
+      if (img.complete && !img.naturalWidth) fallback();
+      else img.addEventListener("error", fallback, { once: true });
+    });
+  }
+
+  function maskedAccountId(value) {
+    const id = String(value || "");
+    if (!/^\d{1,32}$/.test(id)) return "";
+    return id.length > 6 ? id.slice(0, 2) + "…" + id.slice(-4) : id.length > 2 ? "…" + id.slice(-2) : "…";
+  }
+
+  function accountIdControl(label, masked, kind) {
+    if (!masked) return "";
+    return `<span class="account-id">${label} <span class="account-id-value" data-masked="${esc(masked)}">${esc(masked)}</span>
+      <button class="account-id-toggle" type="button" data-account-id="${kind}" data-label="${label}"
+        aria-label="查看完整${label}" aria-expanded="false">查看</button></span>`;
+  }
+
+  function bindAccountId(button, resolveId) {
+    button.onclick = async () => {
+      const value = button.closest(".account-id").querySelector(".account-id-value");
+      const masked = value.dataset.masked;
+      const label = button.dataset.label;
+      const hide = () => {
+        value.textContent = masked;
+        button.textContent = "查看";
+        button.setAttribute("aria-label", "查看完整" + label);
+        button.setAttribute("aria-expanded", "false");
+      };
+      if (button.getAttribute("aria-expanded") === "true") return hide();
+      button.disabled = true;
+      button.textContent = "读取中";
+      try {
+        const id = String(await resolveId());
+        if (!button.isConnected) return;
+        if (maskedAccountId(id) !== masked) throw new Error("账号已变更，请重新核验");
+        value.textContent = id;
+        button.textContent = "隐藏";
+        button.setAttribute("aria-label", "隐藏" + label);
+        button.setAttribute("aria-expanded", "true");
+      } catch (error) {
+        hide();
+        showToast(competitorBuyerErrorText(error, "暂时无法读取 ID，请重新核验"), "error");
+      } finally {
+        button.disabled = false;
+      }
+    };
+  }
+
+  function normalizeCompetitorBuyerData(raw) {
+    const data = raw && typeof raw === "object" ? raw : {};
+    const b = data.binding && typeof data.binding === "object" ? data.binding : {};
+    const instance = String(b.instance_id || "").trim();
+    const rawLabel = String(b.label || "").trim();
+    const profileKey = instance && /^[a-f0-9]{32}$/.test(b.profile_key) ? b.profile_key : "";
+    return {
+      binding: {
+        instance_id: instance,
+        label: rawLabel === instance ? "" : rawLabel,
+        profile_key: profileKey,
+        uid_masked: profileKey && /^([0-9]{2}…[0-9]{4}|…([0-9]{2})?)$/.test(b.uid_masked) ? b.uid_masked : "",
+        avatar_url: profileKey && b.avatar_url === "/api/auth/avatar?buyer=" + profileKey ? b.avatar_url : "",
+        status: String(b.status || "").trim(),
+        verified_at: String(b.verified_at || "").trim(),
+        last_error: String(b.last_error || "").trim(),
+      },
+      coverage: data.coverage && typeof data.coverage === "object" ? data.coverage : null,
+    };
+  }
+
+  function competitorBuyerAuthoritative(raw, expectedInstance = null) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+    const binding = raw.binding;
+    if (!binding || typeof binding !== "object" || Array.isArray(binding)) return false;
+    if (!Object.prototype.hasOwnProperty.call(raw, "coverage") || raw.coverage === undefined) return false;
+    const coverage = raw.coverage;
+    if (coverage !== null && coverage !== undefined
+        && (typeof coverage !== "object" || Array.isArray(coverage))) return false;
+    if (expectedInstance !== null) {
+      const instance = String(binding.instance_id || "").trim();
+      if (instance !== String(expectedInstance || "").trim()) return false;
+    }
+    return true;
+  }
+
+  function applyCompetitorBuyerData(raw, { syncDraft = false } = {}) {
+    const parsed = normalizeCompetitorBuyerData(raw);
+    if (parsed.binding.instance_id !== competitorBuyerState.binding.instance_id) syncDraft = true;
+    if (parsed.binding.last_error || syncDraft) {
+      competitorBuyerState.feedback = "";
+      competitorBuyerState.feedbackTone = "";
+    }
+    competitorBuyerState.binding = parsed.binding;
+    competitorBuyerState.coverage = parsed.coverage;
+    competitorBuyerState.loaded = true;
+    competitorBuyerState.error = "";
+    competitorBuyerState.pendingRead = false;
+    if (syncDraft) {
+      competitorBuyerState.selected = "";
+      competitorBuyerState.manual = "";
+      competitorBuyerState.note = parsed.binding.label || "";
+      competitorBuyerState.noteTouched = false;
+    }
+  }
+
+  function competitorBuyerStatusInfo(binding) {
+    const id = String(binding?.instance_id || "").trim();
+    if (!id) return { label: "未绑定", tone: "" };
+    const raw = String(binding?.status || "").trim();
+    const key = raw.toLowerCase();
+    const map = {
+      verified: ["已核验", "green"],
+      ok: ["已核验", "green"],
+      ready: ["已核验", "green"],
+      valid: ["已核验", "green"],
+      pending_read: ["待读取", "amber"],
+      read_pending: ["待读取", "amber"],
+      awaiting_read: ["待读取", "amber"],
+      unverified: ["待核验", "amber"],
+      pending: ["待核验", "amber"],
+      buyer_identity_required: ["待核验", "amber"],
+      login: ["需登录", "red"],
+      login_required: ["需登录", "red"],
+      not_logged_in: ["需登录", "red"],
+      expired: ["登录失效", "red"],
+      buyer_changed: ["账号不符", "red"],
+      identity_unverified: ["身份待确认", "amber"],
+      fetch_failed: ["连接异常", "amber"],
+      buyer_identity_conflict: ["账号冲突", "red"],
+      identity_conflict: ["账号冲突", "red"],
+      conflict: ["账号冲突", "red"],
+      paused: ["已暂停", "amber"],
+      unconfigured: ["未绑定", ""],
+      risk: ["需人工验证", "amber"],
+      bridge_unavailable: ["取数桥未连接", "red"],
+      bridge_upgrade_required: ["取数桥需更新", "amber"],
+      source_unavailable: ["组件不可用", "red"],
+      error: ["核验失败", "red"],
+      failed: ["核验失败", "red"],
+    };
+    const reason = String(binding?.last_error || "").trim().toLowerCase();
+    if (reason && Object.hasOwn(map, reason) && !["verified", "ready", "valid", "ok"].includes(reason)) {
+      return { label: map[reason][0], tone: map[reason][1] };
+    }
+    if (reason && !["permission_denied", "not_found", "parse_failed", "source_conflict"].includes(reason)) {
+      return { label: "待核验", tone: "amber" };
+    }
+    if (["verified", "ok", "ready", "valid"].includes(key) && !binding.verified_at) return { label: "待核验", tone: "amber" };
+    if (Object.hasOwn(map, key)) return { label: map[key][0], tone: map[key][1] };
+    if (raw && /[\u4e00-\u9fff]/.test(raw)) return { label: raw.slice(0, 24), tone: "amber" };
+    if (binding?.last_error) return { label: "待核验", tone: "amber" };
+    return { label: "已绑定", tone: "" };
+  }
+
+  function competitorBuyerCoverageValue(value, unit = "") {
+    if (value === null || value === undefined || value === "") return "—";
+    if (typeof value === "boolean") return value ? "有" : "无";
+    if (Array.isArray(value)) return unit ? `${value.length} ${unit}` : String(value.length);
+    const n = Number(value);
+    if (Number.isFinite(n)) return unit ? `${n} ${unit}` : String(n);
+    return String(value);
+  }
+
+  function competitorBuyerCoverageBrief(coverage) {
+    if (!coverage || typeof coverage !== "object") return "暂无实测记录";
+    const item = String(coverage.item_id || "").trim() || "—";
+    const time = coverage.captured_at ? shortTs(coverage.captured_at) : "时间未记录";
+    return [
+      `最近实测 ${time}`,
+      `商品 ${item}`,
+      `1:1 ${competitorBuyerCoverageValue(coverage.main_images_1x1, "张")}`,
+      `3:4 ${competitorBuyerCoverageValue(coverage.main_images_3x4, "张")}`,
+      `视频 ${competitorBuyerCoverageValue(coverage.main_video)}`,
+      `SKU ${competitorBuyerCoverageValue(coverage.skus, "个")}`,
+      `SKU 图 ${competitorBuyerCoverageValue(coverage.sku_images, "张")}`,
+      `优惠前 ${competitorBuyerCoverageValue(coverage.sku_prices, "项")}`,
+      `券后 ${competitorBuyerCoverageValue(coverage.sku_sale_prices, "项")}`,
+    ].join(" · ");
+  }
+
+  function competitorBuyerCoverageHtml(coverage) {
+    if (!coverage || typeof coverage !== "object") {
+      return `<div class="cb-empty" data-cb-coverage-empty>暂无竞品实测记录。保存并核验只确认登录身份，不会自动抓取商品。</div>`;
+    }
+    const itemId = String(coverage.item_id || "").trim();
+    const captured = String(coverage.captured_at || "").trim();
+    const cells = [
+      ["1:1 主图", competitorBuyerCoverageValue(coverage.main_images_1x1, "张")],
+      ["3:4 主图", competitorBuyerCoverageValue(coverage.main_images_3x4, "张")],
+      ["主视频", competitorBuyerCoverageValue(coverage.main_video)],
+      ["SKU", competitorBuyerCoverageValue(coverage.skus, "个")],
+      ["SKU 图", competitorBuyerCoverageValue(coverage.sku_images, "张")],
+      ["优惠前价", competitorBuyerCoverageValue(coverage.sku_prices, "项")],
+      ["券后价", competitorBuyerCoverageValue(coverage.sku_sale_prices, "项")],
+    ];
+    return `<div class="cb-coverage-meta" data-cb-coverage>商品 ${esc(itemId || "—")} · 实测 ${esc(captured ? shortTs(captured) : "时间未记录")}</div>
+      <ul class="cb-coverage-grid">${cells.map(([label, value]) =>
+        `<li><span>${esc(label)}</span><strong>${esc(value)}</strong></li>`).join("")}</ul>
+      <div class="cb-hint">核验通过只确认登录身份；实际字段以这次实测为准。</div>`;
+  }
+
+  // 新渠道在这里登记。按实际读数入口分组，权限条件与账号健康状态分开。
+  const accountChannels = [
+    { id: "sycm", name: "生意参谋", role: "店铺账号", data: "商品流量、成交、SKU 销量、标题词、市场搜索排名",
+      requirement: "需有对应店铺和数据模块的权限" },
+    { id: "alimama", name: "万相台", role: "店铺账号", data: "推广计划与单元、花费、曝光、点击、直接成交与总归因成交",
+      requirement: "需有该店推广账户的访问权限" },
+    { id: "qianniu", name: "千牛后台", role: "店铺账号", data: "本店评价、追评、图片和视频",
+      requirement: "需绑定千牛店铺，仅保存关注商品的评价" },
+    { id: "taobao", name: "淘宝官网", role: "官网登录", data: "关注商品的公开评价",
+      requirement: "需验证官网登录，仅补查已启用商品的最新一页" },
+    { id: "orders", name: "千牛订单", role: "店铺账号", tab: "watched_supplements",
+      data: "按订单号查询商品、SKU、付款时间、金额与件数",
+      requirement: "补单查单使用 Chrome 登录或本地导出记录" },
+    { id: "buyer", name: "淘宝商品页", role: "个人账号", data: "竞品标题、1:1 方图、3:4 长图、主视频、SKU 名称与图片、优惠前价格、券后价、详情图变化",
+      requirement: "价格以页面标签为准，需完整采集才能比较详情图" },
+  ];
+
+  function accountCapabilityTableHtml(isLocal) {
+    const channels = accountChannels.filter(row => !row.tab || document.querySelector(`[data-tab="${row.tab}"]`));
+    return `<section class="card auth-section auth-capability" id="accountCapabilityTable" aria-labelledby="capabilityTitle">
+      <header class="card-header">
+        <div class="card-title" id="capabilityTitle">各渠道可取数据</div>
+        <span class="card-sub">实际可取字段取决于账号权限和页面返回</span>
+      </header>
+      <div class="capability-table-wrap">
+        <table class="capability-table">
+          <thead><tr>
+            <th scope="col">渠道</th><th scope="col">使用账号</th><th scope="col">可取数据</th><th scope="col">使用条件</th>
+          </tr></thead>
+          <tbody>${channels.map(row => `<tr data-capability="${esc(row.id)}">
+            <th scope="row" data-label="渠道">${esc(row.name)}</th>
+            <td data-label="使用账号">${esc(row.role)}</td>
+            <td data-label="可取数据">${esc(row.data)}</td>
+            <td data-label="使用条件">${esc(row.requirement)}</td>
+          </tr>`).join("")}</tbody>
+        </table>
+      </div>
+      ${isLocal ? `<div class="capability-foot">竞品商品页 · <span data-capability-live>${esc(competitorBuyerCoverageBrief(competitorBuyerState.coverage))}</span></div>` : ""}
+    </section>`;
+  }
+
+  function buyerCardContent(isLocal, editing = false) {
+    if (!isLocal) {
+      return `<header class="card-header">
+          <div class="auth-heading">
+            <div class="card-title" id="competitorBuyerTitle">个人账号</div>
+            <span class="badge">仅本机配置</span>
+          </div>
+        </header>
+        <div class="card-sub">竞品买家账号使用独立 Chrome 登录，仅在本机「账号与连接」配置；切换系统预览不会读取或修改本机配置。</div>
+      `;
+    }
+    const st = competitorBuyerState;
+    if (st.error && !st.loaded) {
+      return `<header class="card-header">
+          <div class="auth-heading">
+            <div class="card-title" id="competitorBuyerTitle">个人账号</div>
+            <span class="badge red">读取失败</span>
+          </div>
+        </header>
+        <div class="auth-note is-error" role="alert">${esc(st.error)}</div>
+        <div class="toolbar"><button type="button" class="btn" data-cb-retry>重试</button></div>
+      `;
+    }
+    const binding = st.binding;
+    const bound = Boolean(binding.instance_id);
+    const status = st.error ? { label: "状态未知", tone: "amber" }
+      : st.checking ? { label: "核验中", tone: "blue" } : competitorBuyerStatusInfo(binding);
+    const itemErrors = { permission_denied: "商品访问受限", not_found: "商品不存在或已下架",
+      parse_failed: "商品页面解析失败", source_conflict: "商品页面发生跳转" };
+    const itemError = Object.hasOwn(itemErrors, binding.last_error) && itemErrors[binding.last_error];
+    const statusHint = Object.hasOwn(COMPETITOR_BUYER_ERRORS, binding.status)
+      ? COMPETITOR_BUYER_ERRORS[binding.status] : "";
+    const lastError = st.error || (bound && !itemError ? competitorBuyerLastErrorText(binding.last_error) || statusHint : "");
+    const busy = st.saving || st.clearing || st.reading;
+    const verifiedText = st.pendingRead
+      ? (bound ? "核验时间待读取" : "")
+      : (binding.verified_at
+        ? `上次核验 ${shortTs(binding.verified_at)}`
+        : (bound ? "尚无核验时间" : ""));
+    const discover = st.discover;
+    const instanceList = discover.loading
+      ? `<div class="cb-loading" role="status">正在查找已登录的独立 Chrome…</div>`
+      : discover.error
+        ? `<div class="cb-inline-error" role="alert">${esc(discover.error)}</div>`
+        : discover.loaded && !discover.instances.length
+          ? `<div class="cb-empty">未发现可用实例。请确认独立 Chrome 已安装并启用取数桥，或在下方手动填写实例 ID。</div>`
+          : discover.loaded
+            ? `<div class="cb-instance-list" role="radiogroup" aria-label="发现的买家账号">${discover.instances.map((inst) => {
+              const loggedIn = inst.logged_in === true;
+              return `<label class="cb-instance${loggedIn ? "" : " is-offline"}">
+                <input type="radio" name="cbBuyerInstance" value="${esc(inst.instance_id)}"
+                  data-cb-instance="${esc(inst.instance_id)}" ${loggedIn ? "" : "disabled"} ${busy ? "disabled" : ""} />
+                <span class="cb-instance-main">
+                  <strong>${esc(inst.label || "未命名 Chrome")}</strong>
+                  <span class="cb-mono">实例 ${esc(inst.instance_id)}</span>
+                </span>
+                <span class="badge ${loggedIn ? "green" : "amber"}">${loggedIn ? "已登录" : "未登录"}</span>
+              </label>`;
+            }).join("")}</div>
+            ${discover.instances.some((inst) => inst.logged_in !== true)
+              ? `<div class="cb-hint">未登录的实例请先在该 Chrome 中登录淘宝买家账号，再重新发现；也可手动填写实例 ID。</div>`
+              : ""}`
+            : `<div class="cb-hint">点击「发现买家账号」读取已打开取数桥的独立 Chrome；不会自动接管任何账号。</div>`;
+    return `<header class="card-header">
+        <div class="auth-heading">
+          <div class="card-title" id="competitorBuyerTitle">个人账号</div>
+          <span class="badge ${status.tone}" data-cb-status>${esc(status.label)}</span>
+        </div>
+        <span class="card-sub">竞品监控 · 淘宝商品页</span>
+      </header>
+      <div class="cb-current${bound ? " is-bound" : ""}">
+        ${accountAvatar(binding.label || "买", "blue", binding.avatar_url)}
+        <div class="cb-current-main">
+          <div class="cb-current-head">
+            <strong>${esc(bound ? (binding.label || "独立买家账号") : "尚未绑定买家账号")}</strong>
+          </div>
+          ${bound ? `<div class="account-ids">
+            ${accountIdControl("淘宝 ID", binding.uid_masked, "buyer") || '<span>淘宝 ID 待核验</span>'}
+            <span class="cb-mono">取数桥 · 浏览器实例 ${esc(binding.instance_id)}</span>
+          </div>` : ""}
+          <div class="cb-current-meta">${bound
+            ? esc(verifiedText)
+            : "请在独立的 Chrome 用户资料中登录个人淘宝账号，再点「发现买家账号」。"}</div>
+          ${st.pendingRead ? `<div class="cb-hint" data-cb-pending role="status">账号已保存，但未读取到完整状态；旧实测与核验时间已清除，请重试读取。</div>` : ""}
+          ${lastError ? `<div class="cb-inline-error" role="alert">${esc(lastError)}</div>` : ""}
+          ${itemError ? `<div class="cb-hint">上次采集 · ${esc(itemError)}</div>` : ""}
+        </div>
+        ${bound ? `<div class="cb-current-actions">
+          ${st.pendingRead ? `<button type="button" class="btn btn-primary" data-cb-read-retry ${busy ? "disabled" : ""}>${st.reading ? "读取中..." : "重试读取"}</button>` : ""}
+          <button type="button" class="btn btn-primary" data-cb-reverify ${busy || discover.loading ? "disabled" : ""}>${st.checking ? "核验中..." : "重新核验"}</button>
+        </div>` : ""}
+      </div>
+
+      <div class="cb-feedback ${st.feedbackTone ? "is-" + st.feedbackTone : ""}" data-cb-feedback
+        role="${st.feedbackTone === "error" ? "alert" : "status"}" ${st.feedback ? "" : "hidden"}>${esc(st.feedback)}</div>
+      <details class="cb-settings" ${!bound || editing ? "open" : ""}>
+        <summary>${bound ? "管理个人账号" : "绑定个人账号"}</summary>
+        <div class="toolbar">
+          <button type="button" class="btn" data-cb-discover ${discover.loading || busy ? "disabled" : ""}>${discover.loading ? "发现中..." : "发现买家账号"}</button>
+          ${bound ? `<button type="button" class="btn btn-ghost" data-cb-clear ${busy ? "disabled" : ""}>${st.clearing ? "清空中..." : "清空绑定"}</button>` : ""}
+        </div>
+      <div class="cb-discover">${instanceList}</div>
+      <div class="cb-form">
+        <label class="auth-field cb-field" for="cbManualInstance">手动填写实例 ID（可选）
+          <input id="cbManualInstance" class="input" type="text" maxlength="128" autocomplete="off"
+            placeholder="例如 2" value="${esc(st.manual)}" data-cb-manual ${busy ? "disabled" : ""} />
+          <span class="cb-hint">已选账号可留空。手动输入时请使用取数桥显示的实例 ID。</span>
+        </label>
+        <label class="auth-field cb-field" for="cbBuyerLabel">账号备注（可选）
+          <input id="cbBuyerLabel" class="input" type="text" maxlength="80" autocomplete="off"
+            placeholder="例如：买家小号 A，便于区分" value="${esc(st.note)}" data-cb-label ${busy ? "disabled" : ""} />
+          <span class="cb-hint">只保存在本机，用于辨认账号，不会作为登录凭据。</span>
+        </label>
+        <div class="cb-actions">
+          <button type="button" class="btn btn-primary" data-cb-save ${busy ? "disabled" : ""}>${st.saving ? "正在核验..." : "保存并核验"}</button>
+          <span class="cb-hint">保存只核验登录与角色冲突，不会自动抓取商品。</span>
+        </div>
+      </div>
+      </details>
+      ${bound ? `<details class="cb-coverage">
+        <summary class="cb-section-title">最近实测</summary>
+        ${competitorBuyerCoverageHtml(st.coverage)}
+      </details>` : ""}
+    `;
+  }
+
+  function bindCompetitorBuyerCard(card) {
+    if (!card) return;
+    bindAvatarFallbacks(card);
+    const buyerId = card.querySelector('[data-account-id="buyer"]');
+    if (buyerId) {
+      const profile_key = competitorBuyerState.binding.profile_key;
+      bindAccountId(buyerId, async () => (await postJson("/api/auth/competitor-buyer/id", { profile_key })).uid);
+    }
+    const clearFeedback = () => {
+      if (!competitorBuyerState.feedback && !competitorBuyerState.feedbackTone) return;
+      competitorBuyerState.feedback = "";
+      competitorBuyerState.feedbackTone = "";
+      const el = card.querySelector("[data-cb-feedback]");
+      if (el) { el.textContent = ""; el.hidden = true; }
+    };
+    card.querySelectorAll("[data-cb-discover]").forEach((btn) => {
+      btn.onclick = () => discoverCompetitorBuyer();
+    });
+    card.querySelectorAll("[data-cb-instance]").forEach((input) => {
+      input.onchange = () => {
+        if (!input.checked) return;
+        competitorBuyerState.selected = input.value;
+        competitorBuyerState.manual = "";
+        const manual = card.querySelector("[data-cb-manual]");
+        if (manual) manual.value = "";
+        clearFeedback();
+      };
+    });
+    const manual = card.querySelector("[data-cb-manual]");
+    if (manual) manual.oninput = () => {
+      competitorBuyerState.manual = manual.value;
+      if (manual.value.trim()) {
+        competitorBuyerState.selected = "";
+        card.querySelectorAll("[data-cb-instance]").forEach((input) => { input.checked = false; });
+      }
+      clearFeedback();
+    };
+    const note = card.querySelector("[data-cb-label]");
+    if (note) note.oninput = () => {
+      competitorBuyerState.note = note.value;
+      competitorBuyerState.noteTouched = true;
+      clearFeedback();
+    };
+    const save = card.querySelector("[data-cb-save]");
+    if (save) save.onclick = () => saveCompetitorBuyer();
+    const reverify = card.querySelector("[data-cb-reverify]");
+    if (reverify) reverify.onclick = () => reverifyCompetitorBuyer();
+    const readRetry = card.querySelector("[data-cb-read-retry]");
+    if (readRetry) readRetry.onclick = () => retryReadCompetitorBuyer();
+    const clear = card.querySelector("[data-cb-clear]");
+    if (clear) clear.onclick = () => clearCompetitorBuyer();
+    const retry = card.querySelector("[data-cb-retry]");
+    if (retry) retry.onclick = () => { competitorBuyerState.loaded = false; return renderAuth(); };
+  }
+
+  function paintCompetitorBuyerCard(focusSelector = "") {
+    const card = $("viewRoot")?.querySelector("#competitorBuyerCard");
+    if (!card) return;
+    card.innerHTML = buyerCardContent(competitorBuyerState.isLocal, card.querySelector(".cb-settings")?.open);
+    bindCompetitorBuyerCard(card);
+    const live = $("viewRoot")?.querySelector("[data-capability-live]");
+    if (live && competitorBuyerState.isLocal) {
+      live.textContent = competitorBuyerCoverageBrief(competitorBuyerState.coverage);
+    }
+    if (focusSelector) {
+      const target = card.querySelector(focusSelector);
+      try { target?.focus?.({ preventScroll: true }); } catch { target?.focus?.(); }
+    }
+  }
+
+  async function discoverCompetitorBuyer() {
+    if (competitorBuyerState.discover.loading || competitorBuyerState.saving || competitorBuyerState.clearing || competitorBuyerState.reading) return;
+    competitorBuyerState.discover.loading = true;
+    competitorBuyerState.discover.loaded = false;
+    competitorBuyerState.discover.error = "";
+    competitorBuyerState.feedback = "";
+    competitorBuyerState.feedbackTone = "";
+    paintCompetitorBuyerCard("[data-cb-discover]");
+    try {
+      const res = await postJson("/api/auth/competitor-buyer/discover", {});
+      if (res && res.ok === false) {
+        const err = new Error(String(res.message || res.error || ""));
+        err.code = String(res.code || "");
+        throw err;
+      }
+      const list = Array.isArray(res?.instances) ? res.instances : [];
+      competitorBuyerState.discover.instances = list.map((item) => ({
+        instance_id: String(item?.instance_id || "").trim(),
+        label: String(item?.label || "").trim(),
+        logged_in: item?.logged_in === true,
+      })).filter((item) => item.instance_id);
+      competitorBuyerState.discover.loaded = true;
+      competitorBuyerState.discover.error = "";
+    } catch (err) {
+      competitorBuyerState.discover.error = competitorBuyerErrorText(err, "发现买家账号失败，请确认独立 Chrome 已安装并启动取数桥");
+      competitorBuyerState.discover.loaded = false;
+    } finally {
+      competitorBuyerState.discover.loading = false;
+      paintCompetitorBuyerCard("[data-cb-discover]");
+    }
+  }
+
+  async function saveCompetitorBuyer() {
+    if (competitorBuyerState.saving || competitorBuyerState.clearing || competitorBuyerState.reading) return;
+    const rawInstance = competitorBuyerState.manual.trim() || competitorBuyerState.selected;
+    const instance = String(rawInstance || "").trim();
+    if (!instance) {
+      competitorBuyerState.feedback = "请先从「发现买家账号」中选择，或手动填写浏览器实例 ID";
+      competitorBuyerState.feedbackTone = "error";
+      paintCompetitorBuyerCard("[data-cb-manual]");
+      return;
+    }
+    if (/\s/.test(instance) || instance.length > 128) {
+      competitorBuyerState.feedback = "浏览器实例 ID 不能包含空白字符，且不超过 128 个字符";
+      competitorBuyerState.feedbackTone = "error";
+      paintCompetitorBuyerCard("[data-cb-manual]");
+      return;
+    }
+    const rawLabel = competitorBuyerState.note;
+    const label = String(rawLabel || "").trim();
+    if (label.length > 80) {
+      competitorBuyerState.feedback = "账号备注不超过 80 个字符";
+      competitorBuyerState.feedbackTone = "error";
+      paintCompetitorBuyerCard("[data-cb-label]");
+      return;
+    }
+    const payload = { buyer_instance: instance };
+    if (label) payload.buyer_label = label;
+    else if (competitorBuyerState.binding.label) payload.buyer_label = "";
+    competitorBuyerState.saving = true;
+    competitorBuyerState.feedback = "";
+    competitorBuyerState.feedbackTone = "";
+    paintCompetitorBuyerCard("[data-cb-save]");
+    try {
+      const res = await postJson("/api/auth/competitor-buyer", payload);
+      let fresh = null;
+      try { fresh = await api("/api/auth/competitor-buyer"); } catch { fresh = null; }
+      if (competitorBuyerAuthoritative(fresh, instance)) {
+        applyCompetitorBuyerData(fresh, { syncDraft: true });
+        competitorBuyerState.feedback = "已保存并核验买家账号";
+        competitorBuyerState.feedbackTone = "success";
+      } else if (competitorBuyerAuthoritative(res, instance)) {
+        applyCompetitorBuyerData(res, { syncDraft: true });
+        competitorBuyerState.feedback = "已保存并核验买家账号";
+        competitorBuyerState.feedbackTone = "success";
+      } else {
+        // 兼容保存响应只回实例，或 GET 失败时不能把旧账号的实测/核验时间
+        // 当成新绑定的证据；同一实例也可能已换号，必须清空证据并待重新读取。
+        applyCompetitorBuyerData({
+          binding: {
+            instance_id: instance,
+            label: label,
+            status: "pending_read",
+            verified_at: "",
+            last_error: "",
+          },
+          coverage: null,
+        }, { syncDraft: true });
+        competitorBuyerState.pendingRead = true;
+        competitorBuyerState.feedback = "已保存买家账号，状态待读取；请重试读取";
+        competitorBuyerState.feedbackTone = "info";
+      }
+    } catch (err) {
+      competitorBuyerState.feedback = competitorBuyerErrorText(err, "保存并核验失败，请稍后重试");
+      competitorBuyerState.feedbackTone = "error";
+      try {
+        const fresh = await api("/api/auth/competitor-buyer");
+        if (competitorBuyerAuthoritative(fresh)) applyCompetitorBuyerData(fresh, { syncDraft: false });
+      } catch { /* 保留当前状态与错误提示 */ }
+    } finally {
+      competitorBuyerState.saving = false;
+      paintCompetitorBuyerCard("[data-cb-save]");
+    }
+  }
+
+  async function retryReadCompetitorBuyer() {
+    if (competitorBuyerState.reading || competitorBuyerState.saving || competitorBuyerState.clearing) return;
+    competitorBuyerState.reading = true;
+    competitorBuyerState.feedback = "";
+    competitorBuyerState.feedbackTone = "";
+    paintCompetitorBuyerCard("[data-cb-read-retry]");
+    try {
+      const fresh = await api("/api/auth/competitor-buyer");
+      if (!competitorBuyerAuthoritative(fresh)) {
+        throw new Error("账号状态返回不完整，请稍后重试");
+      }
+      applyCompetitorBuyerData(fresh, { syncDraft: false });
+      competitorBuyerState.feedback = "已读取买家账号状态";
+      competitorBuyerState.feedbackTone = "success";
+    } catch (err) {
+      competitorBuyerState.feedback = competitorBuyerErrorText(err, "读取买家账号状态失败，请稍后重试");
+      competitorBuyerState.feedbackTone = "error";
+    } finally {
+      competitorBuyerState.reading = false;
+      paintCompetitorBuyerCard(competitorBuyerState.pendingRead ? "[data-cb-read-retry]" : "[data-cb-save]");
+    }
+  }
+
+  async function reverifyCompetitorBuyer() {
+    if (!competitorBuyerState.binding.instance_id) return;
+    const st = competitorBuyerState;
+    if (st.saving || st.reading || st.clearing || st.discover.loading) return;
+    st.checking = st.saving = true;
+    st.feedback = st.feedbackTone = "";
+    paintCompetitorBuyerCard();
+    try {
+      const instance = st.binding.instance_id;
+      const data = await postJson("/api/auth/competitor-buyer/check", { buyer_instance: instance });
+      if (!competitorBuyerAuthoritative(data, instance) || typeof data.ok !== "boolean") {
+        throw new Error("未能读取核验结果，请刷新后重试");
+      }
+      applyCompetitorBuyerData(data);
+      if (data.ok) {
+        st.feedback = "个人账号核验通过";
+        st.feedbackTone = "success";
+      } else if (data.code !== st.binding.last_error) {
+        st.feedback = competitorBuyerLastErrorText(data.code);
+        st.feedbackTone = "error";
+      }
+    } catch (error) {
+      st.error = competitorBuyerErrorText(error, "个人账号核验失败，请重试");
+    } finally {
+      st.checking = st.saving = false;
+      paintCompetitorBuyerCard("[data-cb-reverify]");
+    }
+  }
+
+  async function clearCompetitorBuyer() {
+    if (competitorBuyerState.clearing || competitorBuyerState.saving || competitorBuyerState.reading) return;
+    if (!competitorBuyerState.binding.instance_id) {
+      competitorBuyerState.feedback = "当前未绑定买家账号";
+      competitorBuyerState.feedbackTone = "info";
+      paintCompetitorBuyerCard();
+      return;
+    }
+    if (typeof confirm === "function" && !confirm("清空竞品买家账号绑定？清空后竞品采集将无法抓取，需重新选择并核验。")) return;
+    competitorBuyerState.clearing = true;
+    competitorBuyerState.feedback = "";
+    competitorBuyerState.feedbackTone = "";
+    paintCompetitorBuyerCard("[data-cb-clear]");
+    try {
+      const res = await postJson("/api/auth/competitor-buyer", { buyer_instance: "" });
+      let fresh = null;
+      try { fresh = await api("/api/auth/competitor-buyer"); } catch { fresh = null; }
+      if (competitorBuyerAuthoritative(fresh, "")) {
+        applyCompetitorBuyerData(fresh, { syncDraft: true });
+      } else if (competitorBuyerAuthoritative(res, "")) {
+        applyCompetitorBuyerData(res, { syncDraft: true });
+      } else {
+        applyCompetitorBuyerData({ binding: { instance_id: "", label: "", status: "", verified_at: "", last_error: "" }, coverage: null }, { syncDraft: true });
+      }
+      competitorBuyerState.feedback = "已清空买家账号绑定";
+      competitorBuyerState.feedbackTone = "success";
+    } catch (err) {
+      competitorBuyerState.feedback = competitorBuyerErrorText(err, "清空失败，请稍后重试");
+      competitorBuyerState.feedbackTone = "error";
+    } finally {
+      competitorBuyerState.clearing = false;
+      paintCompetitorBuyerCard("[data-cb-save]");
+    }
+  }
+
   async function renderAuth(background = false) {
     const renderId = ++authRenderId;
     const [info, sys] = await Promise.all([
@@ -4094,17 +5282,41 @@
     ]);
     if (state.tab !== "auth" || renderId !== authRenderId || (background && !canRefreshAuthView())) return;
     const local = info.current_platform;
-    const profiles = info.profiles;
-    const meta = info.platforms_meta;
     authPlatform ||= local;
     const platform = authPlatform;
     const isLocal = local === platform;
-    const cfg = profiles[platform];
+    competitorBuyerState.isLocal = isLocal;
+    if (isLocal) {
+      const [buyerResult] = await Promise.all([
+        api("/api/auth/competitor-buyer").catch((error) => ({ __error: error })),
+        fetchShopSources(),
+      ]);
+      if (state.tab !== "auth" || renderId !== authRenderId || (background && !canRefreshAuthView())) return;
+      if (buyerResult && !buyerResult.__error && competitorBuyerAuthoritative(buyerResult)) {
+        const wasPendingRead = competitorBuyerState.pendingRead;
+        applyCompetitorBuyerData(buyerResult, { syncDraft: !competitorBuyerState.loaded });
+        if (wasPendingRead) {
+          competitorBuyerState.feedback = "已读取买家账号状态";
+          competitorBuyerState.feedbackTone = "success";
+        }
+      } else {
+        competitorBuyerState.feedback = "";
+        competitorBuyerState.error = competitorBuyerErrorText(buyerResult?.__error, "读取竞品买家账号配置失败");
+      }
+    }
+    paintAuth(info, sys, platform, background);
+  }
+
+  function paintAuth(info, sys, platform, background) {
+    const local = info.current_platform;
+    const meta = info.platforms_meta;
+    const isLocal = local === platform;
+    const cfg = info.profiles[platform];
     const chromeOnly = cfg.mode === "cookies";
     const last = isLocal ? info.last_check : null;
     const connections = info.connections || {};
     const live = isLocal ? connections : {};
-    const mb = isLocal && platform === "windows" ? info.managed_browser : {};
+    const mb = isLocal && platform === "windows" ? info.managed_browser || {} : {};
     const mbCfg = mb.config || {};
     const extensionPath = info.extension_path;
     const binLabel = { edge: "Microsoft Edge", chrome: "Google Chrome", custom: "自定义浏览器" };
@@ -4120,7 +5332,7 @@
     const checkPlatforms = () => postJson("/api/auth/check", { shop: checkShop });
     const loginUrl = "https://login.taobao.com/";
     const disabled = isLocal ? "" : ' disabled title="仅在本机运行系统生效"';
-    const modeNames = { auto: "自动（推荐）", cookies: "仅读 Chrome", extension: "浏览器插件" };
+    const modeNames = { auto: "自动", cookies: "直读 Chrome", extension: "浏览器取数桥" };
 
     const link = (url, label) => `<a class="btn" href="${esc(url)}" target="_blank" rel="noreferrer">${esc(label)} ↗</a>`;
     const button = (action, label, style = "", live = false) => `<button type="button"
@@ -4131,59 +5343,79 @@
     const savedAccounts = last?.saved_accounts || [];
     const currentUid = last?.current?.uid || last?.current_uid;
     const currentName = last?.current?.name || last?.current_account;
-    const active = last?.current_logged_in === false ? null : savedAccounts.find((row) =>
+    const loggedOut = last?.current_logged_in === false || last?.current?.loggedIn === false;
+    const active = loggedOut ? null : savedAccounts.find((row) =>
       currentUid && row.uid ? row.uid === currentUid : currentName && row.name === currentName)
       || savedAccounts.find((row) => row.active && (!currentUid || !row.uid));
     const rows = savedAccounts.map((row) => ({ ...row, active: row === active }))
       .filter((row) => !chromeOnly || (row.active && row.saved === false));
-    if (last?.current_account && !rows.some((row) => row.active) && last.current_logged_in !== false) {
-      rows.unshift({ name: last.current_account, nick: last.current_nick, active: true, saved: false });
+    if (last?.current_account && !rows.some((row) => row.active) && !loggedOut) {
+      rows.unshift({ name: last.current_account, uid: currentUid, nick: last.current_nick, active: true, saved: false });
     }
 
-    for (const account of rows) {
-      if (!account.active) continue;
-      for (const key of Object.keys(authLabels)) account[key] = latestAuthEvidence(account[key], live[key]);
-    }
     // Platform probes belong to the tested shop and account, never to every saved login.
-    const shopMatches = !checkShop || snapshot?.shop === checkShop;
+    const shopMatches = !snapshot || !checkShop || snapshot.shop === checkShop;
     const owner = rows.find(account => account.active);
     const uid = owner?.uid || last?.current_uid;
-    const accountMatches = !last?.tested_account?.uid || !uid || uid === last.tested_account.uid;
-    const showChecks = snapshot && shopMatches && accountMatches;
+    const accountMatches = !last?.tested_account?.uid || uid === last.tested_account.uid;
+    const showChecks = snapshot && shopMatches && accountMatches && !loggedOut;
+    if (owner && shopMatches && accountMatches) {
+      for (const key of Object.keys(authLabels)) owner[key] = latestAuthEvidence(owner[key], live[key]);
+    }
+    const sharedHere = recovery?.enabled && (!recovery.shop || !checkShop || recovery.shop === checkShop);
     const sharedControl = sharedLoginControl(recovery);
-    const cardHtml = rows.map((account, index) => {
+    const openBefore = selector => $("viewRoot").querySelector(selector)?.open ? " open" : "";
+    const activeSource = isLocal && findShopSource(checkShop);
+    // 默认连接检测不一定来自当前店铺指定的浏览器，不能把结果套到另一个实例。
+    const sourceMatches = !activeSource || (activeSource.enabled && owner && shopMatches && accountMatches
+      && last?.browser_binding === activeSource.instance_id
+      && String(uid || "") === (activeSource.operator_uid || activeSource.shop_uid)
+      && (!owner.main_user_id || String(owner.main_user_id) === activeSource.shop_uid));
+    const sourceOnly = activeSource && !sourceMatches;
+    const ownerHealth = owner && (!accountMatches || !shopMatches ? { label: "当前店铺待检测" }
+      : shopCardHealth(owner, showChecks ? snapshot : null, sharedHere || !recovery?.shop ? recovery : null));
+    const defaultForOtherShop = !activeSource && recovery?.enabled && !sharedHere;
+    const primaryHealth = defaultForOtherShop ? { label: "共享登录店铺不符", unhealthy: true }
+      : sourceOnly ? (activeSource.enabled
+      ? { label: "已授权 · 未检测" } : { label: "授权已停用", unhealthy: true })
+      : loggedOut ? { label: "未检测到登录", unhealthy: true }
+      : ownerHealth?.healthy && !shopSourcesState.loaded ? { label: "店铺授权待确认" }
+      : ownerHealth || (isLocal ? { label: "待检测" } : null);
+    const accountCards = rows.map((account, index) => {
       const autoTitle = account.shop_title && (!account.name || account.name === account.nick)
         ? account.shop_title
         : (account.name || account.shop_title || account.nick || "店铺账号");
-      const title = (account.active && cfg.shop) || autoTitle;
+      const title = (account.active && !sourceOnly && !defaultForOtherShop && shopMatches && accountMatches && (checkShop || cfg.shop)) || autoTitle;
       const nickname = account.nick && account.nick !== title ? account.nick : "";
       const statuses = Object.fromEntries(Object.keys(authLabels).map((key) => [key, account[key]]));
       const failed = Object.keys(authLabels).filter((key) => statuses[key]?.ok === false);
-      const offline = account.expired || failed.length === 2 || (account.alive === false && !failed.length);
-      const unhealthy = offline || failed.length > 0 || account.alive === false;
+      const hasChecks = account.active && showChecks && sourceMatches && !defaultForOtherShop;
+      const health = account === owner && !sourceOnly ? ownerHealth : shopCardHealth(account, null, null);
+      const { unhealthy, label: status } = health;
+      const cacheLabel = account.active && !chromeOnly && shopMatches && accountMatches && info.shop_cache_label;
+      const cache = chromeOnly ? "Chrome 直读" : cacheLabel ? "已配置缓存 · " + cacheLabel
+        : account.saved === false ? "未缓存" : "已缓存";
       const updated = (failed.length ? failed.map((key) => statuses[key].checked_at)
         : [account.checked_at, ...Object.values(statuses).map((entry) => entry?.checked_at)])
         .filter(Boolean).sort().at(-1);
       const time = authTime(updated || account.checked_at);
-      const hasChecks = account.active && showChecks;
-      const subtitle = hasChecks && !unhealthy ? nickname : [nickname, unhealthy
-        ? [time, failed.length === 1 ? authStatusText(failed[0], statuses[failed[0]]) : "登录状态异常"].filter(Boolean).join(" ")
-        : (time ? time + (Object.values(statuses).some((entry) => entry?.ok) ? " 有效" : " 已检测")
-          : (chromeOnly ? "Chrome 实时登录" : authTime(account.saved_at) && authTime(account.saved_at) + " 已缓存"))]
-        .filter(Boolean).join(" · ");
-      const status = unhealthy ? (offline ? "需重登" : "部分失效")
-        : (account.active ? (chromeOnly ? "Chrome 实时登录" : account.saved === false ? "使用中 · 未缓存" : "使用中") : "已缓存");
-      const badgeTone = unhealthy ? "red" : account.active ? "on" : "blue";
-      const avatarUrl = typeof account.avatar_url === "string" && account.avatar_url.startsWith("/api/auth/avatar?") ? account.avatar_url : "";
+      const detail = !hasChecks && time && (unhealthy
+        ? [time, failed.length === 1 ? authStatusText(failed[0], statuses[failed[0]]) : status].join(" ")
+        : time + (health.healthy ? " 有效" : " 已检测"));
+      const subtitle = [nickname, cache, detail].filter(Boolean).join(" · ");
+      const badgeTone = unhealthy ? "red" : health.healthy ? "on" : "blue";
+      const avatarUrl = account.avatar_url === "/api/auth/avatar?uid=" + account.avatar_uid ? account.avatar_url : "";
+      const mainId = maskedAccountId(account.main_user_id);
+      const loginId = maskedAccountId(account.uid);
+      const ids = accountIdControl("主账号 ID", mainId, "main_user_id") +
+        (mainId && account.main_user_id === account.uid ? "" : accountIdControl(mainId ? "操作员 ID" : "淘宝 ID", loginId, "uid"));
       return `
         <article class="notify-ch-card auth-account${account.active ? " is-current" : ""}${account.active && account.saved === false ? " is-live" : ""}${unhealthy ? " is-unhealthy" : ""}">
           <div class="notify-ch-top">
-            <div class="notify-ch-icon auth-avatar ${unhealthy ? "red" : account.active ? "amber" : "blue"}${avatarUrl ? " has-img" : ""}" aria-hidden="true">
-              ${avatarUrl ? `<img src="${esc(avatarUrl)}" alt="${esc(title)}" class="auth-avatar-img" loading="lazy" />` : ""}
-              <span class="auth-avatar-fallback">${esc(Array.from(title)[0])}</span>
-            </div>
+            ${accountAvatar(title, unhealthy ? "red" : account.active ? "amber" : "blue", avatarUrl)}
             <div class="notify-ch-meta">
               <div class="notify-ch-name" title="${esc(title)}">${esc(title)}</div>
+              ${ids ? `<div class="account-ids" data-shop-row="${index}">${ids}</div>` : ""}
               ${subtitle ? `<div class="notify-ch-type" title="${esc(subtitle)}">${esc(subtitle)}</div>` : ""}
             </div>
           </div>
@@ -4191,35 +5423,47 @@
             const connection = statuses[key];
             return `<span class="badge auth-status ${connection?.ok === true ? "green" : connection?.ok === false ? "red" : ""}"
               title="${esc(authEvidenceTitle(connection))}">${authStatusText(key, connection)}</span>`;
-          }).join("")}</div>`}
-          ${account.active ? sharedControl : ""}
-          <div class="notify-ch-foot" data-auth-index="${index}">
-            <span class="notify-status-dot ${badgeTone}"><i></i>${status}</span>
+          }).join("")}</div>${failed.map(key => authIssueHint(key, statuses[key])).join("")}`}
+          ${rows.length === 1 && account.active && !health.relogin && (cacheLabel || account.saved !== false || chromeOnly)
+            ? "" : `<div class="notify-ch-foot" data-auth-index="${index}">
+            <span class="notify-status-dot ${badgeTone}"><i></i>${account.active && rows.length === 1 ? "当前店铺" : status}</span>
             <div class="auth-account-controls">
-              ${account.active ? button("check", "检测", "btn-ghost", true) : button("probe", "查活", "btn-ghost", true)}
-              ${unhealthy ? button("relogin", "重登 ›", "btn-ghost", true) : account.active
-                ? (account.saved === false && !chromeOnly ? button("add", "缓存", "btn-ghost", true)
-                  : '<span class="badge amber">当前</span>')
-                : button("use", "切换 ›", "btn-ghost", true)}
+              ${!account.active ? button("probe", "查活", "btn-ghost", true) : ""}
+              ${health.relogin ? button("relogin", "重登 ›", "btn-ghost", true) : account.active
+                ? (account.saved === false && !chromeOnly && !cacheLabel ? button("add", "缓存", "btn-ghost", true)
+                  : rows.length > 1 ? '<span class="badge amber">当前</span>' : "")
+                : recovery?.enabled ? "" : button("use", "切换 ›", "btn-ghost", true)}
             </div>
-          </div>
+          </div>`}
         </article>`;
-    }).join("");
+    });
+    const cached = accountCards.filter((_, i) => !rows[i].active || sourceOnly || defaultForOtherShop);
+    const sourceStatus = sourceOnly ? shopSourceAccountSummary(checkShop) : null;
+    const currentCard = defaultForOtherShop
+      ? `<div class="auth-issue">共享登录用于「${esc(recovery.shop)}」。请在「多店授权」中为「${esc(checkShop)}」单独指定账号。</div>`
+      : sourceOnly ? `<div class="auth-bound-shop">
+        ${accountAvatar(checkShop, "blue", resolveShopSourceAvatar(activeSource, rows))}
+        <div><strong>${esc(checkShop)}</strong><div class="card-sub">${esc(sourceStatus.accountText)}</div>
+        <div class="card-sub">${esc(sourceStatus.detailText)}</div></div>
+      </div><div class="auth-issue">${activeSource.enabled
+        ? "暂无该账号的平台检测结果。可在「多店授权」中核验店铺身份。"
+        : "请在「多店授权」中重新启用这家店。"}</div>`
+      : owner ? accountCards[rows.indexOf(owner)] : "";
 
     let connectionCard;
     if (platform === "macos") {
-      const descriptions = { auto: "直读 Chrome，装插件可切多号", cookies: "免装插件，适合单店日常使用",
-        extension: "多账号热切换与独立浏览器" };
+      const descriptions = { auto: "通常先读 Chrome，必要时尝试取数桥", cookies: "只读一个 Chrome 用户资料，不切换缓存账号",
+        extension: "需启用取数桥，可切换已缓存的账号" };
       connectionCard = `
         <section class="card auth-section">
-          <header class="card-header"><div><div class="card-title">连接方式</div>
-            <div class="card-sub">点击卡片即可切换并自动保存，日常无需额外配置</div></div>
+          <header class="card-header"><div><div class="card-title">店铺默认方式</div>
+            <div class="card-sub">${recovery?.enabled ? "共享登录期间使用取数桥" : "点击即保存。单独授权的店铺始终使用指定取数桥。"}</div></div>
             ${settingsButton("⚙ 高级设置")}
           </header>
           <div class="auth-choice-grid">
             ${Object.entries(modeNames).map(([key, name]) => `
               <button class="notify-scene-card auth-mode${cfg.mode === key ? " is-selected" : ""}"
-                type="button" data-auth-action="mode" data-mode="${key}" aria-pressed="${cfg.mode === key}">
+                type="button" data-auth-action="mode" data-mode="${key}"${recovery?.enabled ? " disabled" : ""} aria-pressed="${cfg.mode === key}">
                 <span class="auth-mode-check" aria-hidden="true">${cfg.mode === key ? "✓" : ""}</span>
                 <span class="notify-scene-info"><span class="notify-scene-title">${name}</span>
                   <span class="notify-scene-sub">${descriptions[key]}</span></span>
@@ -4267,13 +5511,13 @@
       connectionCard = `
         <section class="card auth-section">
           <header class="card-header">
-            <div class="auth-heading"><div class="card-title">NAS 内置网页浏览器</div>
+            <div class="auth-heading"><div class="card-title">Linux / NAS 浏览器</div>
               ${!isLocal || info.in_docker ? '<span class="badge">Docker 容器</span>' : ""}</div>
             <div class="toolbar">${link(nasUrl, "打开网页浏览器扫码")}${settingsButton("⚙ 设置")}</div>
           </header>
           <div class="auth-address"><span>${esc(nasUrl)}</span>${button("copy-nas", "复制")}</div>
           <ol class="auth-choice-grid auth-steps">
-            <li>打开内置网页浏览器</li><li>扫码登录万相台与生意参谋</li><li>回来点「一键检测」</li>
+            <li>使用 NAS 时打开内置浏览器，确认已启用取数桥</li><li>扫码登录万相台与生意参谋</li><li>返回后点「一键检测」。本机 Chrome 可在设置中选择直读。</li>
           </ol>
         </section>`;
     }
@@ -4358,40 +5602,86 @@
       }
     }
 
-    const record = Object.fromEntries(Object.keys(authLabels).map((key) =>
-      [key, latestAuthEvidence(last?.[key], live[key], last?.[key]?.checked_at || last?.checked_at)]));
+    const record = Object.fromEntries(Object.keys(authLabels).map((key) => {
+      const current = latestAuthEvidence(last?.[key], live[key], last?.[key]?.checked_at || last?.checked_at);
+      return [key, showChecks && isLocal ? platformEvidence(snapshot, key, current) : current];
+    }));
     const checkTime = authTime([last?.checked_at, ...Object.values(record).map((entry) => entry?.checked_at)]
       .filter(Boolean).sort().at(-1));
     const recordFailed = Object.values(record).some((entry) => entry?.ok === false);
-    const recordReady = Object.values(record).every((entry) => entry?.ok === true);
+    const recordReady = !loggedOut && Object.values(record).every((entry) => entry?.ok === true);
+    const recordTitle = defaultForOtherShop || sourceOnly || !shopMatches || !accountMatches ? "默认连接记录（不代表当前店铺）" : "万相台与生意参谋连接记录";
     const recordOpen = background && $("viewRoot").querySelector(".auth-record-summary")?.parentElement?.open;
+    const editing = background && $("viewRoot").querySelector(".cb-settings")?.open;
+    const buyerCard = `<section class="card auth-section cb-card" id="competitorBuyerCard" aria-labelledby="competitorBuyerTitle">
+      ${buyerCardContent(isLocal, editing)}</section>`;
+    const shopSourcesCard = `<section class="card auth-section ss-card" id="shopSourcesCard" aria-labelledby="shopSourcesTitle">
+      ${shopSourcesCardContent(isLocal, meta[platform]?.name || platform, rows)}</section>`;
+    const capabilityTable = accountCapabilityTableHtml(isLocal);
+    const sourceRows = isLocal ? shopSourcesState.shops : [];
+    const enabledCount = sourceRows.filter(row => row.enabled).length;
+    const sourcesLabel = !isLocal ? "仅本机管理" : !shopSourcesState.loaded ? "无法确认授权，请重试"
+      : sourceRows.length ? `已启用 ${enabledCount} 家 · 停用 ${sourceRows.length - enabledCount} 家` : "为不同店铺指定账号";
+    const mode = modeNames[cfg.mode] || "待配置";
+    const route = !isLocal ? `预设 · ${mode}` : !shopSourcesState.loaded ? "店铺授权待确认"
+      : activeSource ? activeSource.enabled ? `取数桥 · 指定实例 ${activeSource.instance_id}` : "店铺授权已停用"
+      : sharedHere ? "取数桥 · 四平台共享登录"
+      : recovery?.enabled ? "共享登录属于其他店铺"
+      : mbCfg.enabled ? "取数桥 · Windows 专用浏览器" : mode;
+    const methods = showChecks && sourceMatches && !defaultForOtherShop ? [...new Set(Object.keys(authLabels)
+      .map(key => snapshot.platforms?.[key]?.method).filter(Boolean))] : [];
+    const routeNote = [
+      recovery?.enabled ? "共享登录已接管店铺连接，以下默认方式暂不生效"
+        : activeSource ? "默认方式仅适用于没有单独授权的店铺"
+        : platform === "windows" ? "通过浏览器扩展连接，可启用独立后台浏览器"
+        : platform === "linux" && cfg.mode === "extension" ? "NAS 需在内置浏览器登录并启用取数桥"
+        : chromeOnly ? `读取 Chrome 用户资料 ${cfg.chrome_profile || "Default"}`
+        : cfg.mode === "auto" ? "通常先读 Chrome，必要时尝试取数桥" : "在店铺浏览器中启用取数桥",
+      cfg.account && !chromeOnly && "已设置固定采集账号",
+    ].filter(Boolean).join(" · ");
     $("viewRoot").innerHTML = `
-      <section class="card auth-section" id="authView">
+      <section class="auth-section" id="authView">
         <header class="card-header">
-          <div class="auth-heading"><div class="card-title">店铺账号</div><span class="badge">${esc(meta[platform].name)}</span></div>
+          <div class="auth-heading"><div class="card-title">采集账号</div><span class="card-sub">${isLocal ? "以最近检测为准，缓存不代表在线" : "系统预览"}</span></div>
           <div class="auth-tabs" role="group" aria-label="查看系统配置">
             ${Object.entries(meta).map(([key, data]) => `<button type="button" aria-pressed="${key === platform}"
               data-auth-action="platform" data-platform="${key}">${esc(data.name)}${key === local ? '<small>本机</small>' : ""}</button>`).join("")}
           </div>
         </header>
         ${isLocal ? "" : `<div class="auth-note">预览「${esc(meta[platform].name)}」配置。这里仅显示本数据库保存的检测记录，请在目标系统登录或重新检测。</div>`}
-        ${rows.length || showChecks ? `<div class="auth-account-grid">${cardHtml}
-          ${!owner && showChecks ? `<article class="notify-ch-card auth-account">
+        <div class="auth-roles">
+        <section class="card auth-section auth-shop" aria-label="店铺账号">
+          <header class="card-header">
+            <div class="auth-heading"><div class="card-title">店铺账号</div>
+              ${primaryHealth ? `<span data-shop-status class="badge ${primaryHealth.unhealthy ? "red" : primaryHealth.healthy ? "green" : "amber"}">${primaryHealth.label}</span>`
+                : ""}</div>
+            <span class="card-sub">店铺经营与评价</span>
+          </header>
+        ${currentCard || showChecks ? `<div class="auth-account-grid">${currentCard || `<article class="notify-ch-card auth-account">
             <div class="notify-ch-top"><strong>${esc(snapshot.shop || "当前店铺")}</strong></div>
-            ${platformCheckPanel(snapshot, checkShop, isLocal ? links : null)}${sharedControl}
-          </article>` : ""}</div>`
+            ${platformCheckPanel(snapshot, checkShop, isLocal ? links : null)}
+          </article>`}</div>`
           : `<div class="auth-empty"><strong>${isLocal ? "还没有检测到店铺账号" : "账号状态在目标系统上检测"}</strong>
-             ${isLocal ? "<span>点击「一键检测」读取当前登录，或点「+」添加账号。</span>" : ""}
+             ${isLocal ? "<span>请先登录店铺后台，再点「一键检测」。</span>" : ""}
+             ${isLocal && shopMatches && accountMatches ? Object.keys(authLabels).map(key => authIssueHint(key, record[key])).join("") : ""}
              ${button("guide", "查看首次使用指南", "btn-ghost")}</div>`}
-        ${!owner && !showChecks ? sharedControl : ""}
+        ${isLocal && !shopSourcesState.loaded ? '<div class="auth-issue">多店授权读取失败，无法确认当前店铺的采集账号。请展开「多店授权」重试。</div>' : ""}
+        ${recovery?.paused ? `<div class="auth-issue" role="alert">${esc(recovery.shop || "店铺")} · ${esc(recovery.platform || "共享登录")} · ${esc(recovery.message || "采集已暂停")}。处理后点「一键检测」。</div>` : ""}
         <div class="toolbar auth-card-actions">
-          <div class="toolbar">${button("check", "一键检测", "btn-primary", true)}
-            <button data-auth-action="add" class="btn notify-add-btn" type="button" aria-label="添加店铺账号"${disabled}>+</button>
+          <div class="toolbar">${sourceOnly || defaultForOtherShop
+            ? '<button class="btn btn-primary" type="button" data-current-source>管理当前店铺授权</button>'
+            : button("check", "一键检测", "btn-primary", true)}
+            <button data-auth-action="add" class="btn" type="button" aria-label="添加店铺账号"${disabled}>+ 添加账号</button>
             ${canConfigureQianniu ? '<button class="btn" type="button" id="authQianniuBtn" aria-haspopup="dialog" aria-controls="reviewBindDialog">配置千牛</button>' : ""}
-            ${!chromeOnly && rows.some((row) => row.saved !== false) ? button("probe", "批量查活", "", true) : ""}</div>
+            ${!chromeOnly && rows.filter(row => row.saved !== false).length > 1 ? button("probe", "批量查活", "", true) : ""}</div>
           ${isLocal ? "" : `<div class="toolbar">${link(links.alimama, "万相台")}${link(links.sycm, "生意参谋")}</div>`}
         </div>
         <div class="auth-feedback" id="authFeedback" role="status"></div>
+        ${cached.length ? `<details class="auth-cached"${openBefore(".auth-cached")}>
+          <summary>${sourceOnly || defaultForOtherShop ? "默认连接与缓存账号" : "其他缓存账号"} · ${cached.length}</summary>
+          <div class="auth-account-grid">${cached.join("")}</div>
+          ${sourceOnly ? button("check", "检测默认连接", "", true) : ""}
+        </details>` : ""}
         ${canConfigureQianniu ? `
       <dialog class="review-confirm-dialog review-bind-dialog" id="reviewBindDialog" aria-labelledby="reviewBindDialogTitle">
         <div class="review-confirm-dialog-head">
@@ -4407,12 +5697,38 @@
           <button type="button" class="btn btn-primary" id="reviewBindConfirmBtn" disabled>确认绑定</button>
         </div>
       </dialog>` : ""}
+        </section>
+        ${buyerCard}
+        </div>
       </section>
-      ${connectionCard}
-      ${keepAwakeCard}
-      <section class="card auth-section auth-check-record">
+      <section class="card auth-section auth-routing">
+        <header class="card-header"><div class="card-title">连接方式</div>
+          <span class="card-sub">${esc(meta[platform].name)} · ${isLocal ? "本机" : "预览"}</span>
+        </header>
+        <div class="auth-route-list">
+          <div><span>店铺经营</span><strong data-shop-route>${esc(route)}</strong>
+            <span>${methods.length && !activeSource && !sharedHere && cfg.mode === "auto"
+              ? "最近检测 · " + esc(methods.join(" / ")) : "万相台、生意参谋"}</span></div>
+          <div><span>店铺评价</span><strong>${sharedHere ? "取数桥 · 共享店铺登录" : "取数桥 · 千牛店铺绑定"}</strong>
+            <span>${sharedHere ? "千牛、淘宝官网共用店铺登录" : "千牛需单独绑定，官网需验证登录"}</span></div>
+          <div><span>个人账号</span><strong>取数桥 · 独立浏览器实例</strong>
+            <span>与店铺账号分开登录</span></div>
+        </div>
+        <details class="auth-config"${openBefore(".auth-config")}>
+          <summary>连接设置<span>默认 · ${esc(mode)}${recovery?.enabled ? "（共享登录期间不生效）" : ""}</span></summary>
+          <p class="card-sub">${esc(routeNote)}。缓存可供取数桥按需调用，失效后需重新登录。</p>
+          ${sharedControl}
+          ${recovery?.enabled ? '<div class="auth-note">如需更换默认方式、扩展或固定账号，请先关闭共享登录。</div>' : ""}
+          ${connectionCard}
+          ${keepAwakeCard}
+        </details>
+        <details class="auth-sources"${openShopSourcesOnEntry ? " open" : openBefore(".auth-sources")}>
+          <summary>多店授权<span${isLocal && !shopSourcesState.loaded ? ' class="auth-route-error"' : ""}>${esc(sourcesLabel)}</span></summary>
+          ${shopSourcesCard}
+        </details>
+        <div class="auth-check-record">
         <details${recordOpen ? " open" : ""}><summary class="ai-details-summary auth-record-summary">
-          <strong>万相台与生意参谋连接记录</strong>
+          <strong>${recordTitle}</strong>
           ${checkTime ? `<span class="card-sub">${esc(checkTime)}</span>` : ""}
           <span class="badge ${recordFailed ? "red" : recordReady ? "green" : ""}">
             ${recordFailed ? "部分异常" : recordReady ? "已连通" : "待检测"}</span>
@@ -4422,18 +5738,248 @@
             <strong>${label}</strong><div class="card-sub">${esc(record[key]?.summary || "尚未检测")}</div>
             ${record[key]?.detail ? `<pre>${esc(record[key].detail)}</pre>` : ""}</div>`).join("")}
         </div></details>
-      </section>`;
+        </div>
+      </section>
+      ${capabilityTable}`;
+    openShopSourcesOnEntry = false;
     renderedAuthConnections = JSON.stringify(connections);
-    updateAuthConnections(connections);
+    renderedRecovery = JSON.stringify(info.login_recovery);
+    updateAuthConnections(connections, competitorBuyerState.binding, info.login_recovery);
 
     const view = $("viewRoot");
+    bindCompetitorBuyerCard(view.querySelector("#competitorBuyerCard"));
     if (canConfigureQianniu) wireQianniuBinding(checkShop);
-    view.querySelectorAll(".auth-avatar-img").forEach((img) => {
-      img.addEventListener("error", () => {
-        img.closest(".auth-avatar")?.classList.remove("has-img");
-        img.remove();
-      }, { once: true });
-    });
+
+    const knownShopNames = [...new Set([
+      checkShop,
+      cfg.shop,
+      state.shop,
+      state.meta?.active_shop,
+      ...(Array.isArray(state.meta?.shops) ? state.meta.shops : []),
+      ...shopSourcesState.shops.map((row) => row.shop),
+    ].map((name) => String(name || "").trim()).filter(Boolean))];
+
+    const buyerInstanceId = String(competitorBuyerState.binding?.instance_id || "").trim();
+    const knownSellerInstances = [...new Set([
+      mb.effective_binding,
+      ...shopSourcesState.shops.map((row) => row.instance_id),
+    ].map((id) => String(id || "").trim()).filter((id) => id && id !== buyerInstanceId))];
+
+    function paintShopSourcesCard() {
+      // 授权更改同时影响当前账号、连接方式和授权列表。
+      if (state.tab === "auth" && platform === authPlatform) paintAuth(info, sys, platform, true);
+    }
+
+    function openShopSourceModal(existing = null) {
+      if (!isLocal) return;
+      const isEdit = Boolean(existing);
+      const expectedVersion = isEdit ? Number(existing.version || 0) : 0;
+      const boundNames = new Set(shopSourcesState.shops.map((row) => row.shop));
+      const canPrefillShop = !isEdit && Boolean(checkShop) && !boundNames.has(checkShop);
+      const prefillShop = isEdit ? String(existing.shop || "") : (canPrefillShop ? checkShop : "");
+      const ownerMainUid = canPrefillShop && owner && shopMatches && accountMatches && !loggedOut
+        ? String(owner.main_user_id || "").trim()
+        : "";
+      const prefillUid = isEdit
+        ? String(existing.shop_uid || "")
+        : (/^\d{1,32}$/.test(ownerMainUid) ? ownerMainUid : "");
+      const { content, close } = openAuthModal(
+        isEdit
+          ? (existing.enabled ? `重新核验 · ${existing.shop}` : `重新启用 · ${existing.shop}`)
+          : "添加店铺授权"
+      );
+      const datalistId = "ssShopDatalist";
+      const unboundChoices = knownShopNames.filter((name) => !boundNames.has(name));
+      const shopOptionsHtml = !isEdit && unboundChoices.length
+        ? `<datalist id="${datalistId}">${unboundChoices.map((s) => `<option value="${esc(s)}"></option>`).join("")}</datalist>`
+        : "";
+      const instanceQuickHtml = knownSellerInstances.length
+        ? `<div class="ss-instance-picks">
+            <span class="cb-hint">点选已有店铺实例（非实时在线状态）：</span>
+            <div class="ss-pick-chips">${knownSellerInstances.map((id) =>
+              `<button type="button" class="btn btn-ghost ss-pick-chip" data-ss-pick-instance="${esc(id)}">${esc(id)}</button>`
+            ).join("")}</div>
+          </div>`
+        : "";
+
+      content.innerHTML = `
+        <div class="auth-note">保存时会实时连接指定浏览器核对账号与店铺，不会切换全局当前账号。</div>
+        <form class="auth-form" id="shopSourceBindForm">
+          <label class="auth-field" for="ssFormShop">店铺全名
+            <input id="ssFormShop" name="shop" type="text" maxlength="128" autocomplete="off"
+              ${isEdit ? "readonly" : `list="${datalistId}"`}
+              placeholder="${isEdit ? "店铺全名" : "填写后台真实店铺全名，勿填昵称"}" value="${esc(prefillShop)}" required />
+            ${isEdit ? "" : `<span class="cb-hint">请填写与后台一致的真实店铺全名，不要填操作员或备注昵称。</span>`}
+            ${shopOptionsHtml}
+          </label>
+          <label class="auth-field" for="ssFormShopUid">主账号 UID
+            <input id="ssFormShopUid" name="shop_uid" type="text" inputmode="numeric" maxlength="32" autocomplete="off"
+              placeholder="生意参谋主账号数字 ID" value="${esc(prefillUid)}" required />
+            <span class="cb-hint">${!isEdit && prefillUid ? "已从当前检测记录预填，请核对是否为真实主账号。" : "填写经营主体主账号，不要填子账号。"}</span>
+          </label>
+          <label class="auth-field" for="ssFormInstance">取数桥实例 ID
+            <input id="ssFormInstance" name="instance_id" type="text" maxlength="128" autocomplete="off"
+              placeholder="例如 1 或 bridge.instance" value="${esc(isEdit ? (existing.instance_id || "") : "")}" required />
+            <span class="cb-hint">支持字母、数字、点号、连字符与下划线，不含空格；勿填买家号实例。</span>
+            ${instanceQuickHtml}
+          </label>
+          <div class="auth-feedback" data-auth-feedback role="alert"></div>
+          <div class="auth-dialog-actions">
+            <button type="button" class="btn btn-ghost" data-ss-modal-cancel>取消</button>
+            <button type="submit" class="btn btn-primary" data-ss-modal-submit>${isEdit ? "核验并保存" : "核验并绑定"}</button>
+          </div>
+        </form>`;
+
+      const form = content.querySelector("#shopSourceBindForm");
+      const getField = (name) => form?.elements?.[name] || form?.querySelector?.(`[name="${name}"]`);
+      const feedback = content.querySelector("[data-auth-feedback]");
+      const cancelBtn = content.querySelector("[data-ss-modal-cancel]");
+      const submitBtn = content.querySelector("[data-ss-modal-submit]");
+      if (cancelBtn) cancelBtn.onclick = close;
+      content.querySelectorAll("[data-ss-pick-instance]").forEach((chip) => {
+        chip.onclick = () => {
+          const input = getField("instance_id");
+          if (input) {
+            input.value = chip.dataset.ssPickInstance;
+            input.focus?.();
+          }
+        };
+      });
+      form.onsubmit = async (event) => {
+        event.preventDefault();
+        if (shopSourcesState.saving) return;
+        const shopVal = String(getField("shop")?.value || "").trim();
+        const shopUidVal = String(getField("shop_uid")?.value || "").trim();
+        const instanceVal = String(getField("instance_id")?.value || "").trim();
+        if (!shopVal) {
+          if (feedback) feedback.textContent = "请填写店铺名称";
+          return;
+        }
+        if (!/^\d{1,32}$/.test(shopUidVal)) {
+          if (feedback) feedback.textContent = "主账号 UID 必须是 1 至 32 位纯数字";
+          return;
+        }
+        if (!instanceVal || /\s/.test(instanceVal) || instanceVal.length > 128) {
+          if (feedback) feedback.textContent = "请明确填写有效的取数桥实例 ID（不含空格，最长 128 个字符）";
+          return;
+        }
+        shopSourcesState.saving = true;
+        if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = "正在实时核验…"; }
+        if (cancelBtn) cancelBtn.disabled = true;
+        if (feedback) feedback.textContent = "正在连接指定取数桥实例核对身份…";
+        try {
+          const res = await postJson("/api/auth/sources", {
+            action: "bind",
+            shop: shopVal,
+            shop_uid: shopUidVal,
+            instance_id: instanceVal,
+            expected_version: expectedVersion,
+          });
+          if (!applyShopSourcesData(res)) {
+            await fetchShopSources();
+          }
+          shopSourcesState.feedback = isEdit ? `已重新核验并更新「${shopVal}」授权` : `已完成「${shopVal}」授权绑定`;
+          shopSourcesState.feedbackTone = "success";
+          showToast(shopSourcesState.feedback, "success");
+          close();
+          shopSourcesState.saving = false;
+          paintShopSourcesCard();
+        } catch (err) {
+          const msg = formatShopSourceError(err, "核验并绑定失败，请检查指定实例与账号归属后重试");
+          if (feedback) feedback.textContent = msg;
+          if (isCollectionBusyError(err)) showToast(msg, "error");
+        } finally {
+          shopSourcesState.saving = false;
+          if (submitBtn) { submitBtn.disabled = false; submitBtn.textContent = isEdit ? "核验并保存" : "核验并绑定"; }
+          if (cancelBtn) cancelBtn.disabled = false;
+        }
+      };
+      (isEdit ? getField("instance_id") : getField("shop"))?.focus?.();
+    }
+
+    async function disableShopSource(row) {
+      if (!isLocal || !row || shopSourcesState.saving || shopSourcesState.disablingShop) return;
+      if (typeof confirm === "function"
+        && !confirm(`确定停用「${row.shop}」？停用后不会自动改用其他账号，重新启用需再次核验。`)) {
+        return;
+      }
+      shopSourcesState.disablingShop = row.shop;
+      shopSourcesState.feedback = "";
+      shopSourcesState.feedbackTone = "";
+      paintShopSourcesCard();
+      try {
+        const res = await postJson("/api/auth/sources", {
+          action: "disable",
+          shop: row.shop,
+          expected_version: Number(row.version || 0),
+        });
+        if (!applyShopSourcesData(res)) {
+          await fetchShopSources();
+        }
+        shopSourcesState.feedback = `已停用「${row.shop}」的授权绑定`;
+        shopSourcesState.feedbackTone = "success";
+        showToast(shopSourcesState.feedback, "info");
+      } catch (err) {
+        const msg = formatShopSourceError(err, "停用授权失败，请稍后重试");
+        shopSourcesState.feedback = msg;
+        shopSourcesState.feedbackTone = "error";
+        showToast(msg, "error");
+      } finally {
+        shopSourcesState.disablingShop = "";
+        paintShopSourcesCard();
+      }
+    }
+
+    function bindShopSourcesCard(card) {
+      if (!card) return;
+      bindAvatarFallbacks(card);
+      const retryBtn = card.querySelector("[data-ss-retry]");
+      if (retryBtn) {
+        retryBtn.onclick = async () => {
+          retryBtn.disabled = true;
+          await fetchShopSources();
+          paintShopSourcesCard();
+        };
+      }
+      if (!isLocal) return;
+      const addBtn = card.querySelector("[data-ss-add]");
+      if (addBtn) addBtn.onclick = () => openShopSourceModal(null);
+      card.querySelectorAll("[data-ss-reverify]").forEach((btn) => {
+        btn.onclick = () => {
+          const row = shopSourcesState.shops[Number(btn.dataset.ssReverify)];
+          if (row) openShopSourceModal(row);
+        };
+      });
+      card.querySelectorAll("[data-ss-disable]").forEach((btn) => {
+        btn.onclick = () => {
+          const row = shopSourcesState.shops[Number(btn.dataset.ssDisable)];
+          if (row) return disableShopSource(row);
+        };
+      });
+      card.querySelectorAll("[data-ss-uid-toggle]").forEach((btn) => {
+        bindAccountId(btn, () => {
+          const row = shopSourcesState.shops[Number(btn.dataset.ssRow)];
+          return row ? row[btn.dataset.ssUidToggle] : "";
+        });
+      });
+    }
+
+    bindShopSourcesCard(view.querySelector("#shopSourcesCard"));
+    const sourceButton = view.querySelector("[data-current-source]");
+    if (sourceButton) sourceButton.onclick = () => {
+      const group = view.querySelector(".auth-sources");
+      group.open = true;
+      const selector = activeSource ? `[data-ss-reverify="${sourceRows.indexOf(activeSource)}"]`
+        : shopSourcesState.loaded ? "[data-ss-add]" : "[data-ss-retry]";
+      group.querySelector(selector)?.focus();
+    };
+    const shopCard = view.querySelector(".auth-shop");
+    if (shopCard) {
+      bindAvatarFallbacks(shopCard);
+      shopCard.querySelectorAll("[data-account-id]").forEach(button => {
+        bindAccountId(button, () => rows[button.closest("[data-shop-row]").dataset.shopRow][button.dataset.accountId]);
+      });
+    }
     const renderFeedback = async (message) => {
       await renderAuth();
       if ($("authFeedback")) $("authFeedback").textContent = message || "";
@@ -4471,12 +6017,20 @@
             <div class="auth-setting-row">${field("专属实例绑定", "bind_instance", mb.effective_binding, "自动识别")}
               <button class="btn" type="button" data-auth-rebind>重新识别绑定</button></div>` : ""}
           ${field("取数桥扩展 ID", "extension_id", cfg.extension_id)}
+          <div class="card-sub">用于筛选浏览器扩展。通常保留默认值，这里不要填账号或浏览器实例 ID。</div>
           ${field("固定采集账号", "account", cfg.account, "留空跟随当前")}
+          <div class="card-sub">使用取数桥时填写已缓存的店铺账号名称。留空跟随当前登录。个人账号在上方单独绑定。</div>
           ${modalFeedback}
           <div class="auth-dialog-actions">${copyPlugin}<button type="submit" class="btn btn-primary">保存设置</button></div>
         </form>`;
       bindCopyPlugin(content);
       const form = content.querySelector("form");
+      if (recovery?.enabled) {
+        form.querySelectorAll('[name="mode"], [name="chrome_profile"], [name="browser_url"], [name="extension_id"], [name="account"]')
+          .forEach(input => { input.disabled = true; });
+        content.querySelector("[data-auth-feedback]").textContent = "共享登录已开启。请先关闭共享登录，再更换默认连接设置。";
+        if (!managed) form.querySelector('[type="submit"]').disabled = true;
+      }
       if (managed) {
         form.elements.browser.onchange = () => {
           content.querySelector("[data-custom-path]").hidden = form.elements.browser.value !== "custom";
@@ -4668,9 +6222,18 @@
         await renderFeedback(recovery.enabled ? "已关闭共享登录" : "已启用共享登录，可点击一键检测核对四个平台");
       },
       check: async () => {
-        try { await checkPlatforms(); }
-        catch (error) { await renderFeedback(formatApiError(error)); return; }
-        await renderFeedback("检测已完成");
+        try {
+          const result = await checkPlatforms();
+          const ready = result.platform_checks?.ready ?? result.ready;
+          await renderFeedback(ready ? "店铺平台检测通过" : "部分平台未通过，请查看店铺账号的检测结果");
+        } catch (error) {
+          await renderFeedback("店铺检测未完成，仍显示上次结果。" + formatApiError(error));
+          const badge = $("viewRoot").querySelector("[data-shop-status]");
+          if (badge && !isCollectionBusyError(error)) {
+            badge.textContent = "检测未完成";
+            badge.className = "badge amber";
+          }
+        }
       },
       add: () => showAdd(),
       probe: async (_, account) => { const res = await accountOp("check", account?.name); await renderFeedback(res.output); },
@@ -6984,12 +8547,15 @@
       reqEnd = state.watchedAdsEnd;
     }
 
-    let data = await api("/api/watched_campaigns", {
-      shop: state.shop,
-      start: reqStart,
-      end: reqEnd,
-      date: state.watchedAdsHourlyDate,
-    });
+    const [data] = await Promise.all([
+      api("/api/watched_campaigns", {
+        shop: state.shop,
+        start: reqStart,
+        end: reqEnd,
+        date: state.watchedAdsHourlyDate,
+      }),
+      fetchShopSources(),
+    ]);
 
     const dailyDates = data.available_daily_dates || [];
     const latestDaily = dailyDates[0] || "";
@@ -7056,6 +8622,7 @@
             <button class="btn" id="waGotoWatchBtn">配置关注商品 (${allItems.length})</button>
           </div>
         </div>
+        ${shopSourceBannerHtml(data.shop || state.shop, { compact: true })}
         ${allItems.length ? `<div class="watched-switcher-grid">
           ${allItems.map((it) => {
             const s = it.summary || {};
@@ -7081,6 +8648,7 @@
         <div class="notice">${(data.warnings || []).map((w) => `<div>• ${esc(w)}</div>`).join("")}</div>
         ${switcherHtml}`;
       $("waGotoWatchBtn")?.addEventListener("click", gotoWatchedCards);
+      bindShopSourceLinks($("viewRoot"));
       return;
     }
 
@@ -7591,6 +9159,7 @@
     });
     $("waDrawerBtn")?.addEventListener("click", () => openProductDrawer(activeItem.item_id, activeItem.title));
     $("waGotoWatchBtn")?.addEventListener("click", gotoWatchedCards);
+    bindShopSourceLinks($("viewRoot"));
 
     // Bind hourly controls
     $("waHourlyViewToggle")?.querySelectorAll("button[data-view]").forEach((btn) => {
@@ -11200,6 +12769,7 @@
       items: watchedList,
       activeId: activeItemId,
       dataAttr: "data-review-pick-item",
+      contextHtml: shopSourceBannerHtml(resolveReviewsShop() || state.reviewsShop || state.shop, { compact: true }),
       renderFooter: reviewContextFooter,
       allCard: {
         title: "全部关注商品",
@@ -11852,6 +13422,7 @@
       const bodyEl = $("reviewMediaDialogBody");
       if (bodyEl) bodyEl.innerHTML = "";
     });
+    bindShopSourceLinks(root);
   }
 
   async function renderWatchedReviews() {
@@ -11871,6 +13442,7 @@
         api("/api/watched", { shop: effectiveShop }),
         api("/api/reviews", buildReviewQueryParams("", effectiveShop)),
         api("/api/reviews/config", { shop: effectiveShop }).catch(() => null),
+        fetchShopSources(),
       ]);
       if (seq !== reviewsRenderSeq) return;
       effectiveShop = resolveReviewsShop(watchData) || effectiveShop;
@@ -11882,6 +13454,7 @@
       [reviewsDataInitial, configData] = await Promise.all([
         api("/api/reviews", buildReviewQueryParams("", effectiveShop)),
         api("/api/reviews/config", { shop: effectiveShop }).catch(() => null),
+        fetchShopSources(),
       ]);
       if (seq !== reviewsRenderSeq) return;
     }
@@ -11951,8 +13524,10 @@
       resetReviewExclusionsOnLeave();
       resetReviewProductContextOnLeave();
     }
+    if (state.tab !== "competitors") globalThis.MiaoCompetitors?.leave?.();
     $("pageTitle").textContent = TAB_TITLES[state.tab] || "喵助理";
     $("historyDateControls").classList.toggle("hidden", !["overview", "analysis", "explorer"].includes(state.tab));
+    $("syncNowBtn").classList.toggle("hidden", state.tab === "competitors");
     $("viewRoot").innerHTML = `<div class="empty-state">加载中...</div>`;
     try {
       if (state.tab === "watched") await renderWatched();
@@ -11970,6 +13545,18 @@
       else if (state.tab === "analysis") await renderAnalysis();
       else if (state.tab === "explorer") await renderExplorer();
       else if (state.tab === "settings") await renderSettings();
+      else if (state.tab === "competitors") {
+        if (globalThis.MiaoCompetitors?.render) {
+          await globalThis.MiaoCompetitors.render({
+            root: $("viewRoot"),
+            isActive: () => state.tab === "competitors",
+            showToast,
+            goAuth: () => switchToTab("auth"),
+          });
+        } else {
+          $("viewRoot").innerHTML = `<div class="card"><div class="empty-state">竞品监控模块未加载，请刷新页面重试</div></div>`;
+        }
+      }
     } catch (err) {
       $("viewRoot").innerHTML = `<div class="card"><div class="empty-state">加载失败：${esc(err.message)}</div></div>`;
     }
@@ -12067,11 +13654,13 @@
       const details = taskTerminalEvents;
       taskTerminalEvents = [];
       const kinds = collectReviewTerminalKinds(details);
+      const handledCompetitor = state.tab === "competitors"
+        && globalThis.MiaoCompetitors?.handleTasksTerminal?.(details) === true;
       if (kinds.size) {
         refreshReviewsAfterTerminal(kinds).catch(() => {});
         return;
       }
-      showToast("有新任务结果，可点刷新查看");
+      if (!handledCompetitor) showToast("有新任务结果，可点刷新查看");
       refreshReviewsNavBadge();
     }, 400);
   });
@@ -12096,7 +13685,13 @@
     }));
     $("startDate").addEventListener("change", (e) => { state.start = e.target.value; renderActiveTab(); });
     $("endDate").addEventListener("change", (e) => { state.end = e.target.value; renderActiveTab(); });
-    $("refreshBtn").addEventListener("click", async () => { await loadMeta(false); await renderActiveTab(); });
+    $("refreshBtn").addEventListener("click", async () => {
+      if (state.tab === "competitors" && globalThis.MiaoCompetitors?.refresh) {
+        await globalThis.MiaoCompetitors.refresh();
+        return;
+      }
+      await loadMeta(false); await renderActiveTab();
+    });
     $("syncNowBtn").addEventListener("click", () => triggerSync("watched_hourly"));
     const closeDrawer = () => { $("drawerBackdrop").classList.add("hidden"); $("detailDrawer").classList.add("hidden"); };
     $("drawerClose").addEventListener("click", closeDrawer);

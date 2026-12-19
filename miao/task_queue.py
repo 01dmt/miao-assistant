@@ -12,6 +12,7 @@ import re
 import sqlite3
 import threading
 import time
+from typing import Callable
 from uuid import uuid4
 
 from .collection_lock import (
@@ -28,6 +29,15 @@ _NAMES = dict(sync="实时采集", daily="往日日结补全", review_fetch="评
               rank="搜索排行拉取", title_ai="标题 AI 分析")
 _LEASED = {"sync", "daily", "review_fetch"}
 _FAILURE = {"failed", "partial"}
+
+
+def _is_buyer_task(spec: "TaskSpec") -> bool:
+    return spec.kind == "sync" and spec.job_id == "competitor_fetch"
+
+
+def _uses_shop_login(spec: "TaskSpec") -> bool:
+    """Tasks gated by the shop shared-login pause state."""
+    return spec.kind in _LEASED and not _is_buyer_task(spec)
 _HISTORY_ALERT_MS = 24 * 60 * 60 * 1000
 _MESSAGES = {
     "invalid_request": "请求参数无效", "too_large": "请求体超过大小限制",
@@ -43,6 +53,7 @@ _MESSAGES = {
     "queue_busy": "已有任务在运行或等待，请稍候",
     "queue_paused": "队列已暂停", "reclassify_busy": "AI 补识别正在进行中，请稍候",
     "binding_changed": "店铺绑定或评价配置已改变，请从原入口重发",
+    "source_unverified": "无法确认原账号、店铺和网络出口绑定，已停止采集",
     "ai_not_configured": "尚未配置评价情感判定模型",
 }
 class QueueError(Exception):
@@ -54,6 +65,29 @@ class QueueError(Exception):
 
 
 @dataclass(frozen=True)
+class CollectionBinding:
+    """Server-side authorization snapshot. IDs are local references only."""
+
+    account_source_id: str
+    role: str
+    shop: str | None
+    egress_profile_id: str
+    version: int
+
+    def __post_init__(self):
+        for ref in (self.account_source_id, self.egress_profile_id):
+            if not isinstance(ref, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,96}", ref):
+                raise ValueError("binding reference")
+        if type(self.version) is not int or self.version < 1:
+            raise ValueError("binding version")
+        if self.role == "shop":
+            if not isinstance(self.shop, str) or not self.shop.strip():
+                raise ValueError("binding shop")
+        elif self.role != "buyer" or self.shop is not None:
+            raise ValueError("binding role")
+
+
+@dataclass(frozen=True)
 class TaskSpec:
     kind: str
     source: str = "ui"
@@ -62,10 +96,25 @@ class TaskSpec:
     args: tuple = ()
     slot: str | None = None
     parent_id: str | None = None
+    dedupe_key: str | None = None
+    binding: CollectionBinding | None = field(default=None, repr=False)
 
     def __post_init__(self):
         if self.kind not in _NAMES:
             raise ValueError("Unsupported task kind")
+        if self.binding is not None:
+            buyer = self.kind == "sync" and self.job_id == "competitor_fetch"
+            if (self.kind not in _LEASED or not isinstance(self.binding, CollectionBinding)
+                    or self.binding.shop != self.shop
+                    or self.binding.role != ("buyer" if buyer else "shop")):
+                raise ValueError("incompatible collection binding")
+        if self.dedupe_key is not None and (
+            not isinstance(self.dedupe_key, str)
+            or not 0 < len(self.dedupe_key) <= 200
+            or self.dedupe_key.strip() != self.dedupe_key
+            or not self.dedupe_key.isprintable()
+        ):
+            raise ValueError("dedupe_key")
         allowed = {
             "sync": {"trigger": str, "hour_start": str},
             "daily": {"trigger": str, "dates": (list, tuple), "lookback_days": int},
@@ -177,8 +226,10 @@ def _millis(value):
 
 
 class TaskQueue:
-    def __init__(self, db_path):
+    def __init__(self, db_path, *,
+                 binding_lookup: Callable[[Path, str], CollectionBinding | None] | None = None):
         self.db_path = Path(db_path).expanduser().resolve()
+        self._binding_lookup = binding_lookup
         self.lock = threading.RLock()
         self.epoch = uuid4().hex
         self.rev = self.queue_rev = self.terminal_seq = 0
@@ -255,14 +306,23 @@ class TaskQueue:
     def _admit(self, tasks, immediate, parallel):
         if self.closing:
             raise QueueError("restarting", 503)
+        if len(tasks) == 1 and tasks[0].spec.dedupe_key:
+            key = tasks[0].spec.dedupe_key
+            for existing in (*self.active.values(), *self.waiting):
+                if existing.spec.dedupe_key == key:
+                    if existing.spec.binding != tasks[0].spec.binding:
+                        raise QueueError("source_unverified")
+                    return [], existing
         if len(tasks) == 1 and tasks[0].spec.kind == "review_fetch" and not immediate:
             spec = tasks[0].spec
             for existing in (*self.active.values(), *self.waiting):
                 if existing.spec.kind == "review_fetch" and existing.spec.shop == spec.shop:
+                    if existing.spec.binding != spec.binding:
+                        raise QueueError("source_unverified")
                     # A slow bridge or paused queue must not collect a backlog of refreshes.
                     return [], existing
         if immediate:
-            if tasks[0].spec.kind in _LEASED and login_recovery.status(self.db_path)["paused"]:
+            if self._login_blocks_task(tasks[0].spec):
                 raise QueueError("queue_paused")
             if self.paused:
                 raise QueueError("queue_paused")
@@ -384,6 +444,32 @@ class TaskQueue:
             self.pump()
         return first
 
+    def _login_blocks_task(self, spec: TaskSpec, login_state: dict | None = None) -> bool:
+        """Whether the current shop shared-login pause blocks ``spec``.
+
+        Buyer competitor tasks and non-leased tasks are never gated by the shop
+        shared-login pause.  A bound task for a different explicit shop is
+        allowed to leave the login wait and enter lease-held authorization
+        verification in ``_dispatch`` (so disabled or superseded bindings fail
+        promptly with ``source_unverified`` instead of waiting on another shop's
+        login), without reading the database under ``self.lock``.  Legacy pauses
+        without ``shop``, tasks targeting ``paused_shop``, and unbound tasks
+        remain conservatively blocked.
+        """
+        if not _uses_shop_login(spec):
+            return False
+        state = login_recovery.status(self.db_path) if login_state is None else login_state
+        if not state.get("paused"):
+            return False
+        paused_shop = (state.get("shop") or "").strip()
+        spec_shop = spec.shop.strip() if isinstance(spec.shop, str) else ""
+        if not paused_shop or not spec_shop or spec_shop == paused_shop:
+            return True
+        binding = spec.binding
+        if binding is None or binding.role != "shop" or binding.shop != spec.shop:
+            return True
+        return False
+
     def pump(self):
         # InlineThread and failed starts may finish while the caller is dispatching.
         # The starting reservation is the only dispatch gate.
@@ -391,7 +477,8 @@ class TaskQueue:
             if self.closing:
                 return
             self._admit_deferred_scan()
-            hold = login_recovery.status(self.db_path)["paused"]
+            login_state = login_recovery.status(self.db_path)
+            hold = bool(login_state.get("paused"))
             if not hold and self.blocked == "login":
                 self.blocked = None
                 self._change()
@@ -399,7 +486,11 @@ class TaskQueue:
                 return
             index = 0
             if hold:
-                index = next((i for i, t in enumerate(self.waiting) if t.spec.kind not in _LEASED), None)
+                index = next(
+                    (i for i, t in enumerate(self.waiting)
+                     if not self._login_blocks_task(t.spec, login_state)),
+                    None,
+                )
                 if index is None:
                     if self.blocked != "login":
                         self.blocked = "login"
@@ -425,6 +516,18 @@ class TaskQueue:
         timer = threading.Timer(delay, wake)
         timer.daemon = True
         timer.start()
+
+    def _verify_binding(self, expected):
+        # Read the current authorization under the collection lease, before
+        # prepare() can create a run. Never fall back to the default session.
+        if self._binding_lookup is None:
+            raise QueueError("source_unverified")
+        try:
+            current = self._binding_lookup(self.db_path, expected.account_source_id)
+        except Exception:
+            raise QueueError("source_unverified") from None
+        if not isinstance(current, CollectionBinding) or current != expected:
+            raise QueueError("source_unverified")
 
     def _dispatch(self, task, *, immediate=False, inline=False):
         lease = None
@@ -471,6 +574,8 @@ class TaskQueue:
                 self._delay = 1
                 self._admit_deferred_scan()
             prepared = None
+            if task.spec.binding is not None:
+                self._verify_binding(task.spec.binding)
             if immediate and lease:
                 with use_collection_lease(lease):
                     self._recover_runs()
@@ -579,9 +684,11 @@ class TaskQueue:
 
     def finish(self, task, result=None, error=None, *, pump=True):
         data = result if isinstance(result, dict) else {}
-        if (isinstance(error, login_recovery.Paused) or
-                (task.spec.kind == "review_fetch" and data.get("reason") in ("login", "risk"))):
-            if login_recovery.status(self.db_path)["paused"]:
+        if (_uses_shop_login(task.spec) and (
+                isinstance(error, login_recovery.Paused) or
+                (task.spec.kind == "review_fetch" and data.get("reason") in ("login", "risk")))):
+            login_state = login_recovery.status(self.db_path)
+            if self._login_blocks_task(task.spec, login_state):
                 with self.lock:
                     if task.id not in self.active:
                         return
@@ -612,6 +719,7 @@ class TaskQueue:
         else:
             state = "done"
         reason = {
+            "source_unverified": _MESSAGES["source_unverified"],
             "binding_changed": "排队期间店铺绑定已改变", "config_changed": "排队期间评价配置已改变",
             "binding_required": "店铺尚未绑定", "login": "千牛登录失效", "risk": "千牛返回风控",
             "fetch_failed": "评价采集失败", "hour_expired": "已跨小时，无法补采实时数据",
@@ -850,7 +958,11 @@ class TaskQueue:
                 parent = self._retry_target(task_id)
                 if validation_error is not None:
                     raise validation_error
-                self._admit([retry], False, False)
+                admitted, _existing = self._admit([retry], False, False)
+                if not admitted and retry.spec.dedupe_key:
+                    # A retry must not bypass the active key for the same
+                    # competitor item and create a second concurrent fetch.
+                    raise QueueError("not_retryable")
                 parent.retry_id = task_id = retry.id
                 affected = 1
             else:
@@ -1047,6 +1159,11 @@ _registry = {}
 _registry_lock = threading.Lock()
 
 
+def _default_binding_lookup(db_path, account_source_id):
+    from . import account_sources
+    return account_sources.binding_lookup(db_path, account_source_id)
+
+
 def get_queue(db_path):
     path = Path(db_path).expanduser().resolve()
     # Wait for the initial read outside the registry lock, including across aliases.
@@ -1061,7 +1178,7 @@ def get_queue(db_path):
             owner = False
     if owner:
         try:
-            entry[1].append(TaskQueue(path))
+            entry[1].append(TaskQueue(path, binding_lookup=_default_binding_lookup))
         except BaseException as exc:
             entry[1].append(exc)
             with _registry_lock:

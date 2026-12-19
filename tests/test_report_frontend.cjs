@@ -331,7 +331,7 @@ function app({
         return node(id);
       },
       createElement(tag) {
-        const el = makeMockElement();
+        const el = makeMockElement("", { interactiveDom });
         el.tagName = String(tag || "").toUpperCase();
         el.click = () => { download = { name: el.download, blob: pendingBlob }; };
         const origAppend = el.append.bind(el);
@@ -573,7 +573,7 @@ test("live auth failures update the active card, navigation and check record tog
   assert.doesNotMatch(summary(), /已连通/);
 
   const checkButtons = view.querySelectorAll('[data-auth-action="check"]');
-  assert.equal(checkButtons.length, 2);
+  assert.equal(checkButtons.length, 1, "one current account check action");
   await checkButtons[0].onclick();
   assert.equal(warning.classList.contains("hidden"), true);
   [active, cached] = cards();
@@ -591,7 +591,7 @@ test("live auth failures update the active card, navigation and check record tog
   assert.match(cards()[0], /14:05 万相台 · 异常/);
   assert.match(cards()[1], /万相台 · 正常/);
   assert.equal(warning.classList.contains("hidden"), false);
-  await view.querySelectorAll('[data-auth-action="check"]')[1].onclick();
+  await view.querySelectorAll('[data-auth-action="check"]')[0].onclick();
   assert.equal(warning.classList.contains("hidden"), true);
   assert.match(cards()[0], /万相台 · 正常/);
   assert.match(summary(), /已连通/);
@@ -5230,12 +5230,13 @@ test("only the tested shop card owns the four platform checks and shared login",
   const html = ui.node("viewRoot").innerHTML;
   const cards = html.match(/<article class="[^"]*auth-account[^"]*">[\s\S]*?<\/article>/g);
   assert.equal(cards.length, 2);
-  assert.doesNotMatch(cards[0], /data-platform-check|Chrome 159|data-auth-action="shared"/);
-  assert.equal(cards[1].match(/data-platform-check=/g).length, 4);
-  assert.equal(cards[1].match(/Chrome 159 · 取数桥/g).length, 1);
-  assert.match(cards[1], /上次检测 .*13:45/);
-  assert.match(cards[1], /data-auth-action="shared"/);
-  assert.doesNotMatch(cards[1], /auth-account-platforms/);
+  assert.doesNotMatch(cards.at(-1), /data-platform-check|Chrome 159|data-auth-action="shared"/);
+  assert.equal(cards[0].match(/data-platform-check=/g).length, 4);
+  assert.equal(cards[0].match(/Chrome 159 · 取数桥/g).length, 1);
+  assert.match(cards[0], /上次检测 .*13:45/);
+  assert.match(html, /<details class="auth-config">[\s\S]*data-auth-action="shared"/);
+  assert.match(html, /<details class="auth-cached">[\s\S]*缓存店/);
+  assert.doesNotMatch(cards[0], /auth-account-platforms/);
   assert.equal(html.match(/auth-platform-panel/g).length, 1);
   assert.doesNotMatch(html, /authQianniuBtn|reviewBindDialog/);
   info.connections.sycm = { ok: false, category: "login", checked_at: "2026-12-17T14:20:00+08:00" };
@@ -5424,4 +5425,1125 @@ test("review_ai terminal refresh is shop-safe: a response for the previous shop 
   await new Promise((r) => setImmediate(r));
   assert.match(ui.html(), /B店自己的评价/);
   assert.doesNotMatch(ui.html(), /A店非正面不串店/);
+});
+
+test("account center competitor buyer: explicit discovery, save/verify, coverage, manual fallback, clear and capability table stay local-only", async () => {
+  const coverage = {
+    item_id: "1088705488446",
+    captured_at: "2026-12-19T08:30:00+08:00",
+    main_images_1x1: 3,
+    main_images_3x4: 2,
+    main_video: true,
+    skus: 4,
+    sku_images: 3,
+    sku_prices: 4,
+    sku_sale_prices: 2,
+  };
+  const unconfigured = {
+    binding: { instance_id: "", label: "", status: "unconfigured", verified_at: null, last_error: null },
+    coverage: null,
+  };
+  let buyerState = unconfigured;
+  const posts = [];
+  const ui = app({
+    interactiveDom: true,
+    fetchOverride: ({ endpoint, method, body }) => {
+      if (endpoint === "/api/auth/config") {
+        return { ok: true, status: 200, json: async () => ({
+          current_platform: "macos", profiles: { macos: { mode: "extension" } },
+          platforms_meta: { macos: { name: "macOS" } }, connections: {}, last_check: {},
+          managed_browser: {}, builtin_browser: {},
+        }) };
+      }
+      if (endpoint === "/api/system/status" || endpoint === "/api/auth/status") {
+        return { ok: true, status: 200, json: async () => null };
+      }
+      if (endpoint === "/api/auth/competitor-buyer" && method === "GET") {
+        return { ok: true, status: 200, json: async () => buyerState };
+      }
+      if (endpoint === "/api/auth/competitor-buyer/discover" && method === "POST") {
+        assert.deepEqual(body, {});
+        return { ok: true, status: 200, json: async () => ({ instances: [
+          { instance_id: "2", label: "买家小号 A", logged_in: true },
+          { instance_id: "3", label: "未登录 Chrome", logged_in: false },
+        ] }) };
+      }
+      if (endpoint === "/api/auth/competitor-buyer" && method === "POST") {
+        posts.push(body);
+        if (body.buyer_instance === "") {
+          buyerState = unconfigured;
+        } else {
+          buyerState = {
+            binding: {
+              instance_id: body.buyer_instance,
+              label: body.buyer_label || body.buyer_instance,
+              status: "verified",
+              verified_at: "2026-12-19T09:00:00+08:00",
+              last_error: null,
+            },
+            coverage,
+          };
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true, ...buyerState }) };
+      }
+      return null;
+    },
+  });
+  ui.state.tab = "auth";
+  await ui.renderAuth();
+  const view = ui.node("viewRoot");
+  const card = view.querySelector("#competitorBuyerCard");
+  assert.ok(card, "competitor buyer card exists");
+  const initial = ui.html();
+  assert.match(initial, /竞品监控 · 淘宝商品页/);
+  assert.match(initial, /尚未绑定买家账号/);
+  assert.match(initial, /发现买家账号/);
+  assert.match(initial, /手动填写实例 ID/);
+  assert.match(initial, /账号备注（可选）/);
+  assert.match(initial, /保存并核验/);
+  assert.match(initial, /各渠道可取数据/);
+  assert.match(initial, /实际可取字段取决于账号权限和页面返回/);
+  assert.equal(initial.match(/data-capability="/g).length, 5);
+  for (const [id, name, role, fields] of [
+    ["sycm", "生意参谋", "店铺账号", "SKU 销量"],
+    ["alimama", "万相台", "店铺账号", "直接成交与总归因成交"],
+    ["qianniu", "千牛后台", "店铺账号", "评价、追评、图片和视频"],
+    ["taobao", "淘宝官网", "官网登录", "公开评价"],
+    ["buyer", "淘宝商品页", "个人账号", "券后价、详情图变化"],
+  ]) {
+    const row = initial.split(`data-capability="${id}"`)[1]?.split("</tr>")[0];
+    for (const value of [name, role, fields, "使用条件"]) assert.ok(row?.includes(value), id + " lists " + value);
+  }
+  assert.ok(initial.lastIndexOf('id="accountCapabilityTable"') > initial.lastIndexOf('id="authView"'));
+  assert.ok(initial.lastIndexOf('id="accountCapabilityTable"') > initial.lastIndexOf("auth-check-record"));
+  assert.ok(ui.requests.every((request) =>
+    ["/api/auth/config", "/api/system/status", "/api/auth/competitor-buyer", "/api/auth/sources"].includes(request.endpoint)));
+  assert.match(initial, /data-capability-live>暂无实测记录</);
+
+  // Discovery is explicit, read-only and never auto-selects or auto-binds an account.
+  await card.querySelector("[data-cb-discover]").onclick();
+  assert.ok(ui.requests.some((request) =>
+    request.endpoint === "/api/auth/competitor-buyer/discover" && request.method === "POST"));
+  assert.match(card.innerHTML, /买家小号 A/);
+  assert.match(card.innerHTML, /未登录 Chrome/);
+  assert.match(card.innerHTML, /未登录/);
+  const radios = card.querySelectorAll("[data-cb-instance]");
+  assert.equal(radios.length, 2);
+  assert.ok(radios.every((radio) => !radio.checked));
+  assert.equal(posts.length, 0);
+
+  // Saving without choosing or typing an instance is rejected locally.
+  await card.querySelector("[data-cb-save]").onclick();
+  assert.equal(posts.length, 0);
+  assert.match(card.innerHTML, /请先从「发现买家账号」中选择，或手动填写浏览器实例 ID/);
+
+  const radio = card.querySelector('[data-cb-instance="2"]');
+  radio.checked = true;
+  radio.onchange();
+  const note = card.querySelector("[data-cb-label]");
+  note.value = "买家小号 A";
+  note.oninput();
+  await card.querySelector("[data-cb-save]").onclick();
+  assert.deepEqual(posts, [{ buyer_instance: "2", buyer_label: "买家小号 A" }]);
+  assert.ok(ui.requests.filter((request) =>
+    request.endpoint === "/api/auth/competitor-buyer" && request.method === "GET").length >= 2);
+  const saved = card.innerHTML;
+  assert.match(saved, /已核验/);
+  assert.match(saved, /买家小号 A/);
+  assert.match(saved, /实例 2/);
+  assert.match(saved, /上次核验 2026-12-19 09:00:00/);
+  assert.match(saved, /商品 1088705488446/);
+  assert.match(saved, /1:1 主图[\s\S]*?3 张/);
+  assert.match(saved, /3:4 主图[\s\S]*?2 张/);
+  assert.match(saved, /主视频[\s\S]*?有/);
+  assert.match(saved, /SKU[\s\S]*?4 个/);
+  assert.match(saved, /SKU 图[\s\S]*?3 张/);
+  assert.match(saved, /优惠前价[\s\S]*?4 项/);
+  assert.match(saved, /券后价[\s\S]*?2 项/);
+  assert.match(saved, /已保存并核验买家账号/);
+  assert.match(view.querySelector("[data-capability-live]").textContent, /最近实测 2026-12-19 08:30:00/);
+  assert.match(view.querySelector("[data-capability-live]").textContent, /1:1 3 张/);
+
+  // Clearing sends the explicit empty instance and resets the card and coverage.
+  await card.querySelector("[data-cb-clear]").onclick();
+  assert.deepEqual(posts.at(-1), { buyer_instance: "" });
+  assert.match(card.innerHTML, /尚未绑定买家账号/);
+  assert.match(card.innerHTML, /已清空买家账号绑定/);
+  assert.doesNotMatch(card.innerHTML, /cb-current is-bound|data-cb-clear|data-cb-reverify/);
+  assert.match(view.querySelector("[data-capability-live]").textContent, /暂无实测记录/);
+
+  // Manual instance fallback still works without discovery results.
+  const manual = card.querySelector("[data-cb-manual]");
+  manual.value = "9";
+  manual.oninput();
+  const manualNote = card.querySelector("[data-cb-label]");
+  manualNote.value = "手填买家";
+  manualNote.oninput();
+  await card.querySelector("[data-cb-save]").onclick();
+  assert.deepEqual(posts.at(-1), { buyer_instance: "9", buyer_label: "手填买家" });
+  assert.match(card.innerHTML, /实例 9/);
+  assert.match(card.innerHTML, /手填买家/);
+});
+
+test("competitor buyer errors are Chinese, and other system previews neither expose local controls nor write local config", async () => {
+  let discoverPayload = { instances: [] };
+  let saveStatus = 200;
+  let savePayload = { ok: true };
+  const buyerState = {
+    binding: { instance_id: "", label: "", status: "unconfigured", verified_at: null, last_error: null },
+    coverage: null,
+  };
+  const ui = app({
+    interactiveDom: true,
+    fetchOverride: ({ endpoint, method }) => {
+      if (endpoint === "/api/auth/config") {
+        return { ok: true, status: 200, json: async () => ({
+          current_platform: "macos", profiles: { macos: { mode: "extension" }, windows: { mode: "extension" } },
+          platforms_meta: { macos: { name: "macOS" }, windows: { name: "Windows" } },
+          connections: {}, last_check: {}, managed_browser: {}, builtin_browser: {},
+          platform_history: { windows: { shop: "另端店", checked_at: "2026-12-17T13:45:21+08:00",
+            platforms: Object.fromEntries(["qianniu", "taobao", "sycm", "alimama"].map((key) =>
+              [key, { ok: true, summary: "登录有效", browser: "Edge 152", method: "取数桥" }])) } },
+        }) };
+      }
+      if (endpoint === "/api/system/status" || endpoint === "/api/auth/status") {
+        return { ok: true, status: 200, json: async () => null };
+      }
+      if (endpoint === "/api/auth/competitor-buyer" && method === "GET") {
+        return { ok: true, status: 200, json: async () => buyerState };
+      }
+      if (endpoint === "/api/auth/competitor-buyer/discover" && method === "POST") {
+        return { ok: true, status: 200, json: async () => discoverPayload };
+      }
+      if (endpoint === "/api/auth/competitor-buyer" && method === "POST") {
+        return { ok: saveStatus < 400, status: saveStatus, json: async () => savePayload };
+      }
+      return null;
+    },
+  });
+  ui.state.tab = "auth";
+  await ui.renderAuth();
+  const view = ui.node("viewRoot");
+  const card = () => view.querySelector("#competitorBuyerCard");
+
+  discoverPayload = {
+    ok: false, instances: [], code: "bridge_unavailable",
+    message: "取数桥未连接，请检查浏览器与取数桥", error: "取数桥未连接，请检查浏览器与取数桥",
+  };
+  await card().querySelector("[data-cb-discover]").onclick();
+  assert.match(card().innerHTML, /未检测到取数桥/);
+  assert.doesNotMatch(card().innerHTML, /bridge_unavailable/);
+
+  const manual = card().querySelector("[data-cb-manual]");
+  manual.value = "7";
+  manual.oninput();
+  saveStatus = 409;
+  savePayload = {
+    error: "该浏览器实例或账号已用于商家店铺绑定，请使用独立买家身份",
+    code: "buyer_identity_conflict",
+    message: "该浏览器实例或账号已用于商家店铺绑定，请使用独立买家身份",
+  };
+  await card().querySelector("[data-cb-save]").onclick();
+  assert.match(card().innerHTML, /该 Chrome 已用于店铺账号或店铺取数/);
+  assert.doesNotMatch(card().innerHTML, /buyer_identity_conflict/);
+
+  const requestsBeforePreview = ui.requests.length;
+  await view.querySelector('[data-platform="windows"]').onclick();
+  const preview = ui.html();
+  assert.match(preview, /另端店/);
+  assert.match(preview, /Edge 152/);
+  assert.match(preview, /仅本机配置/);
+  assert.match(preview, /不会读取或修改本机配置/);
+  assert.doesNotMatch(preview, /data-cb-discover|data-cb-save|data-cb-manual|data-cb-clear|data-cb-reverify/);
+  assert.match(preview, /各渠道可取数据/);
+  assert.equal(preview.match(/data-capability="/g).length, 5);
+  assert.match(preview, /data-capability="buyer"[\s\S]*详情图变化/);
+  const previewRequests = ui.requests.slice(requestsBeforePreview);
+  assert.equal(previewRequests.some((request) => request.endpoint === "/api/auth/competitor-buyer"), false);
+  assert.equal(previewRequests.some((request) => request.method === "POST"), false);
+
+  await view.querySelector('[data-platform="macos"]').onclick();
+  assert.match(ui.html(), /data-cb-discover/);
+  assert.match(ui.html(), /尚未绑定买家账号/);
+});
+
+test("paused competitor buyer status uses the last error in Chinese and hides an instance-equal fallback label", async () => {
+  const ui = app({
+    interactiveDom: true,
+    fetchOverride: ({ endpoint }) => {
+      if (endpoint === "/api/auth/config") {
+        return { ok: true, status: 200, json: async () => ({
+          current_platform: "macos", profiles: { macos: { mode: "extension" } },
+          platforms_meta: { macos: { name: "macOS" } }, connections: {}, last_check: {},
+          managed_browser: {}, builtin_browser: {},
+        }) };
+      }
+      if (endpoint === "/api/system/status" || endpoint === "/api/auth/status") {
+        return { ok: true, status: 200, json: async () => null };
+      }
+      if (endpoint === "/api/auth/competitor-buyer") {
+        return { ok: true, status: 200, json: async () => ({
+          binding: {
+            instance_id: "5", label: "5", status: "paused",
+            verified_at: "2026-12-18T10:00:00+08:00", last_error: "login",
+          },
+          coverage: null,
+        }) };
+      }
+      return null;
+    },
+  });
+  ui.state.tab = "auth";
+  await ui.renderAuth();
+  const html = ui.html();
+  assert.match(html, /data-cb-status>需登录</);
+  assert.match(html, /该 Chrome 尚未登录淘宝买家账号/);
+  assert.match(html, /实例 5/);
+  assert.match(html, /暂无竞品实测记录/);
+  assert.doesNotMatch(html, /<strong>5<\/strong>/);
+});
+
+test("compatibility save response with GET failure clears old evidence, shows pending read and retries", async () => {
+  const oldCoverage = {
+    item_id: "12345678999",
+    captured_at: "2026-12-19T09:00:00+08:00",
+    skus: 7,
+  };
+  const newCoverage = {
+    item_id: "1088705488446",
+    captured_at: "2026-12-19T09:30:00+08:00",
+    skus: 4,
+  };
+  const oldState = {
+    binding: {
+      instance_id: "buyer-old", label: "旧买家", status: "verified",
+      verified_at: "2026-12-18T10:00:00+08:00", last_error: null,
+    },
+    coverage: oldCoverage,
+  };
+  const newState = {
+    binding: {
+      instance_id: "buyer-new", label: "新买家", status: "verified",
+      verified_at: "2026-12-19T09:30:00+08:00", last_error: null,
+    },
+    coverage: newCoverage,
+  };
+  let saved = false;
+  let getMode = "fail";
+  const json = (data, status = 200) => ({ ok: status < 400, status, json: async () => data });
+  const ui = app({
+    interactiveDom: true,
+    fetchOverride: ({ endpoint, method }) => {
+      if (endpoint === "/api/auth/config") return json({
+        current_platform: "macos", profiles: { macos: { mode: "extension" } },
+        platforms_meta: { macos: { name: "macOS" } }, connections: {}, last_check: {},
+        managed_browser: {}, builtin_browser: {},
+      });
+      if (endpoint === "/api/system/status" || endpoint === "/api/auth/status") return json(null);
+      if (endpoint === "/api/auth/competitor-buyer" && method === "POST") {
+        saved = true;
+        return json({ ok: true, buyer_instance: "buyer-new" });
+      }
+      if (endpoint === "/api/auth/competitor-buyer" && method === "GET") {
+        if (!saved) return json(oldState);
+        if (getMode === "fail") return json({ error: "读取失败" }, 503);
+        if (getMode === "malformed") return json({ ok: true });
+        return json(newState);
+      }
+      return null;
+    },
+  });
+  ui.state.tab = "auth";
+  await ui.renderAuth();
+  const view = ui.node("viewRoot");
+  const card = view.querySelector("#competitorBuyerCard");
+  assert.match(ui.html(), /12345678999/);
+  assert.match(ui.html(), /上次核验 2026-12-18 10:00:00/);
+  const manual = card.querySelector("[data-cb-manual]");
+  manual.value = "buyer-new";
+  manual.oninput();
+  await card.querySelector("[data-cb-save]").onclick();
+
+  assert.match(card.innerHTML, /实例 buyer-new/);
+  assert.doesNotMatch(card.innerHTML, /12345678999/);
+  assert.doesNotMatch(card.innerHTML, /2026-12-18 10:00:00/);
+  assert.match(card.innerHTML, /data-cb-status>待读取</);
+  assert.match(card.innerHTML, /核验时间待读取/);
+  assert.match(card.innerHTML, /暂无竞品实测记录/);
+  assert.match(card.innerHTML, /data-cb-read-retry/);
+  assert.match(card.innerHTML, /重试读取/);
+  assert.match(card.innerHTML, /状态待读取/);
+  assert.match(view.querySelector("[data-capability-live]").textContent, /暂无实测记录/);
+
+  // A malformed GET is also not authoritative; the pending state and cleared evidence stay.
+  getMode = "malformed";
+  await card.querySelector("[data-cb-read-retry]").onclick();
+  assert.match(card.innerHTML, /data-cb-status>待读取</);
+  assert.match(card.innerHTML, /data-cb-read-retry/);
+  assert.doesNotMatch(card.innerHTML, /12345678999/);
+  assert.doesNotMatch(card.innerHTML, /2026-12-18 10:00:00/);
+
+  // Retrying after GET recovers applies the new authoritative binding and coverage.
+  getMode = "full";
+  await card.querySelector("[data-cb-read-retry]").onclick();
+  assert.match(card.innerHTML, /data-cb-status>已核验</);
+  assert.match(card.innerHTML, /实例 buyer-new/);
+  assert.match(card.innerHTML, /上次核验 2026-12-19 09:30:00/);
+  assert.match(card.innerHTML, /商品 1088705488446/);
+  assert.doesNotMatch(card.innerHTML, /12345678999/);
+  assert.doesNotMatch(card.innerHTML, /data-cb-read-retry/);
+  assert.match(card.innerHTML, /已读取买家账号状态/);
+  assert.match(view.querySelector("[data-capability-live]").textContent, /商品 1088705488446/);
+});
+
+test("same-instance compatibility empty response is not authoritative", async () => {
+  const oldCoverage = {
+    item_id: "12345678999",
+    captured_at: "2026-12-19T09:00:00+08:00",
+    skus: 7,
+  };
+  const oldState = {
+    binding: {
+      instance_id: "buyer-same", label: "同一实例旧账号", status: "verified",
+      verified_at: "2026-12-18T10:00:00+08:00", last_error: null,
+    },
+    coverage: oldCoverage,
+  };
+  let saved = false;
+  const json = (data, status = 200) => ({ ok: status < 400, status, json: async () => data });
+  const ui = app({
+    interactiveDom: true,
+    fetchOverride: ({ endpoint, method }) => {
+      if (endpoint === "/api/auth/config") return json({
+        current_platform: "macos", profiles: { macos: { mode: "extension" } },
+        platforms_meta: { macos: { name: "macOS" } }, connections: {}, last_check: {},
+        managed_browser: {}, builtin_browser: {},
+      });
+      if (endpoint === "/api/system/status" || endpoint === "/api/auth/status") return json(null);
+      if (endpoint === "/api/auth/competitor-buyer" && method === "POST") {
+        saved = true;
+        // Compatibility projection only returns the instance, with no binding/coverage.
+        return json({ ok: true, buyer_instance: "buyer-same" });
+      }
+      if (endpoint === "/api/auth/competitor-buyer" && method === "GET") {
+        if (saved) return json({ error: "读取失败" }, 503);
+        return json(oldState);
+      }
+      return null;
+    },
+  });
+  ui.state.tab = "auth";
+  await ui.renderAuth();
+  const view = ui.node("viewRoot");
+  const card = view.querySelector("#competitorBuyerCard");
+  assert.match(ui.html(), /12345678999/);
+  const manual = card.querySelector("[data-cb-manual]");
+  manual.value = "buyer-same";
+  manual.oninput();
+  await card.querySelector("[data-cb-save]").onclick();
+  assert.match(card.innerHTML, /实例 buyer-same/);
+  assert.match(card.innerHTML, /data-cb-status>待读取</);
+  assert.match(card.innerHTML, /核验时间待读取/);
+  assert.match(card.innerHTML, /暂无竞品实测记录/);
+  assert.match(card.innerHTML, /data-cb-read-retry/);
+  assert.doesNotMatch(card.innerHTML, /12345678999/);
+  assert.doesNotMatch(card.innerHTML, /2026-12-18 10:00:00/);
+  assert.match(view.querySelector("[data-capability-live]").textContent, /暂无实测记录/);
+});
+
+test("full POST save projection remains authoritative when the follow-up GET fails", async () => {
+  const oldState = {
+    binding: {
+      instance_id: "buyer-old", label: "旧买家", status: "verified",
+      verified_at: "2026-12-18T10:00:00+08:00", last_error: null,
+    },
+    coverage: { item_id: "12345678999", captured_at: "2026-12-19T09:00:00+08:00", skus: 7 },
+  };
+  const newCoverage = { item_id: "1088705488446", captured_at: "2026-12-19T09:30:00+08:00", skus: 4 };
+  const newBinding = {
+    instance_id: "buyer-new", label: "新买家", status: "verified",
+    verified_at: "2026-12-19T09:30:00+08:00", last_error: null,
+  };
+  let saved = false;
+  const json = (data, status = 200) => ({ ok: status < 400, status, json: async () => data });
+  const ui = app({
+    interactiveDom: true,
+    fetchOverride: ({ endpoint, method }) => {
+      if (endpoint === "/api/auth/config") return json({
+        current_platform: "macos", profiles: { macos: { mode: "extension" } },
+        platforms_meta: { macos: { name: "macOS" } }, connections: {}, last_check: {},
+        managed_browser: {}, builtin_browser: {},
+      });
+      if (endpoint === "/api/system/status" || endpoint === "/api/auth/status") return json(null);
+      if (endpoint === "/api/auth/competitor-buyer" && method === "POST") {
+        saved = true;
+        return json({ ok: true, binding: newBinding, coverage: newCoverage });
+      }
+      if (endpoint === "/api/auth/competitor-buyer" && method === "GET") {
+        if (saved) return json({ error: "读取失败" }, 503);
+        return json(oldState);
+      }
+      return null;
+    },
+  });
+  ui.state.tab = "auth";
+  await ui.renderAuth();
+  const view = ui.node("viewRoot");
+  const card = view.querySelector("#competitorBuyerCard");
+  const manual = card.querySelector("[data-cb-manual]");
+  manual.value = "buyer-new";
+  manual.oninput();
+  await card.querySelector("[data-cb-save]").onclick();
+  assert.match(card.innerHTML, /data-cb-status>已核验</);
+  assert.match(card.innerHTML, /实例 buyer-new/);
+  assert.match(card.innerHTML, /商品 1088705488446/);
+  assert.doesNotMatch(card.innerHTML, /12345678999/);
+  assert.doesNotMatch(card.innerHTML, /2026-12-18 10:00:00/);
+  assert.doesNotMatch(card.innerHTML, /data-cb-read-retry/);
+  assert.match(view.querySelector("[data-capability-live]").textContent, /商品 1088705488446/);
+});
+
+test("competitors page uses the unified competitor buyer endpoint and sends account edits to account & connections", () => {
+  const competitorsSource = fs.readFileSync(path.join(__dirname, "../web/competitors.js"), "utf8");
+  const appSource = fs.readFileSync(path.join(__dirname, "../web/app.js"), "utf8");
+  assert.doesNotMatch(competitorsSource, /\/api\/competitors\/config/);
+  assert.match(competitorsSource, /\/api\/auth\/competitor-buyer/);
+  assert.match(competitorsSource, /data-comp-go-auth/);
+  assert.match(competitorsSource, /前往账号与连接/);
+  assert.match(competitorsSource, /goAuth/);
+  assert.match(appSource, /goAuth:\s*\(\)\s*=>\s*switchToTab\("auth"\)/);
+  assert.doesNotMatch(competitorsSource, /compConfigForm|compBuyerInstance|data-comp-config-input/);
+});
+
+test("account cards keep seller platform failures separate from personal identity checks", async () => {
+  const stamp = "2026-12-19T10:00:00+08:00";
+  const ok = { ok: true, checked_at: stamp, status: "ok", summary: "登录有效" };
+  const bridge = { ok: false, category: "bridge", checked_at: stamp };
+  const info = {
+    current_platform: "macos", profiles: { macos: { mode: "auto" } },
+    platforms_meta: { macos: { name: "macOS" } }, managed_browser: {}, builtin_browser: {},
+    shop_cache_label: "店铺采集", connections: { alimama: bridge, sycm: bridge },
+    last_check: { current_account: "店铺甲", current_logged_in: true,
+      saved_accounts: [{ name: "店铺甲", active: true, saved: false }] },
+  };
+  const binding = { instance_id: "2", label: "个人乙", verified_at: stamp, status: "verified", last_error: "parse_failed" };
+  let readError = false;
+  const json = (data, status = 200) => ({ ok: status === 200, status, json: async () => data });
+  const ui = app({ interactiveDom: true, fetchOverride: ({ endpoint, method }) => {
+    if (endpoint === "/api/auth/config") return json(info);
+    if (endpoint === "/api/auth/competitor-buyer" && method === "GET") {
+      return readError ? json({ error: "读取失败" }, 503) : json({ binding, coverage: null });
+    }
+    if (endpoint === "/api/auth/competitor-buyer/check" && method === "POST") {
+      binding.last_error = "buyer_changed";
+      return json({ ok: false, code: "buyer_changed", binding, coverage: null });
+    }
+    if (endpoint === "/api/auth/sources") return json({ platform: "macos", shops: [] });
+    return json(null);
+  } });
+  ui.state.tab = "auth";
+  await ui.renderAuth();
+  assert.match(ui.html(), /data-shop-status[^>]*>取数桥未连接/);
+  assert.match(ui.html(), /已配置缓存 · 店铺采集/);
+  assert.doesNotMatch(ui.html(), /需重登|data-auth-action="relogin"|未缓存/);
+  assert.match(ui.html(), /data-cb-status>已核验/);
+  assert.match(ui.html(), /上次采集 · 商品页面解析失败/);
+  const buyer = ui.node("viewRoot").querySelector("#competitorBuyerCard");
+  await buyer.querySelector("[data-cb-reverify]").onclick();
+  assert.match(buyer.innerHTML, /data-cb-status>账号不符/);
+  assert.doesNotMatch(buyer.innerHTML, /data-cb-status>已核验|id="competitorBuyerCard"/);
+  assert.deepEqual(ui.requests.filter(r => r.method === "POST").map(r => r.endpoint), ["/api/auth/competitor-buyer/check"]);
+  info.connections = { alimama: ok, sycm: ok };
+  info.last_check.platform_checks = { checked_at: stamp, platforms: {
+    alimama: ok, sycm: ok, qianniu: { ok: false, status: "risk", summary: "需人工验证" }, taobao: ok,
+  } };
+  await ui.renderAuth();
+  assert.match(ui.html(), /data-shop-status[^>]*>需人工验证/);
+  assert.match(ui.html(), /data-cb-status>账号不符/);
+  info.last_check.platform_checks.platforms.qianniu = ok;
+  readError = true;
+  await ui.renderAuth();
+  assert.match(ui.html(), /data-shop-status[^>]*>上次检测正常/);
+  assert.match(ui.html(), /data-cb-status>状态未知/);
+  assert.doesNotMatch(ui.html(), /data-cb-status>已核验/);
+});
+
+test("account cards show distinct masked IDs and only the avatars of their bound identities", async () => {
+  const key = "a".repeat(32);
+  const binding = { instance_id: "23", label: "个人号", verified_at: "2026-12-19T10:00:00+08:00",
+    status: "verified", profile_key: key, uid_masked: "42…0506", avatar_url: "/api/auth/avatar?buyer=" + key };
+  const seller = { active: true, name: "测试店", uid: "1234567890123", main_user_id: "876543210",
+    avatar_uid: "876543210", avatar_url: "/api/auth/avatar?uid=876543210" };
+  const info = { current_platform: "macos", profiles: { macos: { mode: "auto" } },
+    platforms_meta: { macos: { name: "macOS" } }, managed_browser: {}, builtin_browser: {},
+    connections: {}, last_check: { current_uid: seller.uid, current_logged_in: true, saved_accounts: [seller] } };
+  const ui = app({ interactiveDom: true, fetchOverride: ({ endpoint }) => ({
+    ok: true, status: 200, json: async () => endpoint === "/api/auth/config" ? info :
+      endpoint === "/api/auth/competitor-buyer" ? { binding, coverage: null } : null,
+  }) });
+  ui.state.tab = "auth";
+  await ui.renderAuth();
+  assert.match(ui.html(), /主账号 ID [^]*87…3210[^]*操作员 ID [^]*12…0123/);
+  assert.match(ui.html(), /淘宝 ID [^]*42…0506[^]*浏览器实例 23/);
+  assert.ok(ui.html().includes('src="' + seller.avatar_url + '"'));
+  assert.ok(ui.html().includes('src="' + binding.avatar_url + '"'));
+  assert.doesNotMatch(ui.html(), /1234567890123/);
+  assert.ok(!ui.requests.some(r => r.endpoint.endsWith("/id")));
+  binding.profile_key = "b".repeat(32);
+  seller.avatar_url = "https://invalid.example/user.jpg";
+  await ui.renderAuth();
+  assert.doesNotMatch(ui.html(), /class="auth-avatar-img"|invalid.example/);
+  assert.equal(ui.html().match(/class="auth-avatar-fallback"/g).length, 2);
+});
+
+test("multi-shop account sources render distinct master/operator UIDs, reliable avatars only, historical caveat and disabled state", async () => {
+  const stamp = "2026-12-19T12:30:00+08:00";
+  const info = {
+    current_platform: "macos",
+    profiles: { macos: { mode: "auto", shop: "店铺甲" } },
+    platforms_meta: { macos: { name: "macOS" }, windows: { name: "Windows" } },
+    managed_browser: {},
+    builtin_browser: {},
+    connections: {},
+    last_check: {
+      current_uid: "9988776655",
+      current_logged_in: true,
+      saved_accounts: [
+        {
+          name: "店铺甲",
+          uid: "9988776655",
+          main_user_id: "1122334455",
+          avatar_uid: "1122334455",
+          avatar_url: "/api/auth/avatar?uid=1122334455",
+          active: true,
+        },
+        {
+          name: "店铺乙操作员",
+          uid: "7766554433",
+          main_user_id: "2233445566",
+          avatar_uid: "7766554433",
+          avatar_url: "/api/auth/avatar?uid=7766554433",
+          active: false,
+        },
+      ],
+    },
+  };
+  const sourcesPayload = {
+    platform: "macos",
+    shops: [
+      {
+        shop: "店铺甲",
+        shop_uid: "1122334455",
+        operator_uid: "9988776655",
+        instance_id: "inst-alpha",
+        account_source_id: "src-alpha-1",
+        version: 3,
+        egress_profile_id: "default",
+        enabled: true,
+        verified_at: stamp,
+        nickname: "甲店子账号",
+        watched_count: 5,
+      },
+      {
+        shop: "店铺乙",
+        shop_uid: "2233445566",
+        operator_uid: "2233445566",
+        instance_id: "inst-beta",
+        account_source_id: "src-beta-2",
+        version: 2,
+        egress_profile_id: "default",
+        enabled: false,
+        verified_at: stamp,
+        nickname: "店铺乙",
+        watched_count: 2,
+        avatar_url: "https://untrusted.example/avatar.png",
+      },
+    ],
+  };
+  const json = (data, status = 200) => ({ ok: status === 200, status, json: async () => data });
+  const ui = app({
+    interactiveDom: true,
+    fetchOverride: ({ endpoint }) => {
+      if (endpoint === "/api/auth/config") return json(info);
+      if (endpoint === "/api/auth/competitor-buyer") return json({ binding: { instance_id: "buyer-9" }, coverage: null });
+      if (endpoint === "/api/auth/sources") return json(sourcesPayload);
+      return json(null);
+    },
+  });
+  ui.state.tab = "auth";
+  await ui.renderAuth();
+  assert.ok(ui.node("viewRoot").querySelector("#shopSourcesCard"), "renders #shopSourcesCard");
+  const fullHtml = ui.html();
+  const ssStart = fullHtml.indexOf('id="shopSourcesCard"');
+  const ssEnd = fullHtml.indexOf("</section>", ssStart);
+  const html = fullHtml.slice(ssStart, ssEnd);
+  assert.match(html, /2 家/);
+  assert.match(html, /店铺甲/);
+  assert.match(html, /甲店子账号/);
+  assert.match(html, /主号/);
+  assert.match(html, /主账号 UID/);
+  assert.match(html, /11…4455/);
+  assert.match(html, /操作员/);
+  assert.match(html, /操作员 UID/);
+  assert.match(html, /99…6655/);
+  assert.match(html, /子账号/);
+  assert.doesNotMatch(html, /1122334455"[^>]*>1122334455|9988776655<\/span>/);
+  assert.match(html, /关注 5 款/);
+  assert.match(html, /非实时在线/);
+  // Technical fields live inside collapsed <details class="ss-tech-details">
+  assert.match(html, /<details class="ss-tech-details">[\s\S]*?<summary>连接详情<\/summary>[\s\S]*?inst-alpha[\s\S]*?来源 ID src-alpha-1[\s\S]*?版本 v3[\s\S]*?出口 default[\s\S]*?<\/details>/);
+  assert.doesNotMatch(html, /<details class="ss-tech-details" open/);
+  // Reliable avatar for 店铺甲 (matches main_user_id === shop_uid)
+  assert.ok(html.includes('src="/api/auth/avatar?uid=1122334455"'));
+  // Untrusted external avatar and mismatched operator avatar MUST be rejected
+  assert.doesNotMatch(html, /untrusted\.example/);
+  assert.doesNotMatch(html, /uid=7766554433/);
+  // Disabled shop shows clear status, same-master label and no-fallback warning
+  assert.match(html, /已停用/);
+  assert.match(html, /同主账号/);
+  assert.match(html, /不会自动改用其他账号/);
+  assert.match(html, /重新启用/);
+  assert.match(html, /关注 2 款/);
+});
+
+test("multi-shop account sources: bind add/reverify/disable follow exact contract, exclude buyer instance and show errors", async () => {
+  const stamp = "2026-12-19T13:00:00+08:00";
+  const info = {
+    current_platform: "macos",
+    profiles: { macos: { mode: "auto", shop: "店铺甲" } },
+    platforms_meta: { macos: { name: "macOS" }, windows: { name: "Windows" } },
+    managed_browser: { effective_binding: "seller-managed-1" },
+    builtin_browser: {},
+    connections: {},
+    last_check: { saved_accounts: [] },
+  };
+  let sourcesPayload = {
+    platform: "macos",
+    shops: [
+      {
+        shop: "店铺甲",
+        shop_uid: "1122334455",
+        operator_uid: "1122334455",
+        instance_id: "inst-a",
+        account_source_id: "src-a",
+        version: 2,
+        egress_profile_id: "default",
+        enabled: true,
+        verified_at: stamp,
+        nickname: "店铺甲",
+        watched_count: 3,
+      },
+    ],
+  };
+  let postError = null;
+  const json = (data, status = 200) => ({ ok: status >= 200 && status < 300, status, json: async () => data });
+  const ui = app({
+    interactiveDom: true,
+    fetchOverride: ({ endpoint, method, body }) => {
+      if (endpoint === "/api/auth/config") return json(info);
+      if (endpoint === "/api/auth/competitor-buyer") {
+        return json({ binding: { instance_id: "buyer-only-99", label: "买家号", status: "verified", verified_at: stamp }, coverage: null });
+      }
+      if (endpoint === "/api/auth/sources" && method === "GET") return json(sourcesPayload);
+      if (endpoint === "/api/auth/sources" && method === "POST") {
+        if (postError) return json({ error: postError.message, code: postError.code || "invalid" }, postError.status || 400);
+        if (body.action === "bind") {
+          const nextVersion = Number(body.expected_version) + 1;
+          const nextRow = {
+            shop: body.shop,
+            shop_uid: body.shop_uid,
+            operator_uid: "5544332211",
+            instance_id: body.instance_id,
+            account_source_id: `src-${body.shop}`,
+            version: nextVersion,
+            egress_profile_id: "default",
+            enabled: true,
+            verified_at: stamp,
+            nickname: body.shop,
+            watched_count: 1,
+          };
+          sourcesPayload = {
+            platform: "macos",
+            shops: [...sourcesPayload.shops.filter((s) => s.shop !== body.shop), nextRow],
+          };
+          return json(sourcesPayload);
+        }
+        if (body.action === "disable") {
+          sourcesPayload = {
+            platform: "macos",
+            shops: sourcesPayload.shops.map((s) =>
+              s.shop === body.shop ? { ...s, enabled: false, version: Number(body.expected_version) + 1 } : s),
+          };
+          return json(sourcesPayload);
+        }
+      }
+      return json(null);
+    },
+  });
+  ui.state.tab = "auth";
+  await ui.renderAuth();
+  const root = ui.node("viewRoot");
+  const card = () => root.querySelector("#shopSourcesCard");
+
+  // Open Add dialog: instance starts empty and never suggests competitor buyer instance
+  card().querySelector("[data-ss-add]").onclick();
+  const addDialog = root.children.at(-1);
+  assert.ok(addDialog?.open, "add modal opens");
+  const modalBody = addDialog.querySelector(".notify-modal-body");
+  assert.doesNotMatch(modalBody.innerHTML, /buyer-only-99/);
+  assert.match(modalBody.innerHTML, /inst-a/);
+  assert.match(modalBody.innerHTML, /店铺全名/);
+  assert.match(modalBody.innerHTML, /不要填操作员或备注昵称/);
+  assert.match(modalBody.innerHTML, /bridge\.instance/);
+  assert.doesNotMatch(modalBody.innerHTML, /expected_version/);
+  assert.doesNotMatch(modalBody.innerHTML, /前端声称已核验/);
+  assert.doesNotMatch(modalBody.innerHTML, /出口[:：]\s*default/);
+  const form = modalBody.querySelector("#shopSourceBindForm");
+  const shopInput = form.querySelector("#ssFormShop");
+  const uidInput = form.querySelector("#ssFormShopUid");
+  const instInput = form.querySelector("#ssFormInstance");
+  const feedback = modalBody.querySelector("[data-auth-feedback]");
+  assert.equal(instInput.value, "", "instance_id must start empty on add");
+
+  // Validation rejects missing instance_id and non-numeric shop_uid
+  shopInput.value = "新店铺乙";
+  uidInput.value = "abc";
+  instInput.value = "inst-new";
+  await form.onsubmit({ preventDefault() {} });
+  assert.match(feedback.textContent, /纯数字/);
+  assert.equal(ui.requests.filter((r) => r.endpoint === "/api/auth/sources" && r.method === "POST").length, 0);
+
+  uidInput.value = "3344556677";
+  instInput.value = "bad instance";
+  await form.onsubmit({ preventDefault() {} });
+  assert.match(feedback.textContent, /实例 ID/);
+  assert.equal(ui.requests.filter((r) => r.endpoint === "/api/auth/sources" && r.method === "POST").length, 0);
+
+  // Valid dotted instance (e.g. bridge.instance) is accepted by client validation
+  instInput.value = "bridge.instance";
+  postError = { status: 400, message: "指定实例主账号不匹配，请核对后重试" };
+  await form.onsubmit({ preventDefault() {} });
+  assert.equal(addDialog.open, true);
+  assert.match(feedback.textContent, /指定实例主账号不匹配/);
+  const dottedPost = ui.requests.filter((r) => r.endpoint === "/api/auth/sources" && r.method === "POST").at(-1);
+  assert.equal(dottedPost.body.instance_id, "bridge.instance");
+
+  // Server failure stays visible and keeps dialog open
+  instInput.value = "inst-new-2";
+  postError = { status: 400, message: "指定实例主账号不匹配，请核对后重试" };
+  await form.onsubmit({ preventDefault() {} });
+  assert.equal(addDialog.open, true);
+  assert.match(feedback.textContent, /指定实例主账号不匹配/);
+
+  // Valid bind succeeds with exact contract payload (no verified flag or credentials)
+  postError = null;
+  await form.onsubmit({ preventDefault() {} });
+  const addPost = ui.requests.filter((r) => r.endpoint === "/api/auth/sources" && r.method === "POST").at(-1);
+  assert.deepEqual(addPost.body, {
+    action: "bind",
+    shop: "新店铺乙",
+    shop_uid: "3344556677",
+    instance_id: "inst-new-2",
+    expected_version: 0,
+  });
+  assert.equal(addDialog.open, false);
+  assert.match(root.innerHTML, /新店铺乙/);
+  assert.match(root.innerHTML, /55…2211/);
+
+  // Re-verify existing shop sends current expected_version without exposing it in UI
+  card().querySelector('[data-ss-reverify="0"]').onclick();
+  const reverifyDialog = root.children.at(-1);
+  const rvBody = reverifyDialog.querySelector(".notify-modal-body");
+  const rvForm = rvBody.querySelector("#shopSourceBindForm");
+  assert.doesNotMatch(rvBody.innerHTML, /expected_version/);
+  rvForm.querySelector("#ssFormInstance").value = "inst-a-v2";
+  await rvForm.onsubmit({ preventDefault() {} });
+  const rvPost = ui.requests.filter((r) => r.endpoint === "/api/auth/sources" && r.method === "POST").at(-1);
+  assert.deepEqual(rvPost.body, {
+    action: "bind",
+    shop: "店铺甲",
+    shop_uid: "1122334455",
+    instance_id: "inst-a-v2",
+    expected_version: 2,
+  });
+
+  // Disable failure keeps enabled state and displays visible alert
+  postError = { status: 409, message: "版本已变化，请刷新后再停用" };
+  await card().querySelector('[data-ss-disable="0"]').onclick();
+  assert.match(root.innerHTML, /版本已变化/);
+  assert.match(root.innerHTML, /已启用/);
+
+  // Disable success sends exact payload with incremented version
+  postError = null;
+  await card().querySelector('[data-ss-disable="0"]').onclick();
+  const disPost = ui.requests.filter((r) => r.endpoint === "/api/auth/sources" && r.method === "POST").at(-1);
+  assert.deepEqual(disPost.body, {
+    action: "disable",
+    shop: "新店铺乙",
+    expected_version: 1,
+  });
+  assert.match(root.innerHTML, /已停用/);
+});
+
+test("multi-shop account sources: non-local preview is read-only and unavailable API preserves original page", async () => {
+  const info = {
+    current_platform: "macos",
+    profiles: { macos: { mode: "auto" }, windows: { mode: "extension" } },
+    platforms_meta: { macos: { name: "macOS" }, windows: { name: "Windows" } },
+    managed_browser: {},
+    builtin_browser: {},
+    connections: {},
+    last_check: { current_account: "原店铺", current_logged_in: true, saved_accounts: [{ name: "原店铺", active: true }] },
+  };
+  let sourcesStatus = 404;
+  const json = (data, status = 200) => ({ ok: status >= 200 && status < 300, status, json: async () => data });
+  const ui = app({
+    interactiveDom: true,
+    fetchOverride: ({ endpoint }) => {
+      if (endpoint === "/api/auth/config") return json(info);
+      if (endpoint === "/api/auth/competitor-buyer") return json({ binding: {}, coverage: null });
+      if (endpoint === "/api/auth/sources") {
+        return sourcesStatus === 404 ? json({ error: "Not Found" }, 404) : json({ bad: true }, 200);
+      }
+      return json(null);
+    },
+  });
+  ui.state.tab = "auth";
+  await ui.renderAuth();
+  const html = ui.html();
+  // Original auth page sections remain intact when /api/auth/sources returns 404
+  assert.match(html, /id="authView"/);
+  assert.match(html, /原店铺/);
+  assert.match(html, /id="competitorBuyerCard"/);
+  assert.match(html, /id="accountCapabilityTable"/);
+  assert.match(html, /接口不可用/);
+  assert.match(html, /不会视为未绑定/);
+  assert.match(html, /保留原页面/);
+  assert.doesNotMatch(html, /data-ss-add|data-ss-disable|data-ss-reverify/);
+
+  // Malformed 200 payload is treated as query failure, NEVER as unbound
+  sourcesStatus = 200;
+  await ui.renderAuth();
+  assert.match(ui.html(), /授权查询失败/);
+  assert.match(ui.html(), /不能视为未绑定|不会视为未绑定/);
+  assert.doesNotMatch(ui.html(), /暂无多店授权记录/);
+
+  // Non-local OS preview does not fetch /api/auth/sources or show edit controls
+  ui.requests.length = 0;
+  const winTab = ui.node("viewRoot").querySelector('[data-platform="windows"]');
+  await winTab.onclick();
+  assert.ok(!ui.requests.some((r) => r.endpoint === "/api/auth/sources"));
+  assert.match(ui.html(), /仅本机管理/);
+  assert.doesNotMatch(ui.html(), /data-ss-add|data-ss-disable|data-ss-reverify/);
+});
+
+test("watched page and add-watch flow show owning shop and honest backend account state (bound, disabled, legacy, unavailable)", async () => {
+  const stamp = "2026-12-19T14:00:00+08:00";
+  let sourcesResp = {
+    status: 200,
+    data: {
+      platform: "macos",
+      shops: [
+        {
+          shop: "A店",
+          shop_uid: "1122334455",
+          operator_uid: "9988776655",
+          instance_id: "inst-a",
+          account_source_id: "src-a",
+          version: 4,
+          egress_profile_id: "default",
+          enabled: true,
+          verified_at: stamp,
+          nickname: "A店运营",
+          watched_count: 1,
+        },
+        {
+          shop: "B店",
+          shop_uid: "2233445566",
+          operator_uid: "2233445566",
+          instance_id: "inst-b",
+          account_source_id: "src-b",
+          version: 2,
+          egress_profile_id: "default",
+          enabled: false,
+          verified_at: stamp,
+          nickname: "B店",
+          watched_count: 1,
+        },
+      ],
+    },
+  };
+  let currentShop = "A店";
+  const ui = app({
+    interactiveDom: true,
+    fetchOverride: ({ endpoint }) => {
+      if (endpoint === "/api/auth/sources") {
+        return { ok: sourcesResp.status === 200, status: sourcesResp.status, json: async () => sourcesResp.data };
+      }
+      if (endpoint === "/api/watched") {
+        return { ok: true, status: 200, json: async () => ({ shop: currentShop, items: [], candidates: [] }) };
+      }
+      if (endpoint === "/api/hourly") {
+        return { ok: true, status: 200, json: async () => ({ shop: currentShop, link_hourly_board: [], report_date: "2026-12-19" }) };
+      }
+      if (endpoint === "/api/jobs") {
+        return { ok: true, status: 200, json: async () => ({ jobs: [], capabilities: [], scheduler: {} }) };
+      }
+      if (endpoint === "/api/sync/status") {
+        return { ok: true, status: 200, json: async () => ({ runs: [] }) };
+      }
+      return null;
+    },
+  });
+
+  // 1. Bound & enabled shop
+  ui.state.shop = "A店";
+  await ui.renderWatched();
+  assert.match(ui.html(), /所属店铺：<strong>A店<\/strong>/);
+  assert.match(ui.html(), /已授权/);
+  assert.match(ui.html(), /主账号 11…4455/);
+  assert.match(ui.html(), /操作员 99…6655/);
+  assert.match(ui.html(), /非实时在线/);
+
+  // 2. Disabled shop warns no fallback
+  currentShop = "B店";
+  ui.state.shop = "B店";
+  await ui.renderWatched();
+  assert.match(ui.html(), /所属店铺：<strong>B店<\/strong>/);
+  assert.match(ui.html(), /授权已停用/);
+  assert.doesNotMatch(ui.html(), /class="badge green">已授权/);
+
+  // 3. Never-bound shop clearly states legacy config, never pretends authorized
+  currentShop = "C店";
+  ui.state.shop = "C店";
+  await ui.renderWatched();
+  assert.match(ui.html(), /所属店铺：<strong>C店<\/strong>/);
+  assert.match(ui.html(), /未绑定/);
+  assert.match(ui.html(), /沿用原店铺配置/);
+  assert.doesNotMatch(ui.html(), /class="badge green">已授权/);
+
+  // 4. Query failure (HTTP 500) must NEVER be displayed as unbound
+  sourcesResp = { status: 500, data: { error: "数据库读取异常" } };
+  await ui.renderWatched();
+  assert.match(ui.html(), /授权查询失败/);
+  assert.match(ui.html(), /不能视为未绑定/);
+  assert.doesNotMatch(ui.html(), /沿用原店铺配置/);
+  assert.doesNotMatch(ui.html(), /class="badge green">已授权/);
+
+  // 5. Add-watch flow banner inside #watchedCards & #watchAddDialog when API unavailable (404)
+  sourcesResp = { status: 404, data: { error: "Not Found" } };
+  await ui.renderSyncCenter();
+  assert.match(ui.html(), /id="watchedShopSourceBanner"/);
+  assert.match(ui.html(), /id="watchAddShopSourceBanner"/);
+  const section = ui.node("watchedCards");
+  const titleEl = ui.node("watchedCardsTitle");
+  const grid = ui.node("grid");
+  const banner = ui.node("watchedShopSourceBanner");
+  const addBanner = ui.node("watchAddShopSourceBanner");
+  section.querySelector = (sel) => (sel === ".watched-card-grid" ? grid : null);
+  ui.bindWatchedCards({ shop: "C店", items: [], candidates: [] }, "C店", () => {});
+  assert.match(banner.innerHTML, /所属店铺：<strong>C店<\/strong>/);
+  assert.match(banner.innerHTML, /授权状态未知/);
+  assert.match(banner.innerHTML, /无法确认是否已绑定/);
+  assert.match(addBanner.innerHTML, /新关注商品将归属此店铺/);
+  assert.doesNotMatch(addBanner.innerHTML, /沿用原店铺配置|已授权/);
+});
+
+test("multi-shop account sources escape untrusted HTML in shop, nickname, instance and IDs", async () => {
+  const xss = '<img src=x onerror="alert(1)">';
+  const ui = app({
+    interactiveDom: true,
+    fetchOverride: ({ endpoint }) => {
+      if (endpoint === "/api/auth/config") {
+        return { ok: true, status: 200, json: async () => ({
+          current_platform: "macos",
+          profiles: { macos: { mode: "auto" } },
+          platforms_meta: { macos: { name: "macOS" } },
+          managed_browser: {},
+          builtin_browser: {},
+          connections: {},
+          last_check: { saved_accounts: [] },
+        }) };
+      }
+      if (endpoint === "/api/auth/competitor-buyer") {
+        return { ok: true, status: 200, json: async () => ({ binding: {}, coverage: null }) };
+      }
+      if (endpoint === "/api/auth/sources") {
+        return { ok: true, status: 200, json: async () => ({
+          platform: "macos",
+          shops: [{
+            shop: xss,
+            shop_uid: "1122334455",
+            operator_uid: xss,
+            instance_id: xss,
+            account_source_id: xss,
+            version: 1,
+            egress_profile_id: "default",
+            enabled: true,
+            verified_at: "2026-12-19T10:00:00+08:00",
+            nickname: xss,
+            watched_count: 0,
+          }],
+        }) };
+      }
+      return { ok: true, status: 200, json: async () => null };
+    },
+  });
+  ui.state.tab = "auth";
+  await ui.renderAuth();
+  assert.ok(ui.node("viewRoot").querySelector("#shopSourcesCard"));
+  assert.doesNotMatch(ui.html(), /<img src=x/i);
+  assert.match(ui.html(), /&lt;img src=x/);
+});
+
+test("connection overview separates defaults, shared login, individual failures and pinned stores", async () => {
+  const ok = { ok: true, summary: "登录有效", method: "取数桥", status: "ok" };
+  const platforms = { alimama: ok, sycm: ok, qianniu: ok, taobao: ok };
+  const info = {
+    current_platform: "macos", profiles: { macos: { mode: "auto", shop: "当前店" } },
+    platforms_meta: { macos: { name: "macOS" } }, connections: {},
+    last_check: { current_uid: "123", current_account: "店员", browser_binding: "bridge.one",
+      saved_accounts: [{ name: "店员", active: true, uid: "123", main_user_id: "5678" }],
+      platform_checks: { shop: "当前店", platforms } },
+    login_recovery: { enabled: true, shop: "当前店" },
+  };
+  const sources = { platform: "macos", shops: [] };
+  const ui = app({ interactiveDom: true, fetchOverride: ({ endpoint }) => ({
+    ok: true, status: 200, json: async () => ({
+      "/api/auth/config": info, "/api/auth/sources": sources,
+      "/api/auth/competitor-buyer": { binding: { instance_id: "personal", status: "bridge_unavailable" }, coverage: null },
+    })[endpoint] || null,
+  }) });
+  ui.state.tab = "auth";
+  await ui.renderAuth();
+  assert.match(ui.html(), /data-shop-route>取数桥 · 四平台共享登录/);
+  assert.match(ui.html(), /<details class="auth-config">[\s\S]*默认 · 自动/);
+  assert.match(ui.html(), /data-mode="cookies" disabled/);
+  assert.match(ui.html(), /data-shop-status[^>]*>上次检测正常/);
+  assert.match(ui.html(), /data-cb-status>取数桥未连接/);
+  assert.match(ui.html(), /未检测到取数桥，请先安装/);
+  platforms.sycm = { ok: false, status: "login", summary: "需重新登录", method: "取数桥" };
+  await ui.renderAuth();
+  assert.match(ui.html(), /data-shop-status[^>]*>部分平台需登录/);
+  assert.match(ui.html(), /class="auth-issue"><strong>生意参谋<\/strong><span>请重新登录后检测/);
+  info.login_recovery = { enabled: true, shop: "另一家店" };
+  await ui.renderAuth();
+  assert.match(ui.html(), /data-shop-status[^>]*>共享登录店铺不符/);
+  assert.match(ui.html(), /共享登录用于「另一家店」/);
+  assert.doesNotMatch(ui.html(), /data-platform-check=/);
+  info.login_recovery = { enabled: false };
+  sources.shops.push({ shop: "当前店", shop_uid: "5678", operator_uid: "123", enabled: true, instance_id: "bridge.two" });
+  await ui.renderAuth();
+  assert.match(ui.html(), /data-shop-route>取数桥 · 指定实例 bridge.two/);
+  assert.match(ui.html(), /data-shop-status[^>]*>已授权 · 未检测/);
+  assert.doesNotMatch(ui.html(), /data-platform-check=/);
+  sources.shops[0].instance_id = "bridge.one";
+  await ui.renderAuth();
+  assert.match(ui.html(), /data-shop-status[^>]*>部分平台需登录/);
+  sources.shops[0].enabled = false;
+  await ui.renderAuth();
+  assert.match(ui.html(), /data-shop-status[^>]*>授权已停用/);
+  assert.match(ui.html(), /data-shop-route>店铺授权已停用/);
+  assert.doesNotMatch(ui.html(), /data-platform-check=/);
+  assert.ok(ui.requests.every(request => request.method === "GET"));
 });

@@ -872,16 +872,34 @@ class TestCollectorRetry(unittest.TestCase):
             self.assertEqual(ctx.exception.category, "risk")
             self.assertIn("滑块验证", ctx.exception.detail)
 
-            # 6. Empty search list falls back to live overview check (succeeds if item belongs to current shop)
-            def fallback_ok(platform, argv, **kwargs):
+            # 6. Empty search list + bare code=0 empty overview does not confirm ownership
+            def fallback_empty(platform, argv, **kwargs):
                 if "/cc/common/item/search.json" in argv:
                     return {"code": 0, "data": []}
                 return {"code": 0, "data": {"data": {}}}
 
-            with patch.object(collector, "_call_json_cli", side_effect=fallback_ok):
+            with patch.object(collector, "_call_json_cli", side_effect=fallback_empty):
+                self.assertIsNone(collector._verify_item_via_sycm(db, "893508827681"))
+
+            # 6b. Empty search list + explicit matching item evidence succeeds
+            def fallback_matched(platform, argv, **kwargs):
+                if "/cc/common/item/search.json" in argv:
+                    return {"code": 0, "data": []}
+                return {"code": 0, "data": {"itemId": "893508827681", "data": {"itmUv": {"value": 3}}}}
+
+            with patch.object(collector, "_call_json_cli", side_effect=fallback_matched):
                 found3 = collector._verify_item_via_sycm(db, "893508827681")
             self.assertIsNotNone(found3)
             self.assertEqual(found3["item_id"], "893508827681")
+
+            # 6c. Empty search list + overview returning another item ID is rejected
+            def fallback_other_item(platform, argv, **kwargs):
+                if "/cc/common/item/search.json" in argv:
+                    return {"code": 0, "data": []}
+                return {"code": 0, "data": {"itemId": "999999999999", "data": {"itmUv": {"value": 3}}}}
+
+            with patch.object(collector, "_call_json_cli", side_effect=fallback_other_item):
+                self.assertIsNone(collector._verify_item_via_sycm(db, "893508827681"))
 
             # 7. Empty search list + overview 1100 (foreign shop item) returns None
             def fallback_foreign(platform, argv, **kwargs):

@@ -6,6 +6,7 @@ import tempfile
 import threading
 import time
 import unittest
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -15,7 +16,7 @@ from miao.collection_lock import (
     collection_is_busy, collection_lock, collection_lock_path, try_acquire_collection_lock,
 )
 from miao.task_control import TaskCancelled, collection_check
-from miao.task_queue import QueueError, Task, TaskQueue, TaskSpec, encode_summary, get_queue
+from miao.task_queue import CollectionBinding, QueueError, Task, TaskQueue, TaskSpec, encode_summary, get_queue
 
 
 class InlineThread:
@@ -37,6 +38,81 @@ class QueueTest(unittest.TestCase):
     def control(self, action, **kwargs):
         return self.queue.control(action, {"epoch": self.queue.epoch,
                                            "request_id": str(next(self.requests)), **kwargs})
+
+    def test_binding_requires_correct_shop_role_and_local_refs(self):
+        store = CollectionBinding("store_a", "shop", "A", "office", 1)
+        buyer = CollectionBinding("buyer_a", "buyer", None, "office", 1)
+        for spec in (dict(kind="daily", shop="B", binding=store),
+                     dict(kind="daily", binding=buyer),
+                     dict(kind="sync", job_id="competitor_fetch", shop="A", binding=store),
+                     dict(kind="review_ai", shop="A", binding=store)):
+            with self.assertRaises(ValueError):
+                TaskSpec(**spec)
+        for value in ("https://example.org", "127.0.0.1", "", "user:password"):
+            with self.assertRaises(ValueError):
+                replace(store, egress_profile_id=value)
+
+    def test_binding_lookup_required_before_prepare_and_no_fallback(self):
+        binding = CollectionBinding("store_a", "shop", "A", "office_net", 1)
+        spec = TaskSpec("review_fetch", shop="A", binding=binding)
+        seen = []
+        def broken(*args):
+            raise RuntimeError("private detail")
+        for lookup in (None, broken, lambda *_: None, lambda *_: replace(binding, shop="B"),
+                       lambda *_: replace(binding, account_source_id="store_b"),
+                       lambda *_: replace(binding, egress_profile_id="elsewhere")):
+            queue = TaskQueue(self.path, binding_lookup=lookup)
+            with self.assertRaises(QueueError) as exc:
+                queue.submit(spec, lambda *_: seen.append("ran"), prepare=lambda _: seen.append("prepared"),
+                             immediate=True)
+            self.assertEqual(exc.exception.code, "source_unverified")
+            self.assertNotIn("private detail", str(queue.detail()))
+            self.assertFalse(collection_is_busy(self.path))
+        self.assertEqual(seen, [])
+
+    def test_changed_egress_stops_only_affected_store_before_execution(self):
+        a = CollectionBinding("store_a", "shop", "A", "office_a", 1)
+        b = CollectionBinding("store_b", "shop", "B", "office_b", 1)
+        current = {s.account_source_id: s for s in (a, b)}
+        self.queue = TaskQueue(self.path, binding_lookup=lambda path, ref: current[ref])
+        self.control("pause")
+        seen = []
+        def submit(binding):
+            return self.queue.submit(TaskSpec("review_fetch", shop=binding.shop, binding=binding),
+                                     lambda task: seen.append(task.spec.binding))
+        first, second = submit(a), submit(b)
+        current[a.account_source_id] = replace(a, egress_profile_id="office_b")
+        with self.assertRaises(QueueError):
+            submit(current[a.account_source_id])
+        with patch("miao.task_queue.threading.Thread", InlineThread):
+            self.control("resume")
+        self.assertEqual(first.error.code, "source_unverified")
+        self.assertEqual(second.state, "done")
+        self.assertEqual(seen, [b])
+
+    def test_binding_rechecked_on_retry_and_not_exposed(self):
+        buyer = CollectionBinding("buyer_a", "buyer", None, "office_net", 1)
+        current = {buyer.account_source_id: buyer}
+        self.queue = TaskQueue(self.path, binding_lookup=lambda path, ref: current[ref])
+        seen = []
+        def execute(task):
+            seen.append(task.spec.binding)
+            return {"status": "error"}
+        spec = TaskSpec("sync", job_id="competitor_fetch", binding=buyer, dedupe_key="item_1")
+        self.control("pause")
+        first = self.queue.submit(spec, execute)
+        self.assertIs(self.queue.submit(spec, execute), first)
+        changed = replace(buyer, version=2)
+        with self.assertRaises(QueueError):
+            self.queue.submit(replace(spec, binding=changed), execute)
+        with patch("miao.task_queue.threading.Thread", InlineThread):
+            self.control("resume")
+            current[buyer.account_source_id] = changed
+            self.control("retry", id=first.id)
+        self.assertEqual(seen, [buyer])
+        self.assertEqual(self.queue.recent[0].error.code, "source_unverified")
+        for ref in (buyer.account_source_id, buyer.egress_profile_id):
+            self.assertNotIn(ref, str(self.queue.detail()))
 
     def test_review_queue_keeps_only_one_refresh_per_shop(self):
         self.control("pause")

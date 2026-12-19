@@ -31,6 +31,12 @@
   const sources = { ui: "手动", schedule: "定时", retry: "重试", auto: "自动", http: "单品请求", history: "历史" };
   const outcomes = { done: "完成", failed: "失败", partial: "部分失败", cancelled: "已取消", skipped: "已跳过" };
   const isFailure = (task) => task.state === "failed" || task.state === "partial";
+  const taskErrorText = (name, value) => {
+    const text = typeof value === "string" ? value : "";
+    if (name !== "竞品采集" || !text.trim()) return value;
+    const describe = window.MiaoCompetitors?.describeErrorCode;
+    return typeof describe === "function" ? describe(text, text) : text;
+  };
   let lastSnapshot;
   let confirmation;
   let trigger;
@@ -205,7 +211,7 @@
     const failedOnly = failed && !active && !s.paused;
     const last = s?.last_terminal;
     const lastError = failed && last?.error && ["failed", "partial"].includes(last.state)
-      ? `${last.name}${outcomes[last.state]}：${last.error}` : "";
+      ? `${last.name}${outcomes[last.state]}：${taskErrorText(last.name, last.error)}` : "";
     const errorText = snapshot.barError || lastError;
     const errorLabel = errorText && !expanded ? `${errorText} · 点击展开查看` : errorText;
     const status = s?.paused
@@ -294,7 +300,7 @@
       const time = Number.isFinite(task.ended_at) ? new Date(task.ended_at).toLocaleString() : "时间未知";
       text(row.time, `${time} · ${duration(task.elapsed_ms)}`);
       optional(row.summary, task.summary);
-      optional(row.reason, task.reason !== task.summary ? task.reason : "");
+      optional(row.reason, task.reason !== task.summary ? taskErrorText(task.name, task.reason) : "");
       set(row.retry, "hidden", !unresolved);
       set(row.retry, "disabled", locked || !unresolved || !task.retryable || Boolean(task.retry_id));
       set(row.dismiss, "hidden", !unresolved);

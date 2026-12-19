@@ -385,6 +385,7 @@ def _auth_evidence(db_path: Path) -> tuple[dict[str, Any], dict[str, dict[str, A
             connections[platform] = {
                 "ok": manual["ok"],
                 "summary": manual["summary"],
+                **({"category": manual["category"]} if manual.get("category") else {}),
                 "checked_at": manual_at,
                 "source": "manual",
             }
@@ -407,7 +408,8 @@ def _project_auth_check(last: dict[str, Any] | None, connections: dict[str, dict
         if active is None:
             active = next((card for card in cards if card.get("active") and
                            (not card.get("uid") or not current.get("uid"))), None)
-        if active is not None:
+        tested_uid = (result.get("tested_account") or {}).get("uid")
+        if active is not None and (not tested_uid or tested_uid == current.get("uid")):
             projected = {**active, "active": True}
             for key, connection in connections.items():
                 if connection["checked_at"] > ((active.get(key) or {}).get("checked_at") or ""):
@@ -479,6 +481,30 @@ def build_tb_env(db_path: Path = DEFAULT_DB) -> dict[str, str]:
             env["TB_BROWSER"] = binding
     from . import login_recovery
     login_recovery.pin(db_path, env)
+    return env
+
+
+def bridge_discovery_env(db_path: Path = DEFAULT_DB) -> dict[str, str]:
+    """Environment for a read-only local bridge instance discovery.
+
+    Never pins the managed seller browser or the four-platform shared-login
+    binding: discovery must not reuse a merchant browser or switch accounts.
+    """
+    cfg = get_auth_config(db_path)
+    env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
+    env["SYCM_MODE"] = cfg["mode"]
+    env["ALIMAMA_MODE"] = cfg["mode"]
+    if cfg["mode"] in ("extension", "auto") and cfg["extension_id"]:
+        env["SYCM_ONLY_EXTENSION_IDS"] = cfg["extension_id"]
+        env["ALIMAMA_ONLY_EXTENSION_IDS"] = cfg["extension_id"]
+    else:
+        env.pop("SYCM_ONLY_EXTENSION_IDS", None)
+        env.pop("ALIMAMA_ONLY_EXTENSION_IDS", None)
+    for key in (
+        "TB_ACCOUNT", "TB_BROWSER",
+        "SYCM_CHROME_PROFILE", "ALIMAMA_CHROME_PROFILE",
+    ):
+        env.pop(key, None)
     return env
 
 
@@ -748,12 +774,21 @@ def get_cached_avatar(db_path: Path, uid: str) -> tuple[bytes, str] | None:
     clean_uid = str(uid or "").strip()
     if not _AVATAR_UID_RE.fullmatch(clean_uid):
         return None
+    return _read_avatar(db_path, clean_uid)
+
+
+def _read_avatar(db_path: Path, key: str) -> tuple[bytes, str] | None:
+    if not re.fullmatch(r"[0-9]{1,32}|buyer-[0-9a-f]{32}", key):
+        return None
     avatars_dir = get_avatars_dir(db_path)
     for ext, mime in _AVATAR_MIME_BY_EXT.items():
-        candidate = avatars_dir / f"{clean_uid}{ext}"
+        candidate = avatars_dir / f"{key}{ext}"
         if candidate.is_file():
             try:
-                return candidate.read_bytes(), mime
+                with candidate.open("rb") as img:
+                    raw = img.read(_MAX_AVATAR_BYTES + 1)
+                if len(raw) <= _MAX_AVATAR_BYTES and _detect_image_ext(raw) == (ext, mime):
+                    return raw, mime
             except OSError:
                 return None
     return None
@@ -763,39 +798,48 @@ def _download_shop_avatar(db_path: Path, avatar_uid: str) -> str:
     clean_uid = str(avatar_uid or "").strip()
     if not _AVATAR_UID_RE.fullmatch(clean_uid):
         return ""
-    if get_cached_avatar(db_path, clean_uid) is not None:
+    if _cache_avatar(db_path, clean_uid, clean_uid):
         return f"/api/auth/avatar?uid={clean_uid}"
-    url = _AVATAR_URL_TEMPLATE.format(uid=clean_uid)
+    return ""
+
+
+def _cache_avatar(db_path: Path, uid: str, key: str) -> bool:
+    """Cache only a validated Taobao image. Buyer keys are opaque and binding-specific."""
+    if not re.fullmatch(r"[0-9]{1,32}", uid) or not (key == uid or re.fullmatch(r"buyer-[0-9a-f]{32}", key)):
+        return False
+    if _read_avatar(db_path, key):
+        return True
+    url = _AVATAR_URL_TEMPLATE.format(uid=uid)
     req = Request(url, headers={"User-Agent": "Mozilla/5.0"})
     try:
         with urlopen(req, timeout=6) as resp:
             raw = resp.read(_MAX_AVATAR_BYTES + 1)
     except Exception:
-        return ""
+        return False
     if not raw or len(raw) > _MAX_AVATAR_BYTES:
-        return ""
+        return False
     detected = _detect_image_ext(raw)
     if not detected:
-        return ""
+        return False
     ext, _ = detected
     try:
         avatars_dir = get_avatars_dir(db_path)
         avatars_dir.mkdir(parents=True, exist_ok=True)
         for old_ext in _AVATAR_MIME_BY_EXT:
             if old_ext != ext:
-                old_file = avatars_dir / f"{clean_uid}{old_ext}"
+                old_file = avatars_dir / f"{key}{old_ext}"
                 if old_file.exists():
                     old_file.unlink()
-        target = avatars_dir / f"{clean_uid}{ext}"
-        tmp_path = avatars_dir / f".{clean_uid}{ext}.tmp"
+        target = avatars_dir / f"{key}{ext}"
+        tmp_path = avatars_dir / f".{key}{ext}.tmp"
         tmp_path.write_bytes(raw)
         tmp_path.replace(target)
-        return f"/api/auth/avatar?uid={clean_uid}"
+        return True
     except OSError:
-        return ""
+        return False
 
 
-def _fetch_shop_profile(env: dict[str, str]) -> dict[str, str]:
+def _fetch_personal_view(env: dict[str, str]) -> dict[str, Any]:
     try:
         code, output = _run_tb("sycm", ["sycm", "api", "/custom/menu/getPersonalView.json"], env, timeout=45 if env.get("TB_BROWSER") else 15)
     except (Exception, StopIteration):
@@ -813,7 +857,12 @@ def _fetch_shop_profile(env: dict[str, str]) -> dict[str, str]:
     if not isinstance(payload, dict) or payload.get("success") is False or payload.get("code") not in (None, 0, "0", 200, "200"):
         return {}
     data = payload.get("data")
-    if not isinstance(data, dict):
+    return data if isinstance(data, dict) else {}
+
+
+def _fetch_shop_profile(env: dict[str, str]) -> dict[str, str]:
+    data = _fetch_personal_view(env)
+    if not data:
         return {}
     main_uid = str(data.get("mainUserId") or data.get("runAsUserId") or "").strip()
     if not _AVATAR_UID_RE.fullmatch(main_uid):
@@ -830,6 +879,29 @@ def _fetch_shop_profile(env: dict[str, str]) -> dict[str, str]:
     return out
 
 
+def _fetch_shop_identity(env: dict[str, str]) -> dict[str, str]:
+    """Return raw identity fields for binding without mainUserName fallback or truncation."""
+    data = _fetch_personal_view(env)
+    if not data:
+        return {}
+    raw_uid = data.get("mainUserId")
+    if raw_uid is None or raw_uid == "":
+        raw_uid = data.get("runAsUserId")
+    main_uid = "" if isinstance(raw_uid, bool) else str(raw_uid or "").strip()
+    if not _AVATAR_UID_RE.fullmatch(main_uid):
+        main_uid = ""
+    raw_title = data.get("runAsShopTitle")
+    raw_login = data.get("loginUserName")
+    out: dict[str, str] = {}
+    if main_uid:
+        out["main_user_id"] = main_uid
+    if isinstance(raw_title, str) and raw_title.strip():
+        out["run_as_shop_title"] = raw_title.strip()
+    if isinstance(raw_login, str) and raw_login.strip():
+        out["login_user_name"] = raw_login.strip()
+    return out
+
+
 def _ensure_account_avatar(
     db_path: Path,
     account: dict[str, Any],
@@ -840,15 +912,21 @@ def _ensure_account_avatar(
 ) -> dict[str, str]:
     record = checks.get(_account_key(account, checks)) or {}
     existing_uid = str(record.get("avatar_uid") or "").strip()
-    if existing_uid and get_cached_avatar(db_path, existing_uid) is not None and record.get("shop_title"):
+    if (profile is None and existing_uid and record.get("main_user_id") and record.get("shop_title")
+            and get_cached_avatar(db_path, existing_uid) is not None):
         return {}
     if profile is None:
         profile = _fetch_shop_profile(env)
     fallback_uid = str(account.get("uid") or "").strip()
     if not _AVATAR_UID_RE.fullmatch(fallback_uid):
         fallback_uid = ""
-    avatar_uid = profile.get("main_user_id") or existing_uid or fallback_uid
+    main_uid = profile.get("main_user_id") or record.get("main_user_id")
+    avatar_uid = main_uid or existing_uid or fallback_uid
     updates: dict[str, str] = {}
+    if main_uid:
+        updates["main_user_id"] = main_uid
+        if existing_uid and existing_uid != main_uid:
+            updates.update(avatar_uid="", avatar_url="")
     if profile.get("shop_title"):
         updates["shop_title"] = profile["shop_title"]
     if avatar_uid:
@@ -869,7 +947,9 @@ def _enrich_accounts_with_checks(
         ident = _account_identity(row)
         record = account_checks.get(_account_key(row, account_checks)) or {}
         probe = record.get("probe") or {}
-        active = current_info["loggedIn"] and (bool(row.get("active")) or _same_account(row, current_info))
+        active = current_info["loggedIn"] and (
+            _same_account(row, current_info) or
+            (bool(row.get("active")) and not (row.get("uid") and current_info["uid"])))
         checked_at = _account_time(row.get("checked_at") or row.get("checkedAt"))
         probe_at = probe.get("checked_at", "")
         if probe_at and probe_at >= checked_at:
@@ -883,6 +963,7 @@ def _enrich_accounts_with_checks(
                 checked_at, alive, how = tested_at, True, ""
         avatar_uid = str(record.get("avatar_uid") or row.get("avatar_uid") or "").strip()
         avatar_url = str(record.get("avatar_url") or row.get("avatar_url") or "").strip()
+        main_uid = record.get("main_user_id") or row.get("main_user_id")
         shop_title = _sanitize(str(record.get("shop_title") or row.get("shop_title") or "").strip())
         return {
             **ident, "name": ident["name"] or ident["nick"] or ident["uid"],
@@ -890,6 +971,7 @@ def _enrich_accounts_with_checks(
             "alive": alive, "how": how, "checked_at": checked_at,
             "saved_at": _account_time(row.get("saved_at") or row.get("savedAt")),
             **({"shop_title": shop_title} if shop_title else {}),
+            **({"main_user_id": main_uid} if main_uid else {}),
             **({"avatar_uid": avatar_uid, "avatar_url": avatar_url} if avatar_uid and avatar_url else {}),
             **{p: record.get(p) for p in _PLATFORMS},
         }
@@ -1126,7 +1208,8 @@ def _check_auth_status(db_path: Path, shop: str, account=None) -> dict[str, Any]
             updates: dict[str, Any] = {**avatar_meta}
             if identified:
                 updates["platform_checks"] = diagnostics
-                updates.update({key: {field: row[field] for field in ("ok", "summary", "checked_at")} for key, row in doctors.items()})
+                updates.update({key: {field: row[field] for field in ("ok", "summary", "checked_at", "category")
+                                      if field in row} for key, row in doctors.items()})
             if updates:
                 _update_account_record(checks, active, updates)
                 _write_setting(conn, "auth_account_checks", checks, stamp)
@@ -1142,12 +1225,10 @@ def _apply_probe(checks: dict[str, Any], row: dict[str, Any], stamp: str) -> Non
     alive, how = row["alive"], row["how"]
     updates = {"probe": {"alive": alive, "how": how, "checked_at": stamp}}
     failed_names = how.split("（", 1)[0]
-    if "已掉线" in how:
-        for platform_name, label in _PLATFORMS.items():
-            updates[platform_name] = {"ok": False, "summary": label + "登录失效", "checked_at": stamp}
-    elif "生意参谋" in failed_names and (alive is True or "重新登录" in failed_names):
+    # The bridge checks 千牛 and 生意参谋. It does not probe 万相台.
+    if "已掉线" in how or ("生意参谋" in failed_names and (alive is True or "重新登录" in failed_names)):
         updates["sycm"] = {
-            "ok": alive is True, "checked_at": stamp,
+            "ok": alive is True, "checked_at": stamp, "category": "ok" if alive is True else "login",
             "summary": "生意参谋正常" if alive is True else "生意参谋要重新登录",
         }
     _update_account_record(checks, row, updates)
