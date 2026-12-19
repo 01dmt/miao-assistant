@@ -16,6 +16,15 @@ from miao import collector, notify
 
 
 class TestCollectorRetry(unittest.TestCase):
+    def setUp(self):
+        # Calls without db_path must never consult the user's login recovery state
+        # or dispatch a real notification for a simulated login failure.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        db_patch = patch.object(collector, "DEFAULT_DB", Path(tmp.name) / "retry.sqlite3")
+        db_patch.start()
+        self.addCleanup(db_patch.stop)
+
     def test_retries_on_transient_dns_error_and_succeeds(self) -> None:
         fail_proc = subprocess.CompletedProcess(
             args=["tb.sh"],
@@ -199,6 +208,33 @@ class TestCollectorRetry(unittest.TestCase):
             self.assertEqual(rows[0]["source"], "daily")
             self.assertEqual(rows[0]["metrics"]["ztc_spend"], 320.5)
             self.assertEqual(rows[0]["metrics"]["ztc_dir_orders"], 12.0)
+
+    def test_live_sku_pagination_collects_last_page_and_rejects_bad_coverage(self):
+        def page(ids, count=11):
+            return {"code": 0, "data": {"updateTime": "04:00", "data": {
+                "recordCount": count, "data": [{"skuId": {"value": str(k)}} for k in ids]}}}
+
+        for last, expected, complete in [
+            (page([11]), 11, True), (page([10]), 10, False), (page([]), 10, False),
+            (page([11], 12), 11, False), (page([""]), 10, False),
+        ]:
+            with self.subTest(last=last), patch.object(
+                collector, "_call_json_cli", side_effect=[page(range(1, 11)), last]
+            ) as cli:
+                stamp, rows, ok = collector._fetch_live_sku_pages(Path("unused"), "101")
+                self.assertEqual((stamp, len(rows), ok), ("04:00", expected, complete))
+                self.assertEqual(cli.call_count, 2)
+                for i, call in enumerate(cli.call_args_list, 1):
+                    argv = call.args[1]
+                    self.assertEqual(argv[argv.index("--page") + 1], str(i))
+                    self.assertEqual(argv[argv.index("--limit") + 1], "10")
+
+        with patch.object(collector, "_call_json_cli", return_value=page(range(1, 11), 10)) as cli:
+            self.assertTrue(collector._fetch_live_sku_pages(Path("unused"), "101")[2])
+            cli.assert_called_once()
+        with patch.object(collector, "_call_json_cli", side_effect=[page(range(1, 11)), RuntimeError("分页失败")]):
+            with self.assertRaisesRegex(RuntimeError, "分页失败"):
+                collector._fetch_live_sku_pages(Path("unused"), "101")
 
     def test_fetch_item_sku_sales_live_and_custom_sum(self) -> None:
         from miao import query as mq

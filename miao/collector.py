@@ -1841,15 +1841,10 @@ def run_sync_job(
                     check_cancel()
                     emit(f"正在采集：[SKU实时库存] {title} ({iid})")
                     try:
-                        out_p = stage / f"sku-{iid}.json"
-                        payload = _call_json_cli(
-                            "sycm",
-                            ["item-sku-list", "--live", "--item-id", iid, "--limit", "50", "--raw"],
-                            out_file=out_p,
+                        _, entries, complete = _fetch_live_sku_pages(
+                            db_path, iid, out_file=stage / f"sku-{iid}.json",
                             on_retry=make_retry_cb(f"[SKU实时库存] {iid}"),
-                            db_path=db_path,
                         )
-                        _, entries, complete = _parse_sku_list_entries(payload, limit=50)
                         for idx, r in enumerate(entries):
                             skuid = str((r.get("skuId") or {}).get("value") if isinstance(r.get("skuId"), dict) else (r.get("skuId") or idx))
                             skuname = str((r.get("skuName") or {}).get("value") if isinstance(r.get("skuName"), dict) else (r.get("skuName") or skuid))
@@ -2797,6 +2792,37 @@ def backfill_historical_promo_units(
     }
 
 
+def _fetch_live_sku_pages(db_path: Path, iid: str, *, out_file=None, on_retry=None):
+    """实时库存接口可能将大页限制为 10 行。按实际页长翻页并校验总数与 SKU 唯一性。"""
+    page_size = 10
+    update_time = ""
+
+    def fetch(page):
+        nonlocal update_time
+        payload = _call_json_cli(
+            "sycm", ["item-sku-list", "--live", "--item-id", iid,
+                     "--page", str(page), "--limit", str(page_size), "--raw"],
+            db_path=db_path, out_file=out_file, on_retry=on_retry,
+        )
+        outer = payload.get("data") if isinstance(payload, dict) else None
+        if page == 1 and isinstance(outer, dict):
+            update_time = str(outer.get("updateTime") or "")
+        return payload
+
+    def parse(payload):
+        entries, _ = _page_data("sycm", payload)
+        # _collect_pages compares parsed and raw counts, including malformed or duplicate rows.
+        return [(str(_sku_field(row, "skuId")).strip(), row) for row in entries
+                if isinstance(row, dict) and str(_sku_field(row, "skuId") or "").strip()]
+
+    rows, _, status, reason = _collect_pages(
+        fetch, parse, platform="sycm", page_size=page_size, short_page_ends=True,
+    )
+    if isinstance(reason, Exception):
+        raise reason
+    return update_time, [row for _, row in rows], status in ("matched_count", "returned", "empty")
+
+
 def _parse_sku_list_entries(payload: dict, *, limit: int) -> tuple[str, list[dict[str, Any]], bool]:
     """Return identifiable SKU rows and whether the response verifies item coverage."""
     entries, count = _page_data("sycm", payload)
@@ -2854,10 +2880,13 @@ def fetch_item_sku_sales(
     failed = []
     covered = []
 
-    def fetch_entries(argv, failure_key):
+    def fetch_entries(failure_key, argv=None):
         try:
-            payload = _call_json_cli("sycm", argv, db_path=db_path)
-            update_time, entries, complete = _parse_sku_list_entries(payload, limit=100)
+            if mode == "live":
+                update_time, entries, complete = _fetch_live_sku_pages(db_path, iid)
+            else:
+                payload = _call_json_cli("sycm", argv, db_path=db_path)
+                update_time, entries, complete = _parse_sku_list_entries(payload, limit=100)
         except (TaskCancelled, login_recovery.Paused):
             raise
         except Exception:
@@ -2871,9 +2900,7 @@ def fetch_item_sku_sales(
     if mode == "live":
         report_date = today_iso
         scope = make_sku_scope(iid, "live")
-        update_time, entries = fetch_entries(
-            ["item-sku-list", "--live", "--item-id", iid, "--limit", "100", "--raw"], iid,
-        )
+        update_time, entries = fetch_entries(iid)
         rows: list[tuple[str, str, dict, dict[str, Any]]] = []
         for idx, r in enumerate(entries):
             if not isinstance(r, dict):
@@ -2915,7 +2942,7 @@ def fetch_item_sku_sales(
             argv = ["item-sku-list", "--item-id", iid, "--date", s_str, "--limit", "100", "--raw"]
             if span > 1:
                 argv.extend(["--end-date", e_str])
-            update_time, entries = fetch_entries(argv, iid)
+            update_time, entries = fetch_entries(iid, argv)
             rows = []
             for idx, r in enumerate(entries):
                 if not isinstance(r, dict):
@@ -2941,7 +2968,7 @@ def fetch_item_sku_sales(
             for offset in range(span):
                 d_iso = (s_dt + timedelta(days=offset)).isoformat()
                 _, entries = fetch_entries(
-                    ["item-sku-list", "--item-id", iid, "--date", d_iso, "--limit", "100", "--raw"], d_iso,
+                    d_iso, ["item-sku-list", "--item-id", iid, "--date", d_iso, "--limit", "100", "--raw"],
                 )
                 for idx, r in enumerate(entries):
                     if not isinstance(r, dict):
