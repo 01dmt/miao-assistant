@@ -10,7 +10,7 @@ import logging
 from pathlib import Path
 import time
 
-from . import auth, review_bridge, review_taobao, reviews
+from . import account_cache, auth, review_bridge, review_taobao, reviews
 from .collection_lock import session_operation
 from .config import CN
 from .db import read_connection, write_connection
@@ -66,7 +66,7 @@ def _save(path, row):
 def status(path, platform_name=None):
     row = _read(path, platform_name)
     reason = row.get("reason")
-    return {"enabled": bool(row), "shop": row.get("shop", ""), "paused": bool(reason),
+    return {"reason": reason or "", "enabled": bool(row), "shop": row.get("shop", ""), "paused": bool(reason),
             "platform": _NAMES.get(row.get("source"), ""), "message": _REASONS.get(reason, ""),
             "updated_at": row.get("updated_at")}
 
@@ -86,9 +86,14 @@ def _fingerprint(binding):
     return hashlib.sha256((binding.instance_id + "/" + binding.uid).encode()).hexdigest()
 
 
-def _identify(binding, *, allow_expired=False):
+def _identify(binding, *, allow_expired=False, restore_cache=False):
     with review_taobao._open_session(binding.instance_id) as session:
         reply = session._bridge.submit({"journal": True}, timeout=38)
+        restored = restore_cache and account_cache.restore(
+            session._bridge, "shop", binding.instance_id, binding.uid, journal=reply)
+        if restored:
+            reply = session._bridge.submit({"journal": True}, timeout=38)
+            allow_expired = False
         facts = review_bridge._journal_facts(reply)
     if facts["instance"] != binding.instance_id or not review_bridge._supported(facts["version"] or "", (0, 10, 3)):
         raise Paused("bridge")
@@ -100,7 +105,8 @@ def _identify(binding, *, allow_expired=False):
         raise Paused("manual")
     if not facts["logged_in"]:
         return None
-    return {"browser_binding": binding.instance_id, "browser": reply.get("browser"),
+    return {**({"restored": True} if restored else {}),
+            "browser_binding": binding.instance_id, "browser": reply.get("browser"),
             "current": {"loggedIn": True, "uid": facts["uid"], "nick": facts["nick"]},
             "accounts": (reply.get("accounts") or {}).get("taobao", [])}
 
@@ -191,9 +197,11 @@ def _recover(path, row, platform, cancel):
     _save(path, row)
     try:
         binding = selected(path, row["shop"])
-        _identify(binding, allow_expired=True)
+        account = _identify(binding, allow_expired=True, restore_cache=True)
         if cancel:
             cancel()
+        if account and account.pop("restored", False):
+            return account
         _assist(binding, platform)
         if cancel:
             cancel()
@@ -288,4 +296,3 @@ def check_completed(path, diagnostics, *, retry=True):
         with write_connection(path) as conn:
             conn.execute("BEGIN IMMEDIATE")
             reviews._set_pause(conn, row["shop"], None, None)
-

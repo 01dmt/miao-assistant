@@ -3000,7 +3000,7 @@ test("long order IDs wrap safely and the new flat results layout adapts to narro
   const countBlock = block(".supplement-order-count {");
   assert.match(countBlock, /white-space:\s*nowrap/);
 
-  const narrowAt = styles.lastIndexOf("@media (max-width: 640px)");
+  const narrowAt = styles.lastIndexOf("@media (max-width: 640px)", styles.lastIndexOf(".supplement-results-table"));
   assert.ok(narrowAt > 0);
   const narrow = styles.slice(narrowAt);
   assert.match(narrow, /\.supplement-results-table\s*\{\s*display:\s*block/);

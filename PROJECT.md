@@ -8,10 +8,10 @@
   - 广告成交统一区分万相台「直接成交笔数 (`alipayDirNum`)」与总归因成交，搜索渠道默认聚焦「手淘搜索-商品及其他」。
 - **技术栈**：核心查询、采集调度、本地 Web 服务均使用 Python 标准库 + SQLite（零重型依赖），MCP 服务复用同一套语义查询层 `miao/query.py`。
 
-## 当前基线（截至 v1.0.42）
+## 当前基线（截至 v1.0.43）
 
-- **版本**：`version.json` = `1.0.42`；发布由 `./scripts/publish.sh <版本> "<说明>" --push` 打 tag 并推送 `01dmt/miao-assistant`。
-- **数据库**：`miao/schema.py` 的 `SCHEMA_VERSION = 6`，服务启动时自动迁移。
+- 当前版本为 `1.0.43`。更新器读取 `main` 的 `version.json`。若包含新版组件，先上传对应版本的组件包并验证下载，再推送版本号。发布脚本不会自动创建 Git 标签。
+- **数据库**：`miao/schema.py` 的 `SCHEMA_VERSION = 8`，服务启动时自动迁移。
 - **生产库保持 `delete` 模式，不强开 WAL**：Unraid NAS 的 `/mnt/user/appdata` 位于 `fuse.shfs`，容器内 SQLite 为 `3.46.1`，既不满足「数据库与全部读写进程同机本地文件系统」，也不满足 WAL-reset 修复版本要求，因此 NAS 上不设 `MIAO_SQLITE_LOCAL_STORAGE`、不切 WAL（见下方「SQLite 与采集账号绑定」）。
 - **Mac 测试端 LaunchAgent**：`~/Library/LaunchAgents/com.miao.assistant.server.plist` 必须同时设置 `MIAO_ENABLE_HOURLY_SCHEDULER=0`、`MIAO_ENABLE_DAILY_SCHEDULER=0`、`MIAO_ENABLE_BACKUP=0`；另外 `sys.platform == "darwin"` 时评价自动调度（`MIAO_ENABLE_REVIEW_SCHEDULER`）强制关闭，防止与 NAS 生产端重复采集与重复通知。
 
@@ -25,9 +25,11 @@
 
 ## SQLite 与采集账号绑定
 
+从业务入口追踪账号选择、队列、登录恢复、入库与报表消费，见[账号与数据源调用链](docs/architecture/account-sources.md)。多店授权通过 `/api/auth/sources` 按系统与店铺保存，经营任务锁定取数桥实例、主账号和操作员。停用后不回落到全局账号。
+
 - 服务启动时迁移数据库。只有看板启动端可以启用 WAL。确认数据库和所有读写进程都在同一宿主机，且数据库位于该机的本地文件系统后，把 `MIAO_SQLITE_LOCAL_STORAGE` 设为该数据库的绝对路径，提供给看板和独立写入进程。SQLite 运行时还需包含 WAL-reset 修复（3.51.3 起，或 3.50.7、3.44.6 系列修复版本）。有供应商公告或发行版补丁证明运行时已回补时，可以把 `MIAO_SQLITE_WAL_RESET_BACKPORT` 设为 Python 的 `sqlite3.sqlite_version`。已有 WAL 库在条件不符时拒绝启动或写入，日志模式不会在线切换。
 - 主服务默认在北京时间 00:20–00:55 的采集空闲时段把数据库热备到同级 `backups/` 目录（即应用内热备，仅落 `data/backups/`，不做宿主机脚本备份或异地备份）。可在服务启动环境中设置 `MIAO_ENABLE_BACKUP=0` 关闭（包括 Mac）。
-- 多店库取数前，通过既有 `POST /api/auth/config` 或 Python 的 `auth.save_auth_config` 配置当前平台的 `shop` 和 `shop_uid`。`shop` 使用本地店铺名，`shop_uid` 使用当前账号在生意参谋返回的 `mainUserId`（兼容 `runAsUserId`），两者都需要与实际登录账号核对。换店时先完成浏览器登录，再更新这一对绑定。补日结可在 `POST /api/sync/backfill_daily` 的 JSON 中传入 `shop`。
+- 未使用逐店授权的多店库取数前，通过既有 `POST /api/auth/config` 或 Python 的 `auth.save_auth_config` 配置当前平台的 `shop` 和 `shop_uid`。`shop` 使用本地店铺名，`shop_uid` 使用当前账号在生意参谋返回的 `mainUserId`（兼容 `runAsUserId`），两者都需要与实际登录账号核对。换店时先完成浏览器登录，再更新这一对绑定。补日结可在 `POST /api/sync/backfill_daily` 的 JSON 中传入 `shop`。
 - 同一路径的采集及应用内账号操作共用数据库旁的 `.collection.lock` 文件。可用 `collection_is_busy(db_path)` 观察忙闲，需在整个操作内排除采集时用 `try_acquire_collection_lock(db_path)` 保持句柄开启。锁文件可在空闲时继续留在磁盘。
 - 采集核对取数桥、浏览器配置、实时店铺资料和接口响应中的卖家标识。部分万相台响应未返回卖家标识，部分旧单店配置也没有独立账号标识。浏览器外部手工换号不受此锁约束，在两次核验之间换号并换回无法由这些接口可靠识别。采集中应保持浏览器登录状态稳定。
 - 千牛评价多店使用 `miao.reviews.bind_shop(db_path, shop=..., tenant_id=..., instance_id=...)`。确认千牛操作员仅服务该店后，可人工登记 `bind_shop(db_path, shop=..., uid=..., instance_id=..., single_shop=True)`。UID 使用取数桥报告的 `who.uid`，实例用该 Chrome 取数桥编号。单店绑定在取数前和写入前核验数据库及账号配置，出现第二家店须改用店铺 ID 绑定。旧版扩展在两次 UID 一致时省略 `whoAfter`，单店模式依赖这一协议；多店模式要求独立的前后店铺身份。
@@ -90,6 +92,15 @@
   - `taobao_rotation`：`{"cursor": int, "total": int, "limit": int, "rotating": bool}`（官网轮转进度）；
   - 旧版前端读不到这些字段时按原行为处理（不强制绑定）。
 - **测试**：`tests/test_review_taobao_fallback.py` 为离线集成测试（假千牛 transport + 假官网 scan，不联网；关注商品 ID 均为 ASCII 数字），含复核回归：409 的 `taobao_available:false`、失败来源与 `last_error_source`、`login→risk` 暂停升级与旧代次不写状态、首无效页回退、绑定/目标集变更放弃提交、>30 商品游标轮转与 `taobao_rotation`、锚点断档 `coverage_gap`、date-only 同日新增按发现时间通知与静默边界、date-only 不覆盖千牛精确时间、**已确认空首页（`empty_items`）后的当日首条 / 跨日 / 历史边界 / 轮转保留**、**官网先静默→千牛恢复精确时间的单向提升（含已通知 / 已处理 / 过期不提升；同批其它可投递事件已发不阻拦、无法归因成员仍保守阻断、`uncertain` 未知状态按成员核验；无图 AI 非正面文本提升补建唯一事件）**、**最早基线认领官网已排队的待识别文本（切源后不重跑）**、**无独立 ID 追评别名归并（双向、第一条独立 ID 记录后另一个独立 ID 不覆盖 A、多条不猜；`alias_feed_id` 迁移 / 同版本补列幂等）**、**官网空 / 子集媒体与短正文不覆盖千牛字段**、仅关键字 `instance_id`、暂停通知按真实来源措辞；既有自定义 `transport_factory` 的测试在未注入 `taobao_factory` 时不启用官网路径，不会意外联网。默认 `transport_factory`（真实千牛通道）才接真实 `miao.review_taobao.scan_taobao`（延迟导入）。
+
+## 竞品买家账号与账号可取数据
+
+- 「账号与连接」新增独立「竞品买家账号」卡，使用独立 Chrome 登录，只读竞品商品公开页。页面不默认接管任何账号：点击「发现买家账号」才调用 `POST /api/auth/competitor-buyer/discover`，选择实例后「保存并核验」调用 `POST /api/auth/competitor-buyer`（`buyer_instance` + 可选 `buyer_label`）；支持手动填写实例 ID 回退和清空绑定（提交空 `buyer_instance`）。连接状态、上次核验时间、最近错误与最近实测数量/时间读取 `GET /api/auth/competitor-buyer` 的 `binding` / `coverage`，核验只确认登录与角色冲突，不会自动抓取商品。
+- 竞品页账号区只展示统一买家账号状态与「前往账号与连接」入口，编辑统一走账号与连接；旧的 `/api/competitors/config` 仅保留后端兼容，前端不再提供旧输入框或直接写入。其他系统预览只展示本数据库中该系统的历史检测记录，不渲染本地竞品买家控件，也不读取或修改本机竞品买家配置。
+- 竞品成功快照按商品和买家身份对比上一条成功快照。记录 1:1 / 3:4 主图增减和排序、视频更换、商品名称、SKU 增减和排序，以及同 SKU 的名称、图片、优惠前价、展示活动价。顺序只比较两次都出现的元素，新增或移除造成的整体位移不会单独标为重排。未取得的字段单列为不可比较，抓取失败不替换基准。近 20 条记录中每条保留对比结果，旧库补列后按已有快照生成历史变化。
+- 图文详情使用已核验买家和取数桥 0.10.9 的同一后台页会话读取。对每张原图的内容计算 SHA-256，按哈希出现次数比较，仅记录新增和减少。只有完整读取并下载的图集可更新基准，其他字段继续使用各自原有对比口径。平台说明图不进入图集，旧快照的图文部分从首次完整抓取起建立基准。
+- 「账号与连接」底部按渠道列出账号、可取数据和使用条件。新增渠道时更新 web/app.js 的 `accountChannels` 和对应测试，选装模块按导航入口显示。上次检测和实测记录与渠道范围分开展示。
+- 回归：`tests/test_report_frontend.cjs` 覆盖发现不自动选择、保存/核验、coverage、手填回退、清空、错误中文提示、其他系统预览只读及竞品页统一入口；隔离本地假数据验收与桌面/390px/浅暗/键盘截图记录在 `qa/evidence/`（不提交）。
 
 ## AI 配置（v1.0.40 起，配置结构 V3.3）
 

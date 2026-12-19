@@ -64,4 +64,3 @@ class ReviewSourceTextTests(unittest.TestCase):
         result = self.service.reclassify({"shop":"a"})
         self.classifier.assert_not_called()
         self.assertEqual((result["scanned"], result["remaining_pending"]), (0, 0))
-

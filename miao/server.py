@@ -16,6 +16,7 @@ import logging
 import mimetypes
 import os
 from pathlib import Path
+import re
 import sqlite3
 import subprocess
 import sys
@@ -32,12 +33,12 @@ from .collection_lock import (
 )
 from .db import initialize_journal, local_storage_confirmed, read_connection, write_connection
 from . import (
-    ab_test, ai, auth, backup, browser, collector, db, login_recovery, notify, query as mq,
+    ab_test, ai, auth, backup, browser, collector, competitors, db, login_recovery, notify, query as mq,
     review_assets, review_exclusions, review_product_context, reviews, supplements, sysops, tray, updater,
 )
 from .config import ALIMAMA_ROOT, CN, DEFAULT_DB, ROOT
 from .schema import ensure_miao_schema
-from .task_queue import QueueError, Task, TaskSpec, encode_summary, get_queue
+from .task_queue import CollectionBinding, QueueError, Task, TaskSpec, encode_summary, get_queue
 
 WEB_DIR = ROOT / "web"
 
@@ -356,6 +357,116 @@ def _int_param(qs: dict[str, list[str]], key: str, default: int) -> int:
         return default
 
 
+_SOURCE_ERROR_SENSITIVE = re.compile(
+    r"""Traceback|\bFile\s+["']|https?://|\b[\w-]*(?:cookie|authorization|bearer|token|password|secret|"""
+    r"""api[ _-]?key|access[ _-]?key|private[ _-]?key|session[ _-]?(?:id|key)|csrf|xsrf|_m_h5_tk)[\w-]*|"""
+    r"""密钥|密码|令牌|凭证""", re.I,
+)
+
+
+def _account_sources():
+    from . import account_sources
+    return account_sources
+
+
+def _safe_source_error(exc: BaseException, fallback: str = "店铺账号绑定请求失败") -> str:
+    try:
+        first_line = re.split(r"[\r\n\u2028\u2029]", str(exc or ""), maxsplit=1)[0].strip()
+    except Exception:
+        return fallback
+    if not first_line or _SOURCE_ERROR_SENSITIVE.search(first_line):
+        return fallback
+    return first_line[:384]
+
+
+def _validate_shop_binding(binding, shop: str | None) -> CollectionBinding | None:
+    if binding is None:
+        return None
+    if not isinstance(binding, CollectionBinding) or binding.role != "shop" or binding.shop != shop:
+        raise ValueError("店铺绑定与请求店铺不符")
+    return binding
+
+
+def _resolve_shop_and_binding(db_path: Path, shop: str | None) -> tuple[str, CollectionBinding | None]:
+    explicit = shop.strip() if isinstance(shop, str) and shop.strip() else None
+    try:
+        sources = _account_sources()
+        if explicit is not None:
+            binding = _validate_shop_binding(sources.shop_binding(db_path, explicit), explicit)
+            if binding is not None:
+                return explicit, binding
+            resolved = collector.submission_shop(db_path, explicit)
+            binding = _validate_shop_binding(sources.shop_binding(db_path, resolved), resolved)
+            return resolved, binding
+        resolved = collector.submission_shop(db_path, None)
+        binding = _validate_shop_binding(sources.shop_binding(db_path, resolved), resolved)
+        return resolved, binding
+    except ImportError:
+        raise QueueError("source_unverified") from None
+
+
+def _check_unbound_shop_state(db_path: Path, shop: str | None) -> None:
+    if not shop:
+        return
+    try:
+        current = _validate_shop_binding(_account_sources().shop_binding(db_path, shop), shop)
+    except (ValueError, ImportError):
+        raise QueueError("source_unverified") from None
+    if current is not None:
+        raise QueueError("source_unverified")
+
+
+def _validate_auth_source_body(body: object) -> dict:
+    if not isinstance(body, dict):
+        raise ValueError("请求参数无效")
+    action = body.get("action")
+    if type(action) is not str:
+        raise ValueError("请求参数无效")
+    if action == "bind":
+        if set(body) != {"action", "shop", "shop_uid", "instance_id", "expected_version"}:
+            raise ValueError("请求参数无效")
+        shop = body["shop"]
+        shop_uid = body["shop_uid"]
+        instance_id = body["instance_id"]
+        expected_version = body["expected_version"]
+        if not (type(shop) is str and 0 < len(shop) <= 160
+                and shop.strip() == shop and shop.isprintable()):
+            raise ValueError("请求参数无效")
+        if not (type(shop_uid) is str and 0 < len(shop_uid) <= 160
+                and shop_uid.strip() == shop_uid and shop_uid.isprintable()
+                and not any(ch.isspace() for ch in shop_uid)):
+            raise ValueError("请求参数无效")
+        if not (type(instance_id) is str and 0 < len(instance_id) <= 128
+                and instance_id.strip() == instance_id and instance_id.isprintable()
+                and not any(ch.isspace() for ch in instance_id)):
+            raise ValueError("请求参数无效")
+        if type(expected_version) is not int or not 0 <= expected_version <= 2**53 - 1:
+            raise ValueError("请求参数无效")
+        return {
+            "action": "bind",
+            "shop": shop,
+            "shop_uid": shop_uid,
+            "instance_id": instance_id,
+            "expected_version": expected_version,
+        }
+    if action == "disable":
+        if set(body) != {"action", "shop", "expected_version"}:
+            raise ValueError("请求参数无效")
+        shop = body["shop"]
+        expected_version = body["expected_version"]
+        if not (type(shop) is str and 0 < len(shop) <= 160
+                and shop.strip() == shop and shop.isprintable()):
+            raise ValueError("请求参数无效")
+        if type(expected_version) is not int or not 0 <= expected_version <= 2**53 - 1:
+            raise ValueError("请求参数无效")
+        return {
+            "action": "disable",
+            "shop": shop,
+            "expected_version": expected_version,
+        }
+    raise ValueError("请求参数无效")
+
+
 def _sync_task(db_path, spec):
     queue = get_queue(db_path)
     jid = spec.job_id
@@ -377,6 +488,8 @@ def _sync_task(db_path, spec):
                 state.update(running=False, job_id=None, current_step="")
 
     def execute(task):
+        if task.spec.binding is None:
+            _check_unbound_shop_state(db_path, task.spec.shop)
         args = dict(task.spec.args)
         hour_start = args.pop("hour_start", None)
         if hour_start:
@@ -403,9 +516,18 @@ def _sync_task(db_path, spec):
 
     def validate(retry_spec):
         try:
-            collector.submission_shop(db_path, retry_spec.shop)
-        except collector.CollectionError:
-            raise QueueError("not_retryable") from None
+            current = _validate_shop_binding(
+                _account_sources().shop_binding(db_path, retry_spec.shop), retry_spec.shop
+            )
+        except (ValueError, ImportError):
+            raise QueueError("source_unverified") from None
+        if current != retry_spec.binding:
+            raise QueueError("source_unverified")
+        if current is None:
+            try:
+                collector.submission_shop(db_path, retry_spec.shop)
+            except collector.CollectionError:
+                raise QueueError("not_retryable") from None
 
     return Task(spec, execute, validate=validate, on_start=start, on_finish=stop)
 
@@ -451,10 +573,11 @@ def _trigger_async_sync_jobs(
     if not clean_ids:
         return {"accepted": False, "running": False, "job_id": None,
                 **({"no_due": True} if hour_start else {"message": "没有可执行的采集任务"})}
-    shop = collector.submission_shop(db_path, shop)
+    shop, binding = _resolve_shop_and_binding(db_path, shop)
     source = "schedule" if trigger.startswith("schedule") else "ui"
     tasks = [_sync_task(db_path, TaskSpec("sync", source, jid, shop,
-                                        {"trigger": trigger, "hour_start": hour_start}, hour_start))
+                                        {"trigger": trigger, "hour_start": hour_start},
+                                        hour_start, binding=binding))
              for jid in clean_ids]
     return _submit_sync_tasks(db_path, tasks, queue_mode)
 
@@ -463,10 +586,11 @@ def _trigger_async_daily_backfill(
     db_path: Path, lookback_days: int = 30, dates: list[str] | None = None, *, trigger: str = "ui",
     shop: str | None = None, queue_mode: bool = False, slot: str | None = None,
 ) -> dict:
-    shop = collector.submission_shop(db_path, shop)
+    shop, binding = _resolve_shop_and_binding(db_path, shop)
     spec = TaskSpec("daily", "schedule" if trigger.startswith("schedule") else "ui",
                     "daily_backfill", shop, {"trigger": trigger, "dates": dates,
-                                             "lookback_days": lookback_days}, slot)
+                                             "lookback_days": lookback_days},
+                    slot, binding=binding)
     return _submit_sync_tasks(db_path, [_sync_task(db_path, spec)], queue_mode)
 
 
@@ -584,8 +708,17 @@ def _notify_review_sync_failure(db_path: Path, shop: str, run_id: str, reason: s
     """Review outage entry hook. Route to the existing scene independently of hourly sync."""
     # reason 是 SyncFailure（字符串等价于固定码），带实际失败来源与是否尝试过回退；
     # 没有语境的旧调用按通用描述处理，不臆测是千牛还是官网失败。
-    if login_recovery.status(db_path)["paused"]:
-        return
+    state = login_recovery.status(db_path)
+    if state.get("paused"):
+        paused_shop = (state.get("shop") or "").strip()
+        if not paused_shop or paused_shop == shop:
+            return
+        try:
+            binding = _validate_shop_binding(_account_sources().shop_binding(db_path, shop), shop)
+        except (ValueError, ImportError):
+            binding = None
+        if binding is None:
+            return
     detail, action = _review_sync_failure_text(
         reason, getattr(reason, "source", None), bool(getattr(reason, "fallback_attempted", False)),
     )
@@ -614,6 +747,7 @@ def make_handler(
     running_version: str | None = None,
     get_restart_status: Callable[[], dict[str, Any]] | None = None,
     review_service: reviews.ReviewService | None = None,
+    competitor_service: competitors.CompetitorService | None = None,
 ):
     data_dir = db_path.parent
     instance_boot_id = boot_id or uuid.uuid4().hex[:12]
@@ -632,10 +766,13 @@ def make_handler(
     review_service = review_service or reviews.ReviewService(
         db_path, on_sync_failure=_notify_review_sync_failure, on_run_complete=_notify_review_run_complete,
     )
+    competitor_service = competitor_service or competitors.CompetitorService(db_path)
 
     class MiaoHandler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args) -> None:
-            if getattr(self, "path", "").startswith("/api/reviews"):
+            if getattr(self, "path", "").startswith(
+                ("/api/reviews", "/api/competitors", "/api/auth/competitor-buyer", "/api/auth/sources", "/api/auth/avatar")
+            ):
                 return
             if len(args) > 1 and str(args[1]).startswith(("4", "5")):
                 super().log_message(fmt, *args)
@@ -913,6 +1050,44 @@ def make_handler(
                     except ValueError as exc:
                         self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
                     return
+                if path == "/api/competitors":
+                    try:
+                        args = parse_qs(parsed.query, keep_blank_values=True, errors="strict",
+                                        max_num_fields=1)
+                        self._send_json(competitors.list_competitors(
+                            db_path, args, service=competitor_service))
+                    except competitors.CompetitorError as exc:
+                        self._send_json(exc.payload(), exc.status)
+                    except ValueError:
+                        self._send_json(competitors.CompetitorError("invalid_request").payload(),
+                                        HTTPStatus.BAD_REQUEST)
+                    return
+                if path == "/api/auth/sources":
+                    try:
+                        if "?" in self.path or parsed.query or parsed.params:
+                            self._send_json({"error": "请求参数无效", "code": "invalid_request"},
+                                            HTTPStatus.BAD_REQUEST)
+                            return
+                        self._send_json(_account_sources().list_sources(db_path))
+                    except CollectionBusy as exc:
+                        self._send_json({"error": str(exc), "code": "collection_busy"},
+                                        HTTPStatus.CONFLICT)
+                    except ValueError as exc:
+                        self._send_json({"error": _safe_source_error(exc), "code": "invalid_request"},
+                                        HTTPStatus.BAD_REQUEST)
+                    except Exception:
+                        self._send_json({"error": "店铺账号绑定服务暂不可用", "code": "source_error"},
+                                        HTTPStatus.INTERNAL_SERVER_ERROR)
+                    return
+                if path == "/api/auth/competitor-buyer":
+                    try:
+                        if parsed.query:
+                            raise competitors.CompetitorError("invalid_request")
+                        self._send_json(competitors.get_buyer(
+                            db_path, service=competitor_service))
+                    except competitors.CompetitorError as exc:
+                        self._send_json(exc.payload(), exc.status)
+                    return
                 if path in ("/api/reviews", "/api/reviews/config"):
                     try:
                         # 评价列表 GET 的 7 个允许参数：shop / item_id / filter / handled / limit / cursor / hide_default。
@@ -1005,13 +1180,17 @@ def make_handler(
                     self._send_json({"bookmarklet": value})
                     return
                 if path == "/api/auth/config":
+                    from . import account_cache
+                    snapshot = auth.get_auth_snapshot(db_path)
+                    instance = (snapshot.get("last_check") or {}).get("browser_binding")
                     self._send_json({
                         "config": auth.get_auth_config(db_path),
                         "current_platform": auth.current_platform(),
                         "in_docker": auth.in_docker(),
                         "profiles": auth.get_auth_profiles(db_path),
                         "platforms_meta": auth.PLATFORMS_META,
-                        **auth.get_auth_snapshot(db_path),
+                        **snapshot,
+                        "shop_cache_label": account_cache.configured_label("shop", instance),
                         "account_checks": auth.get_account_checks(db_path),
                         "login_recovery": login_recovery.status(db_path),
                         "platform_history": auth.platform_history(db_path),
@@ -1021,11 +1200,19 @@ def make_handler(
                     })
                     return
                 if path == "/api/auth/status":
-                    self._send_json({"connections": auth.get_auth_connections(db_path)})
+                    self._send_json({"connections": auth.get_auth_connections(db_path),
+                                     "buyer": competitor_service.buyer_status(),
+                                     "login_recovery": login_recovery.status(db_path)})
                     return
                 if path == "/api/auth/avatar":
                     uid = (_first(qs, "uid") or "").strip()
-                    hit = auth.get_cached_avatar(db_path, uid)
+                    buyer = _first(qs, "buyer")
+                    if buyer:
+                        current = competitor_service.buyer_status()
+                        hit = (auth._read_avatar(db_path, "buyer-" + buyer)
+                               if buyer == current.get("profile_key") and current.get("avatar_url") else None)
+                    else:
+                        hit = auth.get_cached_avatar(db_path, uid)
                     if hit is None:
                         self.send_error(HTTPStatus.NOT_FOUND, "Avatar not found")
                         return
@@ -1033,7 +1220,7 @@ def make_handler(
                     self.send_response(HTTPStatus.OK)
                     self.send_header("Content-Type", content_type)
                     self.send_header("Content-Length", str(len(img_bytes)))
-                    self.send_header("Cache-Control", "public, max-age=86400")
+                    self.send_header("Cache-Control", "private, no-store" if buyer else "private, max-age=86400")
                     self.send_header("X-Content-Type-Options", "nosniff")
                     self.end_headers()
                     self.wfile.write(img_bytes)
@@ -1362,6 +1549,135 @@ def make_handler(
                     action = path.removeprefix("/api/tasks/")
                     result = queue.control(action, self._task_control_body(parsed))
                     self._send_json(result, 202 if action in {"cancel", "skip", "retry"} else 200)
+                    return
+                if path in ("/api/competitors/item", "/api/competitors/config", "/api/competitors/fetch"):
+                    if not _same_origin_write(self.headers):
+                        self._send_json({"error": "跨源写请求被拒绝", "code": "forbidden",
+                                         "message": "跨源写请求被拒绝"}, HTTPStatus.FORBIDDEN)
+                        return
+                    try:
+                        try:
+                            length = int(self.headers.get("Content-Length") or "0")
+                        except ValueError:
+                            raise competitors.CompetitorError("invalid_request") from None
+                        if parsed.query or not 0 < length <= 131072:
+                            raise competitors.CompetitorError("invalid_request")
+                        try:
+                            body = self._read_json(reject_duplicate_keys=True)
+                        except (ValueError, RecursionError):
+                            raise competitors.CompetitorError("invalid_request") from None
+                        if not isinstance(body, dict):
+                            raise competitors.CompetitorError("invalid_request")
+                        if path == "/api/competitors/item":
+                            self._send_json(competitors.save_item(
+                                db_path, body, service=competitor_service))
+                        elif path == "/api/competitors/config":
+                            self._send_json(competitors.save_config(
+                                db_path, body, service=competitor_service))
+                        else:
+                            if set(body) != {"item_id"}:
+                                raise competitors.CompetitorError("invalid_request")
+                            item_id = body["item_id"]
+                            if not isinstance(item_id, str) or not item_id:
+                                raise competitors.CompetitorError("invalid_item_id")
+                            result = competitors.submit_fetch(
+                                queue, competitor_service, item_id, trigger="manual")
+                            self._send_json(result, HTTPStatus.ACCEPTED)
+                    except competitors.CompetitorError as exc:
+                        self._send_json(exc.payload(), exc.status)
+                    return
+                if path == "/api/auth/sources":
+                    if not _same_origin_write(self.headers):
+                        self._send_json({"error": "跨源写请求被拒绝", "code": "forbidden"},
+                                        HTTPStatus.FORBIDDEN)
+                        return
+                    if "?" in self.path or parsed.query or parsed.params:
+                        self._send_json({"error": "请求参数无效", "code": "invalid_request"},
+                                        HTTPStatus.BAD_REQUEST)
+                        return
+                    if (len(self.headers.get_all("Content-Type", [])) != 1
+                            or self.headers.get_content_type() != "application/json"):
+                        self._send_json({"error": "请求体须为 JSON", "code": "unsupported_media_type"},
+                                        HTTPStatus.UNSUPPORTED_MEDIA_TYPE)
+                        return
+                    lengths = self.headers.get_all("Content-Length", [])
+                    if self.headers.get("Transfer-Encoding") is not None or len(lengths) != 1:
+                        self._send_json({"error": "请求参数无效", "code": "invalid_request"},
+                                        HTTPStatus.BAD_REQUEST)
+                        return
+                    raw_length = lengths[0].strip()
+                    if not raw_length.isascii() or not raw_length.isdecimal():
+                        self._send_json({"error": "请求参数无效", "code": "invalid_request"},
+                                        HTTPStatus.BAD_REQUEST)
+                        return
+                    length = int(raw_length)
+                    if length > 16384:
+                        self._send_json({"error": "请求体超过大小限制", "code": "too_large"},
+                                        HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+                        return
+                    if length < 1:
+                        self._send_json({"error": "请求参数无效", "code": "invalid_request"},
+                                        HTTPStatus.BAD_REQUEST)
+                        return
+                    try:
+                        raw = self.rfile.read(length)
+                        if len(raw) != length:
+                            raise ValueError("请求参数无效")
+                        parsed_body = json.loads(
+                            raw.decode("utf-8"), object_pairs_hook=_reject_duplicate_json_keys
+                        )
+                        validated = _validate_auth_source_body(parsed_body)
+                        self._send_json(_account_sources().save_source(db_path, validated))
+                    except CollectionBusy as exc:
+                        self._send_json({"error": str(exc), "code": "collection_busy"},
+                                        HTTPStatus.CONFLICT)
+                    except (ValueError, RecursionError, UnicodeDecodeError) as exc:
+                        self._send_json({"error": _safe_source_error(exc, "请求参数无效"),
+                                         "code": "invalid_request"},
+                                        HTTPStatus.BAD_REQUEST)
+                    except Exception:
+                        self._send_json({"error": "店铺账号绑定服务暂不可用", "code": "source_error"},
+                                        HTTPStatus.INTERNAL_SERVER_ERROR)
+                    return
+                if path in ("/api/auth/competitor-buyer", "/api/auth/competitor-buyer/discover",
+                            "/api/auth/competitor-buyer/check", "/api/auth/competitor-buyer/id"):
+                    if not _same_origin_write(self.headers):
+                        self._send_json({"error": "跨源写请求被拒绝", "code": "forbidden",
+                                         "message": "跨源写请求被拒绝"}, HTTPStatus.FORBIDDEN)
+                        return
+                    try:
+                        try:
+                            length = int(self.headers.get("Content-Length") or "0")
+                        except ValueError:
+                            raise competitors.CompetitorError("invalid_request") from None
+                        if parsed.query or length < 0 or length > 131072:
+                            raise competitors.CompetitorError("invalid_request")
+                        if length == 0:
+                            if path.endswith("/discover"):
+                                body = {}
+                            else:
+                                raise competitors.CompetitorError("invalid_request")
+                        else:
+                            try:
+                                body = self._read_json(reject_duplicate_keys=True)
+                            except (ValueError, RecursionError):
+                                raise competitors.CompetitorError("invalid_request") from None
+                        if not isinstance(body, dict):
+                            raise competitors.CompetitorError("invalid_request")
+                        if path.endswith("/id"):
+                            self._send_json(competitor_service.reveal_buyer_id(body))
+                        elif path.endswith("/check"):
+                            self._send_json(competitor_service.check_buyer(body))
+                        elif path.endswith("/discover"):
+                            if body:
+                                raise competitors.CompetitorError("invalid_request")
+                            self._send_json(competitors.discover_buyers(
+                                db_path, service=competitor_service))
+                        else:
+                            self._send_json(competitors.save_buyer(
+                                db_path, body, service=competitor_service))
+                    except competitors.CompetitorError as exc:
+                        self._send_json(exc.payload(), exc.status)
                     return
                 if path in ("/api/reviews/fetch", "/api/reviews/handle", "/api/reviews/handle_all", "/api/reviews/config",
                             "/api/reviews/bind", "/api/reviews/bind/probe", "/api/reviews/reclassify",
@@ -1830,6 +2146,8 @@ def make_handler(
                 self._send_json(queue.error_payload(exc), exc.status)
             except review_assets.AssetNotFound as exc:
                 self._send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+            except competitors.CompetitorError as exc:
+                self._send_json(exc.payload(), exc.status)
             except reviews.ReviewNotFound as exc:
                 self._send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
             except reviews.BindingRequired as exc:
@@ -2101,6 +2419,7 @@ def main(argv: list[str] | None = None) -> int:
     review_service = reviews.ReviewService(
         args.db, on_sync_failure=_notify_review_sync_failure, on_run_complete=_notify_review_run_complete,
     )
+    competitor_service = competitors.CompetitorService(args.db)
     handler_cls = make_handler(
         args.db,
         on_restart=request_restart,
@@ -2111,6 +2430,7 @@ def main(argv: list[str] | None = None) -> int:
         running_version=running_version,
         get_restart_status=get_restart_status,
         review_service=review_service,
+        competitor_service=competitor_service,
     )
     server = None
     last_bind_err: OSError | None = None
@@ -2219,6 +2539,11 @@ def main(argv: list[str] | None = None) -> int:
         reviews.start_review_scheduler(
             review_service, scheduler_stop,
             submit=lambda shop, slot: _submit_review_fetch(get_queue(args.db), review_service, shop, slot=slot),
+        )
+        competitors.start_competitor_scheduler(
+            competitor_service, scheduler_stop,
+            submit=lambda item_id: competitors.submit_fetch(
+                get_queue(args.db), competitor_service, item_id, trigger="schedule"),
         )
 
         threading.Thread(target=_safe_restart_watcher, name="miao-safe-restart", daemon=True).start()

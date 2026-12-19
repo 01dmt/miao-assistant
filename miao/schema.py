@@ -543,6 +543,70 @@ def _seed_review_display_forms(conn: sqlite3.Connection) -> None:
     )
 
 
+# 竞品监控（只读公开商品页）：按规范商品 ID 保存监控项、有限历史快照和全局采集配置。
+# 只新增、不改旧数据；沿用主线 SCHEMA_VERSION=8，由 ensure_miao_schema 幂等补建，
+# 旧 v7 / v6 库无需升版本也能在启动时自动获得这些表。
+COMPETITOR_SCHEMA = """
+CREATE TABLE IF NOT EXISTS competitor_monitors (
+    item_id TEXT PRIMARY KEY,
+    url TEXT NOT NULL,
+    label TEXT NOT NULL DEFAULT '',
+    featured_sku_id TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 0 CHECK(enabled IN (0, 1)),
+    interval_minutes INTEGER NOT NULL DEFAULT 60 CHECK(interval_minutes BETWEEN 15 AND 1440),
+    config_generation INTEGER NOT NULL DEFAULT 0 CHECK(config_generation >= 0),
+    enabled_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    last_checked_at TEXT,
+    last_success_at TEXT,
+    next_run_at TEXT,
+    last_error TEXT
+);
+CREATE INDEX IF NOT EXISTS competitor_monitors_schedule
+    ON competitor_monitors(enabled, next_run_at);
+CREATE TABLE IF NOT EXISTS competitor_snapshots (
+    snapshot_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    item_id TEXT NOT NULL,
+    captured_at TEXT NOT NULL,
+    config_generation INTEGER NOT NULL,
+    buyer_fingerprint TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    main_images_1x1_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(main_images_1x1_json)),
+    main_images_3x4_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(main_images_3x4_json)),
+    main_video_url TEXT,
+    skus_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(skus_json)),
+    missing_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(missing_json)),
+    changes_json TEXT CHECK(json_valid(changes_json)),
+    detail_images_json TEXT CHECK(json_valid(detail_images_json))
+);
+CREATE INDEX IF NOT EXISTS competitor_snapshots_item_latest
+    ON competitor_snapshots(item_id, snapshot_id DESC);
+CREATE TABLE IF NOT EXISTS competitor_config (
+    id INTEGER PRIMARY KEY CHECK(id = 1),
+    buyer_instance TEXT NOT NULL DEFAULT '',
+    buyer_fingerprint TEXT NOT NULL DEFAULT '',
+    buyer_label TEXT NOT NULL DEFAULT '',
+    config_generation INTEGER NOT NULL DEFAULT 0 CHECK(config_generation >= 0),
+    updated_at TEXT NOT NULL DEFAULT '',
+    verified_at TEXT,
+    last_error TEXT,
+    paused_reason TEXT,
+    paused_at TEXT
+);
+CREATE TABLE IF NOT EXISTS competitor_states (
+    item_id TEXT NOT NULL,
+    buyer_fingerprint TEXT NOT NULL DEFAULT '',
+    last_checked_at TEXT,
+    last_success_at TEXT,
+    next_run_at TEXT,
+    last_error TEXT,
+    PRIMARY KEY (item_id, buyer_fingerprint)
+);
+"""
+
+
+
 def _mark_default_reviews(conn: sqlite3.Connection) -> None:
     from .review_text import is_default_review_text
 
@@ -662,6 +726,89 @@ def _migrate_supplement_group(conn: sqlite3.Connection) -> None:
     )
 
 
+def _ensure_competitor_schema(conn: sqlite3.Connection) -> None:
+    """Create or repair competitor monitoring tables (idempotent, keeps v8)."""
+    _run_schema(conn, COMPETITOR_SCHEMA)
+    if "featured_sku_id" not in _columns(conn, "competitor_monitors"):
+        conn.execute("ALTER TABLE competitor_monitors ADD COLUMN featured_sku_id TEXT NOT NULL DEFAULT ''")
+    config_cols = _columns(conn, "competitor_config")
+    if "buyer_fingerprint" not in config_cols:
+        conn.execute(
+            "ALTER TABLE competitor_config ADD COLUMN buyer_fingerprint TEXT NOT NULL DEFAULT ''"
+        )
+    if "paused_reason" not in config_cols:
+        conn.execute("ALTER TABLE competitor_config ADD COLUMN paused_reason TEXT")
+    if "paused_at" not in config_cols:
+        conn.execute("ALTER TABLE competitor_config ADD COLUMN paused_at TEXT")
+    if "buyer_label" not in config_cols:
+        conn.execute(
+            "ALTER TABLE competitor_config ADD COLUMN buyer_label TEXT NOT NULL DEFAULT ''"
+        )
+    if "verified_at" not in config_cols:
+        conn.execute("ALTER TABLE competitor_config ADD COLUMN verified_at TEXT")
+    if "last_error" not in config_cols:
+        conn.execute("ALTER TABLE competitor_config ADD COLUMN last_error TEXT")
+    # Old verified bindings (fingerprint already present) keep their verified
+    # state with the last save timestamp as verified_at; old paused rows keep
+    # their reason as last_error.  Pending bindings without a fingerprint stay
+    # pending and get no verified_at.
+    conn.execute(
+        "UPDATE competitor_config SET verified_at=updated_at "
+        "WHERE buyer_fingerprint<>'' AND verified_at IS NULL AND updated_at<>''"
+    )
+    conn.execute(
+        "UPDATE competitor_config SET last_error=paused_reason "
+        "WHERE paused_reason IS NOT NULL AND last_error IS NULL"
+    )
+    snapshot_cols = _columns(conn, "competitor_snapshots")
+    if "buyer_fingerprint" not in snapshot_cols:
+        conn.execute(
+            "ALTER TABLE competitor_snapshots ADD COLUMN buyer_fingerprint TEXT NOT NULL DEFAULT ''"
+        )
+    if "detail_images_json" not in snapshot_cols:
+        conn.execute("ALTER TABLE competitor_snapshots ADD COLUMN detail_images_json TEXT CHECK(json_valid(detail_images_json))")
+    if "changes_json" not in snapshot_cols:
+        from .competitor_changes import compare_snapshots, snapshot_values
+
+        conn.execute("ALTER TABLE competitor_snapshots ADD COLUMN changes_json TEXT CHECK(json_valid(changes_json))")
+        cursor = conn.cursor()
+        cursor.row_factory = sqlite3.Row
+        cursor.execute("SELECT * FROM competitor_snapshots ORDER BY item_id, buyer_fingerprint, snapshot_id")
+        previous_key = None
+        previous = None
+        updates = []
+        for row in cursor:
+            key = (row["item_id"], row["buyer_fingerprint"])
+            current = snapshot_values(row)
+            changes = compare_snapshots(previous if key == previous_key else None, current)
+            updates.append((json.dumps(changes, ensure_ascii=False), row["snapshot_id"]))
+            previous_key, previous = key, current
+        conn.executemany("UPDATE competitor_snapshots SET changes_json=? WHERE snapshot_id=?", updates)
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS competitor_snapshots_item_identity "
+        "ON competitor_snapshots(item_id, buyer_fingerprint, snapshot_id DESC)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS competitor_states_schedule "
+        "ON competitor_states(buyer_fingerprint, next_run_at)"
+    )
+    # Older snapshots/states have no identity fingerprint.  Keep them under
+    # the empty fingerprint so a newly bound buyer identity never mixes with
+    # pre-upgrade data, while the rows themselves remain intact.
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO competitor_states(
+            item_id, buyer_fingerprint, last_checked_at, last_success_at,
+            next_run_at, last_error
+        )
+        SELECT item_id, '', last_checked_at, last_success_at, next_run_at, last_error
+        FROM competitor_monitors
+        WHERE last_checked_at IS NOT NULL OR last_success_at IS NOT NULL
+           OR next_run_at IS NOT NULL OR last_error IS NOT NULL
+        """
+    )
+
+
 def _ensure_device_state(conn: sqlite3.Connection) -> None:
     """Assign legacy browser evidence to one OS, never clone it to other devices."""
     from . import auth
@@ -719,8 +866,27 @@ def ensure_miao_schema(conn: sqlite3.Connection) -> None:
         device_missing = "platform" not in _columns(conn, "review_shop_bindings")
         product_context_missing = not _table_exists(conn, "review_product_context")
         asset_missing = not _columns(conn, "review_assets")
+        competitor_missing = not (
+            _table_exists(conn, "competitor_monitors")
+            and _table_exists(conn, "competitor_snapshots")
+            and _table_exists(conn, "competitor_config")
+        )
+        competitor_incomplete = (
+            competitor_missing
+            or "featured_sku_id" not in _columns(conn, "competitor_monitors")
+            or not _table_exists(conn, "competitor_states")
+            or "buyer_fingerprint" not in _columns(conn, "competitor_config")
+            or "paused_reason" not in _columns(conn, "competitor_config")
+            or "paused_at" not in _columns(conn, "competitor_config")
+            or "buyer_label" not in _columns(conn, "competitor_config")
+            or "verified_at" not in _columns(conn, "competitor_config")
+            or "last_error" not in _columns(conn, "competitor_config")
+            or "buyer_fingerprint" not in _columns(conn, "competitor_snapshots")
+            or "changes_json" not in _columns(conn, "competitor_snapshots")
+            or "detail_images_json" not in _columns(conn, "competitor_snapshots")
+        )
         if (missing or device_missing or review_missing or exclusions_missing or product_context_missing
-                or asset_missing or not {"group_id","channel"} <= _columns(conn, "supplement_orders")):
+                or competitor_incomplete or asset_missing or not {"group_id","channel"} <= _columns(conn, "supplement_orders")):
             with immediate_transaction(conn):
                 _run_schema(conn, SUPPLEMENTS_SCHEMA)
                 _migrate_supplement_channel(conn)
@@ -736,6 +902,10 @@ def ensure_miao_schema(conn: sqlite3.Connection) -> None:
                 if asset_missing:
                     _run_schema(conn, REVIEW_ASSET_SCHEMA)
                     _seed_review_display_forms(conn)
+
+
+                if competitor_incomplete:
+                    _ensure_competitor_schema(conn)
         return
     with immediate_transaction(conn):
         version = conn.execute("PRAGMA user_version").fetchone()[0]
@@ -784,6 +954,7 @@ def ensure_miao_schema(conn: sqlite3.Connection) -> None:
             conn.execute("PRAGMA user_version=8")
         _ensure_review_exclusions(conn)
         _ensure_review_product_context(conn)
+        _ensure_competitor_schema(conn)
         _ensure_device_state(conn)
 
 

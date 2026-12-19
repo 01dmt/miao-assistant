@@ -255,7 +255,8 @@ class AuthPlatformsTest(unittest.TestCase):
             self.assertEqual(len(batch["results"]), 2)
             checks = auth.get_account_checks(self.db)
             self.assertTrue(checks["1"]["sycm"]["ok"])
-            self.assertFalse(checks["2"]["alimama"]["ok"])
+            self.assertNotIn("alimama", checks["2"])  # The bridge did not test this platform.
+            self.assertEqual(checks["2"]["sycm"]["category"], "login")
             self.assertFalse(checks["2"]["sycm"]["ok"])
             fresh = auth.manage_account(self.db, "fresh")
             self.assertEqual(fresh["login_url"], "https://login.taobao.com/")
@@ -381,6 +382,8 @@ class AuthPlatformsTest(unittest.TestCase):
 
         card = first["saved_accounts"][0]
         self.assertEqual(card["shop_title"], "索利诺旗舰店")
+        self.assertEqual(card["uid"], "999")
+        self.assertEqual(card["main_user_id"], "2218669843453")
         self.assertEqual(card["avatar_uid"], "2218669843453")
         self.assertEqual(card["avatar_url"], "/api/auth/avatar?uid=2218669843453")
         self.assertTrue((self.db.parent / "avatars" / "2218669843453.jpg").is_file())

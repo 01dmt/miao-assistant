@@ -114,6 +114,29 @@ test("collapsed task errors render as plain text and client errors move into the
   assert.equal(find(get("taskDetail"), "[data-error]").hidden, true);
 });
 
+test("competitor task errors map to Chinese in the task bar without changing other tasks", async () => {
+  const { store, data, drain, get, window } = setup({ ui: true, auto: true });
+  window.MiaoCompetitors = {
+    describeErrorCode: (code, fallback) => code === "login"
+      ? "买家浏览器未登录，请先登录买家账号，再重新抓取或保存"
+      : fallback,
+  };
+  await drain();
+  data.summary = summary({ rev: 2, terminal_seq: 1, failed_count: 1,
+    last_terminal: { id: "comp", name: "竞品采集", state: "failed", error: "login" } });
+  store.refresh();
+  await drain();
+  const banner = find(get("taskToggle"), "[data-control-error]");
+  assert.equal(banner.textContent, "竞品采集失败：买家浏览器未登录，请先登录买家账号，再重新抓取或保存 · 点击展开查看");
+  assert.equal(banner.textContent.includes("login"), false);
+  // Other task names keep their existing plain-text behavior.
+  data.summary = { ...data.summary, rev: 3, terminal_seq: 2,
+    last_terminal: { id: "other", name: "标题数据拉取", state: "failed", error: "fetch_failed" } };
+  store.refresh();
+  await drain();
+  assert.equal(banner.textContent, "标题数据拉取失败：fetch_failed · 点击展开查看");
+});
+
 test("title, SKU and missing-date fetch failures restore controls and report through MiaoTasks", async () => {
   const app = read("app.js");
   const helpers = app.slice(app.indexOf("  async function parseApiResponse("), app.indexOf("  function submitTask("));
@@ -909,6 +932,34 @@ test("the topbar anchors the task bar and detail together before the collection 
   assert.match(topbar[1], /class="topbar-left"[\s\S]*?id="taskAnchor">\s*<section id="taskBar"[\s\S]*?<\/section>\s*<aside id="taskDetail"/);
   assert.match(topbar[2], /id="syncNowBtn"/);
   assert.ok(html.indexOf(topbar[0]) < html.indexOf('id="viewRoot"'));
+});
+
+test("global toasts dock at the bottom, below the sticky topbar and task bar, with safe-area support", () => {
+  const css = read("styles.css");
+  const slice = (head) => {
+    const at = css.indexOf(head);
+    assert.ok(at >= 0, head);
+    let depth = 0;
+    for (let i = css.indexOf("{", at); i < css.length; i += 1) {
+      if (css[i] === "{") depth += 1;
+      else if (css[i] === "}" && --depth === 0) return css.slice(at, i + 1);
+    }
+    assert.fail("unbalanced block " + head);
+  };
+  const container = slice(".miao-toast-container {");
+  assert.match(container, /position:\s*fixed/);
+  assert.match(container, /top:\s*auto/);
+  assert.doesNotMatch(container, /(?:^|[;{\s])top:\s*(?!\s*auto)/);
+  assert.match(container, /bottom:\s*18px/);
+  assert.match(container, /bottom:\s*calc\(18px \+ env\(safe-area-inset-bottom, 0px\)\)/);
+  assert.match(container, /max-width:\s*min\(520px, calc\(100vw - 32px - env\(safe-area-inset-left, 0px\) - env\(safe-area-inset-right, 0px\)\)\)/);
+  assert.match(container, /pointer-events:\s*none/);
+  assert.match(container, /z-index:\s*2000/);
+  const toast = slice(".miao-toast {");
+  assert.match(toast, /pointer-events:\s*auto/);
+  assert.match(toast, /translateY\(8px\) scale\(0\.98\)/);
+  // The close control remains a real interactive button above the non-interactive layer.
+  assert.match(read("app.js"), /class="miao-toast-close" aria-label="关闭提示"/);
 });
 
 test("task bar and detail CSS keep theme, breakpoint and reduced-motion contracts", () => {

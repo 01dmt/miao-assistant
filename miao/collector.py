@@ -80,6 +80,74 @@ class CollectionError(RuntimeError):
         super().__init__(f"{PLATFORM_LABELS[platform]} · {FAILURE_LABELS[category]} · {endpoint}：{self.detail}")
 
 
+def _get_shop_source(db_path: Path, shop: str | None) -> dict[str, Any] | None:
+    if not shop:
+        return None
+    from . import account_sources
+    return account_sources.get_shop_source(db_path, shop)
+
+
+def _source_snapshot(source: dict[str, Any] | None) -> tuple | None:
+    if source is None:
+        return None
+    if not isinstance(source, dict):
+        return ("invalid", type(source).__name__)
+    return (
+        source.get("account_source_id"),
+        source.get("shop"),
+        source.get("shop_uid"),
+        source.get("operator_uid"),
+        source.get("instance_id"),
+        source.get("version"),
+        source.get("egress_profile_id"),
+        source.get("enabled"),
+    )
+
+
+def _validate_shop_source(source: Any, expected_shop: str) -> dict[str, Any]:
+    from . import account_sources
+    if not isinstance(source, dict):
+        raise ValueError("店铺授权记录格式异常")
+    if source.get("shop") != expected_shop:
+        raise ValueError("店铺授权与目标店铺不符")
+    if source.get("enabled") is not True:
+        raise ValueError("店铺授权已禁用，不能继续采集或回落默认会话")
+    account_sources._clean_uid(source.get("shop_uid"), "主账号 UID")
+    account_sources._clean_uid(source.get("operator_uid"), "操作员 UID")
+    account_sources._clean_instance_id(source.get("instance_id"))
+    source_id = source.get("account_source_id")
+    if not isinstance(source_id, str) or not account_sources._REF_RE.fullmatch(source_id):
+        raise ValueError("店铺授权缺少有效的来源编号")
+    version = source.get("version")
+    if type(version) is not int or version < 1:
+        raise ValueError("店铺授权版本无效")
+    if source.get("egress_profile_id") != account_sources.DEFAULT_EGRESS_PROFILE_ID:
+        raise ValueError("店铺授权出口配置无效")
+    return dict(source)
+
+
+def _check_source_safety(db_path: Path, source: dict[str, Any]) -> None:
+    from . import account_sources
+    binding = account_sources.shop_binding(db_path, source["shop"])
+    if binding is None:
+        raise ValueError("店铺授权已缺失或已失效，禁止继续采集")
+    if (
+        binding.account_source_id != source["account_source_id"]
+        or binding.version != source["version"]
+        or binding.shop != source["shop"]
+        or binding.egress_profile_id != source["egress_profile_id"]
+    ):
+        raise ValueError("店铺授权绑定与安全校验结果不一致")
+
+
+def _check_legacy_buyer_conflict(db_path: Path, *, instance_id: str, uids: tuple[str, ...]) -> None:
+    if not db_path.is_file():
+        return
+    from . import account_sources
+    with read_connection(db_path) as conn:
+        account_sources._check_buyer_conflict(conn, instance_id=instance_id, uids=uids)
+
+
 @dataclass
 class _CollectionSession:
     db_path: Path
@@ -92,12 +160,72 @@ class _CollectionSession:
     invalid: str = ""
     run_id: str | None = None
     remote_rechecked: bool = False
+    request_seq: int = 0
+    remote_verified_seq: int = 0
+    source: dict[str, Any] | None = None
+    source_snapshot: tuple | None = None
+    use_shared_login: bool = False
+    uses_managed_browser: bool = False
 
     def reject(self, detail: str) -> None:
         self.invalid = detail
         raise CollectionError("sycm", "bridge", "collection_session", detail)
 
+    def _bind_source(self, source: Any, expected_shop: str) -> dict[str, Any]:
+        try:
+            validated = _validate_shop_source(source, expected_shop)
+            _check_source_safety(self.db_path, validated)
+        except ValueError as exc:
+            self.reject(str(exc))
+        self.source = validated
+        self.source_snapshot = _source_snapshot(validated)
+        return validated
+
+    def _managed_same_instance(self, instance_id: str) -> bool:
+        browser_cfg = managed_browser.get_browser_config(self.db_path)
+        if not browser_cfg.get("enabled"):
+            return False
+        mgr = managed_browser.get_manager()
+        if mgr.get_effective_binding(self.db_path) == instance_id:
+            return True
+        profile_dir = managed_browser.get_profile_dir(self.db_path)
+        return managed_browser.detect_profile_instance_id(profile_dir) == instance_id
+
+    def _explicit_source_env(self, source: dict[str, Any]) -> dict[str, str]:
+        from . import account_sources
+        return dict(account_sources._probe_env(self.db_path, source["instance_id"]))
+
+    def _resolve_explicit_shared_login(self, source: dict[str, Any]):
+        st = login_recovery.status(self.db_path)
+        if not st.get("enabled") or st.get("shop") != self.shop:
+            return None
+        shared = login_recovery.selected(self.db_path, self.shop)
+        if shared is None:
+            return None
+        if shared.instance_id != source["instance_id"] or shared.uid != source["operator_uid"]:
+            self.reject("店铺授权与当前共享登录的实例或操作员不符，请先核对绑定")
+        return shared
+
+    def _source_evidence(self) -> tuple | None:
+        if self.shop is None:
+            return None
+        return _source_snapshot(_get_shop_source(self.db_path, self.shop))
+
     def local_evidence(self) -> tuple:
+        source_ev = self._source_evidence()
+        if self.source is not None:
+            cfg = auth.get_auth_config(self.db_path)
+            ext_id = str(cfg.get("extension_id") or "").strip()
+            same_managed = self._managed_same_instance(self.source["instance_id"])
+            managed_gen = ()
+            if same_managed:
+                profile_dir = managed_browser.get_profile_dir(self.db_path)
+                managed_gen = (
+                    profile_dir,
+                    managed_browser.detect_profile_instance_id(profile_dir),
+                    managed_browser.get_manager().session_generation(self.db_path),
+                )
+            return ("explicit", source_ev, ext_id, managed_gen)
         cfg = auth.get_auth_config(self.db_path)
         browser_cfg = managed_browser.get_browser_config(self.db_path)
         profile_dir = managed_browser.get_profile_dir(self.db_path)
@@ -105,13 +233,83 @@ class _CollectionSession:
         return (
             cfg, auth.local_revision(self.db_path), browser_cfg, profile_dir,
             instance, managed_browser.get_manager().session_generation(self.db_path) if browser_cfg["enabled"] else (),
+            source_ev,
         )
+
+    def _freeze_explicit(self) -> dict[str, str]:
+        assert self.shop is not None and self.source is not None
+        current_source = _get_shop_source(self.db_path, self.shop)
+        if _source_snapshot(current_source) != self.source_snapshot:
+            self.reject("采集准备期间店铺授权已变更或被禁用")
+        source = self._bind_source(current_source, self.shop)
+        shared = self._resolve_explicit_shared_login(source)
+        self.use_shared_login = shared is not None
+        same_managed = self._managed_same_instance(source["instance_id"])
+        self.uses_managed_browser = same_managed
+        if same_managed:
+            wake = managed_browser.get_manager().ensure_ready_for_collection(self.db_path)
+            if not wake.get("ready"):
+                raise CollectionError("sycm", "bridge", "collection_session", str(wake.get("error") or "专用浏览器未就绪"))
+        env = self._explicit_source_env(source)
+        if shared is not None:
+            def operator():
+                listed_reply = login_recovery.operator(shared)
+                if not listed_reply:
+                    raise CollectionError("sycm", "login", "account", "共享账号未登录")
+                return listed_reply
+            from . import reviews
+            listed = login_recovery.run(self.db_path, self.shop, "sycm", operator,
+                                        (CollectionError, reviews.ReviewFailure), check_cancel)
+        else:
+            listed = auth._live_list(env)
+        binding = str(listed.get("browser_binding") or "")
+        if not binding:
+            self.reject("取数桥未确认指定浏览器实例，禁止回落或切换实例")
+        if binding != source["instance_id"]:
+            self.reject("取数桥返回了不同的浏览器实例")
+        current = listed.get("current") or {}
+        if not current.get("loggedIn"):
+            self.invalid = "店铺授权实例未登录"
+            raise CollectionError("sycm", "login", "account", self.invalid)
+        observed_op_uid = str(auth._account_identity(current).get("uid") or "").strip()
+        if observed_op_uid != source["operator_uid"]:
+            self.reject("当前操作员 UID 与店铺授权不符，禁止使用其他账号")
+        self.bridge_identity = {"uid": source["operator_uid"]}
+        if shared is not None:
+            def shop_profile():
+                data = auth._fetch_shop_profile(env)
+                if not data:
+                    probe = auth._doctor_result("sycm", env)
+                    raise CollectionError("sycm", probe.get("category") if not probe["ok"] and
+                                          probe.get("category") in ("risk", "login") else "bridge",
+                                          "account", "无法核实店铺")
+                return data
+            profile = login_recovery.run(self.db_path, self.shop, "sycm", shop_profile,
+                                         CollectionError, check_cancel)
+        else:
+            profile = auth._fetch_shop_profile(env)
+        if not profile or profile.get("main_user_id") != source["shop_uid"]:
+            self.reject("当前主账号 UID 与店铺授权不符，请确认指定实例登录后重试")
+        self.profile = profile
+        if self._source_evidence() != self.source_snapshot:
+            self.reject("采集准备期间店铺授权已变更或被禁用")
+        self.settings = self.local_evidence()
+        if self.settings[1] != self.source_snapshot:
+            self.reject("采集准备期间店铺授权已变更或被禁用")
+        self.env = env
+        return env
 
     def freeze(self) -> dict[str, str]:
         if self.invalid:
             self.reject(self.invalid)
         if self.env is not None:
             return self.env
+        if self.source is None and self.shop is not None:
+            source = _get_shop_source(self.db_path, self.shop)
+            if source is not None:
+                self._bind_source(source, self.shop)
+        if self.source is not None:
+            return self._freeze_explicit()
         cfg = auth.get_auth_config(self.db_path)
         wake = {}
         if cfg["mode"] != "cookies":
@@ -122,6 +320,8 @@ class _CollectionSession:
         # A collection command must never select a saved account itself.
         env.pop("TB_ACCOUNT", None)
         shared = login_recovery.selected(self.db_path, self.shop)
+        self.use_shared_login = bool(shared)
+        self.uses_managed_browser = bool(wake.get("managed"))
         if shared:
             def operator():
                 listed = login_recovery.operator(shared)
@@ -199,48 +399,100 @@ class _CollectionSession:
         self.settings = self.local_evidence()
         if self.settings[0] != cfg:
             self.reject("采集准备期间账号配置已变化")
+        if self.settings[-1] != self.source_snapshot:
+            self.reject("采集准备期间店铺授权已变化")
         detected_instance = self.settings[4]
         if detected_instance and cfg["mode"] != "cookies" and env.get("TB_BROWSER") != detected_instance:
             self.reject("取数桥实例与专用浏览器 profile 不一致")
+        uids = tuple(u for u in (self.profile.get("main_user_id"), self.bridge_identity.get("uid")) if u)
+        try:
+            _check_legacy_buyer_conflict(self.db_path, instance_id=env.get("TB_BROWSER") or "", uids=uids)
+        except ValueError as exc:
+            self.reject(str(exc))
         self.env = env
         return env
 
-    def verify(self, payload=None, *, check_remote: bool = False) -> None:
+    def _recheck_remote(self) -> None:
+        profile = auth._fetch_shop_profile(self.env)
+        if not profile and self.profile:
+            time.sleep(1.0)
+            profile = auth._fetch_shop_profile(self.env)
+        if self.source is not None:
+            if not profile or profile.get("main_user_id") != self.source["shop_uid"]:
+                self.reject("写入前无法复核生意参谋主账号 UID 或已变化")
+        if profile and any(
+            profile.get(key) and profile.get(key) != value
+            for key, value in self.profile.items()
+        ):
+            self.reject("采集期间生意参谋账号或店铺已变化")
+        if self.bridge_identity:
+            if self.use_shared_login:
+                shared = login_recovery.selected(self.db_path, self.shop)
+                if self.source is not None and (
+                    shared is None
+                    or shared.instance_id != self.source["instance_id"]
+                    or shared.uid != self.source["operator_uid"]
+                ):
+                    self.reject("采集期间共享登录绑定已变化或与店铺授权冲突")
+                listed = (login_recovery.operator(shared) or {}) if shared else {}
+            else:
+                listed = auth._live_list(self.env)
+            current = listed.get("current") or {}
+            identity = auth._account_identity(current)
+            if not current.get("loggedIn") or any(identity[key] != value for key, value in self.bridge_identity.items()):
+                self.reject("采集期间取数桥登录账号已变化")
+            binding = str(listed.get("browser_binding") or "")
+            if self.source is not None and binding != self.source["instance_id"]:
+                self.reject("采集期间取数桥实例已变化或未确认")
+            elif binding and binding != self.env.get("TB_BROWSER"):
+                self.reject("采集期间取数桥实例已变化")
+        if self.source is None:
+            uids = tuple(u for u in (self.profile.get("main_user_id"), self.bridge_identity.get("uid")) if u)
+            try:
+                _check_legacy_buyer_conflict(self.db_path, instance_id=self.env.get("TB_BROWSER") or "", uids=uids)
+            except ValueError as exc:
+                self.reject(str(exc))
+        self.remote_rechecked = True
+        self.remote_verified_seq = self.request_seq
+
+    def verify(self, payload=None, *, check_remote: bool = False, after_request: bool = False) -> None:
         if self.invalid:
             self.reject(self.invalid)
+        if self.shop is not None and self._source_evidence() != self.source_snapshot:
+            self.reject("采集期间店铺授权已变更或被禁用")
+        if self.source is not None:
+            try:
+                _check_source_safety(self.db_path, self.source)
+            except ValueError as exc:
+                self.reject(str(exc))
         if self.env is None:
             return
         if self.local_evidence() != self.settings:
             self.reject("采集期间账号配置、浏览器实例或 profile 已变化")
-        if check_remote and not self.remote_rechecked:
-            profile = auth._fetch_shop_profile(self.env)
-            if not profile and self.profile:
-                time.sleep(1.0)
-                profile = auth._fetch_shop_profile(self.env)
-            if profile and any(
-                profile.get(key) and profile.get(key) != value
-                for key, value in self.profile.items()
-            ):
-                self.reject("采集期间生意参谋账号或店铺已变化")
-            if self.bridge_identity:
-                shared = login_recovery.selected(self.db_path, self.shop)
-                listed = (login_recovery.operator(shared) or {}) if shared else auth._live_list(self.env)
-                current = listed.get("current") or {}
-                identity = auth._account_identity(current)
-                if not current.get("loggedIn") or any(identity[key] != value for key, value in self.bridge_identity.items()):
-                    self.reject("采集期间取数桥登录账号已变化")
-                if listed.get("browser_binding") and str(listed["browser_binding"]) != self.env.get("TB_BROWSER"):
-                    self.reject("采集期间取数桥实例已变化")
-            self.remote_rechecked = True
-        uid = self.profile.get("main_user_id") or self.bridge_identity.get("uid")
+        if after_request:
+            self.request_seq += 1
+        uid = (self.source["shop_uid"] if self.source is not None else self.profile.get("main_user_id")) or self.bridge_identity.get("uid")
         title = self.profile.get("shop_title")
+        has_uid_evidence = False
         for obj in (payload, payload.get("data") if isinstance(payload, dict) else None):
             if isinstance(obj, dict):
-                observed = obj.get("mainUserId") or obj.get("runAsUserId") or obj.get("shopUid")
-                if uid and observed and str(observed) != uid:
-                    self.reject("平台响应中的店铺 UID 与本次采集不符")
+                raw_observed = obj.get("mainUserId") or obj.get("runAsUserId") or obj.get("shopUid")
+                observed = str(raw_observed).strip() if raw_observed is not None else ""
+                if uid and observed:
+                    if observed != uid:
+                        self.reject("平台响应中的店铺 UID 与本次采集不符")
+                    has_uid_evidence = True
                 if title and obj.get("runAsShopTitle") and str(obj["runAsShopTitle"]).strip() != title:
                     self.reject("平台响应中的店铺名称与本次采集不符")
+        if self.source is not None:
+            need_remote = (
+                (check_remote and self.remote_verified_seq < self.request_seq)
+                or (after_request and not has_uid_evidence)
+            )
+            if need_remote:
+                self._recheck_remote()
+        elif check_remote and not self.remote_rechecked:
+            self._recheck_remote()
 
 
 def _collection_operation(func=None, *, background: bool = False):
@@ -299,18 +551,34 @@ def _resolve_collection_shop(session: _CollectionSession, explicit: str | None) 
         if explicit and explicit != session.shop:
             session.reject("同一次采集不能切换店铺")
         return session.shop
+    if explicit:
+        source = _get_shop_source(db_path, explicit)
+        if source is not None:
+            session._bind_source(source, explicit)
+            session.shop = explicit
+            return explicit
     cfg = auth.get_auth_config(db_path)
     shops = _known_shops(db_path)
     if cfg["shop_uid"] and cfg["shop"]:
         if explicit and explicit != cfg["shop"]:
             session.reject("请求店铺与已绑定账号不符")
         shop = cfg["shop"]
+        source = _get_shop_source(db_path, shop)
+        if source is not None:
+            session._bind_source(source, shop)
+            session.shop = shop
+            return shop
     else:
         if len(shops) > 1 or (shops and explicit and explicit not in shops):
             session.reject("请先配置当前账号绑定的 shop 和 shop_uid，再采集该店铺")
         if cfg["shop"] and shops and cfg["shop"] not in shops:
             session.reject("配置店铺与本地店铺不符，请核验 shop 和 shop_uid")
         shop = explicit or next(iter(shops), cfg["shop"] or "默认店铺")
+        source = _get_shop_source(db_path, shop)
+        if source is not None:
+            session._bind_source(source, shop)
+            session.shop = shop
+            return shop
         session.require_shop_title = not shops and shop != "默认店铺"
     session.shop = shop
     return shop
@@ -603,10 +871,19 @@ def _call_json_cli(
     session = getattr(_collection, "session", None)
     endpoint = argv_tail[1].split("?", 1)[0] if argv_tail and argv_tail[0] == "api" and len(argv_tail) > 1 else (argv_tail[0] if argv_tail else "")
     mgr = managed_browser.get_manager()
+    def _should_record_auth() -> bool:
+        if db_path is None:
+            return False
+        if session is not None and session.source is not None:
+            return auth.get_auth_config(effective_db).get("shop") == session.shop
+        return True
+
     try:
         with collection_lock(effective_db):
             if session is not None and session.db_path == effective_db.expanduser().resolve():
                 env = session.freeze()
+                if session.source is not None:
+                    session.verify()
             else:
                 wake = mgr.ensure_ready_for_collection(effective_db)
                 if not wake.get("ready"):
@@ -617,18 +894,22 @@ def _call_json_cli(
                     platform, argv_tail, dict(env), timeout=timeout, out_file=out_file,
                     max_retries=max_retries, retry_delay=retry_delay, on_retry=on_retry,
                 )
-            payload = login_recovery.run(effective_db, session.shop if session else None, platform,
-                                         request, CollectionError, check_cancel)
+            if session is not None and session.source is not None and not session.use_shared_login:
+                payload = request()
+            else:
+                payload = login_recovery.run(effective_db, session.shop if session else None, platform,
+                                             request, CollectionError, check_cancel)
             check_cancel()
             if session is not None:
-                session.verify(payload)
+                session.verify(payload, after_request=True)
     except CollectionError as exc:
-        if db_path is not None:
+        if _should_record_auth():
             record_collection_auth(db_path, platform, exc.category, checked_at)
         raise
     finally:
-        mgr.mark_activity()
-    if db_path is not None:
+        if session is None or session.source is None or session.uses_managed_browser:
+            mgr.mark_activity()
+    if _should_record_auth():
         info = payload if isinstance(payload, dict) else {}
         code = info.get("code")
         if info.get("success") is not False and code in (None, 0, "0", 200, "200"):
@@ -851,11 +1132,64 @@ def _extract_sycm_search_rows(payload: Any) -> list[dict[str, Any]]:
     return []
 
 
+def _has_metric_value(value: Any) -> bool:
+    if isinstance(value, dict):
+        if "value" in value:
+            value = value.get("value")
+        else:
+            return any(_has_metric_value(v) for v in value.values())
+    if isinstance(value, list):
+        return any(_has_metric_value(v) for v in value)
+    if value is None or isinstance(value, bool):
+        return False
+    if isinstance(value, str):
+        return bool(value.strip())
+    return True
+
+
+def _overview_confirms_item(ov: Any, item_id: str) -> bool:
+    """Require explicit item evidence from overview.json; bare code=0 empty responses do not prove ownership."""
+    if not isinstance(ov, dict) or ov.get("success") is False or ov.get("code") not in (0, "0"):
+        return False
+    outer = ov.get("data")
+    if not isinstance(outer, dict) or not outer:
+        return False
+    inner = outer.get("data") if isinstance(outer.get("data"), dict) else None
+    matched_id = False
+    for container in (outer, inner):
+        if not isinstance(container, dict):
+            continue
+        for key in ("itemId", "id"):
+            val = container.get(key)
+            if isinstance(val, dict):
+                val = val.get("value")
+            if val is not None and str(val).strip():
+                if str(val).strip() != item_id:
+                    return False
+                matched_id = True
+        item_obj = container.get("item")
+        if isinstance(item_obj, dict):
+            val = item_obj.get("itemId") or item_obj.get("id")
+            if val is not None and str(val).strip():
+                if str(val).strip() != item_id:
+                    return False
+                matched_id = True
+    if matched_id:
+        return True
+    if isinstance(inner, dict):
+        return any(
+            _has_metric_value(v)
+            for k, v in inner.items()
+            if k not in ("empty", "message", "msg", "errorMsg", "updateTime")
+        )
+    return False
+
+
 def _verify_item_via_sycm(db_path: Path, item_id: str) -> dict[str, Any] | None:
     """Call /cc/common/item/search.json to verify item_id and fetch title + main image URL.
 
     Falls back to /cc/live/item/sale/overview.json if search.json returns empty (e.g. brand-new or
-    warehouse items not yet indexed in SYCM search).
+    warehouse items not yet indexed in SYCM search). Requires explicit item evidence in the response.
     """
     payload = _call_json_cli(
         "sycm",
@@ -881,7 +1215,7 @@ def _verify_item_via_sycm(db_path: Path, item_id: str) -> dict[str, Any] | None:
                 "stock": r.get("stockCnt"),
             }
 
-    # Fallback: check whether SYCM recognizes this item under the current shop via live overview
+    # Fallback: check whether SYCM returns explicit item evidence under the current shop via live overview
     day = datetime.now(CN).date().isoformat()
     try:
         ov = _call_json_cli(
@@ -902,7 +1236,7 @@ def _verify_item_via_sycm(db_path: Path, item_id: str) -> dict[str, Any] | None:
             timeout=20,
             max_retries=0,
         )
-        if isinstance(ov, dict) and ov.get("code") == 0:
+        if _overview_confirms_item(ov, item_id):
             return {
                 "item_id": item_id,
                 "title": item_id,
@@ -910,8 +1244,11 @@ def _verify_item_via_sycm(db_path: Path, item_id: str) -> dict[str, Any] | None:
                 "price": None,
                 "stock": None,
             }
+    except (TaskCancelled, login_recovery.Paused):
+        raise
     except CollectionError as exc:
-        if exc.category in ("login", "bridge", "risk"):
+        session = getattr(_collection, "session", None)
+        if (session is not None and session.invalid) or exc.category in ("login", "bridge", "risk"):
             raise
     except Exception:
         pass
@@ -959,10 +1296,23 @@ def watch_add(
     # that same shop's trusted local catalog without touching the online bridge.
     # Keep the normal shop/binding resolution above intact so this cannot bypass
     # a configured tenant boundary or read another shop's catalog row.
-    offline_catalog = bool(verify_live and explicit_shop and active_shop == explicit_shop and catalog_hit)
+    # 已指定采集账号的店铺仍需沿用原有的在线身份核验流程。
+    offline_catalog = bool(
+        verify_live and explicit_shop and active_shop == explicit_shop and catalog_hit
+        and _collection.session.source is None
+    )
     if verify_live and not offline_catalog and (not title or not pict_url):
         try:
             found = _verify_item_via_sycm(db_path, iid)
+        except (TaskCancelled, login_recovery.Paused):
+            raise
+        except CollectionError as exc:
+            session = getattr(_collection, "session", None)
+            if session is not None and session.invalid:
+                raise
+            if not title:
+                raise ValueError(f"本地主档未找到商品 {iid}，现场校验接口调用失败：{exc}") from None
+            found = None
         except Exception as exc:
             if not title:
                 raise ValueError(f"本地主档未找到商品 {iid}，现场校验接口调用失败：{exc}") from None
@@ -1934,7 +2284,7 @@ def _collect_pages(fetch, parse, *, platform: str, page_size: int, max_pages: in
                 return list(rows.values()), expected, "missing", "分页接口无响应"
             entries, count = _page_data(platform, payload)
             parsed = parse(payload)
-        except TaskCancelled:
+        except (TaskCancelled, login_recovery.Paused):
             raise
         except Exception as exc:
             return list(rows.values()), expected, "error", exc
@@ -2508,6 +2858,8 @@ def fetch_item_sku_sales(
         try:
             payload = _call_json_cli("sycm", argv, db_path=db_path)
             update_time, entries, complete = _parse_sku_list_entries(payload, limit=100)
+        except (TaskCancelled, login_recovery.Paused):
+            raise
         except Exception:
             if _collection.session.invalid:
                 raise
@@ -2751,7 +3103,12 @@ def _resolve_item_cate(
                         if cid is not None and str(cid).strip():
                             cate_id = str(int(cid) if isinstance(cid, float) and cid.is_integer() else cid).strip()
                             break
+        except (TaskCancelled, login_recovery.Paused):
+            raise
         except Exception:
+            session = getattr(_collection, "session", None)
+            if session is not None and session.invalid:
+                raise
             pass
 
     if not cate_id:
@@ -2792,7 +3149,12 @@ def _resolve_market_cate_name(db_path: Path, cate_id: str) -> str:
                     if root_name and leaf and root_name not in leaf:
                         return f"{root_name} > {leaf}"
                     return leaf or root_name
+    except (TaskCancelled, login_recovery.Paused):
+        raise
     except Exception:
+        session = getattr(_collection, "session", None)
+        if session is not None and session.invalid:
+            raise
         pass
     try:
         payload = _call_json_cli("sycm", ["api", "/qos/common/cate.json"], db_path=db_path)
@@ -2804,7 +3166,12 @@ def _resolve_market_cate_name(db_path: Path, cate_id: str) -> str:
                     leaf = str(entry[2] or "").strip()
                     pname = parents.get(str(entry[0]), "")
                     return f"{pname} > {leaf}" if pname else leaf
+    except (TaskCancelled, login_recovery.Paused):
+        raise
     except Exception:
+        session = getattr(_collection, "session", None)
+        if session is not None and session.invalid:
+            raise
         pass
     return f"类目 {cid}"
 
@@ -2925,6 +3292,8 @@ def fetch_market_search_rank_for_item(
         entries, rec_total, coverage, _ = _collect_pages(
             fetch_page, _parse_market_search_rank_rows, platform="sycm", page_size=50, max_pages=6, short_page_ends=True,
         )
+        if _collection.session.invalid:
+            _collection.session.verify()
         if coverage not in ("matched_count", "returned", "empty"):
             failed_windows.append(date_type)
         rows = [row for _, row in entries]
@@ -3097,7 +3466,11 @@ def fetch_item_title_analysis(
                 expected is not None and expected != len(source)
             ):
                 incomplete.append(kw_type)
+        except (TaskCancelled, login_recovery.Paused):
+            raise
         except Exception:
+            if _collection.session.invalid:
+                raise
             incomplete.append(kw_type)
             kw_lists[kw_type] = []
 
@@ -3146,7 +3519,11 @@ def fetch_item_title_analysis(
         market_rank_res = fetch_market_search_rank_for_item(
             db_path, active_shop, iid, delay=min(delay, 0.25) if delay > 0 else 0.0
         )
+    except (TaskCancelled, login_recovery.Paused):
+        raise
     except Exception as exc:
+        if _collection.session.invalid:
+            raise
         market_rank_res = {"ok": False, "skipped": False, "error": str(exc)}
 
     return {

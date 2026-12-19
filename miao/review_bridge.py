@@ -29,6 +29,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 import uuid
 
 from .collection_lock import try_acquire_file_lock
+from . import mac_chrome
 from .reviews import (
     Identity, LOGIN_CODES, PAGE_SIZE, PageReply, ReviewFailure, RISK_CODES, ShopBinding,
     _valid_key, _verify_identity,
@@ -262,6 +263,7 @@ class _BridgeServer(ThreadingHTTPServer):
                 return False
             self.extension = extension
             self.version = version or self.version
+            self._cv.notify_all()
             return True
 
     def reject_version(self, extension: str, version: str | None = None) -> None:
@@ -272,6 +274,15 @@ class _BridgeServer(ThreadingHTTPServer):
                 self._cv.notify_all()
 
     def submit(self, job: dict, timeout: float = _REQUEST_TIMEOUT) -> dict:
+        if not self.probe and not self.extension and timeout > 3 and mac_chrome.enabled(self.instance_id):
+            # Give an already active extension the first chance to connect.
+            started = time.monotonic()
+            with self._cv:
+                self._cv.wait_for(lambda: self.extension or self._bad_version or self._closing, 2.3)
+                missing = not (self.extension or self._bad_version or self._closing)
+            if missing:
+                mac_chrome.wake(self.instance_id)
+            timeout = max(0, timeout - (time.monotonic() - started))
         with self._cv:
             self._job = dict(job, id=uuid.uuid4().hex, to=self.instance_id)
             self._claimed = False
