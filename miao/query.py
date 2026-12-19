@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta
+from decimal import Decimal, InvalidOperation
 import json
+import math
 from pathlib import Path
 import re
 import sqlite3
@@ -28,6 +30,622 @@ get_dataset_explorer = _bq.get_dataset_explorer
 get_data_health = _bq.get_data_health
 list_watched_items = _bq.list_watched_items
 _default_shop = _bq._default_shop
+
+
+# Optional override used by tests and by callers that already loaded supplements.
+list_orders = None
+
+_SUPPLEMENT_CHANNELS = frozenset({"none", "ztc", "search"})
+
+
+def _supplement_channel(value: Any) -> str:
+    channel = str(value or "none").strip().lower()
+    return channel if channel in _SUPPLEMENT_CHANNELS else "none"
+
+
+def _supplement_group_id(value: Any) -> str:
+    """Normalize an in-memory group marker; blank/missing means ungrouped."""
+    if value is None or isinstance(value, bool):
+        return ""
+    return str(value).strip()
+
+
+def _supplement_paid_at(value: Any) -> datetime | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return parsed.replace(tzinfo=CN) if parsed.tzinfo is None else parsed.astimezone(CN)
+
+
+def _supplement_amount(value: Any) -> Decimal:
+    if value is None or isinstance(value, bool):
+        return Decimal(0)
+    try:
+        amount = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return Decimal(0)
+    return amount if amount.is_finite() else Decimal(0)
+
+
+def _supplement_count(value: Any) -> int:
+    if value is None or isinstance(value, bool):
+        return 0
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def _load_supplement_orders(conn: sqlite3.Connection, shop: str) -> list[dict[str, Any]]:
+    """Read supplement records via miao.supplements.list_orders without requiring the table."""
+    loader = globals().get("list_orders")
+    if loader is None:
+        try:
+            from . import supplements
+        except ImportError:
+            return []
+        loader = getattr(supplements, "list_orders", None)
+        if loader is None:
+            return []
+    try:
+        rows = loader(conn, shop)
+    except sqlite3.OperationalError:
+        return []
+    return list(rows or [])
+
+
+def _supplement_records(conn: sqlite3.Connection, shop: str) -> list[dict[str, Any]]:
+    """Normalize and deduplicate records by (shop, item_id, order_id).
+
+    Grouped members keep their own payment time, amount and units.  The
+    group-level buyers/uv flags are normalized onto the first member (ordered
+    by payment time then order id) so reports count them exactly once at the
+    group's first payment time, and only the first member represents the
+    group's order count.
+    """
+    seen: set[tuple[str, str, str]] = set()
+    out: list[dict[str, Any]] = []
+    active_shop = str(shop or "")
+    for raw in _load_supplement_orders(conn, shop):
+        if isinstance(raw, sqlite3.Row):
+            rec = dict(raw)
+        elif isinstance(raw, dict):
+            rec = raw
+        else:
+            try:
+                rec = dict(raw)
+            except (TypeError, ValueError):
+                continue
+        rec_shop = str(rec.get("shop") or active_shop)
+        if active_shop and rec_shop != active_shop:
+            continue
+        item_id = str(rec.get("item_id") or "").strip()
+        if not item_id:
+            continue
+        order_id = str(rec.get("order_id") or "").strip()
+        key = (rec_shop, item_id, order_id)
+        if key in seen:
+            continue
+        paid_at = _supplement_paid_at(rec.get("paid_at"))
+        if paid_at is None:
+            continue
+        seen.add(key)
+        out.append({
+            "item_id": item_id,
+            "order_id": order_id,
+            "channel": _supplement_channel(rec.get("channel")),
+            "paid_at": paid_at,
+            "date": paid_at.date().isoformat(),
+            "amount": _supplement_amount(rec.get("amount")),
+            "units": _supplement_count(rec.get("units")),
+            "buyers": _supplement_count(rec.get("buyers")),
+            "uv": _supplement_count(rec.get("uv")),
+            "group_id": _supplement_group_id(rec.get("group_id")),
+            "group_first": True,
+        })
+    groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for rec in out:
+        if rec["group_id"]:
+            groups.setdefault((rec["item_id"], rec["group_id"]), []).append(rec)
+    for members in groups.values():
+        members.sort(key=lambda rec: (rec["paid_at"], rec["order_id"]))
+        buyers = max((member["buyers"] for member in members), default=0)
+        uv = max((member["uv"] for member in members), default=0)
+        for index, member in enumerate(members):
+            member["group_first"] = index == 0
+            member["buyers"] = buyers if index == 0 else 0
+            member["uv"] = uv if index == 0 else 0
+    out.sort(key=lambda rec: (rec["paid_at"], rec["item_id"], rec["order_id"]))
+    return out
+
+
+def _subtract_supplement_count(value: Any, deduction: int) -> Any:
+    if value is None:
+        return None
+    if not deduction:
+        return value
+    if isinstance(value, int) and not isinstance(value, bool):
+        if value < 0:
+            return value
+        result = value - deduction
+        return result if result >= 0 else None
+    try:
+        base = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(base):
+        return None
+    if base < 0:
+        return value
+    try:
+        result = base - deduction
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(result) or result < 0:
+        return None
+    return result
+
+
+def _subtract_supplement_amount(value: Any, deduction: Decimal) -> Any:
+    if value is None:
+        return None
+    if not deduction:
+        return value
+    try:
+        base = Decimal(str(value))
+    except (InvalidOperation, ValueError, OverflowError):
+        return None
+    if not base.is_finite():
+        return None
+    if base < 0:
+        return value
+    result = base - deduction
+    if not result.is_finite() or result < 0:
+        return None
+    try:
+        numeric = float(result)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return numeric if math.isfinite(numeric) else None
+
+
+def _supplement_base_applicable(value: Any) -> bool:
+    if value is None or isinstance(value, bool):
+        return False
+    try:
+        base = Decimal(str(value))
+    except (InvalidOperation, ValueError, OverflowError):
+        return False
+    return base.is_finite() and base >= 0
+
+
+def _supplement_order_applies(metrics: dict[str, Any], order: dict[str, Any]) -> bool:
+    return (
+        (bool(order["amount"]) and _supplement_base_applicable(metrics.get("pay_amt")))
+        or (bool(order["units"]) and _supplement_base_applicable(metrics.get("pay_units")))
+        or (bool(order["buyers"]) and _supplement_base_applicable(metrics.get("pay_buyers")))
+        or (bool(order["uv"]) and _supplement_base_applicable(metrics.get("uv")))
+    )
+
+
+def _supplement_order_key(order: dict[str, Any]) -> tuple[str, str]:
+    return (str(order.get("item_id") or ""), str(order.get("order_id") or ""))
+
+
+def _supplement_event_key(order: dict[str, Any]) -> tuple[str, str, str]:
+    """Key of the order event used for order/buyer/visitor counting.
+
+    A group is one order event at its first payment time; later members only
+    contribute their own amount/units at their own payment time.
+    """
+    group_id = _supplement_group_id(order.get("group_id"))
+    if group_id:
+        return ("group", str(order.get("item_id") or ""), group_id)
+    return ("order", str(order.get("item_id") or ""), str(order.get("order_id") or ""))
+
+
+def _supplement_order_event_keys(
+    orders: list[dict[str, Any]],
+) -> set[tuple[str, str, str]]:
+    """Order events whose first payment time is inside the given selection."""
+    return {
+        _supplement_event_key(order)
+        for order in orders
+        if order.get("group_first", True)
+    }
+
+
+def _supplement_followup_keys(
+    applied: list[dict[str, Any]],
+    selected: list[dict[str, Any]],
+) -> set[tuple[str, str, str]]:
+    """Groups counted before this window that still deducted amount/units here."""
+    selected_events = _supplement_order_event_keys(selected)
+    return {
+        _supplement_event_key(order)
+        for order in applied
+        if _supplement_group_id(order.get("group_id"))
+        and not order.get("group_first", True)
+    } - selected_events
+
+
+def _recompute_supplement_derived(metrics: dict[str, Any], channel: str) -> None:
+    if f"{channel}_roi" in metrics:
+        metrics[f"{channel}_roi"] = round_roi(
+            metrics.get(f"{channel}_gmv"), metrics.get(f"{channel}_spend"),
+        )
+    if channel == "search" and "search_item_pay_rate" in metrics:
+        metrics["search_item_pay_rate"] = _bq._round(
+            _bq._safe_div(metrics.get("search_item_pay_buyers"), metrics.get("search_item_uv")), 4,
+        )
+
+
+def _deduct_ztc_channel(
+    metrics: dict[str, Any], orders: list[dict[str, Any]],
+) -> set[tuple[str, str, str]]:
+    """Deduct ztc direct/attributed orders and attributed amount; keep spend and clicks."""
+    if not orders:
+        return set()
+    dir_applies = (
+        "ztc_dir_orders" in metrics
+        and _supplement_base_applicable(metrics.get("ztc_dir_orders"))
+    )
+    attributed_keys = [
+        key for key in ("ztc_attributed_orders", "ztc_ad_orders")
+        if key in metrics and _supplement_base_applicable(metrics.get(key))
+    ]
+    gmv_applies = (
+        "ztc_gmv" in metrics
+        and _supplement_base_applicable(metrics.get("ztc_gmv"))
+    )
+    if not (dir_applies or attributed_keys or gmv_applies):
+        return set()
+    event_keys = _supplement_order_event_keys(orders)
+    applied: set[tuple[str, str, str]] = set()
+    for order in orders:
+        if dir_applies or attributed_keys or (gmv_applies and order["amount"]):
+            applied.add(_supplement_event_key(order))
+    applied &= event_keys
+    order_count = len(event_keys)
+    changed = False
+    if dir_applies and order_count:
+        metrics["ztc_dir_orders"] = _subtract_supplement_count(
+            metrics.get("ztc_dir_orders"), order_count,
+        )
+        changed = True
+    for key in attributed_keys:
+        if order_count:
+            metrics[key] = _subtract_supplement_count(metrics.get(key), order_count)
+            changed = True
+    if gmv_applies:
+        amount = sum((order["amount"] for order in orders), Decimal(0))
+        if amount:
+            metrics["ztc_gmv"] = _subtract_supplement_amount(metrics.get("ztc_gmv"), amount)
+            changed = True
+    if changed:
+        _recompute_supplement_derived(metrics, "ztc")
+    return applied
+
+
+def _ztc_followup_keys(
+    metrics: dict[str, Any], orders: list[dict[str, Any]],
+) -> set[tuple[str, str, str]]:
+    """Groups counted earlier whose later member deducted ztc gmv in this window."""
+    if not orders:
+        return set()
+    gmv_applies = (
+        "ztc_gmv" in metrics
+        and _supplement_base_applicable(metrics.get("ztc_gmv"))
+    )
+    if not gmv_applies:
+        return set()
+    selected_events = _supplement_order_event_keys(orders)
+    return {
+        _supplement_event_key(order)
+        for order in orders
+        if _supplement_group_id(order.get("group_id"))
+        and not order.get("group_first", True)
+        and order["amount"]
+    } - selected_events
+
+
+def _deduct_search_channel(
+    metrics: dict[str, Any], orders: list[dict[str, Any]],
+) -> set[tuple[str, str, str]]:
+    """Deduct search buyers/visitors from 手淘搜索-商品及其他 metrics."""
+    if not orders:
+        return set()
+    buyers_applies = (
+        "search_item_pay_buyers" in metrics
+        and _supplement_base_applicable(metrics.get("search_item_pay_buyers"))
+    )
+    uv_applies = (
+        "search_item_uv" in metrics
+        and _supplement_base_applicable(metrics.get("search_item_uv"))
+    )
+    if not (buyers_applies or uv_applies):
+        return set()
+    event_keys = _supplement_order_event_keys(orders)
+    applied = {
+        _supplement_event_key(order) for order in orders
+        if (buyers_applies and order["buyers"]) or (uv_applies and order["uv"])
+    } & event_keys
+    changed = False
+    if buyers_applies:
+        buyers = sum(order["buyers"] for order in orders)
+        if buyers:
+            metrics["search_item_pay_buyers"] = _subtract_supplement_count(
+                metrics.get("search_item_pay_buyers"), buyers,
+            )
+            changed = True
+    if uv_applies:
+        uv = sum(order["uv"] for order in orders)
+        if uv:
+            metrics["search_item_uv"] = _subtract_supplement_count(
+                metrics.get("search_item_uv"), uv,
+            )
+            changed = True
+    if changed:
+        _recompute_supplement_derived(metrics, "search")
+    return applied
+
+
+def _null_channel_deduction_fields(metrics: dict[str, Any], channel: str) -> None:
+    """Leave channel metrics empty when their source window is missing or unreliable."""
+    fields = (
+        ("ztc_gmv", "ztc_dir_orders", "ztc_attributed_orders", "ztc_ad_orders")
+        if channel == "ztc" else ("search_item_uv", "search_item_pay_buyers")
+    )
+    changed = False
+    for key in fields:
+        if key in metrics and metrics.get(key) is not None:
+            metrics[key] = None
+            changed = True
+    if changed:
+        _recompute_supplement_derived(metrics, channel)
+
+
+def _apply_supplement_metrics(
+    metrics: dict[str, Any], orders: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Deduct registered supplement orders from one report row's metric bucket."""
+    applied = [order for order in orders if _supplement_order_applies(metrics, order)]
+    if not applied:
+        metrics["supplement_count"] = 0
+        return []
+    event_keys = _supplement_order_event_keys(orders)
+    metrics["supplement_count"] = len(
+        {_supplement_event_key(order) for order in applied} & event_keys
+    )
+    amount = sum((order["amount"] for order in applied), Decimal(0))
+    units = sum(order["units"] for order in applied)
+    buyers = sum(order["buyers"] for order in applied)
+    uv = sum(order["uv"] for order in applied)
+    if metrics.get("pay_amt") is not None and amount:
+        try:
+            base = Decimal(str(metrics["pay_amt"]))
+        except (InvalidOperation, ValueError, OverflowError):
+            base = None
+        if base is not None and base.is_finite():
+            if base < 0:
+                pass
+            else:
+                result = float(base - amount)
+                if not math.isfinite(result) or result < 0:
+                    result = None
+                metrics["pay_amt"] = result
+        elif base is not None:
+            metrics["pay_amt"] = None
+    if units:
+        metrics["pay_units"] = _subtract_supplement_count(metrics.get("pay_units"), units)
+    if buyers:
+        metrics["pay_buyers"] = _subtract_supplement_count(metrics.get("pay_buyers"), buyers)
+    if uv:
+        metrics["uv"] = _subtract_supplement_count(metrics.get("uv"), uv)
+    return applied
+
+
+def _apply_daily_supplements(conn: sqlite3.Connection, shop: str, board: list[dict[str, Any]]) -> None:
+    grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for rec in _supplement_records(conn, shop):
+        grouped.setdefault((rec["item_id"], rec["date"]), []).append(rec)
+    for entry in board or []:
+        iid = str(entry.get("item_id") or "")
+        for row in entry.get("rows") or []:
+            metrics = row.get("metrics")
+            if not isinstance(metrics, dict):
+                metrics = {}
+                row["metrics"] = metrics
+            orders = grouped.get((iid, str(row.get("date") or "")), [])
+            applied = _apply_supplement_metrics(metrics, orders)
+            if not orders:
+                continue
+            event_keys = _supplement_order_event_keys(orders)
+            applied_keys = {
+                _supplement_event_key(order) for order in applied
+            } & event_keys
+            ztc_orders = [order for order in orders if order["channel"] == "ztc"]
+            if ztc_orders:
+                applied_keys |= _deduct_ztc_channel(metrics, ztc_orders)
+            search_orders = [order for order in orders if order["channel"] == "search"]
+            if search_orders:
+                applied_keys |= _deduct_search_channel(metrics, search_orders)
+            metrics["supplement_count"] = len(applied_keys)
+
+
+def _hourly_supplement_orders(
+    orders: list[dict[str, Any]], timing: dict[str, Any] | None, mode: str,
+) -> list[dict[str, Any]]:
+    if not orders or not timing:
+        return []
+    current = _supplement_paid_at(timing.get("observed_at"))
+    if current is None:
+        return []
+    if mode == "cumulative":
+        return [order for order in orders if order["paid_at"] <= current]
+    previous = _supplement_paid_at(timing.get("prev_snapshot_at"))
+    if previous is not None:
+        if current <= previous:
+            return []
+        return [order for order in orders if previous < order["paid_at"] <= current]
+    return [order for order in orders if order["paid_at"] <= current]
+
+
+def _hourly_timing_reliable(
+    timing: dict[str, Any] | None,
+    mode: str,
+    *,
+    row: dict[str, Any] | None = None,
+    span_key: str | None = None,
+) -> bool:
+    if not isinstance(timing, dict):
+        return False
+    current = _supplement_paid_at(timing.get("observed_at"))
+    if current is None:
+        return False
+    # A cumulative value is valid as of its own observation cutoff.  Different
+    # previous observations only make the delta window unreliable.
+    if mode == "cumulative":
+        return True
+    span: Any = None
+    has_span = False
+    if "span_hours" in timing:
+        span = timing.get("span_hours")
+        has_span = True
+    elif row is not None and span_key and span_key in row:
+        span = row.get(span_key)
+        has_span = True
+    if has_span:
+        if span is None:
+            return False
+        try:
+            span_value = float(span)
+        except (TypeError, ValueError, OverflowError):
+            return False
+        if not math.isfinite(span_value) or span_value < 0:
+            return False
+    previous_raw = timing.get("prev_snapshot_at")
+    if previous_raw:
+        previous = _supplement_paid_at(previous_raw)
+        if previous is None:
+            return False
+        if current <= previous:
+            return False
+    return True
+
+
+def _hourly_channel_timing(row: dict[str, Any], channel: str) -> dict[str, Any] | None:
+    windows = row.get("ad_channel_windows")
+    if isinstance(windows, dict):
+        if channel in windows:
+            return windows.get(channel)
+        return None
+    return (row.get("source_observations") or {}).get("ad")
+
+
+def _hourly_channel_orders_relevant(
+    row: dict[str, Any],
+    orders: list[dict[str, Any]],
+    mode: str,
+    channel: str,
+) -> bool:
+    """Whether a channel order can have reached the row's observation cutoff.
+
+    An order after the latest observation is a future order and must not clear
+    an already-known early value merely because the channel window is missing.
+    """
+    if not orders:
+        return False
+    source = "ad" if channel == "ztc" else "flow"
+    timing = (row.get("source_observations") or {}).get(source)
+    if not isinstance(timing, dict):
+        return True
+    current = _supplement_paid_at(timing.get("observed_at"))
+    if current is None:
+        return True
+    if mode == "cumulative":
+        return any(order["paid_at"] <= current for order in orders)
+    previous = _supplement_paid_at(timing.get("prev_snapshot_at"))
+    if previous is None or current <= previous:
+        return any(order["paid_at"] <= current for order in orders)
+    return any(previous < order["paid_at"] <= current for order in orders)
+
+
+def _apply_hourly_channel_supplements(
+    row: dict[str, Any],
+    metrics: dict[str, Any],
+    orders: list[dict[str, Any]],
+    mode: str,
+    base_applied: list[dict[str, Any]],
+    base_selected: list[dict[str, Any]] | None = None,
+    base_followup: set[tuple[str, str, str]] | None = None,
+) -> None:
+    if base_selected is None:
+        base_selected = base_applied
+    base_events = _supplement_order_event_keys(base_selected)
+    applied_keys = {
+        _supplement_event_key(order) for order in base_applied
+    } & base_events
+    followup_keys = set(base_followup or ())
+    ztc_orders = [order for order in orders if order["channel"] == "ztc"]
+    if ztc_orders:
+        timing = _hourly_channel_timing(row, "ztc")
+        reliable = _hourly_timing_reliable(timing, mode)
+        if reliable and "ztc_active" in metrics and metrics.get("ztc_active") is None:
+            reliable = False
+        if not reliable:
+            if _hourly_channel_orders_relevant(row, ztc_orders, mode, "ztc"):
+                _null_channel_deduction_fields(metrics, "ztc")
+        else:
+            selected = _hourly_supplement_orders(ztc_orders, timing, mode)
+            if selected:
+                followup_keys |= _ztc_followup_keys(metrics, selected)
+                applied_keys |= _deduct_ztc_channel(metrics, selected)
+    search_orders = [order for order in orders if order["channel"] == "search"]
+    if search_orders:
+        timing = (row.get("source_observations") or {}).get("flow")
+        availability = (row.get("source_availability") or {}).get("flow")
+        reliable = availability not in ("missing", "partial") and _hourly_timing_reliable(
+            timing, mode, row=row, span_key="flow_span_hours",
+        )
+        if not reliable:
+            if _hourly_channel_orders_relevant(row, search_orders, mode, "search"):
+                _null_channel_deduction_fields(metrics, "search")
+        else:
+            selected = _hourly_supplement_orders(search_orders, timing, mode)
+            if selected:
+                applied_keys |= _deduct_search_channel(metrics, selected)
+    metrics["supplement_count"] = len(applied_keys)
+    metrics["supplement_followup_count"] = len(followup_keys)
+
+
+def _apply_hourly_supplements(conn: sqlite3.Connection, data: dict[str, Any]) -> None:
+    shop = str(data.get("shop") or "")
+    report_date = str(data.get("report_date") or "")
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for rec in _supplement_records(conn, shop):
+        if rec["date"] == report_date:
+            grouped.setdefault(rec["item_id"], []).append(rec)
+    for entry in data.get("link_hourly_board") or []:
+        iid = str(entry.get("item_id") or "")
+        orders = grouped.get(iid, [])
+        for row in entry.get("rows") or []:
+            timing = (row.get("source_observations") or {}).get("rank")
+            for name, mode in (("cumulative", "cumulative"), ("delta", "delta")):
+                metrics = row.get(name)
+                if not isinstance(metrics, dict):
+                    metrics = {}
+                    row[name] = metrics
+                selected = _hourly_supplement_orders(orders, timing, mode)
+                applied = _apply_supplement_metrics(metrics, selected)
+                base_followup = _supplement_followup_keys(applied, selected)
+                _apply_hourly_channel_supplements(
+                    row, metrics, orders, mode, applied, selected, base_followup,
+                )
 
 
 def get_alert_thresholds(conn: sqlite3.Connection) -> dict[str, float]:
@@ -164,10 +782,14 @@ def get_hourly_live(
     report_date: str | None = None,
     *,
     all_snapshots: bool = False,
+    max_delay_minutes: int = 5,
 ) -> dict[str, Any]:
-    data = _bq.get_hourly_live(conn, shop, report_date, all_snapshots=all_snapshots)
+    data = _bq.get_hourly_live(
+        conn, shop, report_date, all_snapshots=all_snapshots, max_delay_minutes=max_delay_minutes,
+    )
     data.setdefault("link_hourly_board", [])
     data.setdefault("watched_items", [])
+    _apply_hourly_supplements(conn, data)
     thresholds = get_alert_thresholds(conn)
     data["thresholds"] = thresholds
     data["alerts"] = compute_hourly_alerts(data, thresholds)
@@ -270,6 +892,111 @@ def _watched_plan_totals(plans: list[dict], coverage: str, watched: set[str]) ->
     }
 
 
+def _daily_item_ad_metrics(
+    am: dict[str, list[dict]], coverage: str, unmapped_channels: set[str],
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """Build one item's daily ad metrics and per-channel status from its plans."""
+    ad_metrics: dict[str, Any] = {}
+    channel_status: dict[str, str] = {}
+    has_unknown = bool(am.get(""))
+    for channel in ("ztc", "crowd", "site"):
+        channel_plans = am.get(channel, [])
+        if any(len(p["item_ids"]) > 1 for p in channel_plans):
+            status = "unallocated"
+        elif coverage in ("truncated", "failed", "unavailable"):
+            status = coverage
+        elif channel in unmapped_channels or has_unknown:
+            status = "mapping_unknown"
+        elif channel_plans:
+            status = "available"
+        else:
+            status = "inactive"
+        bucket = _aggregate_daily_plans(channel_plans) if status == "available" else {}
+        if status == "available" and (bucket["spend"] is None or bucket["gmv"] is None):
+            status = "missing_fields"
+        channel_status[channel] = status
+        ad_metrics[f"{channel}_active"] = status != "inactive"
+        for field in _DAILY_AD_FIELDS:
+            ad_metrics[f"{channel}_{field}"] = bucket.get(field)
+        ad_metrics[f"{channel}_roi"] = round_roi(bucket.get("gmv"), bucket.get("spend"))
+    return ad_metrics, channel_status
+
+
+def _daily_applied_channel_orders(
+    conn: sqlite3.Connection,
+    shop: str,
+    day: str,
+    watched: set[str],
+    plans: list[dict],
+    coverage: str,
+    unmapped_channels: set[str],
+) -> list[dict]:
+    """Return watched ztc supplement orders that actually applied to item metrics."""
+    ad_by_item: dict[str, dict[str, list[dict]]] = {}
+    for plan in plans:
+        channel = plan["channel"]
+        for iid in watched.intersection(plan["item_ids"]):
+            ad_by_item.setdefault(iid, {}).setdefault(channel, []).append(plan)
+    orders_by_item: dict[str, list[dict]] = {}
+    for rec in _supplement_records(conn, shop):
+        if rec["date"] != day or rec["item_id"] not in watched or rec["channel"] != "ztc":
+            continue
+        orders_by_item.setdefault(rec["item_id"], []).append(rec)
+    applied: list[dict] = []
+    for iid, orders in orders_by_item.items():
+        ad_metrics, _ = _daily_item_ad_metrics(
+            ad_by_item.get(iid, {}), coverage, unmapped_channels,
+        )
+        applied_keys = _deduct_ztc_channel(dict(ad_metrics), orders)
+        if applied_keys:
+            applied.extend(
+                order for order in orders if _supplement_event_key(order) in applied_keys
+            )
+    return applied
+
+
+def _apply_daily_ztc_order_totals(totals: dict, orders: list[dict], watched: set[str]) -> None:
+    """Apply the same ztc order deductions to aggregate plan totals."""
+    if not orders:
+        return
+    for group in ("channels", "shop_channels"):
+        bucket = (totals.get(group) or {}).get("ztc")
+        if not isinstance(bucket, dict):
+            continue
+        metrics = {
+            "ztc_gmv": bucket.get("gmv"),
+            "ztc_dir_orders": bucket.get("dir_orders"),
+            "ztc_attributed_orders": bucket.get("attributed_orders"),
+        }
+        _deduct_ztc_channel(metrics, orders)
+        bucket["gmv"] = metrics["ztc_gmv"]
+        bucket["dir_orders"] = metrics["ztc_dir_orders"]
+        bucket["attributed_orders"] = metrics["ztc_attributed_orders"]
+    channels = totals.get("channels") or {}
+    reliable = totals.get("coverage") in ("complete", "empty", "legacy") and not (
+        totals.get("unmapped_plan_count") and watched
+    )
+    totals["spend"] = _sum_known(ch["spend"] for ch in channels.values()) if reliable else None
+    totals["attributed_gmv"] = _sum_known(ch["gmv"] for ch in channels.values()) if reliable else None
+
+
+def _daily_watched_ad_totals(
+    conn: sqlite3.Connection,
+    shop: str,
+    day: str,
+    watched: set[str],
+    plans: list[dict],
+    coverage: str,
+) -> dict:
+    totals = _watched_plan_totals(plans, coverage, watched)
+    orders = _daily_applied_channel_orders(
+        conn, shop, day, watched, plans, coverage,
+        set(totals.get("unmapped_channels") or ()),
+    )
+    _apply_daily_ztc_order_totals(totals, orders, watched)
+    return totals
+
+
 def query_watched_daily_ad_totals(
     conn: sqlite3.Connection, day: str, shop: str | None = None,
 ) -> dict[str, Any]:
@@ -279,7 +1006,10 @@ def query_watched_daily_ad_totals(
         "SELECT item_id FROM watched_items WHERE shop=? AND enabled=1", (active_shop,),
     )}
     plans, coverage = _daily_campaign_plans(conn, active_shop, day)
-    return {"shop": active_shop, "day": day, **_watched_plan_totals(plans, coverage, watched)}
+    return {
+        "shop": active_shop, "day": day,
+        **_daily_watched_ad_totals(conn, active_shop, day, watched, plans, coverage),
+    }
 
 
 def get_watched_daily(
@@ -382,7 +1112,9 @@ def get_watched_daily(
         candidate_iids = set(watched_order) or {key[0] for key in item_metrics_by_day}
         for dt in settled_dates:
             plans, coverage = _daily_campaign_plans(conn, active_shop, dt)
-            ad_totals_by_day[dt] = _watched_plan_totals(plans, coverage, set(watched_order))
+            ad_totals_by_day[dt] = _daily_watched_ad_totals(
+                conn, active_shop, dt, set(watched_order), plans, coverage,
+            )
             ad_totals_by_day[dt]["plans"] = plans
             for campaign in plans:
                 ch = campaign["channel"]
@@ -450,29 +1182,11 @@ def get_watched_daily(
                     continue
                 im = im or {}
                 am = am or {}
-                ad_metrics = {}
-                channel_status = {}
-                coverage = ad_totals_by_day[dt]["coverage"]
-                for channel in ("ztc", "crowd", "site"):
-                    channel_plans = am.get(channel, [])
-                    if any(len(p["item_ids"]) > 1 for p in channel_plans):
-                        status = "unallocated"
-                    elif coverage in ("truncated", "failed", "unavailable"):
-                        status = coverage
-                    elif channel in (ad_totals_by_day[dt].get("unmapped_channels") or ()) or am.get(""):
-                        status = "mapping_unknown"
-                    elif channel_plans:
-                        status = "available"
-                    else:
-                        status = "inactive"
-                    bucket = _aggregate_daily_plans(channel_plans) if status == "available" else {}
-                    if status == "available" and (bucket["spend"] is None or bucket["gmv"] is None):
-                        status = "missing_fields"
-                    channel_status[channel] = status
-                    ad_metrics[f"{channel}_active"] = status != "inactive"
-                    for field in _DAILY_AD_FIELDS:
-                        ad_metrics[f"{channel}_{field}"] = bucket.get(field)
-                    ad_metrics[f"{channel}_roi"] = round_roi(bucket.get("gmv"), bucket.get("spend"))
+                ad_metrics, channel_status = _daily_item_ad_metrics(
+                    am,
+                    ad_totals_by_day[dt]["coverage"],
+                    set(ad_totals_by_day[dt].get("unmapped_channels") or ()),
+                )
                 confirmed_empty = (iid, dt) in flow_empty and fm is None
                 search_uv = 0.0 if confirmed_empty else (fm or {}).get("uv")
                 search_pay = 0.0 if confirmed_empty else (fm or {}).get("payByrCnt")
@@ -547,6 +1261,7 @@ def get_watched_daily(
         or (d not in settled_ad)
         or any((iid, d) not in settled_flow for iid in watched_iids_list)
     ]
+    _apply_daily_supplements(conn, active_shop, board)
 
     return {
         "shop": active_shop,
@@ -1459,6 +2174,8 @@ def get_watched_campaigns(
             snap_all = hourly_snap_data.get(ts, {})
             slot_ambiguous = ambiguous | _bq._ambiguous_campaign_ids(snap_all)
             observed = hourly_observed[ts]
+            prev_observed = hourly_observed.get(prev_ts)
+            regressed = _bq._observation_regressed(observed, prev_observed)
             membership = {
                 key: effective_items(target_hourly_date, key, row["observed_at"] or observed, slot_ambiguous)
                 for key, row in snap_all.items()
@@ -1469,7 +2186,6 @@ def get_watched_campaigns(
             delta_unallocated = cum_unallocated or (bool(prev_ts) and any(
                 membership.get(key) != previous_membership.get(key) for key in slot_cids
             ))
-            prev_observed = hourly_observed.get(prev_ts)
             window = _bq._snapshot_window(target_hourly_date, ts, observed, prev_observed, prev_ts)
             hr_budgets = hourly_budget_map.get(hour_label, {})
             slot_camps = []
@@ -1509,7 +2225,8 @@ def get_watched_campaigns(
                     sums["attributed_orders"] = sums.pop("orders")
                     result[name] = {"day_budget": budget_total, **sums, **ratios}
                 item_hourly.append(result)
-            prev_ts, prev_map, previous_membership = ts, cur_map, membership
+            if not regressed:
+                prev_ts, prev_map, previous_membership = ts, cur_map, membership
 
         items_out.append(
             {

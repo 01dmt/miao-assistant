@@ -29,6 +29,47 @@
     hourlyPaidHour: "",
     dailyPaidDate: "",
     dailyRangeDays: "14",
+    supplementsItems: [],
+    supplementsWatched: [],
+    supplementsCandidates: [],
+    supplementsShop: "",
+    supplementsLookupSeq: 0,
+    supplementsLookupInput: "",
+    supplementsImportInput: "",
+    supplementsChannelEditKey: "",
+    supplementsChannelDraft: {},
+    supplementsLookup: {
+      seq: 0,
+      shop: "",
+      orderId: "",
+      items: [],
+      status: "idle",
+      error: "",
+      notice: "",
+      submitting: false,
+      drafts: {},
+      source: "live",
+    },
+    supplementsBatch: {
+      seq: 0,
+      shop: "",
+      entries: [],
+      running: false,
+      stopped: false,
+      submitting: false,
+      total: 0,
+      done: 0,
+      currentOrderId: "",
+      error: "",
+      confirmError: "",
+      input: "",
+    },
+    supplementsBookmarkletSeq: 0,
+    supplementsBookmarklet: {
+      status: "idle",
+      value: "",
+      error: "",
+    },
     skuPreset: "live", // "live" | "1" | "7" | "15" | "30" | "custom"
     skuStart: "",
     skuEnd: "",
@@ -95,6 +136,15 @@
     reviewsReclassifying: false,
     reviewsPollTimer: null,
     reviewsLastKnownUnhandledNeg: null,
+    reviewAssetMode: "assets", // "assets" | "links" | "taxonomy"
+    reviewAssetView: "grid", // "grid" | "list"
+    reviewAssetFilters: {
+      product_id: "", style_id: "", display_form_id: "", link_id: "", used: "", copy: "", q: "",
+    },
+    reviewAssetData: null,
+    reviewAssetSeq: 0,
+    reviewAssetImporting: false,
+    reviewAssetExportFolder: "",
     reviewsExclusions: [],
     reviewsExclusionsShop: "",
     reviewsExclusionsLoaded: false,
@@ -148,10 +198,12 @@
   const TAB_TITLES = {
     watched: "关注商品 · 小时报",
     watched_daily: "关注商品 · 日报",
+    watched_supplements: "关注商品 · 补单登记",
     watched_sku: "关注商品 · SKU 销量",
     watched_title: "关注商品 · 标题与选词",
     watched_ads: "关注商品 · 投流",
     watched_reviews: "关注商品 · 评价",
+    review_assets: "素材管理 · 买家秀",
     ab_test: "A/B测试 · 改动效果对比与复盘",
     sync: "采集中心 · 自定义任务与能力边界",
     auth: "账号与连接",
@@ -448,13 +500,62 @@
       ads = paid.spend === null || paid.attributedAmount === null ? "字段缺失" : "日结";
     }
     const hasNegativeRevision = channels.some((channel) => channel.spend < 0 || channel.attributed < 0);
+    const supplementCount = supplementCountOf(m.supplement_count ?? row.supplement_count);
     return [
       row.snapshot_time ? `快照 ${shortTs(row.snapshot_time)}` : null,
       `商品 ${item ? "日结" : "缺数据"}`,
       `推广 ${ads}`,
       `搜索 ${search ? "日结" : "缺数据"}`,
+      supplementCount ? `已扣补单 ${supplementCount} 笔` : null,
       hasNegativeRevision ? "推广含负值" : null,
     ].filter(Boolean).join(" · ");
+  }
+
+  const SUPPLEMENT_CHANNELS = [
+    { key: "ztc", label: "直通车" },
+    { key: "search", label: "搜索" },
+    { key: "none", label: "未指定" },
+  ];
+  const SUPPLEMENT_CHANNEL_RULE = "补单扣除口径：商品成交金额、支付件数、支付人数、访客按登记各扣一次；同日同品同买家合并后按组只扣 1 笔（含直通车直接成交笔数、归因订单及搜索买家/访客），直通车另扣归因金额并保留点击花费；搜索按应扣买家/访客扣搜索买家与访客。费比 = 推广花费 ÷ 扣减后商品成交金额，转化率按扣减后的分子/分母计算。";
+  const SUPPLEMENT_DEDUCT_HINT = "已按补单登记扣除商品成交金额、支付件数、支付人数、访客各一次；同日同品同买家合并后按组只扣 1 笔：直通车扣直接成交笔数、归因金额、归因订单（保留点击花费），搜索按应扣买家/访客扣搜索买家与访客；费比=推广花费÷扣减后商品成交金额，转化率按扣减后口径计算";
+
+  function normalizeSupplementChannel(value) {
+    const key = String(value ?? "").trim().toLowerCase();
+    return key === "ztc" || key === "search" ? key : "none";
+  }
+
+  function supplementChannelLabel(value) {
+    const key = normalizeSupplementChannel(value);
+    const found = SUPPLEMENT_CHANNELS.find((channel) => channel.key === key);
+    return found ? found.label : "未指定";
+  }
+
+  function supplementCountOf(value) {
+    if (!isNum(value)) return 0;
+    const count = Math.trunc(Number(value));
+    return count > 0 ? count : 0;
+  }
+
+  function supplementDeductTitle(count) {
+    return `本行已按补单登记扣除 ${supplementCountOf(count)} 笔：商品成交金额、支付件数、支付人数、访客各扣一次；同日同品同买家合并后按组只扣 1 笔：直通车扣直接成交笔数、归因金额、归因订单（保留点击花费），搜索按应扣买家/访客扣搜索买家与访客；费比=推广花费÷扣减后商品成交金额，转化率按扣减后口径计算`;
+  }
+
+  function supplementFollowupTitle(count) {
+    return `同买家追加购买：已扣金额/件数，不额外增加下单数（${supplementCountOf(count)} 笔追加原单）`;
+  }
+
+  function renderSupplementDeductHint(count, followupCount = 0) {
+    const n = supplementCountOf(count);
+    const f = supplementCountOf(followupCount);
+    if (!n && !f) return "";
+    const parts = [];
+    if (n) {
+      parts.push(`<span class="badge amber supplement-deduct-badge" title="${esc(supplementDeductTitle(n))}">已扣补单 ${n} 笔</span>`);
+    }
+    if (f) {
+      parts.push(`<span class="badge amber supplement-followup-badge" title="${esc(supplementFollowupTitle(f))}">同买家追加购买已扣金额/件数 ${f} 笔，不额外增加下单数</span>`);
+    }
+    return parts.join("");
   }
 
   async function parseApiResponse(res) {
@@ -744,10 +845,17 @@
 
   document.addEventListener("click", () => { if (_closeActiveCal) _closeActiveCal(); });
   document.addEventListener("keydown", (e) => { if (e.key === "Escape" && _closeActiveCal) _closeActiveCal(); });
+  const stopSupplementTasksOnPageLeave = () => stopSupplementLookupTasks();
+  globalThis.window?.addEventListener?.("pagehide", stopSupplementTasksOnPageLeave);
+  globalThis.window?.addEventListener?.("beforeunload", stopSupplementTasksOnPageLeave);
 
   function switchToTab(tabName, scrollToId = "") {
     state.tab = tabName;
-    $("mainNav")?.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.tab === tabName));
+    $("mainNav")?.querySelectorAll(".nav-item").forEach((b) => {
+      const matched = b.dataset.tab === tabName;
+      b.classList.toggle("active", matched);
+      if (matched) b.closest(".nav-group")?.classList.add("open");
+    });
     const p = renderActiveTab();
     if (scrollToId) {
       Promise.resolve(p).then(() => {
@@ -940,7 +1048,7 @@
       "直通车花费", "直通车ROI", "直通车PPC", "直通车点击", "直通车成交", "直通车转化率", "直通车加购", "直通车加购率", "直通车收藏", "直通车收藏率",
       "人群花费", "人群ROI", "人群PPC", "人群点击", "人群成交", "人群转化率", "人群加购", "人群加购率", "人群收藏", "人群收藏率",
       "全站花费", "全站ROI", "全站PPC", "全站点击", "全站成交", "全站转化率", "全站加购", "全站加购率", "全站收藏", "全站收藏率",
-      "商品 ID", "付费合计", "归因成交", "数据来源",
+      "商品 ID", "补单扣除笔数", "付费合计", "归因成交", "数据来源",
     ];
     const integer = (v) => (isNum(v) ? Math.round(Number(v)) : "");
     const amount = (v) => (isNum(v) ? Number(v).toFixed(2) : "");
@@ -1004,6 +1112,7 @@
           integer(m.site_collects),
           rate(m.site_collects, m.site_clicks),
           itemId,
+          supplementCountOf(m.supplement_count ?? r.supplement_count) || "",
           amount(spend),
           amount(attributedAmount),
           r.sourceLabel,
@@ -2293,6 +2402,9 @@
       }
     }
     const displayRows = [...linkRows].reverse();
+    const supplementTotal = linkRows.reduce(
+      (sum, r) => sum + supplementCountOf(r.metrics?.supplement_count ?? r.supplement_count), 0,
+    );
     const paidRow = linkRows.find((r) => r.date === state.dailyPaidDate)
       || displayRows.find((r) => !r.missing) || displayRows[0];
     state.dailyPaidDate = paidRow?.date || "";
@@ -2332,8 +2444,9 @@
           <div class="item-head">
             ${activeLink?.pict_url ? `<img class="item-thumb item-thumb-lg" src="${esc(activeLink.pict_url)}" referrerpolicy="no-referrer" alt="" />` : ""}
             <div>
-              <div class="card-title">关注商品 · 日报经营表 <span class="badge blue">正式日结</span></div>
+              <div class="card-title">关注商品 · 日报经营表 <span class="badge blue">正式日结</span>${supplementTotal ? `<span class="badge amber supplement-deduct-badge" title="${esc(SUPPLEMENT_DEDUCT_HINT)}">已扣补单 ${supplementTotal} 笔</span>` : ""}</div>
               <div class="card-sub">${activeLink ? `${activeLink.watched ? "★ 关注中 · " : ""}${activeLink.alias ? `[${esc(activeLink.alias)}] ` : ""}${esc(activeLink.title)}（${esc(activeLink.item_id)}）· 每日 09:00 自动抓取，若延迟 12:00 自动补抓` : "暂无关注商品往日日结数据"}</div>
+              ${supplementTotal ? `<div class="card-sub supplement-deduct-note">补单扣除已计入本表：商品成交金额、支付件数、支付人数、访客各扣一次；同日同品同买家合并后按组只扣 1 笔（直通车扣直接成交笔数、归因金额、归因订单并保留点击花费，搜索按应扣买家/访客扣搜索买家与访客）；费比=推广花费÷扣减后商品成交金额，转化率按扣减后口径计算。</div>` : ""}
             </div>
           </div>
           <div class="toolbar">
@@ -2362,12 +2475,12 @@
               <th class="num col-rate">总退款率</th>
               <th class="num">访客</th>
               <th class="num col-group-start">支付件数</th>
-              <th class="num">支付人数</th><th class="num col-rate">支付率</th>
+              <th class="num">支付人数</th><th class="num col-rate" title="支付率 = 补单扣减后支付人数 ÷ 补单扣减后访客">支付率</th>
               <th class="num col-group-start">加购</th><th class="num col-rate">加购率</th>
               <th class="num col-group-start">收藏</th><th class="num col-rate">收藏率</th>
               <th class="num col-group-start">搜索访客<span class="sub-code">商品及其他/引导</span></th>
-              <th class="num">搜索成交</th><th class="num col-rate">搜索转化率</th>
-              <th class="num col-group-start">费比</th>
+              <th class="num">搜索成交</th><th class="num col-rate" title="搜索转化率 = 补单扣减后搜索成交 ÷ 补单扣减后搜索访客">搜索转化率</th>
+              <th class="num col-group-start" title="费比 = 推广花费 ÷ 补单扣减后商品成交金额；直通车补单保留点击花费">费比</th>
               <th class="num">ROI</th>
             </tr></thead>
             <tbody>
@@ -2375,7 +2488,7 @@
                 const m = r.metrics || {};
                 const { feeRatio, roi } = r.paid;
                 return `<tr>
-                  <td title="${esc(r.sourceLabel)}"><strong>${esc(r.date)}</strong></td>
+                  <td title="${esc(r.sourceLabel)}"><strong>${esc(r.date)}</strong>${renderSupplementDeductHint(m.supplement_count ?? r.supplement_count)}</td>
                   <td class="num col-group-start"><strong>${fmtCny(m.pay_amt, 2)}</strong></td>
                   <td class="num">${fmtCny(m.refund_amt, 2)}</td>
                   <td class="num">${fmtCny(m.pay_refund_amt, 2)}</td>
@@ -2405,6 +2518,7 @@
               <div class="card-title">付费统计 · ${esc(paidRow?.date || "—")} <span class="badge blue">正式日结</span></div>
               <div class="card-sub" style="margin-top:3px;">直通车 · 人群推广 · 全站推广（万相台口径 · 直接成交笔数 · 点击下方任意日期行切换）</div>
               <div class="card-sub" style="margin-top:2px;">付费合计 <strong>${fmtCny(totalPaidSpend, 2)}</strong> ｜ 归因成交 <strong>${fmtCny(attributedAmount, 2)}</strong> ｜ 单品成交 <strong>${fmtCny(linkPayAmt, 2)}</strong></div>
+              ${supplementTotal ? `<div class="card-sub" style="margin-top:2px;">补单扣除：商品成交金额/件数/买家/访客各扣一次；同日同品同买家合并后按组只扣 1 笔（直通车扣直接成交笔数、归因金额、归因订单（保留点击花费）或搜索买家/访客）；费比=推广花费÷扣减后商品成交金额，转化率按扣减后口径计算。</div>` : ""}
             </div>
             <div class="paid-header-metrics">
               <div class="mini-kpi">
@@ -2423,8 +2537,8 @@
             <table>
               <thead><tr>
                 <th>日期</th>
-                <th class="num">直通车花费</th><th class="num">直通车ROI</th><th class="num">直通车PPC</th><th class="num">直通车点击</th>
-                <th class="num">直通车成交</th><th class="num">直通车转化率</th>
+                <th class="num">直通车花费</th><th class="num" title="直通车 ROI = 补单扣减后直通车归因成交金额 ÷ 直通车花费（点击花费保留）">直通车ROI</th><th class="num">直通车PPC</th><th class="num">直通车点击</th>
+                <th class="num" title="直通车直接成交笔数：同日同品同买家合并后按组只扣 1 笔，不按原单逐笔扣">直通车成交</th><th class="num" title="直通车转化率 = 补单扣减后直通车直接成交笔数 ÷ 点击（点击花费保留）">直通车转化率</th>
                 <th class="num">直通车加购</th><th class="num">直通车加购率</th>
                 <th class="num">直通车收藏</th><th class="num">直通车收藏率</th>
                 <th class="num">人群花费</th><th class="num">人群ROI</th><th class="num">人群PPC</th><th class="num">人群点击</th>
@@ -2540,6 +2654,3564 @@
     }));
   }
 
+  function beijingNowMinute() {
+    const now = new Date().toLocaleString("sv-SE", { timeZone: "Asia/Shanghai" });
+    return String(now).slice(0, 16).replace(" ", "T");
+  }
+
+  function normalizeSupplementPaidAt(value) {
+    const raw = String(value ?? "").trim().replace(" ", "T").slice(0, 16);
+    return /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(raw) ? raw : "";
+  }
+
+  function readSupplementForm() {
+    const itemId = String($("supplementItemId")?.value ?? "").trim();
+    const orderId = String($("supplementOrderId")?.value ?? "").trim();
+    const paidAt = normalizeSupplementPaidAt($("supplementPaidAt")?.value);
+    const channel = normalizeSupplementChannel($("supplementChannel")?.value);
+    const amountRaw = String($("supplementAmount")?.value ?? "").trim();
+    const unitsRaw = String($("supplementUnits")?.value ?? "").trim();
+    const buyersRaw = String($("supplementBuyers")?.value ?? "").trim();
+    const uvRaw = String($("supplementUv")?.value ?? "").trim();
+    const errors = [];
+    if (!itemId) errors.push("请填写商品 ID");
+    if (!orderId) errors.push("请填写订单号");
+    if (!paidAt) errors.push("支付时间格式应为 YYYY-MM-DDTHH:mm（北京时间）");
+    const amount = Number(amountRaw);
+    if (!amountRaw || !Number.isFinite(amount) || amount < 0) errors.push("成交金额需为不小于 0 的数字");
+    const units = Number(unitsRaw);
+    if (!unitsRaw || !Number.isInteger(units) || units < 1) errors.push("件数需为正整数");
+    const buyers = Number(buyersRaw);
+    if (!buyersRaw || !Number.isInteger(buyers) || buyers < 0 || buyers > 1) errors.push("应扣买家数需为 0 或 1");
+    const uv = Number(uvRaw);
+    if (!uvRaw || !Number.isInteger(uv) || uv < 0 || uv > 1) errors.push("应扣访客数需为 0 或 1");
+    return {
+      errors,
+      record: { item_id: itemId, order_id: orderId, paid_at: paidAt, amount, units, buyers, uv, channel },
+    };
+  }
+
+  function resolveSupplementShop(shop = "") {
+    return String(shop || state.shop || state.supplementsShop || "").trim();
+  }
+
+  async function addSupplementRecord(record, shop = "", options = {}) {
+    const effectiveShop = resolveSupplementShop(shop);
+    if (!effectiveShop) throw new Error("当前没有可用店铺，无法登记补单");
+    const payload = {
+      action: "add",
+      shop: effectiveShop,
+      item_id: String(record.item_id ?? ""),
+      order_id: String(record.order_id ?? ""),
+      paid_at: normalizeSupplementPaidAt(record.paid_at),
+      amount: Number(record.amount),
+      units: Number(record.units),
+      buyers: Number(record.buyers),
+      uv: Number(record.uv),
+      channel: normalizeSupplementChannel(record.channel),
+    };
+    const data = await postJson("/api/supplements", payload);
+    const items = Array.isArray(data?.items)
+      ? data.items
+      : [...(state.supplementsItems || []), payload];
+    if (options?.applyState !== false) state.supplementsItems = items;
+    if (options?.repaint !== false) {
+      paintWatchedSupplements(items, state.supplementsWatched || [], effectiveShop);
+    }
+    return data;
+  }
+
+  async function addSupplementGroup(record, shop = "", options = {}) {
+    const effectiveShop = resolveSupplementShop(shop);
+    if (!effectiveShop) throw new Error("当前没有可用店铺，无法登记补单");
+    const orders = (Array.isArray(record?.orders) ? record.orders : []).map((order) => ({
+      order_id: String(order?.order_id ?? ""),
+      paid_at: normalizeSupplementPaidAt(order?.paid_at),
+      amount: Number(order?.amount),
+      units: Number(order?.units),
+    })).sort((a, b) => (
+      a.paid_at.localeCompare(b.paid_at) || a.order_id.localeCompare(b.order_id)
+    ));
+    const payload = {
+      action: "add_group",
+      shop: effectiveShop,
+      item_id: String(record?.item_id ?? ""),
+      channel: normalizeSupplementChannel(record?.channel),
+      buyers: Number(record?.buyers),
+      uv: Number(record?.uv),
+      orders,
+    };
+    const data = await postJson("/api/supplements", payload);
+    const items = Array.isArray(data?.items) ? data.items : null;
+    if (items && options?.applyState !== false) state.supplementsItems = items;
+    if (options?.repaint !== false && items) {
+      paintWatchedSupplements(items, state.supplementsWatched || [], effectiveShop);
+    }
+    return data;
+  }
+
+  async function appendSupplementGroup(record, shop = "", options = {}) {
+    const effectiveShop = resolveSupplementShop(shop);
+    if (!effectiveShop) throw new Error("当前没有可用店铺，无法追加合并订单");
+    const orders = (Array.isArray(record?.orders) ? record.orders : []).map((order) => ({
+      order_id: String(order?.order_id ?? ""),
+      paid_at: normalizeSupplementPaidAt(order?.paid_at),
+      amount: Number(order?.amount),
+      units: Number(order?.units),
+    })).sort((a, b) => (
+      a.paid_at.localeCompare(b.paid_at) || a.order_id.localeCompare(b.order_id)
+    ));
+    // append_group 只传锚点与新增原单；渠道、买家、访客由后端继承，且绝不发送 buyer_tag。
+    const payload = {
+      action: "append_group",
+      shop: effectiveShop,
+      item_id: String(record?.item_id ?? ""),
+      anchor_order_id: String(record?.anchor_order_id ?? ""),
+      orders,
+    };
+    const data = await postJson("/api/supplements", payload);
+    const items = Array.isArray(data?.items) ? data.items : null;
+    if (items && options?.applyState !== false) state.supplementsItems = items;
+    if (options?.repaint !== false && items) {
+      paintWatchedSupplements(items, state.supplementsWatched || [], effectiveShop);
+    }
+    return data;
+  }
+
+  async function setSupplementChannel(itemId, orderId, channel, shop = "", options = {}) {
+    const effectiveShop = resolveSupplementShop(shop);
+    if (!effectiveShop) throw new Error("当前没有可用店铺，无法修改成交渠道");
+    const payload = {
+      action: "set_channel",
+      shop: effectiveShop,
+      item_id: String(itemId ?? ""),
+      order_id: String(orderId ?? ""),
+      channel: normalizeSupplementChannel(channel),
+    };
+    const data = await postJson("/api/supplements", payload);
+    const stillCurrent = () => (
+      resolveSupplementShop() === effectiveShop
+      && (typeof options?.stillCurrent !== "function" || options.stillCurrent())
+    );
+    if (!stillCurrent()) return data;
+    const targetRecord = supplementRecordOf(payload.shop, payload.item_id, payload.order_id);
+    const targetGroupId = String(targetRecord?.group_id ?? "").trim();
+    const items = Array.isArray(data?.items)
+      ? data.items
+      : (state.supplementsItems || []).map((rec) => (
+        String(rec.shop ?? "") === payload.shop
+        && String(rec.item_id ?? "") === payload.item_id
+        && (
+          String(rec.order_id ?? "") === payload.order_id
+          || (targetGroupId && String(rec.group_id ?? "").trim() === targetGroupId)
+        )
+          ? { ...rec, channel: payload.channel }
+          : rec
+      ));
+    state.supplementsItems = items;
+    if (options?.repaint !== false) {
+      paintWatchedSupplements(items, state.supplementsWatched || [], effectiveShop);
+    }
+    return data;
+  }
+
+  async function removeSupplementRecord(itemId, orderId, shop = "") {
+    const effectiveShop = resolveSupplementShop(shop);
+    if (!effectiveShop) throw new Error("当前没有可用店铺，无法删除补单");
+    const payload = {
+      action: "remove",
+      shop: effectiveShop,
+      item_id: String(itemId ?? ""),
+      order_id: String(orderId ?? ""),
+    };
+    const data = await postJson("/api/supplements", payload);
+    const targetRecord = supplementRecordOf(payload.shop, payload.item_id, payload.order_id);
+    const targetGroupId = String(targetRecord?.group_id ?? "").trim();
+    const items = Array.isArray(data?.items)
+      ? data.items
+      : (state.supplementsItems || []).filter((rec) => !(
+        String(rec.shop ?? "") === payload.shop
+        && String(rec.item_id ?? "") === payload.item_id
+        && (
+          String(rec.order_id ?? "") === payload.order_id
+          || (targetGroupId && String(rec.group_id ?? "").trim() === targetGroupId)
+        )
+      ));
+    state.supplementsItems = items;
+    paintWatchedSupplements(items, state.supplementsWatched || [], effectiveShop);
+    return data;
+  }
+
+  function lookupNumberOrNull(value) {
+    if (value === null || value === undefined) return null;
+    if (typeof value === "boolean") return null;
+    if (typeof value === "string" && !value.trim()) return null;
+    const num = Number(value);
+    return Number.isFinite(num) ? num : null;
+  }
+
+  function normalizeSupplementLookupItems(rawItems) {
+    return (Array.isArray(rawItems) ? rawItems : [])
+      .filter((raw) => raw && typeof raw === "object" && !Array.isArray(raw))
+      .map((raw) => {
+        const itemId = raw.item_id === null || raw.item_id === undefined ? "" : String(raw.item_id).trim();
+        const title = raw.title === null || raw.title === undefined ? "" : String(raw.title);
+        const sku = raw.sku === null || raw.sku === undefined ? "" : String(raw.sku);
+        const paidRaw = raw.paid_at === null || raw.paid_at === undefined ? "" : String(raw.paid_at).trim();
+        // 只使用千牛返回的付款时间；缺失就是缺失，绝不用创建时间或当前时间代替。
+        const paidAt = paidRaw ? normalizeSupplementPaidAt(paidRaw) : "";
+        const amountValue = lookupNumberOrNull(raw.amount);
+        const amount = amountValue !== null && amountValue >= 0 ? amountValue : null;
+        const unitsValue = lookupNumberOrNull(raw.units);
+        const units = unitsValue !== null && Number.isInteger(unitsValue) && unitsValue >= 1 ? unitsValue : null;
+        return { itemId, title, sku, paidAt, amount, units };
+      });
+  }
+
+  function normalizeSupplementBuyerTag(data) {
+    if (!data || typeof data !== "object" || Array.isArray(data)) return "";
+    const raw = data.buyer_tag;
+    if (typeof raw !== "string") return "";
+    return raw.trim();
+  }
+
+  function supplementPublicLookupData(data) {
+    if (!data || typeof data !== "object" || Array.isArray(data)) return data;
+    const { buyer_tag: _buyerTag, ...rest } = data;
+    return rest;
+  }
+
+  const MAX_SUPPLEMENT_SNAPSHOT_BYTES = 1024 * 1024;
+
+  function normalizeSupplementLookupResponse(data, requestedShop, requestedOrder, label = "千牛") {
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+      throw new Error(`${label}返回格式异常`);
+    }
+    const respOrder = data.order_id === null || data.order_id === undefined ? "" : String(data.order_id).trim();
+    if (respOrder && respOrder !== requestedOrder) {
+      throw new Error(`${label}返回的订单号与查询不一致，已忽略本次结果`);
+    }
+    const respShop = data.shop === null || data.shop === undefined ? "" : String(data.shop).trim();
+    if (respShop && respShop !== requestedShop) {
+      throw new Error(`${label}返回的店铺与当前店铺不一致，已忽略本次结果`);
+    }
+    if (!Array.isArray(data.items)) {
+      throw new Error(`${label}返回缺少商品明细`);
+    }
+    return normalizeSupplementLookupItems(data.items);
+  }
+
+  function parseSupplementOrderIds(raw) {
+    const seen = new Set();
+    const orders = [];
+    String(raw ?? "").split(/\r\n|\r|\n/).forEach((line) => {
+      const orderId = line.trim();
+      if (!orderId || seen.has(orderId)) return;
+      seen.add(orderId);
+      orders.push(orderId);
+    });
+    return orders;
+  }
+
+  function createSupplementLookupEntry(orderId, shop, options = {}) {
+    return {
+      seq: options.seq ?? state.supplementsLookupSeq,
+      shop: shop || "",
+      orderId: String(orderId ?? ""),
+      items: [],
+      status: options.status || "pending",
+      error: options.error || "",
+      notice: options.notice || "",
+      submitting: false,
+      watchSubmitting: false,
+      watchErrors: {},
+      rowErrors: {},
+      // buyer_tag 只允许存在于本次批次的内存里，绝不写入 DOM/日志/本地存储/登记请求。
+      buyerTag: "",
+      drafts: {},
+      source: options.source || "live",
+      snapshotFileName: options.snapshotFileName || "",
+      snapshotCapturedAt: options.snapshotCapturedAt || "",
+    };
+  }
+
+  function createSupplementBatch(shop = "", options = {}) {
+    return {
+      seq: options.seq ?? state.supplementsLookupSeq,
+      shop: shop || "",
+      entries: [],
+      running: false,
+      stopped: false,
+      submitting: false,
+      total: 0,
+      done: 0,
+      currentOrderId: "",
+      error: options.error || "",
+      confirmError: "",
+      input: options.input ?? "",
+    };
+  }
+
+  function supplementShopStillMatches(expected) {
+    const target = String(expected || "").trim();
+    if (!target) return true;
+    const stateShop = String(state.shop || "").trim();
+    const supplementShop = String(state.supplementsShop || "").trim();
+    if (stateShop && stateShop !== target) return false;
+    if (supplementShop && supplementShop !== target) return false;
+    return (stateShop || supplementShop) === target;
+  }
+
+  function supplementRegisteredKey(shop, itemId, orderId) {
+    return `${String(shop ?? "")}|${String(itemId ?? "")}|${String(orderId ?? "")}`;
+  }
+
+  function supplementRegisteredKeySet(shop) {
+    const targetShop = String(shop ?? "");
+    const set = new Set();
+    (state.supplementsItems || []).forEach((rec) => {
+      const recShop = String(rec?.shop ?? targetShop);
+      if (targetShop && recShop && recShop !== targetShop) return;
+      const itemId = String(rec?.item_id ?? "").trim();
+      const orderId = String(rec?.order_id ?? "").trim();
+      if (!itemId || !orderId) return;
+      set.add(supplementRegisteredKey(recShop || targetShop, itemId, orderId));
+    });
+    return set;
+  }
+
+  function supplementWatchedIdSet() {
+    return new Set((state.supplementsWatched || [])
+      .map((item) => String(item?.item_id ?? "").trim())
+      .filter(Boolean));
+  }
+
+  function supplementRecordOf(shop, itemId, orderId) {
+    const targetShop = String(shop ?? "").trim();
+    return (state.supplementsItems || []).find((rec) => (
+      String(rec?.item_id ?? "").trim() === String(itemId ?? "").trim()
+      && String(rec?.order_id ?? "").trim() === String(orderId ?? "").trim()
+      && (!targetShop || String(rec?.shop ?? targetShop).trim() === targetShop)
+    )) || null;
+  }
+
+  function supplementBatchCounts(batch) {
+    const entries = Array.isArray(batch?.entries) ? batch.entries : [];
+    return {
+      total: entries.length,
+      done: entries.filter((entry) => ["ready", "empty", "error"].includes(entry.status)).length,
+      success: entries.filter((entry) => entry.status === "ready").length,
+      empty: entries.filter((entry) => entry.status === "empty").length,
+      failed: entries.filter((entry) => entry.status === "error").length,
+      loading: entries.find((entry) => entry.status === "loading") || null,
+      pending: entries.filter((entry) => entry.status === "pending").length,
+    };
+  }
+
+  function supplementBatchProgressText(batch) {
+    if (!batch || batch.error) return "";
+    const counts = supplementBatchCounts(batch);
+    if (!counts.total) return "";
+    if (batch.running && counts.total === 1 && batch.entries[0]?.source === "snapshot") {
+      return "正在解析本地 JSON 快照（非实时）…";
+    }
+    if (batch.running) {
+      const current = counts.loading?.orderId || batch.currentOrderId || "";
+      const index = Math.min(counts.done + 1, counts.total);
+      return `正在顺序查询第 ${index}/${counts.total} 单${current ? `（${current}）` : ""}…（成功 ${counts.success} · 无结果 ${counts.empty} · 失败 ${counts.failed}）`;
+    }
+    if (counts.done >= counts.total) {
+      return `查询完成 ${counts.total}/${counts.total} 单：成功 ${counts.success} · 无结果 ${counts.empty} · 失败 ${counts.failed}`;
+    }
+    return `已完成 ${counts.done}/${counts.total} 单：成功 ${counts.success} · 无结果 ${counts.empty} · 失败 ${counts.failed}`;
+  }
+
+  function supplementEntryStatusMeta(entry) {
+    switch (entry?.status) {
+      case "loading": return { label: "查询中", badge: "blue" };
+      case "ready": return { label: "成功", badge: "green" };
+      case "empty": return { label: "无结果", badge: "amber" };
+      case "error": return { label: "失败", badge: "red" };
+      case "pending": return { label: "待查询", badge: "" };
+      default: return { label: "未查询", badge: "" };
+    }
+  }
+
+  function batchStillCurrent(batch, seq) {
+    return Boolean(batch)
+      && state.supplementsBatch === batch
+      && batch.seq === seq
+      && state.supplementsLookupSeq === seq
+      && !batch.stopped
+      && supplementShopStillMatches(batch.shop);
+  }
+
+  function stopSupplementLookupTasks(options = {}) {
+    const clear = options.clear !== false;
+    const batch = state.supplementsBatch;
+    if (batch) {
+      batch.stopped = true;
+      batch.running = false;
+      batch.submitting = false;
+      batch.currentOrderId = "";
+      // 清理内存中的匿名买家标记，避免跨批次残留。
+      (batch.entries || []).forEach((entry) => { if (entry) entry.buyerTag = ""; });
+    }
+    state.supplementsLookupSeq = Number(state.supplementsLookupSeq || 0) + 1;
+    if (!clear) return;
+    const seq = state.supplementsLookupSeq;
+    const shop = resolveSupplementShop();
+    state.supplementsBatch = createSupplementBatch(shop, { seq });
+    state.supplementsLookup = createSupplementLookupEntry("", shop, { seq, status: "idle" });
+  }
+
+  function ensureSupplementBatchShop() {
+    const batch = state.supplementsBatch;
+    if (!batch || !Array.isArray(batch.entries) || !batch.entries.length) return false;
+    if (supplementShopStillMatches(batch.shop)) return false;
+    stopSupplementLookupTasks();
+    return true;
+  }
+
+  function handleStaleSupplementBatch(batch) {
+    if (state.supplementsBatch !== batch) return false;
+    if (!supplementShopStillMatches(batch.shop)) {
+      stopSupplementLookupTasks();
+      paintSupplementLookup();
+      return true;
+    }
+    return false;
+  }
+
+  function syncSupplementOrderInputs(value, options = {}) {
+    const text = String(value ?? "").trim();
+    const syncMain = options.syncMain !== false;
+    if (syncMain) state.supplementsLookupInput = text;
+    state.supplementsImportInput = text;
+    const main = $("supplementLookupOrderId");
+    if (main && syncMain) main.value = text;
+    const fallback = $("supplementImportOrderId");
+    if (fallback) fallback.value = text;
+    updateSupplementOrderCount(syncMain ? text : String(main?.value ?? ""));
+  }
+
+  function updateSupplementOrderCount(raw) {
+    const el = $("supplementOrderCount");
+    if (!el) return;
+    el.textContent = `共 ${parseSupplementOrderIds(raw).length} 单`;
+  }
+
+  function handleSupplementOrderInput(source) {
+    const importError = $("supplementImportError");
+    if (importError) importError.textContent = "";
+    const main = $("supplementLookupOrderId");
+    const fallback = $("supplementImportOrderId");
+    if (source === main) {
+      const raw = String(main?.value ?? "");
+      state.supplementsLookupInput = raw;
+      updateSupplementOrderCount(raw);
+      const orders = parseSupplementOrderIds(raw);
+      if (fallback) {
+        if (!orders.length) {
+          state.supplementsImportInput = "";
+          fallback.value = "";
+        } else if (orders.length === 1) {
+          state.supplementsImportInput = orders[0];
+          fallback.value = orders[0];
+        }
+      }
+      stopSupplementLookupTasks();
+      paintSupplementLookup();
+      return;
+    }
+    if (source === fallback) {
+      const value = String(fallback?.value ?? "").trim();
+      state.supplementsImportInput = value;
+      const orders = parseSupplementOrderIds(String(main?.value ?? ""));
+      if (main && orders.length <= 1) {
+        state.supplementsLookupInput = value;
+        main.value = value;
+        updateSupplementOrderCount(value);
+      }
+      stopSupplementLookupTasks();
+      paintSupplementLookup();
+      return;
+    }
+    const raw = String(source?.value ?? "");
+    state.supplementsLookupInput = raw;
+    updateSupplementOrderCount(raw);
+    stopSupplementLookupTasks();
+    paintSupplementLookup();
+  }
+
+  function parseSupplementRowKey(key) {
+    const match = String(key ?? "").match(/^(\d+)-(\d+)$/);
+    return match ? [Number(match[1]), Number(match[2])] : null;
+  }
+
+  function supplementDraftFor(entry, itemIndex) {
+    if (!entry.drafts || typeof entry.drafts !== "object") entry.drafts = {};
+    if (!entry.drafts[itemIndex] || typeof entry.drafts[itemIndex] !== "object") {
+      entry.drafts[itemIndex] = {};
+    }
+    return entry.drafts[itemIndex];
+  }
+
+  function supplementDraftValue(draft, field, fallback) {
+    return draft && Object.hasOwn(draft, field) ? String(draft[field] ?? "") : String(fallback ?? "");
+  }
+
+  function supplementImageUrl(value) {
+    const raw = String(value ?? "").trim();
+    if (!raw) return "";
+    if (/^https?:\/\//i.test(raw) || raw.startsWith("//") || raw.startsWith("/") || /^data:image\//i.test(raw)) {
+      return raw;
+    }
+    return "";
+  }
+
+  function supplementPictUrlMap() {
+    const map = new Map();
+    [state.supplementsWatched, state.supplementsCandidates].forEach((list) => {
+      (Array.isArray(list) ? list : []).forEach((item) => {
+        const itemId = String(item?.item_id ?? "").trim();
+        const url = supplementImageUrl(item?.pict_url ?? item?.pictUrl);
+        if (itemId && url && !map.has(itemId)) map.set(itemId, url);
+      });
+    });
+    return map;
+  }
+
+  const SUPPLEMENT_CHANNEL_ORDER = ["ztc", "search", "none"];
+
+  function renderSupplementChannelButtons(selected = "none", options = {}) {
+    const current = normalizeSupplementChannel(selected);
+    const rowKey = String(options.rowKey ?? "");
+    const key = String(options.key ?? "");
+    const target = String(options.target ?? "");
+    const scope = String(options.scope ?? "");
+    const groupKey = String(options.groupKey || rowKey || (key ? `${target}|${key}` : target));
+    const disabled = options.disabled ? " disabled" : "";
+    return `<div class="supplement-channel-group"${groupKey ? ` data-supplement-channel-group="${esc(groupKey)}"` : ""}${target ? ` data-supplement-channel-target="${esc(target)}"` : ""}${scope ? ` data-supplement-channel-scope="${esc(scope)}"` : ""}>${SUPPLEMENT_CHANNEL_ORDER.map((channelKey) => {
+      const label = supplementChannelLabel(channelKey);
+      const active = channelKey === current;
+      const attrs = [
+        "type=\"button\"",
+        `class="supplement-channel-btn${active ? " is-active" : ""}"`,
+        `data-supplement-channel-option="${channelKey}"`,
+        groupKey ? `data-supplement-channel-group="${esc(groupKey)}"` : "",
+        rowKey ? `data-supplement-channel-row="${esc(rowKey)}"` : "",
+        key ? `data-supplement-channel-key="${esc(key)}"` : "",
+        target ? `data-supplement-channel-target="${esc(target)}"` : "",
+        scope ? `data-supplement-channel-scope="${esc(scope)}"` : "",
+        `aria-pressed="${active ? "true" : "false"}"`,
+        disabled,
+      ].filter(Boolean).join(" ");
+      return `<button ${attrs}><span class="supplement-channel-check" aria-hidden="true">✓</span>${esc(label)}</button>`;
+    }).join("")}</div>`;
+  }
+
+  function isSupplementChannelActive(btn) {
+    if (!btn) return false;
+    const cls = String(btn.attrs?.class ?? "").split(/\s+/);
+    if (cls.includes("is-active")) return true;
+    if (btn.classList?.contains?.("is-active")) return true;
+    if (btn.attrs?.["aria-pressed"] === "true") return true;
+    if (typeof btn.getAttribute === "function" && btn.getAttribute("aria-pressed") === "true") return true;
+    return false;
+  }
+
+  function supplementSameBuyerGroups(batch) {
+    const entries = Array.isArray(batch) ? batch : (Array.isArray(batch?.entries) ? batch.entries : []);
+    const byTag = new Map();
+    entries.forEach((entry) => {
+      const tag = typeof entry?.buyerTag === "string" ? entry.buyerTag.trim() : "";
+      if (!tag) return;
+      if (!byTag.has(tag)) byTag.set(tag, []);
+      byTag.get(tag).push(entry);
+    });
+    const groups = [];
+    const orderGroup = new Map();
+    byTag.forEach((list) => {
+      const orderIds = [];
+      list.forEach((entry) => {
+        const orderId = String(entry?.orderId ?? "").trim();
+        if (orderId && !orderIds.includes(orderId)) orderIds.push(orderId);
+      });
+      if (orderIds.length < 2) return;
+      const index = groups.length + 1;
+      groups.push({ index, orderIds });
+      orderIds.forEach((orderId) => orderGroup.set(orderId, index));
+    });
+    return { groups, orderGroup };
+  }
+
+  function supplementBuyerTagOf(entry) {
+    return typeof entry?.buyerTag === "string" ? entry.buyerTag.trim() : "";
+  }
+
+  function supplementBatchBuyerStats(batch) {
+    const entries = Array.isArray(batch?.entries) ? batch.entries : [];
+    const ctx = supplementRenderContext(batch);
+    const merge = ctx.mergeGroups;
+    const buyerTags = new Set();
+    const unidentifiedOrderIds = new Set();
+    const originalOrderIds = new Set();
+    let detailCount = 0;
+    entries.forEach((entry, entryIndex) => {
+      if (!entry || entry.status !== "ready" || !Array.isArray(entry.items) || !entry.items.length) return;
+      const orderId = String(entry.orderId ?? "").trim() || `#${entryIndex}`;
+      entry.items.forEach((item, itemIndex) => {
+        const key = `${entryIndex}-${itemIndex}`;
+        const group = merge.groupByEntryItem.get(key);
+        if (group && (group.leader.entryIndex !== entryIndex || group.leader.itemIndex !== itemIndex)) return;
+        detailCount += 1;
+      });
+      const tag = supplementBuyerTagOf(entry);
+      if (tag) buyerTags.add(tag);
+      else unidentifiedOrderIds.add(orderId);
+      originalOrderIds.add(orderId);
+    });
+    return {
+      buyerCount: buyerTags.size,
+      unidentifiedCount: unidentifiedOrderIds.size,
+      originalCount: originalOrderIds.size,
+      detailCount,
+    };
+  }
+
+  function supplementMergeGroups(batch) {
+    const empty = { groups: [], groupByKey: new Map(), groupByEntryItem: new Map() };
+    if (!batch || batch.running) return empty;
+    const entries = Array.isArray(batch.entries) ? batch.entries : [];
+    if (!entries.length) return empty;
+    if (entries.some((entry) => !entry || entry.status === "pending" || entry.status === "loading")) return empty;
+    const buckets = new Map();
+    entries.forEach((entry, entryIndex) => {
+      if (!entry || entry.status !== "ready" || !Array.isArray(entry.items)) return;
+      if (entry.source && entry.source !== "live") return;
+      const tag = typeof entry.buyerTag === "string" ? entry.buyerTag.trim() : "";
+      if (!tag) return;
+      const shop = String(entry.shop || batch.shop || "").trim();
+      entry.items.forEach((item, itemIndex) => {
+        const itemId = String(item?.itemId ?? "").trim();
+        const paidAt = normalizeSupplementPaidAt(item?.paidAt || "");
+        const date = paidAt.slice(0, 10);
+        if (!itemId || !date) return;
+        // 买家标记只作为本次内存分桶键，绝不写入 DOM、日志、存储或请求。
+        const bucketKey = JSON.stringify([shop, itemId, date, tag]);
+        if (!buckets.has(bucketKey)) buckets.set(bucketKey, []);
+        buckets.get(bucketKey).push({
+          entry,
+          entryIndex,
+          item,
+          itemIndex,
+          orderId: String(entry.orderId ?? "").trim(),
+          itemId,
+          paidAt,
+          date,
+          shop,
+        });
+      });
+    });
+    const groups = [];
+    buckets.forEach((members) => {
+      const distinctOrders = new Set(members.map((member) => member.orderId).filter(Boolean));
+      if (distinctOrders.size < 2) return;
+      members.sort((a, b) => (
+        a.paidAt.localeCompare(b.paidAt)
+        || a.orderId.localeCompare(b.orderId)
+        || a.entryIndex - b.entryIndex
+        || a.itemIndex - b.itemIndex
+      ));
+      const leader = members[0];
+      groups.push({
+        key: `${leader.entryIndex}-${leader.itemIndex}`,
+        shop: leader.shop,
+        itemId: leader.itemId,
+        date: leader.date,
+        members,
+        leader,
+        orderIds: members.map((member) => member.orderId).filter(Boolean),
+      });
+    });
+    groups.sort((a, b) => (
+      a.leader.entryIndex - b.leader.entryIndex
+      || a.leader.itemIndex - b.leader.itemIndex
+    ));
+    const groupByKey = new Map();
+    const groupByEntryItem = new Map();
+    groups.forEach((group) => {
+      groupByKey.set(group.key, group);
+      group.members.forEach((member) => {
+        groupByEntryItem.set(`${member.entryIndex}-${member.itemIndex}`, group);
+      });
+    });
+    return { groups, groupByKey, groupByEntryItem };
+  }
+
+  function supplementGroupState(group, ctx) {
+    const members = (group?.members || []).map((member) => {
+      const elig = supplementRowEligibility(member.entry, member.item, ctx);
+      return { ...member, elig, registered: elig.registered, watched: elig.watched, eligible: elig.eligible };
+    });
+    const registeredMembers = members.filter((member) => member.registered);
+    const newMembers = members.filter((member) => member.eligible);
+    const watched = members.length > 0 && members.every((member) => member.watched);
+    const allRegistered = members.length > 0 && registeredMembers.length === members.length;
+    const mixed = registeredMembers.length > 0 && newMembers.length > 0;
+    const registeredUnits = new Map();
+    registeredMembers.forEach((member) => {
+      const recShop = String(member.shop || group?.shop || ctx?.effectiveShop || "");
+      const record = supplementRecordOf(recShop, member.itemId, member.orderId);
+      const groupId = String(record?.group_id ?? "").trim();
+      const unitKey = groupId ? `group:${groupId}` : `order:${member.orderId}`;
+      if (!registeredUnits.has(unitKey)) registeredUnits.set(unitKey, { members: [], records: [] });
+      const unit = registeredUnits.get(unitKey);
+      unit.members.push(member);
+      if (record) unit.records.push(record);
+    });
+    const conflict = registeredUnits.size > 1 && newMembers.length > 0;
+    const anchorUnit = registeredUnits.size === 1 ? [...registeredUnits.values()][0] : null;
+    const anchorMember = anchorUnit
+      ? (anchorUnit.members.find((member) => {
+        const recShop = String(member.shop || group?.shop || ctx?.effectiveShop || "");
+        return String(supplementRecordOf(recShop, member.itemId, member.orderId)?.group_id ?? "").trim();
+      }) || anchorUnit.members[0])
+      : null;
+    const anchorRecord = anchorMember
+      ? supplementRecordOf(
+        String(anchorMember.shop || group?.shop || ctx?.effectiveShop || ""),
+        anchorMember.itemId,
+        anchorMember.orderId,
+      )
+      : null;
+    const inheritedBuyers = anchorUnit
+      ? anchorUnit.records.reduce((max, record) => Math.max(max, Number(record?.buyers) || 0), 0)
+      : 0;
+    const inheritedUv = anchorUnit
+      ? anchorUnit.records.reduce((max, record) => Math.max(max, Number(record?.uv) || 0), 0)
+      : 0;
+    const inheritedChannel = normalizeSupplementChannel(anchorRecord?.channel);
+    const selectable = Boolean(ctx?.canWrite)
+      && !ctx?.submitting
+      && watched
+      && newMembers.length > 0
+      && !conflict;
+    return {
+      members,
+      registeredMembers,
+      newMembers,
+      watched,
+      allRegistered,
+      mixed,
+      conflict,
+      registeredUnitCount: registeredUnits.size,
+      anchorMember,
+      anchorRecord,
+      inheritedBuyers,
+      inheritedUv,
+      inheritedChannel,
+      selectable,
+    };
+  }
+
+  function supplementGroupTotals(group, members = null) {
+    const target = Array.isArray(members) ? members : (group?.members || []);
+    let amount = 0;
+    let units = 0;
+    let amountMissing = 0;
+    let unitsMissing = 0;
+    target.forEach((member) => {
+      const draft = member.entry?.drafts?.[member.itemIndex] || {};
+      const amountRaw = String(supplementDraftValue(
+        draft, "amount", member.item?.amount == null ? "" : member.item.amount,
+      )).trim();
+      const amountNum = Number(amountRaw);
+      if (amountRaw === "" || !Number.isFinite(amountNum) || amountNum < 0) amountMissing += 1;
+      else amount += amountNum;
+      const unitsRaw = String(supplementDraftValue(
+        draft, "units", member.item?.units == null ? "" : member.item.units,
+      )).trim();
+      const unitsNum = Number(unitsRaw);
+      if (unitsRaw === "" || !Number.isInteger(unitsNum) || unitsNum < 1) unitsMissing += 1;
+      else units += unitsNum;
+    });
+    return { amount, units, amountMissing, unitsMissing, memberCount: target.length };
+  }
+
+  function captureLookupDrafts() {
+    const batch = state.supplementsBatch;
+    const preview = $("supplementLookupPreview");
+    if (!batch || !preview || !Array.isArray(batch.entries)) return;
+    batch.entries.forEach((entry, entryIndex) => {
+      if (!entry || !Array.isArray(entry.items)) return;
+      entry.items.forEach((item, itemIndex) => {
+        const key = `${entryIndex}-${itemIndex}`;
+        const draft = supplementDraftFor(entry, itemIndex);
+        const box = preview.querySelector(`#supplementRowSelect-${key}`);
+        if (box) draft.selected = Boolean(box.checked);
+        ["paid_at", "amount", "units", "buyers", "uv"].forEach((field) => {
+          const el = preview.querySelector(`#supplementDetail-${key}-${field}`);
+          if (el) draft[field] = String(el.value ?? "");
+        });
+        const group = preview.querySelector(`[data-supplement-channel-group="${key}"]`);
+        if (group && typeof group.querySelectorAll === "function") {
+          const buttons = [...(group.querySelectorAll("[data-supplement-channel-option]") || [])];
+          const active = buttons.find((btn) => isSupplementChannelActive(btn));
+          if (active) draft.channel = normalizeSupplementChannel(active.dataset?.supplementChannelOption);
+        }
+      });
+    });
+    preview.querySelectorAll("[data-supplement-group-field]").forEach((input) => {
+      const key = input.dataset?.supplementGroupKey || "";
+      const field = input.dataset?.supplementGroupField || "";
+      const pos = parseSupplementRowKey(key);
+      if (!pos || !field) return;
+      const [entryIndex, itemIndex] = pos;
+      const entry = batch.entries?.[entryIndex];
+      if (!entry?.items?.[itemIndex]) return;
+      supplementDraftFor(entry, itemIndex)[field] = String(input.value ?? "");
+    });
+  }
+
+  function supplementRenderContext(batch) {
+    const effectiveShop = resolveSupplementShop(batch?.shop || "");
+    const canWrite = Boolean(effectiveShop);
+    const shop = String(batch?.shop || effectiveShop);
+    return {
+      effectiveShop,
+      canWrite,
+      watchedIds: supplementWatchedIdSet(),
+      registeredKeys: supplementRegisteredKeySet(shop),
+      pictMap: supplementPictUrlMap(),
+      submitting: Boolean(batch?.submitting),
+      channelEditKey: String(state.supplementsChannelEditKey || ""),
+      channelDraft: state.supplementsChannelDraft || {},
+      buyerGroups: supplementSameBuyerGroups(batch),
+      mergeGroups: supplementMergeGroups(batch),
+    };
+  }
+
+  function supplementRowEligibility(entry, item, ctx) {
+    const itemId = String(item?.itemId ?? "").trim();
+    const lookupShop = String(entry?.shop || ctx?.effectiveShop || "");
+    const key = supplementRegisteredKey(lookupShop, itemId, entry?.orderId);
+    const effectiveKey = supplementRegisteredKey(ctx?.effectiveShop || lookupShop, itemId, entry?.orderId);
+    const registered = Boolean(itemId) && (
+      ctx?.registeredKeys?.has(key) || ctx?.registeredKeys?.has(effectiveKey)
+    );
+    const watched = Boolean(itemId) && Boolean(ctx?.watchedIds?.has(itemId));
+    const eligible = Boolean(ctx?.canWrite)
+      && entry?.status === "ready"
+      && Boolean(itemId)
+      && watched
+      && !registered
+      && !ctx?.submitting;
+    return { itemId, key, registered, watched, eligible };
+  }
+
+  function supplementSelectionSnapshot(batch) {
+    const entries = Array.isArray(batch?.entries) ? batch.entries : [];
+    const ctx = supplementRenderContext(batch);
+    const countCtx = { ...ctx, submitting: false };
+    const merge = ctx.mergeGroups;
+    const selected = [];
+    const buyerTags = new Set();
+    const unidentifiedOrderIds = new Set();
+    const originalOrderIds = new Set();
+    const snapshot = {
+      selected,
+      // 买家下单数、原单数、商品明细数必须分开统计。
+      buyerCount: 0,
+      unidentifiedCount: 0,
+      originalCount: 0,
+      detailCount: 0,
+      orderCount: 0,
+      rowCount: 0,
+      count: 0,
+      units: 0,
+      amount: 0,
+      amountMissing: 0,
+      channels: { none: 0, ztc: 0, search: 0 },
+    };
+    entries.forEach((entry, entryIndex) => {
+      if (!entry || entry.status !== "ready" || !Array.isArray(entry.items)) return;
+      entry.items.forEach((item, itemIndex) => {
+        const key = `${entryIndex}-${itemIndex}`;
+        const draft = entry.drafts?.[itemIndex] || {};
+        const group = merge.groupByEntryItem.get(key);
+        if (group) {
+          if (group.leader.entryIndex !== entryIndex || group.leader.itemIndex !== itemIndex) return;
+          if (!draft.selected) return;
+          const groupState = supplementGroupState(group, countCtx);
+          if (!groupState.selectable || !groupState.newMembers.length) return;
+          const leaderDraft = supplementDraftFor(group.leader.entry, group.leader.itemIndex);
+          const channel = groupState.mixed
+            ? groupState.inheritedChannel
+            : normalizeSupplementChannel(leaderDraft.channel);
+          selected.push({
+            kind: "group",
+            group,
+            members: groupState.newMembers,
+            entry: group.leader.entry,
+            entryIndex: group.leader.entryIndex,
+            item: group.leader.item,
+            itemIndex: group.leader.itemIndex,
+            draft: leaderDraft,
+            channel,
+            groupState,
+          });
+          snapshot.channels[channel] += 1;
+          const tag = supplementBuyerTagOf(group.members[0]?.entry);
+          groupState.newMembers.forEach((member) => {
+            const memberOrderId = String(member.orderId ?? "").trim();
+            if (memberOrderId) {
+              originalOrderIds.add(memberOrderId);
+              if (!tag) unidentifiedOrderIds.add(memberOrderId);
+            }
+            const memberDraft = member.entry?.drafts?.[member.itemIndex] || {};
+            const unitsRaw = String(supplementDraftValue(
+              memberDraft, "units", member.item?.units == null ? "" : member.item.units,
+            )).trim();
+            const units = Number(unitsRaw);
+            if (unitsRaw !== "" && Number.isFinite(units) && units > 0) snapshot.units += units;
+            const amountRaw = String(supplementDraftValue(
+              memberDraft, "amount", member.item?.amount == null ? "" : member.item.amount,
+            )).trim();
+            const amount = Number(amountRaw);
+            if (amountRaw !== "" && Number.isFinite(amount) && amount >= 0) snapshot.amount += amount;
+            else snapshot.amountMissing += 1;
+          });
+          if (tag) buyerTags.add(tag);
+          return;
+        }
+        if (!draft.selected) return;
+        const elig = supplementRowEligibility(entry, item, countCtx);
+        if (!elig.eligible) return;
+        const orderId = String(entry?.orderId ?? "").trim();
+        const tag = supplementBuyerTagOf(entry);
+        if (orderId) {
+          originalOrderIds.add(orderId);
+          if (!tag) unidentifiedOrderIds.add(orderId);
+        }
+        if (tag) buyerTags.add(tag);
+        selected.push({ kind: "single", entry, entryIndex, item, itemIndex, draft });
+        const unitsRaw = String(supplementDraftValue(draft, "units", item?.units == null ? "" : item.units)).trim();
+        const units = Number(unitsRaw);
+        if (unitsRaw !== "" && Number.isFinite(units) && units > 0) snapshot.units += units;
+        const amountRaw = String(supplementDraftValue(draft, "amount", item?.amount == null ? "" : item.amount)).trim();
+        const amount = Number(amountRaw);
+        if (amountRaw !== "" && Number.isFinite(amount) && amount >= 0) snapshot.amount += amount;
+        else snapshot.amountMissing += 1;
+        const channel = normalizeSupplementChannel(draft.channel);
+        snapshot.channels[channel] += 1;
+      });
+    });
+    snapshot.detailCount = selected.length;
+    snapshot.rowCount = snapshot.detailCount;
+    snapshot.originalCount = originalOrderIds.size;
+    snapshot.buyerCount = buyerTags.size;
+    snapshot.unidentifiedCount = unidentifiedOrderIds.size;
+    snapshot.orderCount = snapshot.buyerCount;
+    snapshot.count = snapshot.buyerCount;
+    return snapshot;
+  }
+
+  function countSupplementEligibleRows(batch) {
+    const ctx = supplementRenderContext(batch);
+    const countCtx = { ...ctx, submitting: false };
+    const merge = ctx.mergeGroups;
+    let count = 0;
+    (batch?.entries || []).forEach((entry, entryIndex) => {
+      if (!entry || entry.status !== "ready" || !Array.isArray(entry.items)) return;
+      entry.items.forEach((item, itemIndex) => {
+        const key = `${entryIndex}-${itemIndex}`;
+        const group = merge.groupByEntryItem.get(key);
+        if (group) {
+          if (group.leader.entryIndex !== entryIndex || group.leader.itemIndex !== itemIndex) return;
+          const groupState = supplementGroupState(group, countCtx);
+          if (groupState.selectable && groupState.newMembers.length) count += 1;
+          return;
+        }
+        if (supplementRowEligibility(entry, item, countCtx).eligible) count += 1;
+      });
+    });
+    return count;
+  }
+
+  function fmtSupplementUnits(value) {
+    if (!isNum(value)) return "0";
+    const num = Number(value);
+    return Number.isInteger(num) ? fmtInt(num) : fmtNum(num, 2);
+  }
+
+  function supplementBuyerCountText(buyerCount, unidentifiedCount, unit = "个买家下单") {
+    const buyers = supplementCountOf(buyerCount);
+    const unidentified = supplementCountOf(unidentifiedCount);
+    return `${buyers} ${unit}${unidentified ? `（另有 ${unidentified} 笔未识别）` : ""}`;
+  }
+
+  function updateSupplementSelectionSummary() {
+    const preview = $("supplementLookupPreview");
+    const batch = state.supplementsBatch;
+    if (!preview || !batch) return;
+    const snapshot = supplementSelectionSnapshot(batch);
+    const selectedEl = preview.querySelector("#supplementSelectedSummary");
+    if (selectedEl) {
+      selectedEl.textContent = `已选 ${supplementBuyerCountText(snapshot.buyerCount, snapshot.unidentifiedCount)} / ${snapshot.originalCount} 个原单 / ${snapshot.detailCount} 个商品明细 / ${fmtSupplementUnits(snapshot.units)} 件`;
+      selectedEl.setAttribute("data-supplement-order-count", String(snapshot.buyerCount));
+      selectedEl.setAttribute("data-supplement-buyer-count", String(snapshot.buyerCount));
+      selectedEl.setAttribute("data-supplement-unidentified-count", String(snapshot.unidentifiedCount));
+      selectedEl.setAttribute("data-supplement-original-count", String(snapshot.originalCount));
+      selectedEl.setAttribute("data-supplement-row-count", String(snapshot.detailCount));
+      selectedEl.setAttribute("data-supplement-detail-count", String(snapshot.detailCount));
+    }
+    const channelsEl = preview.querySelector("#supplementSelectedChannels");
+    if (channelsEl) {
+      channelsEl.textContent = SUPPLEMENT_CHANNEL_ORDER
+        .filter((channel) => snapshot.channels[channel] > 0)
+        .map((channel) => `${supplementChannelLabel(channel)} ${snapshot.channels[channel]} 个商品明细`)
+        .join(" · ");
+      channelsEl.setAttribute("title", "渠道按商品明细统计");
+      channelsEl.setAttribute("data-supplement-count-basis", "item");
+    }
+    const amountEl = preview.querySelector("#supplementSelectedAmount");
+    if (amountEl) {
+      if (snapshot.rowCount > 0 && snapshot.amountMissing > 0) {
+        amountEl.textContent = `—（${snapshot.amountMissing} 行缺金额）`;
+        amountEl.setAttribute("title", "存在缺金额商品行，未计算合计，避免误显示为 0");
+        amountEl.setAttribute("data-supplement-amount-missing", String(snapshot.amountMissing));
+      } else {
+        amountEl.textContent = fmtCny(snapshot.amount, 2);
+        amountEl.setAttribute("title", "");
+        amountEl.setAttribute("data-supplement-amount-missing", "0");
+      }
+    }
+    const confirmBtn = preview.querySelector("#supplementBatchConfirmBtn");
+    if (confirmBtn) {
+      confirmBtn.textContent = `确认登记所选 ${supplementBuyerCountText(snapshot.buyerCount, snapshot.unidentifiedCount)}`;
+      confirmBtn.disabled = !snapshot.rowCount
+        || Boolean(batch.submitting)
+        || !resolveSupplementShop(batch.shop);
+    }
+    const selectAll = preview.querySelector("#supplementSelectAll");
+    if (selectAll) {
+      const totalEligible = countSupplementEligibleRows(batch);
+      selectAll.checked = totalEligible > 0 && snapshot.rowCount === totalEligible;
+      selectAll.indeterminate = snapshot.rowCount > 0 && snapshot.rowCount < totalEligible;
+      selectAll.disabled = !totalEligible || Boolean(batch.submitting);
+    }
+  }
+
+  function updateSupplementGroupDisplay(batch, group) {
+    const preview = $("supplementLookupPreview");
+    if (!preview || !group) return;
+    const state = supplementGroupState(group, supplementRenderContext(batch));
+    const totals = supplementGroupTotals(group);
+    const newTotals = supplementGroupTotals(group, state.newMembers);
+    const displayTotals = state.mixed && !state.conflict ? newTotals : totals;
+    const row = preview.querySelector(`[data-supplement-group-key="${group.key}"]`);
+    if (row) {
+      if (typeof row.setAttribute === "function") {
+        row.setAttribute("data-supplement-group-amount", displayTotals.amountMissing ? "" : String(displayTotals.amount));
+        row.setAttribute("data-supplement-group-units", displayTotals.unitsMissing ? "" : String(displayTotals.units));
+        row.setAttribute("data-supplement-group-all-amount", totals.amountMissing ? "" : String(totals.amount));
+        row.setAttribute("data-supplement-group-all-units", totals.unitsMissing ? "" : String(totals.units));
+        row.setAttribute("data-supplement-group-new-amount", newTotals.amountMissing ? "" : String(newTotals.amount));
+        row.setAttribute("data-supplement-group-new-units", newTotals.unitsMissing ? "" : String(newTotals.units));
+      }
+      const amountEl = row.querySelector?.(".supplement-group-amount");
+      if (amountEl) amountEl.textContent = displayTotals.amountMissing ? "—" : fmtCny(displayTotals.amount, 2);
+      const unitsEl = row.querySelector?.(".supplement-group-units");
+      if (unitsEl) unitsEl.textContent = displayTotals.unitsMissing ? "—" : `${fmtInt(displayTotals.units)} 件`;
+      const hintEl = row.querySelector?.(".supplement-group-total-hint");
+      if (hintEl) {
+        hintEl.textContent = state.mixed && !state.conflict
+          ? `待追加 ${state.newMembers.length} 个原单合计 ${newTotals.amountMissing ? "—" : fmtCny(newTotals.amount, 2)}；含已登记 ${state.registeredMembers.length} 个原单合计 ${totals.amountMissing ? "—" : fmtCny(totals.amount, 2)}`
+          : `${group.members.length} 个原单合计`;
+      }
+    }
+    group.members.forEach((member) => {
+      const memberKey = `${member.entryIndex}-${member.itemIndex}`;
+      const memberRow = preview.querySelector(`[data-supplement-group-member="${memberKey}"]`);
+      if (!memberRow) return;
+      const draft = member.entry?.drafts?.[member.itemIndex] || {};
+      const amountValue = supplementDraftValue(draft, "amount", member.item?.amount == null ? "" : member.item.amount);
+      const amountNum = Number(amountValue);
+      const memberAmountEl = memberRow.querySelector?.(".supplement-group-member-amount");
+      if (memberAmountEl) {
+        memberAmountEl.textContent = String(amountValue).trim() !== "" && Number.isFinite(amountNum) && amountNum >= 0
+          ? fmtCny(amountNum, 2) : "—";
+      }
+      const unitsValue = supplementDraftValue(draft, "units", member.item?.units == null ? "" : member.item.units);
+      const unitsNum = Number(unitsValue);
+      const memberUnitsEl = memberRow.querySelector?.(".supplement-group-member-units");
+      if (memberUnitsEl) {
+        memberUnitsEl.textContent = String(unitsValue).trim() !== "" && Number.isInteger(unitsNum) && unitsNum >= 1
+          ? `${fmtInt(unitsNum)} 件` : "—";
+      }
+    });
+  }
+
+  function updateSupplementRowDisplay(batch, entry, itemIndex, draft) {
+    const preview = $("supplementLookupPreview");
+    if (!preview) return;
+    const entryIndex = (batch?.entries || []).indexOf(entry);
+    if (entryIndex < 0) return;
+    const group = supplementMergeGroups(batch).groupByEntryItem.get(`${entryIndex}-${itemIndex}`);
+    if (group) {
+      updateSupplementGroupDisplay(batch, group);
+      return;
+    }
+    const item = entry.items?.[itemIndex];
+    const row = preview.querySelector(`[data-supplement-row="${entryIndex}-${itemIndex}"]`);
+    if (!row || !item) return;
+    const paidValue = supplementDraftValue(draft, "paid_at", item.paidAt || "");
+    const amountValue = supplementDraftValue(draft, "amount", item.amount == null ? "" : item.amount);
+    const unitsValue = supplementDraftValue(draft, "units", item.units == null ? "" : item.units);
+    const timeEl = row.querySelector?.(".supplement-order-time");
+    if (timeEl) timeEl.textContent = supplementOrderTimeText(paidValue);
+    const amountEl = row.querySelector?.(".supplement-amount");
+    const amountNum = Number(amountValue);
+    if (amountEl) {
+      amountEl.textContent = String(amountValue).trim() !== "" && Number.isFinite(amountNum) && amountNum >= 0
+        ? fmtCny(amountNum, 2) : "—";
+    }
+    const unitsEl = row.querySelector?.(".supplement-units");
+    const unitsNum = Number(unitsValue);
+    if (unitsEl) {
+      unitsEl.textContent = String(unitsValue).trim() !== "" && Number.isInteger(unitsNum) && unitsNum >= 1
+        ? `${fmtInt(unitsNum)} 件` : "—";
+    }
+  }
+
+  function supplementOrderTimeText(paidAt) {
+    const normalized = normalizeSupplementPaidAt(paidAt);
+    if (!normalized) return "付款时间缺失";
+    return `${normalized.slice(5, 10)} ${normalized.slice(11, 16)}`;
+  }
+
+  function renderSupplementDetailRow(entry, entryIndex, item, itemIndex, draft) {
+    const key = `${entryIndex}-${itemIndex}`;
+    const paidValue = supplementDraftValue(draft, "paid_at", item?.paidAt || "");
+    const amountValue = supplementDraftValue(draft, "amount", item?.amount == null ? "" : item.amount);
+    const unitsValue = supplementDraftValue(draft, "units", item?.units == null ? "" : item.units);
+    const buyersValue = supplementDraftValue(draft, "buyers", "1");
+    const uvValue = supplementDraftValue(draft, "uv", "1");
+    const missing = [];
+    if (!normalizeSupplementPaidAt(paidValue)) missing.push("付款时间缺失或无效，请手填（不使用创建时间代替付款）");
+    const amountNum = Number(amountValue);
+    if (String(amountValue).trim() === "" || !Number.isFinite(amountNum) || amountNum < 0) missing.push("成交金额缺失或无效，请手填");
+    const unitsNum = Number(unitsValue);
+    if (String(unitsValue).trim() === "" || !Number.isInteger(unitsNum) || unitsNum < 1) missing.push("件数缺失或无效，请手填");
+    return `<tr class="supplement-detail-row" data-supplement-detail="${key}">
+      <td colspan="6">
+        <div class="supplement-detail-grid">
+          <label class="supplement-field">支付时间（北京时间）
+            <input class="input" id="supplementDetail-${key}-paid_at" data-supplement-field="paid_at" data-supplement-row="${key}" type="datetime-local" step="60" value="${esc(normalizeSupplementPaidAt(paidValue))}" />
+          </label>
+          <label class="supplement-field">成交金额（元）
+            <input class="input" id="supplementDetail-${key}-amount" data-supplement-field="amount" data-supplement-row="${key}" type="number" min="0" step="0.01" value="${esc(amountValue)}" />
+          </label>
+          <label class="supplement-field">件数
+            <input class="input" id="supplementDetail-${key}-units" data-supplement-field="units" data-supplement-row="${key}" type="number" min="1" step="1" value="${esc(unitsValue)}" />
+          </label>
+          <label class="supplement-field">应扣买家数（0 或 1）
+            <input class="input" id="supplementDetail-${key}-buyers" data-supplement-field="buyers" data-supplement-row="${key}" type="number" min="0" max="1" step="1" value="${esc(buyersValue)}" />
+          </label>
+          <label class="supplement-field">应扣访客数（0 或 1）
+            <input class="input" id="supplementDetail-${key}-uv" data-supplement-field="uv" data-supplement-row="${key}" type="number" min="0" max="1" step="1" value="${esc(uvValue)}" />
+          </label>
+          <div class="supplement-detail-actions">
+            <button type="button" class="btn btn-ghost" data-supplement-row-edit-toggle="${key}" aria-expanded="true">收起</button>
+          </div>
+        </div>
+        ${missing.length ? `<div class="supplement-row-missing-hint">${esc(missing.join("；"))}</div>` : ""}
+      </td>
+    </tr>`;
+  }
+
+  function renderSupplementItemRow(entry, entryIndex, item, itemIndex, ctx) {
+    const key = `${entryIndex}-${itemIndex}`;
+    const itemId = String(item?.itemId ?? "").trim();
+    const orderId = String(entry?.orderId ?? "");
+    const draft = entry.drafts?.[itemIndex] || {};
+    const fieldValue = (field, fallback) => supplementDraftValue(draft, field, fallback);
+    const paidValue = fieldValue("paid_at", item?.paidAt || "");
+    const amountValue = fieldValue("amount", item?.amount == null ? "" : item.amount);
+    const unitsValue = fieldValue("units", item?.units == null ? "" : item.units);
+    const channelValue = normalizeSupplementChannel(fieldValue("channel", "none"));
+    const elig = supplementRowEligibility(entry, item, ctx);
+    const lookupShop = String(entry?.shop || ctx.effectiveShop || "");
+    const registered = elig.registered;
+    const watched = elig.watched;
+    const missingId = !itemId;
+    const selectable = Boolean(ctx.canWrite) && entry?.status === "ready" && Boolean(itemId) && watched && !registered;
+    let rowState = "ready";
+    if (registered) rowState = "registered";
+    else if (missingId) rowState = "missing";
+    else if (!watched) rowState = "unwatched";
+    const selected = Boolean(draft.selected) && selectable;
+    const sameBuyerGroup = ctx.buyerGroups?.orderGroup?.get(orderId) || 0;
+    const unidentifiedBuyer = entry?.status === "ready" && !supplementBuyerTagOf(entry);
+    const submitting = Boolean(entry.submitting || entry.watchSubmitting || ctx.submitting);
+    const rowClasses = ["supplement-result-row", `is-${rowState}`];
+    if (selected) rowClasses.push("is-selected");
+    if (sameBuyerGroup) rowClasses.push("is-same-buyer");
+    if (unidentifiedBuyer) rowClasses.push("is-unidentified-buyer");
+    const checkDisabled = elig.eligible ? "" : " disabled";
+    const sameBuyerAttr = `${sameBuyerGroup ? ` data-supplement-same-buyer="1"` : ""}${unidentifiedBuyer ? ` data-supplement-unidentified="1"` : ""}`;
+
+    const pictUrl = itemId ? (ctx.pictMap?.get(itemId) || "") : "";
+    const thumbHtml = pictUrl
+      ? `<button type="button" class="supplement-thumb-btn" data-supplement-image-zoom="${esc(pictUrl)}" data-supplement-image-title="${esc(item?.title || itemId)}" aria-label="放大商品图"><img class="supplement-thumb" src="${esc(pictUrl)}" referrerpolicy="no-referrer" alt="" loading="lazy" /></button>`
+      : `<span class="supplement-thumb-placeholder" aria-label="暂无商品图">无图</span>`;
+
+    const missingFields = [];
+    if (!normalizeSupplementPaidAt(paidValue)) missingFields.push("付款时间缺失或无效，请手填（不使用创建时间代替付款）");
+    const amountNum = Number(amountValue);
+    if (String(amountValue).trim() === "" || !Number.isFinite(amountNum) || amountNum < 0) missingFields.push("成交金额缺失或无效，请手填");
+    const unitsNum = Number(unitsValue);
+    if (String(unitsValue).trim() === "" || !Number.isInteger(unitsNum) || unitsNum < 1) missingFields.push("件数缺失或无效，请手填");
+    const missingHint = missingFields.length
+      ? `<div class="supplement-row-missing-hint">${esc(missingFields.join("；"))}</div>` : "";
+    const infoMissing = [];
+    if (!item?.title) infoMissing.push("标题缺失");
+    if (!item?.sku) infoMissing.push("SKU 缺失");
+    const infoHint = infoMissing.length
+      ? `<div class="supplement-row-missing-hint">${esc(infoMissing.join(" / "))}</div>` : "";
+    const sameBuyerBadge = sameBuyerGroup
+      ? `<span class="badge amber supplement-same-buyer-badge">疑似同一买家</span>` : "";
+    const unidentifiedBadge = unidentifiedBuyer
+      ? `<span class="badge amber supplement-unidentified-badge">未识别买家标识</span>
+         <div class="supplement-unidentified-hint">未返回匿名买家标识，无法识别是否同人，按原单独立登记，不猜测合并。</div>` : "";
+    const sourceBadge = entry?.source === "snapshot"
+      ? `<span class="badge amber supplement-snapshot-badge">快照</span>` : "";
+
+    let channelCell = "";
+    if (registered) {
+      const record = supplementRecordOf(lookupShop, itemId, orderId);
+      const recordChannel = normalizeSupplementChannel(record?.channel);
+      const editKey = elig.key;
+      const editing = Boolean(ctx.channelEditKey) && ctx.channelEditKey === editKey;
+      if (editing) {
+        const editValue = normalizeSupplementChannel(ctx.channelDraft?.[editKey] ?? recordChannel);
+        const disabled = (!ctx.canWrite || ctx.submitting) ? " disabled" : "";
+        channelCell = `<div class="supplement-channel-editor" data-supplement-channel-editor="${esc(editKey)}">
+          ${renderSupplementChannelButtons(editValue, { key: editKey, target: "registered", scope: "preview", disabled: !ctx.canWrite || ctx.submitting })}
+          <button type="button" class="btn btn-primary supplement-channel-save" data-supplement-channel-save="1" data-supplement-channel-key="${esc(editKey)}" data-supplement-shop="${esc(lookupShop)}" data-supplement-item="${esc(itemId)}" data-supplement-order="${esc(orderId)}"${disabled}>保存渠道</button>
+          <button type="button" class="btn btn-ghost" data-supplement-channel-cancel="${esc(editKey)}"${disabled}>取消</button>
+        </div>`;
+      } else {
+        channelCell = `<div class="supplement-channel-static">
+          <span class="supplement-channel-label is-${esc(recordChannel)}">${esc(supplementChannelLabel(recordChannel))}</span>
+          <button type="button" class="supplement-link-btn" data-supplement-channel-edit="${esc(editKey)}" data-supplement-shop="${esc(lookupShop)}" data-supplement-item="${esc(itemId)}" data-supplement-order="${esc(orderId)}"${(!ctx.canWrite || ctx.submitting) ? " disabled" : ""}>修改渠道</button>
+        </div>`;
+      }
+    } else {
+      channelCell = renderSupplementChannelButtons(channelValue, {
+        rowKey: key,
+        target: "row",
+        scope: "preview",
+        disabled: !ctx.canWrite || ctx.submitting || missingId,
+      });
+    }
+
+    let statusCell = "";
+    if (registered) {
+      statusCell = `<span class="supplement-status-text is-registered">已登记</span>`;
+    } else if (missingId) {
+      statusCell = `<span class="supplement-status-text is-missing">缺少商品 ID</span>`;
+    } else if (!watched) {
+      const watchError = entry.watchErrors?.[itemIndex] || "";
+      statusCell = `<span class="supplement-status-text is-unwatched">未关注</span>
+        <button type="button" class="btn btn-ghost supplement-watch-btn" id="supplementWatchAdd-${key}" data-supplement-watch-add="${key}"${(!ctx.canWrite || submitting) ? " disabled" : ""}>添加关注</button>
+        ${watchError ? `<span class="supplement-form-error">${esc(watchError)}</span>` : ""}`;
+    } else {
+      const expanded = Boolean(draft.expanded);
+      const rowError = entry.rowErrors?.[itemIndex] || "";
+      statusCell = `<span class="supplement-status-text is-ready">可登记</span>
+        <button type="button" class="supplement-link-btn" data-supplement-row-edit-toggle="${key}" aria-expanded="${expanded ? "true" : "false"}">${expanded ? "收起" : "修改明细"}</button>
+        ${rowError ? `<span class="supplement-form-error">${esc(rowError)}</span>` : ""}`;
+    }
+
+    const amountValid = String(amountValue).trim() !== "" && Number.isFinite(Number(amountValue)) && Number(amountValue) >= 0;
+    const unitsValid = String(unitsValue).trim() !== "" && Number.isInteger(Number(unitsValue)) && Number(unitsValue) >= 1;
+
+    return `<tr class="${rowClasses.join(" ")}" data-supplement-row="${key}" data-supplement-order="${esc(orderId)}" data-supplement-item="${esc(itemId)}" data-supplement-row-state="${rowState}"${sameBuyerAttr}>
+      <td class="supplement-cell-select" data-label="选择">
+        <input type="checkbox" id="supplementRowSelect-${key}" class="supplement-row-check" data-supplement-row-select="${key}" aria-label="选择订单 ${esc(orderId)} 商品 ${esc(itemId || "缺失")}"${selected ? " checked" : ""}${checkDisabled} />
+      </td>
+      <td class="supplement-cell-product" data-label="商品 / 规格">
+        <div class="supplement-product-main">
+          ${thumbHtml}
+          <div class="supplement-product-info">
+            <div class="supplement-product-name">${esc(item?.title || "（标题缺失）")}</div>
+            <div class="supplement-product-sku">${esc(item?.sku || "（SKU 缺失）")}</div>
+            <div class="supplement-product-id">ID ${esc(itemId || "缺失")}</div>
+            ${sameBuyerBadge}
+            ${unidentifiedBadge}
+            ${infoHint}
+          </div>
+        </div>
+        ${missingId ? `<div class="supplement-row-missing-hint">缺少真实商品 ID，禁止按标题猜商品 ID</div>` : ""}
+        ${missingHint}
+      </td>
+      <td class="supplement-cell-order" data-label="订单号 / 付款时间">
+        <div class="supplement-order-id">${esc(orderId)}</div>
+        <div class="supplement-order-time">${esc(supplementOrderTimeText(paidValue))}</div>
+        ${sourceBadge}
+      </td>
+      <td class="supplement-cell-amount" data-label="实付 / 件数">
+        <div class="supplement-amount">${amountValid ? fmtCny(Number(amountValue), 2) : "—"}</div>
+        <div class="supplement-units">${unitsValid ? `${fmtInt(Number(unitsValue))} 件` : "—"}</div>
+      </td>
+      <td class="supplement-cell-channel" data-label="成交渠道">${channelCell}</td>
+      <td class="supplement-cell-status" data-label="登记状态">${statusCell}</td>
+    </tr>`;
+  }
+
+  function renderSupplementGroupRow(group, ctx) {
+    const { leader } = group;
+    const key = group.key;
+    const leaderDraft = supplementDraftFor(leader.entry, leader.itemIndex);
+    const state = supplementGroupState(group, ctx);
+    const selectionState = supplementGroupState(group, { ...ctx, submitting: false });
+    const totals = supplementGroupTotals(group);
+    const newTotals = supplementGroupTotals(group, state.newMembers);
+    const displayTotals = state.mixed && !state.conflict ? newTotals : totals;
+    const itemId = group.itemId;
+    const orderIds = group.members.map((member) => member.orderId).filter(Boolean);
+    const count = group.members.length;
+    const channelValue = normalizeSupplementChannel(supplementDraftValue(leaderDraft, "channel", "none"));
+    const selected = Boolean(leaderDraft.selected) && selectionState.selectable;
+    const checkDisabled = (!selectionState.selectable || Boolean(ctx.submitting)) ? " disabled" : "";
+    const expanded = Boolean(leaderDraft.expanded);
+    const submitting = Boolean(leader.entry?.submitting || leader.entry?.watchSubmitting || ctx.submitting);
+    const lookupShop = String(group.shop || ctx.effectiveShop || "");
+    const rowState = state.conflict
+      ? "conflict"
+      : (state.allRegistered ? "registered" : (state.mixed ? "mixed" : (!state.watched ? "unwatched" : "ready")));
+    const rowClasses = ["supplement-result-row", "supplement-group-row", `is-${rowState}`, "is-same-buyer"];
+    if (selected) rowClasses.push("is-selected");
+    if (state.conflict) rowClasses.push("is-conflict");
+    const groupError = group.members
+      .map((member) => member.entry?.rowErrors?.[member.itemIndex] || "")
+      .find(Boolean) || "";
+    const watchError = group.members
+      .map((member) => member.entry?.watchErrors?.[member.itemIndex] || "")
+      .find(Boolean) || "";
+    const pictUrl = itemId ? (ctx.pictMap?.get(itemId) || "") : "";
+    const thumbHtml = pictUrl
+      ? `<button type="button" class="supplement-thumb-btn" data-supplement-image-zoom="${esc(pictUrl)}" data-supplement-image-title="${esc(leader.item?.title || itemId)}" aria-label="放大商品图"><img class="supplement-thumb" src="${esc(pictUrl)}" referrerpolicy="no-referrer" alt="" loading="lazy" /></button>`
+      : `<span class="supplement-thumb-placeholder" aria-label="暂无商品图">无图</span>`;
+    const infoMissing = [];
+    if (!leader.item?.title) infoMissing.push("标题缺失");
+    if (!leader.item?.sku) infoMissing.push("SKU 缺失");
+    const infoHint = infoMissing.length
+      ? `<div class="supplement-row-missing-hint">${esc(infoMissing.join(" / "))}</div>` : "";
+    const conflictHint = state.conflict
+      ? `<div class="supplement-group-conflict-hint" role="alert">同人同日同品已存在 ${state.registeredUnitCount} 个独立合并组，禁止自动合并；请先核对已登记记录，避免重复计买家。</div>`
+      : "";
+    const mixedHint = state.mixed && !state.conflict
+      ? `<div class="supplement-group-mixed-hint" role="note">含已登记原单：已登记 ${state.registeredMembers.length} 单、未登记 ${state.newMembers.length} 单，请核对后仅登记未登记原单；将追加到已登记合并组，继承渠道与买家/访客，不重复计买家。</div>`
+      : "";
+    const sourceBadge = leader.entry?.source === "snapshot"
+      ? `<span class="badge amber supplement-snapshot-badge">快照</span>` : "";
+
+    let channelCell = "";
+    if (state.allRegistered && !state.conflict) {
+      const record = supplementRecordOf(lookupShop, itemId, leader.orderId);
+      const recordChannel = normalizeSupplementChannel(record?.channel);
+      const editKey = supplementRegisteredKey(lookupShop, itemId, leader.orderId);
+      const editing = Boolean(ctx.channelEditKey) && ctx.channelEditKey === editKey;
+      if (editing) {
+        const editValue = normalizeSupplementChannel(ctx.channelDraft?.[editKey] ?? recordChannel);
+        const disabled = (!ctx.canWrite || ctx.submitting) ? " disabled" : "";
+        channelCell = `<div class="supplement-channel-editor" data-supplement-channel-editor="${esc(editKey)}">
+          ${renderSupplementChannelButtons(editValue, { key: editKey, target: "registered", scope: "preview", disabled: !ctx.canWrite || ctx.submitting })}
+          <button type="button" class="btn btn-primary supplement-channel-save" data-supplement-channel-save="1" data-supplement-channel-key="${esc(editKey)}" data-supplement-shop="${esc(lookupShop)}" data-supplement-item="${esc(itemId)}" data-supplement-order="${esc(leader.orderId)}" data-supplement-group-save="1"${disabled}>保存整组渠道</button>
+          <button type="button" class="btn btn-ghost" data-supplement-channel-cancel="${esc(editKey)}"${disabled}>取消</button>
+        </div>`;
+      } else {
+        channelCell = `<div class="supplement-channel-static">
+          <span class="supplement-channel-label is-${esc(recordChannel)}">${esc(supplementChannelLabel(recordChannel))}</span>
+          <button type="button" class="supplement-link-btn" data-supplement-channel-edit="${esc(editKey)}" data-supplement-shop="${esc(lookupShop)}" data-supplement-item="${esc(itemId)}" data-supplement-order="${esc(leader.orderId)}"${(!ctx.canWrite || ctx.submitting) ? " disabled" : ""}>修改整组渠道</button>
+        </div>`;
+      }
+    } else if (state.conflict) {
+      channelCell = `<div class="supplement-channel-static" data-supplement-group-conflict="1">
+        <span class="supplement-channel-label is-none">多组冲突</span>
+        <span class="supplement-channel-inherit-note">禁止自动合并，请核对</span>
+      </div>`;
+    } else if (state.mixed) {
+      const inherited = normalizeSupplementChannel(state.inheritedChannel);
+      channelCell = `<div class="supplement-channel-static" data-supplement-group-inherited-channel="${esc(inherited)}">
+        <span class="supplement-channel-label is-${esc(inherited)}">${esc(supplementChannelLabel(inherited))}</span>
+        <span class="supplement-channel-inherit-note">追加继承已登记原单渠道</span>
+      </div>`;
+    } else {
+      channelCell = renderSupplementChannelButtons(channelValue, {
+        rowKey: key,
+        target: "row",
+        scope: "preview",
+        disabled: !ctx.canWrite || ctx.submitting,
+      });
+    }
+
+    let statusCell = "";
+    if (state.conflict) {
+      statusCell = `<span class="supplement-status-text is-conflict">多组冲突，请核对</span>
+        <button type="button" class="supplement-link-btn" data-supplement-row-edit-toggle="${key}" data-supplement-group-toggle="${key}" aria-expanded="${expanded ? "true" : "false"}">${expanded ? "收起原单" : "展开原单"}</button>
+        ${groupError ? `<span class="supplement-form-error">${esc(groupError)}</span>` : ""}`;
+    } else if (state.allRegistered) {
+      statusCell = `<span class="supplement-status-text is-registered">已登记</span>
+        <button type="button" class="supplement-link-btn" data-supplement-row-edit-toggle="${key}" data-supplement-group-toggle="${key}" aria-expanded="${expanded ? "true" : "false"}">${expanded ? "收起原单" : "查看原单"}</button>`;
+    } else if (!state.watched) {
+      statusCell = `<span class="supplement-status-text is-unwatched">未关注</span>
+        <button type="button" class="btn btn-ghost supplement-watch-btn" id="supplementWatchAdd-${key}" data-supplement-watch-add="${key}"${(!ctx.canWrite || submitting) ? " disabled" : ""}>添加关注</button>
+        <button type="button" class="supplement-link-btn" data-supplement-row-edit-toggle="${key}" data-supplement-group-toggle="${key}" aria-expanded="${expanded ? "true" : "false"}">${expanded ? "收起原单" : "展开原单"}</button>
+        ${watchError ? `<span class="supplement-form-error">${esc(watchError)}</span>` : ""}`;
+    } else {
+      statusCell = `<span class="supplement-status-text ${state.mixed ? "is-mixed" : "is-ready"}">${state.mixed ? "含已登记原单" : "可登记"}</span>
+        <button type="button" class="supplement-link-btn" data-supplement-row-edit-toggle="${key}" data-supplement-group-toggle="${key}" aria-expanded="${expanded ? "true" : "false"}">${expanded ? "收起原单" : "展开原单"}</button>
+        ${groupError ? `<span class="supplement-form-error">${esc(groupError)}</span>` : ""}`;
+    }
+
+    const amountText = displayTotals.amountMissing ? "—" : fmtCny(displayTotals.amount, 2);
+    const unitsText = displayTotals.unitsMissing ? "—" : `${fmtInt(displayTotals.units)} 件`;
+    const totalHint = state.mixed && !state.conflict
+      ? `待追加 ${state.newMembers.length} 个原单合计 ${newTotals.amountMissing ? "—" : fmtCny(newTotals.amount, 2)}；含已登记 ${state.registeredMembers.length} 个原单合计 ${totals.amountMissing ? "—" : fmtCny(totals.amount, 2)}`
+      : `${count} 个原单合计`;
+    const mixedBadge = state.conflict
+      ? `<span class="badge amber supplement-group-conflict-badge">多组冲突，禁止自动合并</span>`
+      : (state.mixed ? `<span class="badge amber supplement-group-mixed-badge">含已登记原单，将追加登记</span>` : "");
+    const mixedAttrs = `${state.mixed && !state.conflict ? ` data-supplement-group-mixed="1" data-supplement-group-anchor="${esc(state.anchorMember?.orderId || "")}"` : ""}${state.conflict ? ` data-supplement-group-conflict="1"` : ""}`;
+    return `<tr class="${rowClasses.join(" ")}" data-supplement-row="${key}" data-supplement-order="${esc(leader.orderId)}" data-supplement-item="${esc(itemId)}" data-supplement-row-state="${rowState}" data-supplement-same-buyer="1" data-supplement-group-row="1" data-supplement-group-key="${key}" data-supplement-group-count="${count}" data-supplement-group-orders="${esc(orderIds.join(","))}" data-supplement-group-date="${esc(group.date)}" data-supplement-group-amount="${esc(displayTotals.amountMissing ? "" : String(displayTotals.amount))}" data-supplement-group-units="${esc(displayTotals.unitsMissing ? "" : String(displayTotals.units))}" data-supplement-group-all-amount="${esc(totals.amountMissing ? "" : String(totals.amount))}" data-supplement-group-all-units="${esc(totals.unitsMissing ? "" : String(totals.units))}" data-supplement-group-new-amount="${esc(newTotals.amountMissing ? "" : String(newTotals.amount))}" data-supplement-group-new-units="${esc(newTotals.unitsMissing ? "" : String(newTotals.units))}"${mixedAttrs}>
+      <td class="supplement-cell-select" data-label="选择">
+        <input type="checkbox" id="supplementRowSelect-${key}" class="supplement-row-check" data-supplement-row-select="${key}" aria-label="选择合并订单 ${esc(orderIds.join("、"))} 商品 ${esc(itemId)}"${selected ? " checked" : ""}${checkDisabled} />
+      </td>
+      <td class="supplement-cell-product" data-label="商品 / 规格">
+        <div class="supplement-product-main">
+          ${thumbHtml}
+          <div class="supplement-product-info">
+            <div class="supplement-product-name">${esc(leader.item?.title || "（标题缺失）")}</div>
+            <div class="supplement-product-sku">${esc(leader.item?.sku || "（SKU 缺失）")}</div>
+            <div class="supplement-product-id">ID ${esc(itemId)}</div>
+            <span class="badge blue supplement-group-badge">同人同日同品 · 合并 ${count} 单</span>
+            ${mixedBadge}
+            ${infoHint}
+          </div>
+        </div>
+        ${conflictHint}
+        ${mixedHint}
+      </td>
+      <td class="supplement-cell-order" data-label="订单号 / 付款时间">
+        <div class="supplement-order-id">${esc(leader.orderId)} 等 ${count} 单</div>
+        <div class="supplement-order-time">${esc(supplementOrderTimeText(leader.paidAt))} 起</div>
+        <div class="supplement-group-order-hint">同人同日同品合并 ${orderIds.length} 个原单，展开查看全部单号与时间</div>
+        ${sourceBadge}
+      </td>
+      <td class="supplement-cell-amount" data-label="实付 / 件数">
+        <div class="supplement-amount supplement-group-amount">${esc(amountText)}</div>
+        <div class="supplement-units supplement-group-units">${esc(unitsText)}</div>
+        <div class="supplement-group-total-hint">${esc(totalHint)}</div>
+      </td>
+      <td class="supplement-cell-channel" data-label="成交渠道">${channelCell}</td>
+      <td class="supplement-cell-status" data-label="登记状态">${statusCell}</td>
+    </tr>`;
+  }
+
+  function renderSupplementGroupDetailRow(group, groupState, ctx) {
+    const key = group.key;
+    const leaderDraft = supplementDraftFor(group.leader.entry, group.leader.itemIndex);
+    const inherited = groupState.mixed || groupState.conflict;
+    const buyersValue = inherited
+      ? String(groupState.inheritedBuyers)
+      : supplementDraftValue(leaderDraft, "buyers", "1");
+    const uvValue = inherited
+      ? String(groupState.inheritedUv)
+      : supplementDraftValue(leaderDraft, "uv", "1");
+    const groupSettingsDisabled = inherited ? " disabled" : "";
+    const groupSettingsNote = groupState.conflict
+      ? `检测到 ${groupState.registeredUnitCount} 个独立合并组，禁止自动合并；请先核对已登记记录。`
+      : groupState.mixed
+        ? `含已登记原单：追加时继承已登记渠道与买家/访客（买家 ${groupState.inheritedBuyers} / 访客 ${groupState.inheritedUv}），不重复计人；上方仅提交未登记原单。`
+        : "默认买家、访客各 1，可整组修改；首单计入买家/访客，其余原单为 0；渠道在上方整组选择一次。";
+    const memberRows = group.members.map((member) => {
+      const memberKey = `${member.entryIndex}-${member.itemIndex}`;
+      const memberDraft = supplementDraftFor(member.entry, member.itemIndex);
+      const memberState = groupState.members.find((candidate) => (
+        candidate.entryIndex === member.entryIndex && candidate.itemIndex === member.itemIndex
+      )) || { registered: false };
+      const paidValue = normalizeSupplementPaidAt(
+        supplementDraftValue(memberDraft, "paid_at", member.item?.paidAt || ""),
+      ) || normalizeSupplementPaidAt(member.item?.paidAt || "");
+      const amountValue = supplementDraftValue(memberDraft, "amount", member.item?.amount == null ? "" : member.item.amount);
+      const unitsValue = supplementDraftValue(memberDraft, "units", member.item?.units == null ? "" : member.item.units);
+      const disabled = memberState.registered ? " disabled" : "";
+      const amountNum = Number(amountValue);
+      const unitsNum = Number(unitsValue);
+      const memberAmountText = String(amountValue).trim() !== "" && Number.isFinite(amountNum) && amountNum >= 0
+        ? fmtCny(amountNum, 2) : "—";
+      const memberUnitsText = String(unitsValue).trim() !== "" && Number.isInteger(unitsNum) && unitsNum >= 1
+        ? `${fmtInt(unitsNum)} 件` : "—";
+      return `<div class="supplement-group-member" data-supplement-group-member="${memberKey}" data-supplement-group-member-order="${esc(member.orderId)}" data-supplement-group-member-state="${memberState.registered ? "registered" : "new"}">
+        <div class="supplement-group-member-head">
+          <strong class="supplement-group-member-order-id">${esc(member.orderId)}</strong>
+          <span class="supplement-group-member-time">${esc(supplementOrderTimeText(paidValue))}</span>
+          ${memberState.registered
+            ? `<span class="badge supplement-group-member-badge">已登记，不重复扣</span>`
+            : `<span class="badge blue supplement-group-member-badge">${groupState.mixed ? "未登记，将追加到已登记组（不重复计人）" : "未登记，将合并登记"}</span>`}
+        </div>
+        <div class="supplement-group-member-fields">
+          <label class="supplement-field">成交金额（元）
+            <input class="input" id="supplementDetail-${memberKey}-amount" data-supplement-field="amount" data-supplement-row="${memberKey}" type="number" min="0" step="0.01" value="${esc(amountValue)}"${disabled} />
+          </label>
+          <label class="supplement-field">件数
+            <input class="input" id="supplementDetail-${memberKey}-units" data-supplement-field="units" data-supplement-row="${memberKey}" type="number" min="1" step="1" value="${esc(unitsValue)}"${disabled} />
+          </label>
+          <span class="supplement-group-member-amount">${esc(memberAmountText)}</span>
+          <span class="supplement-group-member-units">${esc(memberUnitsText)}</span>
+        </div>
+      </div>`;
+    }).join("");
+    return `<tr class="supplement-detail-row supplement-group-detail-row" data-supplement-detail="${key}" data-supplement-group-detail="${key}">
+      <td colspan="6">
+        <div class="supplement-group-detail">
+          <div class="supplement-group-settings">
+            <label class="supplement-field">整组应扣买家数（0 或 1）
+              <input class="input" id="supplementGroupBuyers-${key}" data-supplement-group-field="buyers" data-supplement-group-key="${key}" type="number" min="0" max="1" step="1" value="${esc(buyersValue)}"${groupSettingsDisabled} />
+            </label>
+            <label class="supplement-field">整组应扣访客数（0 或 1）
+              <input class="input" id="supplementGroupUv-${key}" data-supplement-group-field="uv" data-supplement-group-key="${key}" type="number" min="0" max="1" step="1" value="${esc(uvValue)}"${groupSettingsDisabled} />
+            </label>
+            <span class="card-sub supplement-group-settings-note">${esc(groupSettingsNote)}</span>
+          </div>
+          <div class="supplement-group-members">${memberRows}</div>
+        </div>
+      </td>
+    </tr>`;
+  }
+
+  function renderSupplementOrderStateRow(entry, entryIndex) {
+    const orderId = String(entry?.orderId ?? "");
+    const sourceBadge = entry?.source === "snapshot"
+      ? `<span class="badge amber supplement-snapshot-badge">快照</span>` : "";
+    if (!entry || entry.status === "pending" || entry.status === "loading") {
+      const loading = entry?.status === "loading";
+      return `<tr class="supplement-result-row ${loading ? "is-loading" : "is-pending"}" data-supplement-entry="${entryIndex}" data-supplement-order="${esc(orderId)}" data-supplement-row-state="${loading ? "loading" : "pending"}">
+        <td class="supplement-cell-select" data-label="选择"><input type="checkbox" disabled aria-label="不可选择" /></td>
+        <td class="supplement-cell-product" data-label="商品 / 规格" colspan="4">${loading ? `正在只读查询千牛订单 <code>${esc(orderId)}</code>…（不会自动登记补单）` : `等待查询 <code>${esc(orderId)}</code>…（不会自动登记补单）`}</td>
+        <td class="supplement-cell-status" data-label="登记状态"><span class="supplement-status-text is-loading">${loading ? "查询中" : "待查询"}</span></td>
+      </tr>`;
+    }
+    const failed = entry.status === "error";
+    const message = failed
+      ? (entry.error || "查询千牛订单失败")
+      : `千牛未返回订单信息（未查询到订单 ${orderId} 的商品明细）`;
+    return `<tr class="supplement-result-row ${failed ? "is-failed" : "is-empty"}" data-supplement-entry="${entryIndex}" data-supplement-order="${esc(orderId)}" data-supplement-row-state="${failed ? "error" : "empty"}">
+      <td class="supplement-cell-select" data-label="选择"><input type="checkbox" disabled aria-label="不可选择" /></td>
+      <td class="supplement-cell-product" data-label="商品 / 规格"><span class="supplement-failed-label">${failed ? "查询失败" : "无结果"}</span></td>
+      <td class="supplement-cell-order" data-label="订单号 / 付款时间"><div class="supplement-order-id">${esc(orderId)}</div>${sourceBadge}</td>
+      <td class="supplement-cell-amount" data-label="说明" colspan="2"><div class="supplement-failed-message">${esc(message)}</div></td>
+      <td class="supplement-cell-status" data-label="登记状态">
+        <button type="button" class="supplement-link-btn" id="supplementRetry-${entryIndex}" data-supplement-retry="${esc(orderId)}">重新查询</button>
+      </td>
+    </tr>`;
+  }
+
+  function renderSupplementSameBuyerNotice(groups, mergeGroups = null) {
+    if (!groups || !Array.isArray(groups.groups) || !groups.groups.length) return "";
+    const orderText = groups.groups.map((group) => group.orderIds.join("、")).join("；");
+    const mergedCount = Array.isArray(mergeGroups?.groups) ? mergeGroups.groups.length : 0;
+    const mergeHint = mergedCount
+      ? ` 已识别 ${mergedCount} 组同人同日同商品订单，已折叠为一行一单，确认后才会按合并单写入。`
+      : "";
+    return `<div id="supplementSameBuyerNotice" class="supplement-same-buyer-notice" role="note">
+      <strong class="supplement-same-buyer-title">疑似同一买家</strong>
+      <span class="supplement-same-buyer-hint">订单 ${esc(orderText)} 的匿名买家标记相同，请核对同日同商品的买家/访客是否需要分别扣减（不会自动扣减或修改默认人数）。${mergeHint} 同一买家跨商品/多原单只计 1 个买家下单，商品明细、原单与金额件数分别累计。</span>
+    </div>`;
+  }
+
+  function renderSupplementResultsHtml(batch) {
+    const entries = Array.isArray(batch?.entries) ? batch.entries : [];
+    if (!entries.length) return "";
+    if (batch.error) {
+      return `<div class="supplement-preview-empty supplement-preview-error" role="alert">${esc(batch.error)}</div>`;
+    }
+    const ctx = supplementRenderContext(batch);
+    const counts = supplementBatchCounts(batch);
+    let readyCount = 0;
+    let registeredCount = 0;
+    const rows = [];
+    entries.forEach((entry, entryIndex) => {
+      if (!entry || !entry.status || entry.status === "pending" || entry.status === "loading" || entry.status === "error" || entry.status === "empty") {
+        rows.push(renderSupplementOrderStateRow(entry, entryIndex));
+        return;
+      }
+      const items = Array.isArray(entry.items) ? entry.items : [];
+      if (!items.length) {
+        rows.push(renderSupplementOrderStateRow({ ...entry, status: "empty" }, entryIndex));
+        return;
+      }
+      items.forEach((item, itemIndex) => {
+        const key = `${entryIndex}-${itemIndex}`;
+        const group = ctx.mergeGroups?.groupByEntryItem?.get(key);
+        if (group) {
+          if (group.leader.entryIndex !== entryIndex || group.leader.itemIndex !== itemIndex) return;
+          const groupState = supplementGroupState(group, { ...ctx, submitting: false });
+          if (groupState.allRegistered) registeredCount += 1;
+          else if (groupState.selectable) readyCount += 1;
+          rows.push(renderSupplementGroupRow(group, ctx));
+          const leaderDraft = supplementDraftFor(group.leader.entry, group.leader.itemIndex);
+          if (leaderDraft.expanded) {
+            rows.push(renderSupplementGroupDetailRow(group, groupState, ctx));
+          }
+          return;
+        }
+        const elig = supplementRowEligibility(entry, item, { ...ctx, submitting: false });
+        if (elig.registered) registeredCount += 1;
+        else if (elig.eligible) readyCount += 1;
+        rows.push(renderSupplementItemRow(entry, entryIndex, item, itemIndex, ctx));
+        const draft = entry.drafts?.[itemIndex] || {};
+        if (draft.expanded && elig.eligible) {
+          rows.push(renderSupplementDetailRow(entry, entryIndex, item, itemIndex, draft));
+        }
+      });
+    });
+    const progress = supplementBatchProgressText(batch);
+    const buyerStats = supplementBatchBuyerStats(batch);
+    const sameBuyerNotice = renderSupplementSameBuyerNotice(ctx.buyerGroups, ctx.mergeGroups);
+    const unidentifiedNotice = buyerStats.unidentifiedCount
+      ? `<div id="supplementUnidentifiedNotice" class="supplement-unidentified-notice" role="note">
+          <strong class="supplement-unidentified-title">未识别买家标识</strong>
+          <span class="supplement-unidentified-text">另有 ${buyerStats.unidentifiedCount} 笔未识别，无法确认是否同一买家；按原单独立登记，不猜测合并。</span>
+        </div>`
+      : "";
+    const snapshotEntry = entries.find((entry) => entry?.source === "snapshot");
+    const snapshotNote = snapshotEntry
+      ? `<div class="supplement-snapshot-note"><span class="badge amber">快照非实时</span> 快照解析结果仅用于预览，勾选并确认后才会写入补单${snapshotEntry.snapshotFileName ? `（${esc(snapshotEntry.snapshotFileName)}）` : ""}。</div>`
+      : "";
+    const loadingCount = counts.total - counts.done;
+    return `
+      <div class="supplement-results-head">
+        <div class="supplement-results-title">本次查询 <strong id="supplementBatchTotal">${counts.total}</strong> 笔原单 · <strong id="supplementBuyerTotal">${buyerStats.buyerCount}</strong> 个买家下单${buyerStats.unidentifiedCount ? `（另有 ${buyerStats.unidentifiedCount} 笔未识别）` : ""} · <strong id="supplementDetailTotal">${buyerStats.detailCount}</strong> 个商品明细</div>
+        <div class="supplement-status-pills">
+          <span class="supplement-pill is-ready" id="supplementCountReady">可登记 ${readyCount}</span>
+          <span class="supplement-pill is-registered" id="supplementCountRegistered">已登记 ${registeredCount}</span>
+          <span class="supplement-pill is-failed" id="supplementCountFailed">查询失败 ${counts.failed}</span>
+          ${counts.empty ? `<span class="supplement-pill is-empty" id="supplementCountEmpty">无结果 ${counts.empty}</span>` : ""}
+          ${loadingCount > 0 ? `<span class="supplement-pill is-loading">查询中 ${loadingCount}</span>` : ""}
+        </div>
+        <div class="supplement-results-hint">点击商品图可放大 · 渠道单选</div>
+      </div>
+      ${progress ? `<div id="supplementBatchProgress" class="supplement-batch-progress" role="status">${esc(progress)}</div>` : ""}
+      ${sameBuyerNotice}
+      ${unidentifiedNotice}
+      ${snapshotNote}
+      <div class="supplement-results-table-wrap">
+        <table class="supplement-results-table">
+          <thead><tr>
+            <th class="supplement-col-select"><input type="checkbox" id="supplementSelectAll" data-supplement-select-all aria-label="全选可登记项" /></th>
+            <th>商品 / 规格</th>
+            <th>订单号 / 付款时间</th>
+            <th class="num">实付 / 件数</th>
+            <th>成交渠道</th>
+            <th>登记状态</th>
+          </tr></thead>
+          <tbody>
+            ${rows.join("")}
+          </tbody>
+        </table>
+      </div>
+      <div class="supplement-batch-footer" id="supplementBatchFooter">
+        <div class="supplement-footer-left">
+          <strong id="supplementSelectedSummary" class="supplement-footer-selected" data-supplement-order-count="0" data-supplement-buyer-count="0" data-supplement-unidentified-count="0" data-supplement-original-count="0" data-supplement-row-count="0" data-supplement-detail-count="0">已选 0 个买家下单 / 0 个原单 / 0 个商品明细 / 0 件</strong>
+          <span id="supplementSelectedChannels" class="supplement-footer-channels" title="渠道按商品行统计" data-supplement-count-basis="item"></span>
+        </div>
+        <div class="supplement-footer-right">
+          <span class="supplement-footer-total">合计扣减 <strong id="supplementSelectedAmount">¥0.00</strong></span>
+          <button type="button" id="supplementBatchConfirmBtn" class="btn btn-primary supplement-confirm-btn" data-supplement-batch-confirm disabled>确认登记所选 0 个买家下单</button>
+        </div>
+        <div id="supplementBatchConfirmError" class="supplement-footer-error" role="alert">${esc(batch.confirmError || "")}</div>
+      </div>`;
+  }
+
+  function paintSupplementLookup() {
+    ensureSupplementBatchShop();
+    const batch = state.supplementsBatch;
+    const preview = $("supplementLookupPreview");
+    const statusEl = $("supplementLookupStatus");
+    const errorEl = $("supplementLookupError");
+    if (statusEl) statusEl.textContent = supplementBatchProgressText(batch);
+    if (errorEl) errorEl.textContent = batch?.error || "";
+    if (!preview) return;
+    if (!batch || batch.error) {
+      preview.innerHTML = batch?.error
+        ? `<div class="supplement-preview-empty supplement-preview-error" role="alert">${esc(batch.error)}</div>`
+        : "";
+      return;
+    }
+    preview.innerHTML = renderSupplementResultsHtml(batch);
+    if (preview.innerHTML) {
+      bindSupplementPreviewEvents();
+      updateSupplementSelectionSummary();
+      // 测试环境不会从 innerHTML 反推 textContent；关键计数/错误同步写入节点，真实 DOM 等价。
+      const counts = supplementBatchCounts(batch);
+      const ctx = supplementRenderContext(batch);
+      let readyCount = 0;
+      let registeredCount = 0;
+      (batch.entries || []).forEach((entry, entryIndex) => {
+        if (!entry || entry.status !== "ready" || !Array.isArray(entry.items)) return;
+        entry.items.forEach((item, itemIndex) => {
+          const group = ctx.mergeGroups?.groupByEntryItem?.get(`${entryIndex}-${itemIndex}`);
+          if (group) {
+            if (group.leader.entryIndex !== entryIndex || group.leader.itemIndex !== itemIndex) return;
+            const groupState = supplementGroupState(group, { ...ctx, submitting: false });
+            if (groupState.allRegistered) registeredCount += 1;
+            else if (groupState.selectable) readyCount += 1;
+            return;
+          }
+          const elig = supplementRowEligibility(entry, item, { ...ctx, submitting: false });
+          if (elig.registered) registeredCount += 1;
+          else if (elig.eligible) readyCount += 1;
+        });
+      });
+      const setText = (selector, text) => {
+        const el = preview.querySelector(selector);
+        if (el) el.textContent = text;
+      };
+      const buyerStats = supplementBatchBuyerStats(batch);
+      setText("#supplementBatchTotal", String(counts.total));
+      setText("#supplementBuyerTotal", String(buyerStats.buyerCount));
+      setText("#supplementDetailTotal", String(buyerStats.detailCount));
+      const unidentifiedText = preview.querySelector("#supplementUnidentifiedNotice .supplement-unidentified-text");
+      if (unidentifiedText && buyerStats.unidentifiedCount) {
+        unidentifiedText.textContent = `另有 ${buyerStats.unidentifiedCount} 笔未识别，无法确认是否同一买家；按原单独立登记，不猜测合并。`;
+      }
+      setText("#supplementCountReady", `可登记 ${readyCount}`);
+      setText("#supplementCountRegistered", `已登记 ${registeredCount}`);
+      setText("#supplementCountFailed", `查询失败 ${counts.failed}`);
+      if (counts.empty) setText("#supplementCountEmpty", `无结果 ${counts.empty}`);
+      setText("#supplementBatchProgress", supplementBatchProgressText(batch));
+      setText("#supplementBatchConfirmError", batch.confirmError || "");
+    }
+  }
+
+  function bindSupplementPreviewEvents() {
+    const preview = $("supplementLookupPreview");
+    const batch = state.supplementsBatch;
+    if (!preview || !batch) return;
+    const selectAll = preview.querySelector("#supplementSelectAll");
+    if (selectAll) {
+      selectAll.addEventListener("change", () => {
+        captureLookupDrafts();
+        const checked = Boolean(selectAll.checked);
+        const ctx = supplementRenderContext(batch);
+        const countCtx = { ...ctx, submitting: false };
+        const merge = ctx.mergeGroups;
+        (batch.entries || []).forEach((entry, entryIndex) => {
+          if (!entry || entry.status !== "ready" || !Array.isArray(entry.items)) return;
+          entry.items.forEach((item, itemIndex) => {
+            const key = `${entryIndex}-${itemIndex}`;
+            const group = merge.groupByEntryItem.get(key);
+            if (group) {
+              if (group.leader.entryIndex !== entryIndex || group.leader.itemIndex !== itemIndex) return;
+              const groupState = supplementGroupState(group, countCtx);
+              supplementDraftFor(entry, itemIndex).selected = Boolean(
+                checked && groupState.selectable && groupState.newMembers.length,
+              );
+              return;
+            }
+            const elig = supplementRowEligibility(entry, item, countCtx);
+            supplementDraftFor(entry, itemIndex).selected = elig.eligible ? checked : false;
+          });
+        });
+        paintSupplementLookup();
+      });
+    }
+    preview.querySelectorAll("[data-supplement-row-select]").forEach((box) => {
+      box.addEventListener("change", () => {
+        const key = box.dataset.supplementRowSelect || "";
+        const pos = parseSupplementRowKey(key);
+        if (!pos) return;
+        const [entryIndex, itemIndex] = pos;
+        const entry = batch.entries?.[entryIndex];
+        const item = entry?.items?.[itemIndex];
+        const ctx = supplementRenderContext(batch);
+        const group = ctx.mergeGroups?.groupByKey?.get(key);
+        if (group) {
+          const groupState = supplementGroupState(group, { ...ctx, submitting: false });
+          if (!groupState.selectable) {
+            box.checked = false;
+            updateSupplementSelectionSummary();
+            return;
+          }
+          captureLookupDrafts();
+          supplementDraftFor(group.leader.entry, group.leader.itemIndex).selected = Boolean(box.checked);
+          paintSupplementLookup();
+          return;
+        }
+        const elig = supplementRowEligibility(entry, item, ctx);
+        if (!elig.eligible) {
+          box.checked = false;
+          updateSupplementSelectionSummary();
+          return;
+        }
+        captureLookupDrafts();
+        supplementDraftFor(entry, itemIndex).selected = Boolean(box.checked);
+        paintSupplementLookup();
+      });
+    });
+    preview.querySelectorAll("[data-supplement-channel-option]").forEach((btn) => {
+      btn.addEventListener("click", () => handleSupplementChannelOptionClick(btn));
+    });
+    preview.querySelectorAll("[data-supplement-channel-edit]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const key = btn.dataset.supplementChannelEdit || "";
+        if (!key) return;
+        captureLookupDrafts();
+        state.supplementsChannelEditKey = key;
+        const record = supplementRecordOf(
+          btn.dataset.supplementShop || "",
+          btn.dataset.supplementItem || "",
+          btn.dataset.supplementOrder || "",
+        );
+        state.supplementsChannelDraft = {
+          ...(state.supplementsChannelDraft || {}),
+          [key]: normalizeSupplementChannel(record?.channel),
+        };
+        paintSupplementLookup();
+      });
+    });
+    preview.querySelectorAll("[data-supplement-channel-save]").forEach((btn) => {
+      btn.addEventListener("click", async () => { await saveSupplementChannelFromButton(btn); });
+    });
+    preview.querySelectorAll("[data-supplement-channel-cancel]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const key = btn.dataset.supplementChannelCancel || "";
+        if (key && state.supplementsChannelDraft) delete state.supplementsChannelDraft[key];
+        state.supplementsChannelEditKey = "";
+        paintSupplementLookup();
+      });
+    });
+    preview.querySelectorAll("[data-supplement-row-edit-toggle]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const key = btn.dataset.supplementRowEditToggle || "";
+        const pos = parseSupplementRowKey(key);
+        if (!pos) return;
+        const [entryIndex, itemIndex] = pos;
+        const entry = batch.entries?.[entryIndex];
+        if (!entry?.items?.[itemIndex]) return;
+        captureLookupDrafts();
+        const draft = supplementDraftFor(entry, itemIndex);
+        draft.expanded = !draft.expanded;
+        paintSupplementLookup();
+      });
+    });
+    preview.querySelectorAll("[data-supplement-field]").forEach((input) => {
+      const handler = () => {
+        const key = input.dataset.supplementRow || "";
+        const field = input.dataset.supplementField || "";
+        const pos = parseSupplementRowKey(key);
+        if (!pos || !field) return;
+        const [entryIndex, itemIndex] = pos;
+        const entry = batch.entries?.[entryIndex];
+        if (!entry?.items?.[itemIndex]) return;
+        const draft = supplementDraftFor(entry, itemIndex);
+        draft[field] = String(input.value ?? "");
+        updateSupplementSelectionSummary();
+        updateSupplementRowDisplay(batch, entry, itemIndex, draft);
+      };
+      input.addEventListener("input", handler);
+      input.addEventListener("change", handler);
+    });
+    preview.querySelectorAll("[data-supplement-group-field]").forEach((input) => {
+      const handler = () => {
+        const key = input.dataset.supplementGroupKey || "";
+        const field = input.dataset.supplementGroupField || "";
+        const pos = parseSupplementRowKey(key);
+        if (!pos || !field) return;
+        const [entryIndex, itemIndex] = pos;
+        const entry = batch.entries?.[entryIndex];
+        if (!entry?.items?.[itemIndex]) return;
+        const draft = supplementDraftFor(entry, itemIndex);
+        draft[field] = String(input.value ?? "");
+        updateSupplementSelectionSummary();
+        const group = supplementMergeGroups(batch).groupByKey.get(key);
+        if (group) updateSupplementGroupDisplay(batch, group);
+      };
+      input.addEventListener("input", handler);
+      input.addEventListener("change", handler);
+    });
+    preview.querySelectorAll("[data-supplement-watch-add]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        await addSupplementWatchItem(btn.dataset.supplementWatchAdd || "");
+      });
+    });
+    preview.querySelectorAll("[data-supplement-retry]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        await retrySupplementOrder(btn.dataset.supplementRetry || "");
+      });
+    });
+    preview.querySelectorAll("[data-supplement-image-zoom]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        openSupplementImageDialog(btn.dataset.supplementImageZoom || "", btn.dataset.supplementImageTitle || "");
+      });
+    });
+    const confirmBtn = preview.querySelector("#supplementBatchConfirmBtn");
+    if (confirmBtn) confirmBtn.addEventListener("click", async () => { await confirmSupplementLookup(); });
+  }
+
+  function updateSupplementChannelGroupActive(btn, option) {
+    const groupKey = btn.dataset.supplementChannelGroup || "";
+    if (!groupKey) return;
+    const root = $("viewRoot");
+    const buttons = root && typeof root.querySelectorAll === "function"
+      ? [...(root.querySelectorAll("[data-supplement-channel-option]") || [])]
+      : [];
+    buttons.forEach((candidate) => {
+      if (candidate.dataset?.supplementChannelGroup !== groupKey) return;
+      const active = normalizeSupplementChannel(candidate.dataset.supplementChannelOption) === option;
+      candidate.classList?.toggle?.("is-active", active);
+      if (typeof candidate.setAttribute === "function") candidate.setAttribute("aria-pressed", active ? "true" : "false");
+    });
+  }
+
+  function handleSupplementChannelOptionClick(btn) {
+    if (!btn || btn.disabled) return;
+    const option = normalizeSupplementChannel(btn.dataset.supplementChannelOption);
+    const rowKey = btn.dataset.supplementChannelRow || "";
+    const target = btn.dataset.supplementChannelTarget || "";
+    const scope = btn.dataset.supplementChannelScope || "";
+    if (rowKey) {
+      const batch = state.supplementsBatch;
+      const pos = parseSupplementRowKey(rowKey);
+      if (!batch || !pos) return;
+      const [entryIndex, itemIndex] = pos;
+      const entry = batch.entries?.[entryIndex];
+      if (!entry?.items?.[itemIndex]) return;
+      captureLookupDrafts();
+      supplementDraftFor(entry, itemIndex).channel = option;
+      paintSupplementLookup();
+      return;
+    }
+    if (target === "registered") {
+      const key = btn.dataset.supplementChannelKey || "";
+      if (!key) return;
+      state.supplementsChannelDraft = { ...(state.supplementsChannelDraft || {}), [key]: option };
+      if (scope === "preview") paintSupplementLookup();
+      else updateSupplementChannelGroupActive(btn, option);
+      return;
+    }
+    if (target === "manual") {
+      const hidden = $("supplementChannel");
+      if (hidden) hidden.value = option;
+      updateSupplementChannelGroupActive(btn, option);
+    }
+  }
+
+  async function saveSupplementChannelFromButton(btn) {
+    if (!resolveSupplementShop()) {
+      showToast("当前没有可用店铺，无法修改成交渠道", "error");
+      return;
+    }
+    const shop = btn.dataset.supplementShop || "";
+    const itemId = btn.dataset.supplementItem || "";
+    const orderId = btn.dataset.supplementOrder || "";
+    const key = btn.dataset.supplementChannelKey || supplementRegisteredKey(shop, itemId, orderId);
+    const effectiveShop = resolveSupplementShop(shop);
+    if (!effectiveShop) {
+      showToast("当前没有可用店铺，无法修改成交渠道", "error");
+      return;
+    }
+    const record = supplementRecordOf(shop || effectiveShop, itemId, orderId);
+    if (!record) {
+      showToast("记录或店铺已变更，请刷新后重试", "error");
+      return;
+    }
+    const originalChannel = normalizeSupplementChannel(record.channel);
+    const nextChannel = normalizeSupplementChannel(state.supplementsChannelDraft?.[key] ?? originalChannel);
+    if (nextChannel === originalChannel) {
+      if (state.supplementsChannelDraft) delete state.supplementsChannelDraft[key];
+      if (state.supplementsChannelEditKey === key) state.supplementsChannelEditKey = "";
+      paintSupplementLookup();
+      return;
+    }
+    const rowStillExists = () => (
+      resolveSupplementShop() === String(shop || effectiveShop)
+      && Boolean(supplementRecordOf(shop || effectiveShop, itemId, orderId))
+    );
+    const groupId = String(record.group_id ?? "").trim();
+    const groupMembers = groupId
+      ? (state.supplementsItems || []).filter((rec) => (
+        String(rec.group_id ?? "").trim() === groupId
+        && String(rec.shop ?? effectiveShop) === String(shop || effectiveShop)
+      ))
+      : [];
+    const isGroup = groupMembers.length > 1;
+    if (isGroup && typeof confirm === "function") {
+      const orderText = groupMembers.map((rec) => String(rec.order_id ?? "")).join("、");
+      if (!confirm(`确认修改整组合并订单（含 ${groupMembers.length} 个原单：${orderText}）的成交渠道为「${supplementChannelLabel(nextChannel)}」？`)) return;
+    }
+    btn.disabled = true;
+    try {
+      await setSupplementChannel(itemId, orderId, nextChannel, shop || effectiveShop, { stillCurrent: rowStillExists });
+      if (rowStillExists()) {
+        if (state.supplementsChannelDraft) delete state.supplementsChannelDraft[key];
+        if (state.supplementsChannelEditKey === key) state.supplementsChannelEditKey = "";
+        showToast(isGroup
+          ? `已更新整组合并渠道：${supplementChannelLabel(nextChannel)}（${groupMembers.length} 个原单）`
+          : `已更新成交渠道：${supplementChannelLabel(nextChannel)}`, "success");
+        if ($("supplementLookupPreview")) paintSupplementLookup();
+      }
+    } catch (err) {
+      const message = formatApiError(err, "保存成交渠道失败");
+      if (resolveSupplementShop() === String(shop || effectiveShop)) {
+        state.supplementsChannelDraft = { ...(state.supplementsChannelDraft || {}), [key]: originalChannel };
+        showToast(message, "error");
+        paintWatchedSupplements(state.supplementsItems || [], state.supplementsWatched || [], resolveSupplementShop());
+      }
+    }
+  }
+
+  function openSupplementImageDialog(url, title) {
+    const safeUrl = supplementImageUrl(url);
+    if (!safeUrl) return;
+    const dialog = $("supplementImageDialog");
+    const img = $("supplementImageDialogImg");
+    const titleEl = $("supplementImageDialogTitle");
+    if (!dialog || !img) return;
+    img.src = safeUrl;
+    img.alt = title ? `${title} 大图` : "商品大图";
+    if (titleEl) titleEl.textContent = title || "商品图";
+    dialog.classList?.remove?.("hidden");
+    dialog.hidden = false;
+  }
+
+  function closeSupplementImageDialog() {
+    const dialog = $("supplementImageDialog");
+    const img = $("supplementImageDialogImg");
+    const titleEl = $("supplementImageDialogTitle");
+    if (dialog) {
+      dialog.classList?.add?.("hidden");
+      dialog.hidden = true;
+    }
+    if (img) img.src = "";
+    if (titleEl) titleEl.textContent = "";
+  }
+
+  function setSupplementLookupError(message) {
+    const rawInput = String($("supplementLookupOrderId")?.value ?? "");
+    state.supplementsLookupInput = rawInput;
+    const seq = ++state.supplementsLookupSeq;
+    const shop = resolveSupplementShop();
+    state.supplementsBatch = createSupplementBatch(shop, { seq, error: message });
+    state.supplementsLookup = createSupplementLookupEntry("", shop, { seq, status: "idle" });
+    paintSupplementLookup();
+    return null;
+  }
+
+  async function lookupSupplementOrder() {
+    const input = $("supplementLookupOrderId");
+    const rawInput = String(input?.value ?? "");
+    state.supplementsLookupInput = rawInput;
+    updateSupplementOrderCount(rawInput);
+    const requestedShop = resolveSupplementShop();
+    if (!requestedShop) return setSupplementLookupError("当前没有可用店铺，无法查询千牛订单");
+    const orderIds = parseSupplementOrderIds(rawInput);
+    if (!orderIds.length) return setSupplementLookupError("请输入订单号");
+    state.supplementsShop = requestedShop;
+    const seq = ++state.supplementsLookupSeq;
+    const batch = createSupplementBatch(requestedShop, { seq, input: rawInput });
+    batch.entries = orderIds.map((orderId) => createSupplementLookupEntry(orderId, requestedShop, {
+      seq,
+      status: "pending",
+      source: "live",
+    }));
+    batch.total = batch.entries.length;
+    batch.running = true;
+    state.supplementsBatch = batch;
+    state.supplementsLookup = batch.entries[0];
+    paintSupplementLookup();
+    const results = [];
+    let singleData = null;
+    for (let index = 0; index < batch.entries.length; index += 1) {
+      if (!batchStillCurrent(batch, seq)) {
+        handleStaleSupplementBatch(batch);
+        return null;
+      }
+      const currentRaw = String($("supplementLookupOrderId")?.value ?? "");
+      if (currentRaw !== batch.input) {
+        stopSupplementLookupTasks();
+        paintSupplementLookup();
+        return null;
+      }
+      const entry = batch.entries[index];
+      entry.status = "loading";
+      entry.error = "";
+      entry.buyerTag = "";
+      batch.currentOrderId = entry.orderId;
+      paintSupplementLookup();
+      try {
+        const data = await postJson("/api/supplements/lookup", { shop: requestedShop, order_id: entry.orderId });
+        if (!batchStillCurrent(batch, seq)) {
+          handleStaleSupplementBatch(batch);
+          return null;
+        }
+        if (String($("supplementLookupOrderId")?.value ?? "") !== batch.input) {
+          stopSupplementLookupTasks();
+          paintSupplementLookup();
+          return null;
+        }
+        const items = normalizeSupplementLookupResponse(data, requestedShop, entry.orderId, "千牛");
+        entry.items = items;
+        entry.status = items.length ? "ready" : "empty";
+        entry.error = "";
+        entry.notice = "";
+        entry.buyerTag = normalizeSupplementBuyerTag(data);
+        singleData = supplementPublicLookupData(data);
+        results.push({ orderId: entry.orderId, status: entry.status, items, data: supplementPublicLookupData(data) });
+      } catch (err) {
+        if (!batchStillCurrent(batch, seq)) {
+          handleStaleSupplementBatch(batch);
+          return null;
+        }
+        const message = formatApiError(err, "查询千牛订单失败");
+        entry.items = [];
+        entry.status = "error";
+        entry.error = message;
+        entry.notice = "";
+        entry.buyerTag = "";
+        results.push({ orderId: entry.orderId, status: "error", error: message });
+      }
+      batch.done = index + 1;
+      paintSupplementLookup();
+    }
+    if (batchStillCurrent(batch, seq)) {
+      batch.running = false;
+      batch.currentOrderId = "";
+      paintSupplementLookup();
+    }
+    if (orderIds.length === 1) return singleData;
+    return results;
+  }
+
+  async function retrySupplementOrder(orderId) {
+    const batch = state.supplementsBatch;
+    const targetOrder = String(orderId ?? "").trim();
+    if (!batch || !targetOrder) return null;
+    const entry = (batch.entries || []).find((item) => item?.orderId === targetOrder);
+    if (!entry) return null;
+    if (batch.submitting || entry.status === "loading" || entry.status === "pending") return null;
+    if (entry.source === "snapshot") return previewSupplementSnapshot();
+    const effectiveShop = resolveSupplementShop(entry.shop || batch.shop || "");
+    if (!effectiveShop) {
+      entry.error = "当前没有可用店铺，无法查询千牛订单";
+      paintSupplementLookup();
+      return null;
+    }
+    if (!batchStillCurrent(batch, batch.seq)) return null;
+    if (String($("supplementLookupOrderId")?.value ?? "") !== batch.input) {
+      stopSupplementLookupTasks();
+      paintSupplementLookup();
+      return null;
+    }
+    captureLookupDrafts();
+    entry.status = "loading";
+    entry.error = "";
+    entry.buyerTag = "";
+    entry.rowErrors = {};
+    batch.running = true;
+    batch.currentOrderId = entry.orderId;
+    paintSupplementLookup();
+    const seq = batch.seq;
+    try {
+      const data = await postJson("/api/supplements/lookup", { shop: entry.shop || effectiveShop, order_id: entry.orderId });
+      if (!batchStillCurrent(batch, seq)) {
+        handleStaleSupplementBatch(batch);
+        return null;
+      }
+      if (String($("supplementLookupOrderId")?.value ?? "") !== batch.input) {
+        stopSupplementLookupTasks();
+        paintSupplementLookup();
+        return null;
+      }
+      const items = normalizeSupplementLookupResponse(data, entry.shop || effectiveShop, entry.orderId, "千牛");
+      entry.items = items;
+      entry.status = items.length ? "ready" : "empty";
+      entry.error = "";
+      entry.notice = "";
+      entry.buyerTag = normalizeSupplementBuyerTag(data);
+    } catch (err) {
+      if (!batchStillCurrent(batch, seq)) {
+        handleStaleSupplementBatch(batch);
+        return null;
+      }
+      const message = formatApiError(err, "查询千牛订单失败");
+      entry.items = [];
+      entry.status = "error";
+      entry.error = message;
+      entry.notice = "";
+      entry.buyerTag = "";
+    }
+    if (state.supplementsBatch === batch) {
+      batch.running = false;
+      batch.currentOrderId = "";
+      paintSupplementLookup();
+    }
+    return entry.status;
+  }
+
+  function renderSupplementBookmarkletHtml() {
+    const bookmarklet = state.supplementsBookmarklet || { status: "idle", value: "", error: "" };
+    if (bookmarklet.status === "ready" && bookmarklet.value) {
+      return `<div class="supplement-bookmarklet-head">
+          <strong>千牛已卖出页面书签</strong>
+          <button type="button" class="btn" id="supplementBookmarkletCopyBtn">复制书签脚本</button>
+        </div>
+        <textarea class="input supplement-bookmarklet-text" id="supplementBookmarkletText" readonly rows="3" aria-label="千牛页面导入书签脚本">${esc(bookmarklet.value)}</textarea>
+        <div class="card-sub">复制整段 <code>javascript:</code> 脚本到浏览器书签网址；只在千牛已卖出订单页面点击时运行，本页不会执行。</div>`;
+    }
+    if (bookmarklet.status === "loading") {
+      return `<div class="supplement-bookmarklet-head"><strong>千牛已卖出页面书签</strong><span class="card-sub">正在获取书签脚本…</span></div>`;
+    }
+    if (bookmarklet.status === "error") {
+      return `<div class="supplement-bookmarklet-head"><strong>千牛已卖出页面书签</strong><button type="button" class="btn" id="supplementBookmarkletLoadBtn">重试获取</button></div>
+        <div class="supplement-form-error" id="supplementBookmarkletError" role="alert">${esc(bookmarklet.error || "获取书签脚本失败")}</div>`;
+    }
+    return `<div class="supplement-bookmarklet-head"><strong>千牛已卖出页面书签</strong><button type="button" class="btn" id="supplementBookmarkletLoadBtn">获取书签脚本</button></div>`;
+  }
+
+  function paintSupplementBookmarklet() {
+    const box = $("supplementBookmarkletBox");
+    if (!box) return;
+    box.innerHTML = renderSupplementBookmarkletHtml();
+    box.querySelector("#supplementBookmarkletCopyBtn")?.addEventListener("click", async () => {
+      const ok = await copyTextToClipboard(state.supplementsBookmarklet?.value || "");
+      if (ok) showToast("书签脚本已复制，请粘贴到浏览器书签的网址栏", "success");
+      else showToast("复制失败，请手动选中书签脚本文本复制", "error");
+    });
+    box.querySelector("#supplementBookmarkletLoadBtn")?.addEventListener("click", async () => {
+      await loadSupplementBookmarklet(true);
+    });
+  }
+
+  async function loadSupplementBookmarklet(force = false) {
+    const current = state.supplementsBookmarklet || { status: "idle", value: "", error: "" };
+    if (!force && (current.status === "ready" || current.status === "loading")) {
+      return current.value || null;
+    }
+    const seq = ++state.supplementsBookmarkletSeq;
+    state.supplementsBookmarklet = { ...current, status: "loading", error: "" };
+    paintSupplementBookmarklet();
+    try {
+      const data = await api("/api/supplements/bookmarklet");
+      if (seq !== state.supplementsBookmarkletSeq) return null;
+      const value = typeof data?.bookmarklet === "string" ? data.bookmarklet.trim() : "";
+      if (!value || !value.startsWith("javascript:")) {
+        throw new Error("书签脚本格式异常，请稍后重试");
+      }
+      state.supplementsBookmarklet = { status: "ready", value, error: "" };
+      paintSupplementBookmarklet();
+      return value;
+    } catch (err) {
+      if (seq !== state.supplementsBookmarkletSeq) return null;
+      state.supplementsBookmarklet = {
+        status: "error",
+        value: "",
+        error: formatApiError(err, "获取书签脚本失败"),
+      };
+      paintSupplementBookmarklet();
+      return null;
+    }
+  }
+
+  async function previewSupplementSnapshot() {
+    const orderInput = $("supplementImportOrderId");
+    const mainInput = $("supplementLookupOrderId");
+    const mainOrders = parseSupplementOrderIds(String(mainInput?.value ?? ""));
+    const requestedOrder = String(orderInput?.value ?? "").trim()
+      || (mainOrders.length === 1 ? mainOrders[0] : "");
+    const fileInput = $("supplementImportFile");
+    const file = fileInput?.files?.[0] || null;
+    const errorEl = $("supplementImportError");
+    const statusEl = $("supplementImportStatus");
+    const setImportError = (message) => {
+      if (errorEl) errorEl.textContent = message || "";
+      if (statusEl) statusEl.textContent = "";
+    };
+    if (errorEl) errorEl.textContent = "";
+    if (statusEl) statusEl.textContent = "";
+    const requestedShop = resolveSupplementShop();
+    if (!requestedShop) {
+      setImportError("当前没有可用店铺，无法解析快照");
+      return null;
+    }
+    if (!requestedOrder) {
+      setImportError("请输入订单号");
+      return null;
+    }
+    if (!file) {
+      setImportError("请选择千牛导出的 JSON 快照文件");
+      return null;
+    }
+    if (Number(file.size) > MAX_SUPPLEMENT_SNAPSHOT_BYTES) {
+      setImportError("JSON 快照文件不能超过 1MB，请重新导出或选择正确文件");
+      return null;
+    }
+    if (statusEl) statusEl.textContent = "正在读取 JSON 快照…";
+    let rawText;
+    try {
+      rawText = await file.text();
+    } catch (_) {
+      setImportError("JSON 快照文件读取失败，请重新选择");
+      return null;
+    }
+    let snapshot;
+    try {
+      snapshot = JSON.parse(String(rawText ?? "").replace(/^\uFEFF/, ""));
+    } catch (_) {
+      setImportError("JSON 快照文件格式无法识别，请重新导出");
+      return null;
+    }
+    if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) {
+      setImportError("JSON 快照文件格式无法识别，请重新导出");
+      return null;
+    }
+    const snapshotOrder = typeof snapshot.order_id === "string" ? snapshot.order_id.trim() : "";
+    if (snapshotOrder && snapshotOrder !== requestedOrder) {
+      setImportError("JSON 快照订单号与输入不一致，请确认订单号和文件");
+      return null;
+    }
+    const snapshotShop = typeof snapshot.shop === "string" ? snapshot.shop.trim() : "";
+    if (snapshotShop && snapshotShop !== requestedShop) {
+      setImportError("JSON 快照属于其他店铺，与当前店铺不一致，请切换店铺后重试");
+      return null;
+    }
+    const snapshotFileName = String(file.name || "");
+    const snapshotCapturedAt = typeof snapshot.captured_at === "string" ? snapshot.captured_at : "";
+    const mainOrdersBeforeSync = parseSupplementOrderIds(String(mainInput?.value ?? ""));
+    const syncMain = mainOrdersBeforeSync.length <= 1;
+    syncSupplementOrderInputs(requestedOrder, { syncMain });
+    const seq = ++state.supplementsLookupSeq;
+    const entry = createSupplementLookupEntry(requestedOrder, requestedShop, {
+      seq,
+      status: "loading",
+      source: "snapshot",
+      snapshotFileName,
+      snapshotCapturedAt,
+    });
+    const batch = createSupplementBatch(requestedShop, { seq, input: requestedOrder });
+    batch.entries = [entry];
+    batch.total = 1;
+    batch.running = true;
+    batch.currentOrderId = requestedOrder;
+    state.supplementsBatch = batch;
+    state.supplementsLookup = entry;
+    paintSupplementLookup();
+    if (statusEl) statusEl.textContent = "正在解析快照（非实时）…";
+    const snapshotStillCurrent = () => {
+      if (state.supplementsBatch !== batch || batch.seq !== seq || state.supplementsLookupSeq !== seq || batch.stopped) return false;
+      if (!supplementShopStillMatches(requestedShop)) return false;
+      if (String(orderInput?.value ?? "").trim() !== requestedOrder) return false;
+      if (syncMain && String(mainInput?.value ?? "").trim() !== requestedOrder) return false;
+      return true;
+    };
+    try {
+      const data = await postJson("/api/supplements/preview", {
+        shop: requestedShop,
+        order_id: requestedOrder,
+        snapshot,
+      });
+      if (!snapshotStillCurrent()) {
+        if (state.supplementsBatch === batch && !supplementShopStillMatches(requestedShop)) {
+          stopSupplementLookupTasks();
+          paintSupplementLookup();
+        }
+        return null;
+      }
+      const items = normalizeSupplementLookupResponse(data, requestedShop, requestedOrder, "快照");
+      entry.items = items;
+      entry.status = items.length ? "ready" : "empty";
+      entry.error = "";
+      entry.notice = items.length ? "已解析 JSON 快照（非实时）" : "";
+      entry.buyerTag = "";
+      batch.running = false;
+      batch.currentOrderId = "";
+      batch.done = 1;
+      paintSupplementLookup();
+      return data;
+    } catch (err) {
+      if (!snapshotStillCurrent()) {
+        if (state.supplementsBatch === batch && !supplementShopStillMatches(requestedShop)) {
+          stopSupplementLookupTasks();
+          paintSupplementLookup();
+        }
+        return null;
+      }
+      const message = formatApiError(err, "解析千牛快照失败");
+      entry.items = [];
+      entry.status = "error";
+      entry.error = message;
+      entry.notice = "";
+      entry.buyerTag = "";
+      batch.running = false;
+      batch.currentOrderId = "";
+      batch.done = 1;
+      paintSupplementLookup();
+      return null;
+    } finally {
+      if (statusEl) statusEl.textContent = "";
+    }
+  }
+
+  function supplementEntryStillCurrent(entry, batch) {
+    if (!entry || !batch || batch.stopped) return false;
+    if (!supplementShopStillMatches(batch.shop)) return false;
+    if (entry.source === "snapshot") {
+      const orderInput = String($("supplementImportOrderId")?.value ?? "").trim();
+      return orderInput === entry.orderId;
+    }
+    const mainRaw = String($("supplementLookupOrderId")?.value ?? "");
+    return mainRaw === batch.input && parseSupplementOrderIds(mainRaw).includes(entry.orderId);
+  }
+
+  async function addSupplementWatchItem(entryKey, itemIndexMaybe) {
+    const batch = state.supplementsBatch;
+    let entryIndex = NaN;
+    let itemIndex = NaN;
+    if (typeof entryKey === "string" && entryKey.includes("-")) {
+      const pos = parseSupplementRowKey(entryKey);
+      if (pos) [entryIndex, itemIndex] = pos;
+    } else if (itemIndexMaybe === undefined) {
+      entryIndex = 0;
+      itemIndex = Number(entryKey);
+    } else {
+      entryIndex = Number(entryKey);
+      itemIndex = Number(itemIndexMaybe);
+    }
+    const entry = batch?.entries?.[entryIndex];
+    const item = entry?.items?.[itemIndex];
+    if (!batch || !entry || !item) return false;
+    const effectiveShop = resolveSupplementShop(entry.shop || batch.shop || "");
+    if (!effectiveShop) {
+      entry.watchErrors = { ...(entry.watchErrors || {}), [itemIndex]: "当前没有可用店铺，无法添加关注商品" };
+      paintSupplementLookup();
+      return false;
+    }
+    if (entry.watchSubmitting || batch.submitting) return false;
+    if (!supplementEntryStillCurrent(entry, batch)) {
+      entry.watchErrors = { ...(entry.watchErrors || {}), [itemIndex]: "订单号已变更，请重新查询后再添加关注" };
+      paintSupplementLookup();
+      return false;
+    }
+    const itemId = String(item.itemId ?? "").trim();
+    if (!itemId || !/^[0-9]+$/.test(itemId)) {
+      entry.watchErrors = { ...(entry.watchErrors || {}), [itemIndex]: "商品 ID 无效，无法添加关注（禁止按标题猜商品 ID）" };
+      paintSupplementLookup();
+      return false;
+    }
+    captureLookupDrafts();
+    entry.watchSubmitting = true;
+    entry.watchErrors = { ...(entry.watchErrors || {}), [itemIndex]: "" };
+    paintSupplementLookup();
+    const activeBatch = batch;
+    const activeSeq = batch.seq;
+    const stillCurrent = () => (
+      state.supplementsBatch === activeBatch
+      && activeBatch.seq === activeSeq
+      && !activeBatch.stopped
+      && supplementShopStillMatches(effectiveShop)
+      && supplementEntryStillCurrent(entry, activeBatch)
+    );
+    try {
+      const res = await postJson("/api/watched", { action: "add", shop: effectiveShop, item_id: itemId });
+      if (!stillCurrent()) {
+        entry.watchSubmitting = false;
+        return false;
+      }
+      if (Array.isArray(res?.items)) state.supplementsWatched = res.items;
+      else if (!(state.supplementsWatched || []).some((w) => String(w.item_id) === itemId)) {
+        state.supplementsWatched = [...(state.supplementsWatched || []), { item_id: itemId, title: item.title || itemId }];
+      }
+      if (Array.isArray(res?.candidates)) state.supplementsCandidates = res.candidates;
+      entry.watchSubmitting = false;
+      entry.watchErrors = { ...(entry.watchErrors || {}), [itemIndex]: "" };
+      if (stillCurrent()) paintSupplementLookup();
+      showToast(`已添加关注商品 ${itemId}`, "success");
+      return true;
+    } catch (err) {
+      if (!stillCurrent()) {
+        entry.watchSubmitting = false;
+        return false;
+      }
+      entry.watchSubmitting = false;
+      const message = `添加关注失败：${formatApiError(err, "添加关注失败")}`;
+      entry.watchErrors = { ...(entry.watchErrors || {}), [itemIndex]: message };
+      paintSupplementLookup();
+      showToast(message, "error");
+      return false;
+    }
+  }
+
+  async function confirmSupplementLookup() {
+    const batch = state.supplementsBatch;
+    const preview = $("supplementLookupPreview");
+    const setConfirmError = (message) => {
+      if (batch) batch.confirmError = message || "";
+      const errorEl = preview?.querySelector?.("#supplementBatchConfirmError");
+      if (errorEl) errorEl.textContent = message || "";
+      const staticError = $("supplementLookupError");
+      if (staticError) staticError.textContent = "";
+    };
+    if (!batch || !Array.isArray(batch.entries) || !batch.entries.length) {
+      setConfirmError("请先查询千牛订单并查看预览");
+      return null;
+    }
+    if (batch.submitting) return null;
+    const effectiveShop = resolveSupplementShop(batch.shop || "");
+    if (!effectiveShop) {
+      setConfirmError("当前没有可用店铺，无法登记补单");
+      return null;
+    }
+    if (!supplementShopStillMatches(batch.shop)) {
+      setConfirmError("店铺已切换，请重新查询后再登记");
+      return null;
+    }
+    if (batch.stopped) {
+      setConfirmError("订单号已变更，请重新查询后再登记");
+      return null;
+    }
+    captureLookupDrafts();
+    const ctx = supplementRenderContext(batch);
+    const countCtx = { ...ctx, submitting: false };
+    const merge = ctx.mergeGroups;
+    const tasks = [];
+    const validationErrors = [];
+    const conflictNotices = [];
+    const seenKeys = new Set();
+    const consumed = new Set();
+    (batch.entries || []).forEach((entry, entryIndex) => {
+      if (!entry || entry.status !== "ready" || !Array.isArray(entry.items)) return;
+      entry.items.forEach((item, itemIndex) => {
+        const memberKey = `${entryIndex}-${itemIndex}`;
+        if (consumed.has(memberKey)) return;
+        const group = merge.groupByEntryItem.get(memberKey);
+        if (group) {
+          group.members.forEach((member) => consumed.add(`${member.entryIndex}-${member.itemIndex}`));
+          if (group.leader.entryIndex !== entryIndex || group.leader.itemIndex !== itemIndex) return;
+          const leaderDraft = entry.drafts?.[itemIndex] || {};
+          const groupState = supplementGroupState(group, countCtx);
+          const itemId = group.itemId;
+          const shop = String(group.shop || batch.shop || effectiveShop);
+          const groupLabel = `合并订单 ${group.orderIds.join("、")} 商品 ${itemId}`;
+          const conflictMessage = `${groupLabel}：同人同日同品已存在 ${groupState.registeredUnitCount} 个独立合并组，禁止自动合并，请核对已登记记录`;
+          if (!leaderDraft.selected) {
+            if (groupState.conflict) conflictNotices.push(conflictMessage);
+            return;
+          }
+          if (!groupState.newMembers.length) {
+            if (groupState.allRegistered) supplementDraftFor(entry, itemIndex).selected = false;
+            return;
+          }
+          if (groupState.conflict) {
+            validationErrors.push(conflictMessage);
+            return;
+          }
+          const mixed = Boolean(groupState.mixed);
+          const channel = mixed
+            ? groupState.inheritedChannel
+            : normalizeSupplementChannel(leaderDraft.channel);
+          const buyersRaw = mixed
+            ? String(groupState.inheritedBuyers)
+            : String(supplementDraftValue(leaderDraft, "buyers", "1")).trim();
+          const uvRaw = mixed
+            ? String(groupState.inheritedUv)
+            : String(supplementDraftValue(leaderDraft, "uv", "1")).trim();
+          const buyers = Number(buyersRaw);
+          const uv = Number(uvRaw);
+          let groupValid = true;
+          if (!mixed) {
+            if (!buyersRaw || !Number.isInteger(buyers) || buyers < 0 || buyers > 1) {
+              validationErrors.push(`${groupLabel}：应扣买家数需为 0 或 1`);
+              groupValid = false;
+            }
+            if (!uvRaw || !Number.isInteger(uv) || uv < 0 || uv > 1) {
+              validationErrors.push(`${groupLabel}：应扣访客数需为 0 或 1`);
+              groupValid = false;
+            }
+          }
+          if (mixed && !groupState.anchorMember) {
+            validationErrors.push(`${groupLabel}：未找到可追加的已登记原单，请核对已登记记录`);
+            groupValid = false;
+          }
+          const groupOrders = [];
+          const newMembers = [];
+          const dateSet = new Set();
+          groupState.newMembers.forEach((member) => {
+            if (!supplementEntryStillCurrent(member.entry, batch)) {
+              validationErrors.push(member.entry.source === "snapshot"
+                ? "快照订单号已变更，请重新解析后再登记"
+                : "订单号已变更，请重新查询后再登记");
+              groupValid = false;
+              return;
+            }
+            const draft = member.entry.drafts?.[member.itemIndex] || {};
+            const paidAt = normalizeSupplementPaidAt(supplementDraftValue(draft, "paid_at", member.item.paidAt || ""));
+            const amountRaw = String(supplementDraftValue(draft, "amount", member.item.amount == null ? "" : member.item.amount)).trim();
+            const unitsRaw = String(supplementDraftValue(draft, "units", member.item.units == null ? "" : member.item.units)).trim();
+            const amount = Number(amountRaw);
+            const units = Number(unitsRaw);
+            const label = `订单 ${member.orderId} 商品 ${itemId}`;
+            let memberValid = true;
+            if (!paidAt) {
+              validationErrors.push(`${label}：付款时间缺失或无效，请手填（不使用创建时间代替付款）`);
+              memberValid = false;
+            } else {
+              dateSet.add(paidAt.slice(0, 10));
+            }
+            if (!amountRaw || !Number.isFinite(amount) || amount < 0) {
+              validationErrors.push(`${label}：成交金额缺失或无效`);
+              memberValid = false;
+            }
+            if (!unitsRaw || !Number.isInteger(units) || units < 1) {
+              validationErrors.push(`${label}：件数缺失或无效`);
+              memberValid = false;
+            }
+            if (!memberValid) {
+              groupValid = false;
+              return;
+            }
+            groupOrders.push({ order_id: member.orderId, paid_at: paidAt, amount, units });
+            newMembers.push({ ...member, draft, paidAt, amount, units });
+          });
+          if (dateSet.size > 1) {
+            validationErrors.push(`${groupLabel}：合并订单必须为同一北京时间付款日`);
+            groupValid = false;
+          }
+          if (mixed) {
+            const anchorDate = String(
+              normalizeSupplementPaidAt(groupState.anchorRecord?.paid_at || group.date) || group.date
+            ).slice(0, 10);
+            if (anchorDate && [...dateSet].some((date) => date !== anchorDate)) {
+              validationErrors.push(`${groupLabel}：追加订单必须与已登记原单同一北京时间付款日`);
+              groupValid = false;
+            }
+          }
+          if (!groupValid || groupOrders.length !== groupState.newMembers.length) return;
+          const sortedOrders = [...groupOrders].sort((a, b) => (
+            a.paid_at.localeCompare(b.paid_at) || a.order_id.localeCompare(b.order_id)
+          ));
+          if (mixed) {
+            const anchorOrderId = String(groupState.anchorMember?.orderId ?? "").trim();
+            tasks.push({
+              kind: "group",
+              group,
+              members: newMembers,
+              payload: {
+                action: "append_group",
+                shop,
+                item_id: itemId,
+                anchor_order_id: anchorOrderId,
+                orders: sortedOrders,
+              },
+              draft: leaderDraft,
+              entry: group.leader.entry,
+              itemIndex: group.leader.itemIndex,
+              orderKey: `group:${group.key}`,
+              orderLabel: group.orderIds.join("、"),
+              buyerTag: supplementBuyerTagOf(group.members[0]?.entry),
+              inheritedChannel: groupState.inheritedChannel,
+              inheritedBuyers: groupState.inheritedBuyers,
+              inheritedUv: groupState.inheritedUv,
+              anchorOrderId,
+            });
+          } else if (sortedOrders.length >= 2) {
+            tasks.push({
+              kind: "group",
+              group,
+              members: newMembers,
+              payload: {
+                action: "add_group",
+                shop,
+                item_id: itemId,
+                channel,
+                buyers,
+                uv,
+                orders: sortedOrders,
+              },
+              draft: leaderDraft,
+              entry: group.leader.entry,
+              itemIndex: group.leader.itemIndex,
+              orderKey: `group:${group.key}`,
+              orderLabel: group.orderIds.join("、"),
+              buyerTag: supplementBuyerTagOf(group.members[0]?.entry),
+            });
+          } else {
+            const only = newMembers[0];
+            const order = sortedOrders[0];
+            tasks.push({
+              kind: "single",
+              group,
+              members: newMembers,
+              payload: {
+                action: "add",
+                shop,
+                item_id: itemId,
+                order_id: order.order_id,
+                paid_at: order.paid_at,
+                amount: order.amount,
+                units: order.units,
+                buyers,
+                uv,
+                channel,
+              },
+              draft: only.draft,
+              entry: only.entry,
+              itemIndex: only.itemIndex,
+              orderKey: order.order_id,
+              orderLabel: order.order_id,
+              buyerTag: supplementBuyerTagOf(only.entry),
+            });
+          }
+          return;
+        }
+        const draft = entry.drafts?.[itemIndex] || {};
+        if (!draft.selected) return;
+        const elig = supplementRowEligibility(entry, item, countCtx);
+        if (!elig.eligible) {
+          if (!elig.registered) supplementDraftFor(entry, itemIndex).selected = false;
+          return;
+        }
+        if (!supplementEntryStillCurrent(entry, batch)) {
+          validationErrors.push(entry.source === "snapshot"
+            ? "快照订单号已变更，请重新解析后再登记"
+            : "订单号已变更，请重新查询后再登记");
+          return;
+        }
+        const key = `${elig.key}`;
+        if (seenKeys.has(key)) return;
+        seenKeys.add(key);
+        const paidAt = normalizeSupplementPaidAt(supplementDraftValue(draft, "paid_at", item.paidAt || ""));
+        const amountRaw = String(supplementDraftValue(draft, "amount", item.amount == null ? "" : item.amount)).trim();
+        const unitsRaw = String(supplementDraftValue(draft, "units", item.units == null ? "" : item.units)).trim();
+        const buyersRaw = String(supplementDraftValue(draft, "buyers", "1")).trim();
+        const uvRaw = String(supplementDraftValue(draft, "uv", "1")).trim();
+        const amount = Number(amountRaw);
+        const units = Number(unitsRaw);
+        const buyers = Number(buyersRaw);
+        const uv = Number(uvRaw);
+        const rowLabel = `订单 ${entry.orderId} 商品 ${elig.itemId}`;
+        if (!paidAt) validationErrors.push(`${rowLabel}：付款时间缺失或无效，请手填（不使用创建时间代替付款）`);
+        if (!amountRaw || !Number.isFinite(amount) || amount < 0) validationErrors.push(`${rowLabel}：成交金额缺失或无效`);
+        if (!unitsRaw || !Number.isInteger(units) || units < 1) validationErrors.push(`${rowLabel}：件数缺失或无效`);
+        if (!buyersRaw || !Number.isInteger(buyers) || buyers < 0 || buyers > 1) validationErrors.push(`${rowLabel}：应扣买家数需为 0 或 1`);
+        if (!uvRaw || !Number.isInteger(uv) || uv < 0 || uv > 1) validationErrors.push(`${rowLabel}：应扣访客数需为 0 或 1`);
+        if (validationErrors.length) return;
+        tasks.push({
+          kind: "single",
+          entry,
+          entryIndex,
+          item,
+          itemIndex,
+          draft,
+          payload: {
+            action: "add",
+            shop: String(entry.shop || batch.shop || effectiveShop),
+            item_id: elig.itemId,
+            order_id: entry.orderId,
+            paid_at: paidAt,
+            amount,
+            units,
+            buyers,
+            uv,
+            channel: normalizeSupplementChannel(draft.channel),
+          },
+          orderKey: String(entry.orderId ?? "").trim(),
+          orderLabel: String(entry.orderId ?? "").trim(),
+          buyerTag: supplementBuyerTagOf(entry),
+        });
+      });
+    });
+    if (!tasks.length && !validationErrors.length) {
+      setConfirmError(conflictNotices.length
+        ? conflictNotices.join("；")
+        : "请先勾选要登记的补单商品");
+      return null;
+    }
+    if (validationErrors.length) {
+      setConfirmError(validationErrors.join("；"));
+      return null;
+    }
+    if (typeof confirm === "function") {
+      const selectedBuyerTags = new Set();
+      const selectedUnidentifiedOrders = new Set();
+      const selectedOriginalOrders = new Set();
+      tasks.forEach((task) => {
+        if (task.buyerTag) selectedBuyerTags.add(task.buyerTag);
+        if (task.kind === "group") {
+          task.members.forEach((member) => {
+            const orderId = String(member.orderId ?? "").trim();
+            if (!orderId) return;
+            selectedOriginalOrders.add(orderId);
+            if (!task.buyerTag) selectedUnidentifiedOrders.add(orderId);
+          });
+        } else {
+          const orderId = String(task.payload.order_id ?? "").trim();
+          if (!orderId) return;
+          selectedOriginalOrders.add(orderId);
+          if (!task.buyerTag) selectedUnidentifiedOrders.add(orderId);
+        }
+      });
+      const lines = tasks.map((task) => {
+        if (task.kind === "group" && task.payload.action === "append_group") {
+          const groupState = supplementGroupState(task.group, countCtx);
+          const totals = supplementGroupTotals(task.group, task.members);
+          return `合并订单 ${task.group.orderIds.join("、")} 商品 ${task.payload.item_id}：追加未登记原单 ${task.members.length} 个（含已登记原单 ${groupState.registeredMembers.length} 个，仅登记未登记原单 ${task.members.length} 个，请核对；追加到已登记组，不重复计人） · ${task.members.length} 个原单合计 ${fmtCny(totals.amount, 2)} × ${fmtInt(totals.units)} 件 · 渠道 继承「${supplementChannelLabel(task.inheritedChannel)}」 · 买家/访客 继承（${task.inheritedBuyers}/${task.inheritedUv}）`;
+        }
+        if (task.kind === "group") {
+          const groupState = supplementGroupState(task.group, countCtx);
+          const totals = supplementGroupTotals(task.group, task.members);
+          const mixedNote = groupState.mixed
+            ? `（含已登记原单 ${groupState.registeredMembers.length} 个，仅登记未登记原单 ${task.members.length} 个，请核对）`
+            : "";
+          return `合并订单 ${task.group.orderIds.join("、")} 商品 ${task.payload.item_id}：${task.members.length} 个原单合计 ${fmtCny(totals.amount, 2)} × ${fmtInt(totals.units)} 件 · 渠道 ${supplementChannelLabel(task.payload.channel)} · 买家 ${task.payload.buyers} / 访客 ${task.payload.uv}${mixedNote}`;
+        }
+        if (task.group) {
+          const groupState = supplementGroupState(task.group, countCtx);
+          const registeredCount = groupState.registeredMembers.length;
+          const mixedText = registeredCount > 0
+            ? `含已登记原单 ${registeredCount} 个，仅登记未登记原单 1 个，请核对`
+            : "仅登记未登记原单 1 个";
+          return `合并订单 ${task.group.orderIds.join("、")} 商品 ${task.payload.item_id}：${mixedText}（订单 ${task.payload.order_id}：¥${task.payload.amount} × ${task.payload.units} 件 · 渠道 ${supplementChannelLabel(task.payload.channel)} · 买家 ${task.payload.buyers} / 访客 ${task.payload.uv}）`;
+        }
+        return `订单 ${task.payload.order_id} 商品 ${task.payload.item_id}：¥${task.payload.amount} × ${task.payload.units} 件 · 渠道 ${supplementChannelLabel(task.payload.channel)}`;
+      }).join("\n");
+      if (!confirm(`确认登记所选 ${supplementBuyerCountText(selectedBuyerTags.size, selectedUnidentifiedOrders.size)}（${selectedOriginalOrders.size} 个原单 / ${tasks.length} 个商品明细）？\n${lines}`)) return null;
+    }
+    batch.submitting = true;
+    batch.confirmError = "";
+    paintSupplementLookup();
+    let succeeded = 0;
+    let mergedOriginals = 0;
+    let appendedOriginals = 0;
+    let succeededDetailRows = 0;
+    const succeededBuyerTags = new Set();
+    const succeededUnidentifiedOrderIds = new Set();
+    const succeededOriginalOrderIds = new Set();
+    const succeededOrderIds = new Set();
+    const failedOrderIds = new Set();
+    const failures = [];
+    let stopped = false;
+    const clearTaskSelection = (task) => {
+      if (task.draft) task.draft.selected = false;
+      (task.members || []).forEach((member) => {
+        supplementDraftFor(member.entry, member.itemIndex).selected = false;
+        member.entry.rowErrors = { ...(member.entry.rowErrors || {}), [member.itemIndex]: "" };
+      });
+      if (task.kind === "group") {
+        task.group.members.forEach((member) => {
+          supplementDraftFor(member.entry, member.itemIndex).selected = false;
+          member.entry.rowErrors = { ...(member.entry.rowErrors || {}), [member.itemIndex]: "" };
+        });
+      } else if (task.entry && task.itemIndex != null) {
+        supplementDraftFor(task.entry, task.itemIndex).selected = false;
+        task.entry.rowErrors = { ...(task.entry.rowErrors || {}), [task.itemIndex]: "" };
+      }
+    };
+    const recordSuccess = (task, payload, submittedMembers) => {
+      const taskTag = task.buyerTag || supplementBuyerTagOf(submittedMembers?.[0]?.entry || task.entry || {});
+      if (taskTag) succeededBuyerTags.add(taskTag);
+      const submittedIds = [];
+      if (submittedMembers && submittedMembers.length) {
+        submittedMembers.forEach((member) => {
+          const orderId = String(member.orderId ?? member.order_id ?? "").trim();
+          if (orderId) submittedIds.push(orderId);
+        });
+      } else {
+        const orderId = String(payload.order_id ?? payload.orders?.[0]?.order_id ?? "").trim();
+        if (orderId) submittedIds.push(orderId);
+      }
+      submittedIds.forEach((orderId) => {
+        succeededOriginalOrderIds.add(orderId);
+        if (!taskTag) succeededUnidentifiedOrderIds.add(orderId);
+      });
+      succeededDetailRows += 1;
+    };
+    const batchStale = () => (
+      state.supplementsBatch !== batch || batch.stopped || !supplementShopStillMatches(batch.shop)
+    );
+    for (const task of tasks) {
+      const taskOrderId = String(task.orderKey || "").trim();
+      if (batchStale() || (task.kind === "group"
+        ? task.members.some((member) => !supplementEntryStillCurrent(member.entry, batch))
+        : !supplementEntryStillCurrent(task.entry, batch))) {
+        failures.push("订单号已变更，已停止后续登记");
+        if (taskOrderId) failedOrderIds.add(taskOrderId);
+        stopped = true;
+        break;
+      }
+      const latestRegistered = supplementRegisteredKeySet(task.payload.shop);
+      if (task.kind === "group") {
+        const liveMembers = task.members.filter((member) => !latestRegistered.has(
+          supplementRegisteredKey(task.payload.shop, task.payload.item_id, member.orderId),
+        ));
+        if (!liveMembers.length) {
+          clearTaskSelection(task);
+          continue;
+        }
+        let payload = task.payload;
+        const ordersFor = (members) => members.map((member) => ({
+          order_id: member.orderId,
+          paid_at: member.paidAt,
+          amount: member.amount,
+          units: member.units,
+        })).sort((a, b) => (
+          a.paid_at.localeCompare(b.paid_at) || a.order_id.localeCompare(b.order_id)
+        ));
+        if (payload.action === "append_group") {
+          if (liveMembers.length !== task.members.length) {
+            payload = { ...payload, orders: ordersFor(liveMembers) };
+          }
+        } else if (payload.action === "add_group" && liveMembers.length !== task.members.length) {
+          const orders = ordersFor(liveMembers);
+          if (orders.length >= 2) {
+            payload = { ...payload, orders };
+          } else {
+            const raced = task.members.find((member) => latestRegistered.has(
+              supplementRegisteredKey(task.payload.shop, task.payload.item_id, member.orderId),
+            ));
+            if (raced) {
+              payload = {
+                action: "append_group",
+                shop: task.payload.shop,
+                item_id: task.payload.item_id,
+                anchor_order_id: raced.orderId,
+                orders,
+              };
+            } else {
+              payload = {
+                action: "add",
+                shop: task.payload.shop,
+                item_id: task.payload.item_id,
+                order_id: orders[0].order_id,
+                paid_at: orders[0].paid_at,
+                amount: orders[0].amount,
+                units: orders[0].units,
+                buyers: task.payload.buyers,
+                uv: task.payload.uv,
+                channel: task.payload.channel,
+              };
+            }
+          }
+        }
+        try {
+          const data = payload.action === "add_group"
+            ? await addSupplementGroup(payload, effectiveShop, { repaint: false, applyState: false })
+            : (payload.action === "append_group"
+              ? await appendSupplementGroup(payload, effectiveShop, { repaint: false, applyState: false })
+              : await addSupplementRecord(payload, effectiveShop, { repaint: false, applyState: false }));
+          if (batchStale()) {
+            failures.push("订单号已变更，已停止后续登记");
+            if (taskOrderId) failedOrderIds.add(taskOrderId);
+            stopped = true;
+            break;
+          }
+          const fallbackItems = payload.action === "add"
+            ? [...(state.supplementsItems || []), payload]
+            : (payload.action === "add_group"
+              ? [
+                ...(state.supplementsItems || []),
+                ...payload.orders.map((order, index) => ({
+                  ...order,
+                  shop: payload.shop,
+                  item_id: payload.item_id,
+                  buyers: index === 0 ? payload.buyers : 0,
+                  uv: index === 0 ? payload.uv : 0,
+                  channel: payload.channel,
+                })),
+              ]
+              : [
+                ...(state.supplementsItems || []).map((rec) => {
+                  const anchor = supplementRecordOf(payload.shop, payload.item_id, payload.anchor_order_id);
+                  const anchorGroup = String(anchor?.group_id ?? "").trim();
+                  return anchorGroup && String(rec.group_id ?? "").trim() === anchorGroup
+                    ? { ...rec, buyers: 0, uv: 0 }
+                    : rec;
+                }),
+                ...payload.orders.map((order) => {
+                  const anchor = supplementRecordOf(payload.shop, payload.item_id, payload.anchor_order_id);
+                  return {
+                    ...order,
+                    shop: payload.shop,
+                    item_id: payload.item_id,
+                    buyers: 0,
+                    uv: 0,
+                    channel: anchor?.channel || "none",
+                    group_id: anchor?.group_id || "",
+                  };
+                }),
+              ]);
+          state.supplementsItems = Array.isArray(data?.items) ? data.items : fallbackItems;
+          succeeded += 1;
+          succeededOrderIds.add(taskOrderId);
+          if (payload.action === "add_group") mergedOriginals += payload.orders.length;
+          if (payload.action === "append_group") appendedOriginals += payload.orders.length;
+          recordSuccess(task, payload, payload.action === "add" ? null : liveMembers);
+          clearTaskSelection(task);
+        } catch (err) {
+          if (batchStale()) {
+            failures.push("订单号已变更，已停止后续登记");
+            if (taskOrderId) failedOrderIds.add(taskOrderId);
+            stopped = true;
+            break;
+          }
+          const message = formatApiError(err, "登记补单失败");
+          const actionLabel = task.payload.action === "append_group" ? "追加合并订单" : "合并订单";
+          failures.push(`${actionLabel} ${task.group.orderIds.join("、")} 商品 ${task.payload.item_id}：${message}`);
+          failedOrderIds.add(taskOrderId);
+          task.entry.rowErrors = { ...(task.entry.rowErrors || {}), [task.itemIndex]: message };
+        }
+      } else {
+        const recOrderId = String(task.payload.order_id || "").trim();
+        if (latestRegistered.has(supplementRegisteredKey(task.payload.shop, task.payload.item_id, task.payload.order_id))) {
+          task.draft.selected = false;
+          continue;
+        }
+        try {
+          const data = await addSupplementRecord(task.payload, effectiveShop, { repaint: false, applyState: false });
+          if (batchStale()) {
+            failures.push("订单号已变更，已停止后续登记");
+            if (recOrderId) failedOrderIds.add(recOrderId);
+            stopped = true;
+            break;
+          }
+          state.supplementsItems = Array.isArray(data?.items)
+            ? data.items
+            : [...(state.supplementsItems || []), task.payload];
+          succeeded += 1;
+          if (recOrderId) succeededOrderIds.add(recOrderId);
+          recordSuccess(task, task.payload, null);
+          task.draft.selected = false;
+          task.entry.rowErrors = { ...(task.entry.rowErrors || {}), [task.itemIndex]: "" };
+        } catch (err) {
+          if (batchStale()) {
+            failures.push("订单号已变更，已停止后续登记");
+            if (recOrderId) failedOrderIds.add(recOrderId);
+            stopped = true;
+            break;
+          }
+          const message = formatApiError(err, "登记补单失败");
+          failures.push(`订单 ${task.payload.order_id} 商品 ${task.payload.item_id}：${message}`);
+          if (recOrderId) failedOrderIds.add(recOrderId);
+          task.entry.rowErrors = { ...(task.entry.rowErrors || {}), [task.itemIndex]: message };
+        }
+      }
+      if (batchStale()) {
+        failures.push("订单号已变更，已停止后续登记");
+        if (taskOrderId) failedOrderIds.add(taskOrderId);
+        stopped = true;
+        break;
+      }
+    }
+    if (state.supplementsBatch === batch) {
+      batch.submitting = false;
+      batch.running = false;
+      const succeededOrders = succeededBuyerTags.size;
+      const succeededUnidentified = succeededUnidentifiedOrderIds.size;
+      const succeededOriginal = succeededOriginalOrderIds.size;
+      const failedOrders = failedOrderIds.size;
+      const succeededLabel = `${supplementBuyerCountText(succeededOrders, succeededUnidentified)} / ${succeededOriginal} 个原单 / ${succeededDetailRows} 个商品明细`;
+      const failedLabel = `${failedOrders} 笔${failures.length !== failedOrders ? `（${failures.length} 个商品行）` : ""}`;
+      batch.confirmError = failures.length
+        ? `已登记 ${succeededLabel}，${failedLabel}失败：${failures.join("；")}`
+        : "";
+      paintWatchedSupplements(state.supplementsItems || [], state.supplementsWatched || [], effectiveShop);
+      if (succeeded > 0) {
+        showToast(`已登记 ${supplementBuyerCountText(succeededOrders, succeededUnidentified)}补单（${succeededOriginal} 个原单 / ${succeededDetailRows} 个商品明细${mergedOriginals ? `，合并 ${mergedOriginals} 个原单` : ""}${appendedOriginals ? `，追加 ${appendedOriginals} 个原单` : ""}）`, "success");
+      }
+      if (failures.length) showToast(failures.length ? `部分补单登记失败：${failures[0]}` : "登记补单失败", "error");
+    } else if (stopped) {
+      showToast("订单号已变更，已停止后续登记", "error");
+    }
+    return {
+      succeeded,
+      succeededRows: succeededDetailRows,
+      succeededOrders: succeededBuyerTags.size,
+      succeededBuyers: succeededBuyerTags.size,
+      succeededUnidentified: succeededUnidentifiedOrderIds.size,
+      succeededOriginalOrders: succeededOriginalOrderIds.size,
+      succeededDetails: succeededDetailRows,
+      succeededBuyerCount: succeededBuyerTags.size,
+      succeededUnidentifiedCount: succeededUnidentifiedOrderIds.size,
+      succeededOriginalCount: succeededOriginalOrderIds.size,
+      succeededDetailCount: succeededDetailRows,
+      buyerCount: succeededBuyerTags.size,
+      unidentifiedCount: succeededUnidentifiedOrderIds.size,
+      originalCount: succeededOriginalOrderIds.size,
+      detailCount: succeededDetailRows,
+      mergedOriginals,
+      appendedOriginals,
+      failures,
+      failedOrders: failedOrderIds.size,
+      failedRows: failures.length,
+      stopped,
+    };
+  }
+
+  function paintWatchedSupplements(items, watchedItems, shop = "", options = {}) {
+    if (options?.captureLookup !== false) captureLookupDrafts();
+    const list = Array.isArray(items) ? items : [];
+    const watched = Array.isArray(watchedItems) ? watchedItems : [];
+    const effectiveShop = resolveSupplementShop(shop);
+    const canWrite = Boolean(effectiveShop);
+    const addDisabled = canWrite ? "" : ' disabled title="当前没有可用店铺"';
+    const lookupDisabled = canWrite ? "" : ' disabled title="当前没有可用店铺"';
+    const importDisabled = canWrite ? "" : ' disabled title="当前没有可用店铺"';
+    const deleteDisabled = canWrite ? "" : ' disabled title="当前没有可用店铺"';
+    const watchedById = new Map(watched.map((w) => [String(w.item_id), w]));
+    const sorted = [...list].sort((a, b) => (
+      String(b.paid_at || "").localeCompare(String(a.paid_at || ""))
+      || String(b.order_id || "").localeCompare(String(a.order_id || ""))
+    ));
+    const totalAmount = sorted.reduce((sum, rec) => sum + (isNum(rec.amount) ? Number(rec.amount) : 0), 0);
+    const totalUnits = sorted.reduce((sum, rec) => sum + (isNum(rec.units) ? Number(rec.units) : 0), 0);
+    const totalBuyers = sorted.reduce((sum, rec) => sum + (isNum(rec.buyers) ? Number(rec.buyers) : 0), 0);
+    const totalUv = sorted.reduce((sum, rec) => sum + (isNum(rec.uv) ? Number(rec.uv) : 0), 0);
+    const itemOptions = watched.map((w) => (
+      `<option value="${esc(w.item_id)}">${esc(w.alias || w.title || w.item_id)}</option>`
+    )).join("");
+    const lookupOrderValue = state.supplementsLookupInput || state.supplementsLookup?.orderId || "";
+    const importOrderValue = state.supplementsImportInput || "";
+    const historyGroups = new Map();
+    sorted.forEach((rec) => {
+      const groupId = String(rec.group_id ?? "").trim();
+      if (!groupId) return;
+      if (!historyGroups.has(groupId)) historyGroups.set(groupId, []);
+      historyGroups.get(groupId).push(rec);
+    });
+    const displayUnits = [];
+    const seenHistoryGroups = new Set();
+    sorted.forEach((rec) => {
+      const groupId = String(rec.group_id ?? "").trim();
+      if (!groupId) {
+        displayUnits.push({ kind: "single", rec });
+        return;
+      }
+      if (seenHistoryGroups.has(groupId)) return;
+      seenHistoryGroups.add(groupId);
+      const members = [...(historyGroups.get(groupId) || [rec])].sort((a, b) => (
+        String(a.paid_at || "").localeCompare(String(b.paid_at || ""))
+        || String(a.order_id || "").localeCompare(String(b.order_id || ""))
+      ));
+      displayUnits.push({ kind: "group", groupId, members, rec: members[0] });
+    });
+    const historyGroupCount = displayUnits.filter((unit) => unit.kind === "group").length;
+    const rowsHtml = displayUnits.map((unit, rowIndex) => {
+      if (unit.kind === "group") {
+        const members = unit.members;
+        const leader = members[0];
+        const itemId = String(leader.item_id ?? "");
+        const orderId = String(leader.order_id ?? "");
+        const recShop = String(leader.shop ?? effectiveShop);
+        const channel = normalizeSupplementChannel(leader.channel);
+        const channelKey = supplementRegisteredKey(recShop, itemId, orderId);
+        const watchedItem = watchedById.get(itemId);
+        const itemLabel = watchedItem ? (watchedItem.alias || watchedItem.title || itemId) : itemId;
+        const itemSub = watchedItem ? `<span class="sub-code">${esc(itemId)}</span>` : "";
+        const draftChannel = normalizeSupplementChannel((state.supplementsChannelDraft || {})[channelKey] ?? channel);
+        const disabledAttr = canWrite ? "" : ' disabled title="当前没有可用店铺"';
+        const groupAmount = members.reduce((sum, member) => sum + (isNum(member.amount) ? Number(member.amount) : 0), 0);
+        const groupUnits = members.reduce((sum, member) => sum + (isNum(member.units) ? Number(member.units) : 0), 0);
+        const groupBuyers = members.reduce((sum, member) => sum + (isNum(member.buyers) ? Number(member.buyers) : 0), 0);
+        const groupUv = members.reduce((sum, member) => sum + (isNum(member.uv) ? Number(member.uv) : 0), 0);
+        const firstTime = String(leader.paid_at || "").replace("T", " ");
+        const lastTime = String(members[members.length - 1].paid_at || "").replace("T", " ");
+        const orderLines = members.map((member) => (
+          `<div class="supplement-group-history-item" data-supplement-group-member-order="${esc(member.order_id)}">
+            <span class="supplement-group-history-order">订单 ${esc(member.order_id)}</span>
+            <span class="supplement-group-history-time">${esc(String(member.paid_at || "").replace("T", " "))}</span>
+            <span class="supplement-group-history-amount">${fmtCny(member.amount, 2)}</span>
+            <span class="supplement-group-history-units">${fmtInt(member.units)} 件</span>
+            <span class="supplement-group-history-buyers">买家 ${fmtInt(member.buyers)} / 访客 ${fmtInt(member.uv)}</span>
+          </div>`
+        )).join("");
+        const orderChips = members.map((member) => (
+          `<span class="supplement-group-history-order-chip">${esc(member.order_id)}</span>`
+        )).join("、");
+        const groupRow = `<tr class="supplement-group-history-row" data-supplement-history-group="${esc(unit.groupId)}" data-supplement-group-orders="${esc(members.map((member) => member.order_id).join(","))}" data-supplement-group-count="${members.length}">
+        <td data-label="商品" class="supplement-item-cell"><strong>${esc(itemLabel)}</strong>${itemSub}<span class="badge blue supplement-group-badge">合并 ${members.length} 单</span></td>
+        <td data-label="订单号" class="supplement-order-cell">
+          <div class="supplement-group-history-head">合并订单（${members.length} 个原单）</div>
+          <div class="supplement-group-history-orders">${orderChips}</div>
+        </td>
+        <td data-label="支付时间（北京时间）" class="supplement-time-cell">${esc(firstTime)}${members.length > 1 ? ` ~ ${esc(lastTime)}` : ""}</td>
+        <td data-label="成交金额" class="num"><strong>${fmtCny(groupAmount, 2)}</strong></td>
+        <td data-label="件数" class="num">${fmtInt(groupUnits)}</td>
+        <td data-label="买家" class="num">${fmtInt(groupBuyers)}</td>
+        <td data-label="访客" class="num">${fmtInt(groupUv)}</td>
+        <td data-label="成交渠道" class="supplement-channel-cell">
+          <div class="supplement-channel-editor">
+            ${renderSupplementChannelButtons(draftChannel, { key: channelKey, target: "registered", scope: "history", disabled: !canWrite })}
+            <button type="button" class="btn btn-ghost supplement-channel-save" id="supplementRowChannelSave-${rowIndex}" data-supplement-channel-save="1" data-supplement-channel-key="${esc(channelKey)}" data-supplement-shop="${esc(recShop)}" data-supplement-item="${esc(itemId)}" data-supplement-order="${esc(orderId)}" data-supplement-group-save="1"${disabledAttr}>保存整组渠道</button>
+          </div>
+        </td>
+        <td data-label="操作" class="supplement-actions-cell"><button type="button" class="btn btn-ghost" data-supplement-remove="1" data-supplement-shop="${esc(effectiveShop)}" data-supplement-item="${esc(itemId)}" data-supplement-order="${esc(orderId)}" data-supplement-group-remove="1"${deleteDisabled}>删除整组</button></td>
+      </tr>`;
+        const detailRow = `<tr class="supplement-group-history-detail-row" data-supplement-history-group-detail="${esc(unit.groupId)}">
+        <td colspan="9">
+          <details class="supplement-group-history-details" data-supplement-group-history="${esc(unit.groupId)}">
+            <summary>查看 ${members.length} 个原单号与时间</summary>
+            <div class="supplement-group-history-list">${orderLines}</div>
+          </details>
+        </td>
+      </tr>`;
+        return `${groupRow}${detailRow}`;
+      }
+      const rec = unit.rec;
+      const itemId = String(rec.item_id ?? "");
+      const orderId = String(rec.order_id ?? "");
+      const recShop = String(rec.shop ?? effectiveShop);
+      const channel = normalizeSupplementChannel(rec.channel);
+      const channelKey = supplementRegisteredKey(recShop, itemId, orderId);
+      const watchedItem = watchedById.get(itemId);
+      const itemLabel = watchedItem ? (watchedItem.alias || watchedItem.title || itemId) : itemId;
+      const itemSub = watchedItem ? `<span class="sub-code">${esc(itemId)}</span>` : "";
+      const draftChannel = normalizeSupplementChannel((state.supplementsChannelDraft || {})[channelKey] ?? channel);
+      const disabledAttr = canWrite ? "" : ' disabled title="当前没有可用店铺"';
+      return `<tr>
+        <td data-label="商品" class="supplement-item-cell"><strong>${esc(itemLabel)}</strong>${itemSub}</td>
+        <td data-label="订单号" class="supplement-order-cell">${esc(orderId)}</td>
+        <td data-label="支付时间（北京时间）" class="supplement-time-cell">${esc(String(rec.paid_at || "").replace("T", " "))}</td>
+        <td data-label="成交金额" class="num"><strong>${fmtCny(rec.amount, 2)}</strong></td>
+        <td data-label="件数" class="num">${fmtInt(rec.units)}</td>
+        <td data-label="买家" class="num">${fmtInt(rec.buyers)}</td>
+        <td data-label="访客" class="num">${fmtInt(rec.uv)}</td>
+        <td data-label="成交渠道" class="supplement-channel-cell">
+          <div class="supplement-channel-editor">
+            ${renderSupplementChannelButtons(draftChannel, { key: channelKey, target: "registered", scope: "history", disabled: !canWrite })}
+            <button type="button" class="btn btn-ghost supplement-channel-save" id="supplementRowChannelSave-${rowIndex}" data-supplement-channel-save="1" data-supplement-channel-key="${esc(channelKey)}" data-supplement-shop="${esc(recShop)}" data-supplement-item="${esc(itemId)}" data-supplement-order="${esc(orderId)}"${disabledAttr}>保存渠道</button>
+          </div>
+        </td>
+        <td data-label="操作" class="supplement-actions-cell"><button type="button" class="btn btn-ghost" data-supplement-remove="1" data-supplement-shop="${esc(effectiveShop)}" data-supplement-item="${esc(itemId)}" data-supplement-order="${esc(orderId)}"${deleteDisabled}>删除</button></td>
+      </tr>`;
+    }).join("");
+
+    $("viewRoot").innerHTML = `
+      <div id="supplementsView" class="supplement-page">
+      <div class="supplement-page-head">
+        <h2 class="supplement-page-title">关注商品 / 补单登记</h2>
+        <span class="supplement-page-preview-tag">补单登记 · 交互稿 V1</span>
+      </div>
+      ${canWrite ? "" : `<div class="supplement-no-shop" role="alert"><strong>当前没有可用店铺</strong>，无法新增、修改或删除补单记录。请先在「账号与连接」绑定店铺或完成首次采集后再登记。</div>`}
+      <section class="card supplement-batch-card" id="supplementBatchCard">
+        <div class="card-header">
+          <div>
+            <div class="card-title">批量查单</div>
+            <div class="card-sub">每行一个订单号，自动忽略空行和重复单号</div>
+          </div>
+        </div>
+        <form id="supplementLookupForm" class="supplement-batch-form" autocomplete="off">
+          <div class="supplement-batch-input-wrap">
+            <textarea class="input supplement-batch-input" id="supplementLookupOrderId" rows="4" spellcheck="false" placeholder="每行输入一个千牛订单号，如 5127467979613004201&#10;支持粘贴多行与回车换行；自动去空行、去首尾空格、去重，保留长数字与前导零" required>${esc(lookupOrderValue)}</textarea>
+            <span id="supplementOrderCount" class="supplement-order-count">共 0 单</span>
+          </div>
+          <div class="supplement-batch-actions">
+            <button type="submit" class="btn btn-primary supplement-lookup-btn" id="supplementLookupBtn"${lookupDisabled}>查询千牛订单</button>
+            <div class="supplement-batch-links">
+              <button type="button" class="supplement-link-btn" id="supplementManualOpenBtn">手工登记</button>
+              <button type="button" class="supplement-link-btn" id="supplementSnapshotOpenBtn">快照导入</button>
+            </div>
+          </div>
+        </form>
+        <div class="supplement-batch-status-row">
+          <span class="supplement-lookup-status" id="supplementLookupStatus" role="status"></span>
+          <span class="supplement-form-error" id="supplementLookupError" role="alert"></span>
+        </div>
+        <div class="card-sub supplement-lookup-hint">每行一单，支持粘贴多行与回车换行；自动去空行、去首尾空格、去重，保留长数字字符串和前导零；按行顺序只读查询，单号失败不影响其他单号；查询不会自动登记；缺少真实商品 ID 时禁止按标题猜商品 ID。</div>
+      </section>
+      <section class="card supplement-results-card" id="supplementResultsCard">
+        <div id="supplementLookupPreview" class="supplement-results" aria-live="polite"></div>
+      </section>
+      <details id="supplementManualFallback" class="supplement-manual-fallback">
+        <summary>手工登记</summary>
+        <div class="card-header">
+          <div>
+            <div class="card-title">新增补单登记 <span class="badge">手工登记</span></div>
+            <div class="card-sub">同一店铺 + 商品 + 订单号唯一；时间使用北京时间（YYYY-MM-DDTHH:mm）。无法从千牛查到明细时，可在此手动填写真实商品 ID 与订单信息。</div>
+          </div>
+        </div>
+        <form id="supplementForm" class="supplement-form-grid" autocomplete="off">
+          <label class="supplement-field">商品 ID
+            <input class="input" id="supplementItemId" list="supplementItemOptions" placeholder="选择或输入关注商品 ID" required />
+            <datalist id="supplementItemOptions">${itemOptions}</datalist>
+          </label>
+          <label class="supplement-field">订单号
+            <input class="input" id="supplementOrderId" placeholder="如 1234567890123456789" required />
+          </label>
+          <label class="supplement-field">支付时间（北京时间）
+            <input class="input" id="supplementPaidAt" type="datetime-local" step="60" value="${esc(beijingNowMinute())}" required />
+          </label>
+          <label class="supplement-field">成交金额（元）
+            <input class="input" id="supplementAmount" type="number" min="0" step="0.01" placeholder="0.00" required />
+          </label>
+          <label class="supplement-field">件数
+            <input class="input" id="supplementUnits" type="number" min="1" step="1" value="1" required />
+          </label>
+          <label class="supplement-field">应扣买家数（0 或 1）
+            <input class="input" id="supplementBuyers" type="number" min="0" max="1" step="1" value="1" required />
+          </label>
+          <label class="supplement-field">应扣访客数（0 或 1）
+            <input class="input" id="supplementUv" type="number" min="0" max="1" step="1" value="1" required />
+          </label>
+          <label class="supplement-field">成交渠道
+            <input type="hidden" id="supplementChannel" value="none" />
+            ${renderSupplementChannelButtons("none", { target: "manual", scope: "manual", disabled: !canWrite })}
+          </label>
+          <div class="supplement-form-actions">
+            <button type="submit" class="btn btn-primary" id="supplementAddBtn"${addDisabled}>登记补单</button>
+            <span class="supplement-form-error" id="supplementFormError" role="alert"></span>
+          </div>
+          <div class="card-sub supplement-channel-note">${esc(SUPPLEMENT_CHANNEL_RULE)}</div>
+        </form>
+        <div class="card-sub supplement-footnote">说明：优先用订单号只读查询千牛，查询结果不会自动登记；平台无订单明细或查询失败时需手填；默认件数、买家、访客均为 1，可按实际修改；买家/访客应扣人数只能填 0 或 1；商品成交金额、支付件数、支付人数、访客各扣一次；同日同品同买家合并后按组只扣 1 笔（直通车扣直接成交笔数、归因金额、归因订单并保留点击花费，搜索按应扣买家/访客扣搜索买家与访客）；已登记记录可直接修改成交渠道并保存。</div>
+      </details>
+      <details id="supplementImportFallback" class="supplement-import-fallback">
+        <summary>快照导入 <span class="badge amber">JSON 快照 · 非实时</span></summary>
+        <div class="supplement-import-body">
+          <div class="card-sub">当实时查单不可用时，可在已登录千牛的「已卖出订单」页面用书签导出订单快照（千牛列表仅支持近三个月已卖出订单），再回到本页直接选择下载的 JSON 文件；无需移动、改名或放入特定目录。</div>
+          <ol class="supplement-import-steps">
+            <li>打开已登录千牛的「已卖出订单」页面（仅近三个月订单）。</li>
+            <li>新建浏览器书签，把下方整段 <code>javascript:</code> 脚本复制到书签网址；本页不会执行该脚本。</li>
+            <li>在千牛已卖出订单页面点击该书签并输入订单号，浏览器会下载 <code>qianniu-order-&lt;订单号&gt;.json</code>。</li>
+            <li>回到本页，输入同一订单号并直接选择下载的 JSON 文件（≤1MB），点击「解析快照预览」。</li>
+          </ol>
+          <div id="supplementBookmarkletBox" class="supplement-bookmarklet-box"></div>
+          <form id="supplementImportForm" class="supplement-import-form" autocomplete="off">
+            <label class="supplement-field">订单号
+              <input class="input" id="supplementImportOrderId" inputmode="numeric" value="${esc(importOrderValue)}" placeholder="与快照一致的订单号（独立单号）" required />
+            </label>
+            <label class="supplement-field">JSON 快照文件（≤1MB）
+              <input class="input" id="supplementImportFile" type="file" accept=".json,application/json" required />
+            </label>
+            <div class="supplement-form-actions">
+              <button type="submit" class="btn btn-primary" id="supplementImportBtn"${importDisabled}>解析快照预览</button>
+              <span class="supplement-lookup-status" id="supplementImportStatus" role="status"></span>
+              <span class="supplement-form-error" id="supplementImportError" role="alert"></span>
+            </div>
+          </form>
+          <div class="card-sub supplement-import-hint" id="supplementImportFileHint"></div>
+        </div>
+      </details>
+      <details id="supplementRegisteredFallback" class="supplement-registered-fallback">
+        <summary>已登记记录（${displayUnits.length}）${historyGroupCount ? ` · 合并 ${historyGroupCount} 组` : ""}</summary>
+        <div class="supplement-summary">
+          <span>已登记 <strong>${displayUnits.length}</strong> 个商品明细${historyGroupCount ? `（${sorted.length} 个原单）` : ""}</span>
+          <span>金额合计 <strong>${fmtCny(totalAmount, 2)}</strong></span>
+          <span>件数 <strong>${fmtInt(totalUnits)}</strong></span>
+          <span>买家 <strong>${fmtInt(totalBuyers)}</strong></span>
+          <span>访客 <strong>${fmtInt(totalUv)}</strong></span>
+        </div>
+        <div class="table-wrap supplement-table-wrap">
+          <table class="supplement-table">
+            <thead><tr>
+              <th>商品</th><th>订单号</th><th>支付时间（北京时间）</th>
+              <th class="num">成交金额</th><th class="num">件数</th><th class="num">买家</th><th class="num">访客</th><th>成交渠道</th><th>操作</th>
+            </tr></thead>
+            <tbody>
+              ${rowsHtml || `<tr><td colspan="9" class="empty-state">暂无补单记录。平台无订单明细，请在下方手动登记。</td></tr>`}
+            </tbody>
+          </table>
+        </div>
+      </details>
+      <div id="supplementImageDialog" class="supplement-image-dialog hidden" role="dialog" aria-modal="true">
+        <div class="supplement-image-dialog-body">
+          <div id="supplementImageDialogTitle" class="supplement-image-dialog-title"></div>
+          <img id="supplementImageDialogImg" class="supplement-image-dialog-img" alt="商品大图" />
+          <button type="button" id="supplementImageDialogClose" class="btn" data-supplement-image-close>关闭</button>
+        </div>
+      </div>
+      </div>`;
+
+    const view = $("viewRoot");
+    const mainLookupNode = $("supplementLookupOrderId");
+    if (mainLookupNode) mainLookupNode.value = lookupOrderValue;
+    const importOrderNode = $("supplementImportOrderId");
+    if (importOrderNode) importOrderNode.value = importOrderValue;
+    // 让 mock 节点与刚渲染出的表单默认值一致（真实 DOM 由 HTML value 属性提供）。
+    const manualDefaults = {
+      supplementUnits: "1",
+      supplementBuyers: "1",
+      supplementUv: "1",
+      supplementPaidAt: beijingNowMinute(),
+      supplementChannel: "none",
+    };
+    Object.entries(manualDefaults).forEach(([id, value]) => {
+      const el = $(id);
+      if (el) el.value = value;
+    });
+    updateSupplementOrderCount(lookupOrderValue);
+
+    const manualOpenBtn = $("supplementManualOpenBtn");
+    manualOpenBtn?.addEventListener("click", () => {
+      const details = $("supplementManualFallback");
+      if (details) {
+        details.open = true;
+        details.scrollIntoView?.({ behavior: "smooth", block: "start" });
+      }
+    });
+    const snapshotOpenBtn = $("supplementSnapshotOpenBtn");
+    snapshotOpenBtn?.addEventListener("click", async () => {
+      const details = $("supplementImportFallback");
+      if (details) {
+        details.open = true;
+        details.scrollIntoView?.({ behavior: "smooth", block: "start" });
+      }
+      await loadSupplementBookmarklet();
+    });
+
+    $("supplementForm")?.addEventListener("submit", async (ev) => {
+      ev?.preventDefault?.();
+      const errorEl = $("supplementFormError");
+      if (!canWrite) {
+        if (errorEl) errorEl.textContent = "当前没有可用店铺，无法登记补单";
+        return;
+      }
+      const { errors, record } = readSupplementForm();
+      if (errors.length) {
+        if (errorEl) errorEl.textContent = errors.join("；");
+        return;
+      }
+      if (errorEl) errorEl.textContent = "";
+      const addBtn = $("supplementAddBtn");
+      if (addBtn) addBtn.disabled = true;
+      try {
+        await addSupplementRecord(record, effectiveShop);
+        showToast(`已登记补单 ${record.order_id}`, "success");
+      } catch (err) {
+        const message = formatApiError(err, "登记补单失败");
+        if (errorEl) errorEl.textContent = message;
+        showToast(message, "error");
+      } finally {
+        if (addBtn) addBtn.disabled = !canWrite;
+      }
+    });
+    view?.querySelectorAll("[data-supplement-channel-option]").forEach((btn) => {
+      btn.addEventListener("click", () => handleSupplementChannelOptionClick(btn));
+    });
+    view?.querySelectorAll("[data-supplement-remove]").forEach((btn) => btn.addEventListener("click", async () => {
+      const shop = btn.dataset.supplementShop || effectiveShop || "";
+      const itemId = btn.dataset.supplementItem || "";
+      const orderId = btn.dataset.supplementOrder || "";
+      if (!canWrite || !shop) {
+        showToast("当前没有可用店铺，无法删除补单", "error");
+        return;
+      }
+      if (!itemId || !orderId) return;
+      const targetRecord = supplementRecordOf(shop, itemId, orderId);
+      const targetGroupId = String(targetRecord?.group_id ?? "").trim();
+      const groupMembers = targetGroupId
+        ? (state.supplementsItems || []).filter((rec) => (
+          String(rec.group_id ?? "").trim() === targetGroupId
+          && String(rec.shop ?? shop) === String(shop)
+        ))
+        : [];
+      const isGroup = groupMembers.length > 1;
+      const deletePrompt = isGroup
+        ? `确认删除整组合并订单（含 ${groupMembers.length} 个原单：${groupMembers.map((rec) => String(rec.order_id ?? "")).join("、")}）？`
+        : `确认删除补单记录（商品 ${itemId} / 订单 ${orderId}）？`;
+      if (typeof confirm === "function" && !confirm(deletePrompt)) return;
+      try {
+        await removeSupplementRecord(itemId, orderId, shop);
+        showToast(isGroup
+          ? `已删除整组合并订单（${groupMembers.length} 个原单）`
+          : `已删除补单 ${orderId}`, "success");
+      } catch (err) {
+        showToast(formatApiError(err, "删除补单失败"), "error");
+      }
+    }));
+    view?.querySelectorAll("[data-supplement-channel-save]").forEach((btn) => {
+      btn.addEventListener("click", async () => { await saveSupplementChannelFromButton(btn); });
+    });
+    const lookupForm = $("supplementLookupForm");
+    lookupForm?.addEventListener("submit", async (ev) => {
+      ev?.preventDefault?.();
+      await lookupSupplementOrder();
+    });
+    const lookupInput = $("supplementLookupOrderId");
+    lookupInput?.addEventListener("input", () => handleSupplementOrderInput(lookupInput));
+    const importInput = $("supplementImportOrderId");
+    importInput?.addEventListener("input", () => handleSupplementOrderInput(importInput));
+    const importForm = $("supplementImportForm");
+    importForm?.addEventListener("submit", async (ev) => {
+      ev?.preventDefault?.();
+      await previewSupplementSnapshot();
+    });
+    const importFile = $("supplementImportFile");
+    importFile?.addEventListener("change", () => {
+      const file = importFile.files?.[0] || null;
+      const errorEl = $("supplementImportError");
+      const hintEl = $("supplementImportFileHint");
+      const statusEl = $("supplementImportStatus");
+      if (errorEl) errorEl.textContent = "";
+      if (statusEl) statusEl.textContent = "";
+      if (!file) {
+        if (hintEl) hintEl.textContent = "";
+        return;
+      }
+      if (Number(file.size) > MAX_SUPPLEMENT_SNAPSHOT_BYTES) {
+        if (hintEl) hintEl.textContent = "";
+        if (errorEl) errorEl.textContent = "JSON 快照文件不能超过 1MB，请重新导出或选择正确文件";
+        return;
+      }
+      const size = Number(file.size) || 0;
+      const sizeText = size >= 1024 * 1024
+        ? `${(size / (1024 * 1024)).toFixed(1)} MB`
+        : (size >= 1024 ? `${(size / 1024).toFixed(1)} KB` : `${size} B`);
+      if (hintEl) hintEl.textContent = `已选择：${file.name || "快照文件"}（${sizeText}）`;
+    });
+    const importFallback = $("supplementImportFallback");
+    importFallback?.addEventListener("toggle", async () => {
+      if (importFallback.open) await loadSupplementBookmarklet();
+    });
+    const imageDialog = $("supplementImageDialog");
+    imageDialog?.addEventListener("click", () => closeSupplementImageDialog());
+    const imageClose = $("supplementImageDialogClose");
+    imageClose?.addEventListener("click", (ev) => {
+      ev?.stopPropagation?.();
+      closeSupplementImageDialog();
+    });
+    paintSupplementLookup();
+    paintSupplementBookmarklet();
+  }
+
+  async function renderWatchedSupplements() {
+    stopSupplementLookupTasks();
+    state.supplementsLookupSeq = Number(state.supplementsLookupSeq || 0) + 1;
+    state.supplementsLookupInput = "";
+    state.supplementsImportInput = "";
+    state.supplementsChannelEditKey = "";
+    state.supplementsChannelDraft = {};
+    closeSupplementImageDialog();
+    const seq = state.supplementsLookupSeq;
+    state.supplementsBatch = createSupplementBatch("", { seq });
+    state.supplementsLookup = createSupplementLookupEntry("", "", { seq, status: "idle" });
+    const watchData = await api("/api/watched", { shop: state.shop }).catch(() => ({ items: [], candidates: [] }));
+    const watched = Array.isArray(watchData?.items) ? watchData.items : [];
+    const candidates = Array.isArray(watchData?.candidates) ? watchData.candidates : [];
+    const effectiveShop = String(state.shop || watchData?.shop || "").trim();
+    const data = await api("/api/supplements", { shop: effectiveShop });
+    const items = Array.isArray(data?.items) ? data.items : [];
+    state.supplementsShop = effectiveShop;
+    state.supplementsItems = items;
+    state.supplementsWatched = watched;
+    state.supplementsCandidates = candidates;
+    paintWatchedSupplements(items, watched, effectiveShop);
+  }
+
   async function renderWatched() {
     const [data, watchData] = await Promise.all([
       api("/api/hourly", { shop: state.shop, date: state.hourlyDate, all_snapshots: state.hourlyAllSnapshots ? "1" : "0" }),
@@ -2564,6 +6236,14 @@
       .map((rows) => new Map(rows.map((row) => [row.hour, row])));
     const linkRows = (activeLink?.rows || []).map((row) => {
       const metrics = (isDelta ? row.delta : row.cumulative) || {};
+      const supplementCount = supplementCountOf(
+        metrics.supplement_count ?? row.supplement_count ?? row.metrics?.supplement_count,
+      );
+      const supplementFollowupCount = supplementCountOf(
+        metrics.supplement_followup_count
+        ?? row.supplement_followup_count
+        ?? row.metrics?.supplement_followup_count,
+      );
       const { label, comparablePayWindow } = hourlyReportWindows(
         row, isDelta, sourceByHour.map((slots) => slots.get(row.hour)),
       );
@@ -2575,10 +6255,22 @@
           ? "商品与推广窗口不同，费比留空" : "",
         channels.some((channel) => channel.participates) && (paid.spend === null || paid.attributedAmount === null)
           ? "推广字段缺失" : "",
+        supplementCount ? `已扣补单 ${supplementCount} 笔` : "",
+        supplementFollowupCount
+          ? `同买家追加购买已扣金额/件数 ${supplementFollowupCount} 笔，不额外增加下单数` : "",
         channels.some((channel) => channel.spend < 0 || channel.attributed < 0) ? "推广含负值" : "",
       ].filter(Boolean).join(" · ");
-      return { ...row, metrics, paid, comparablePayWindow, sourceLabel };
+      return {
+        ...row,
+        metrics,
+        paid,
+        comparablePayWindow,
+        sourceLabel,
+        supplementCount,
+        supplementFollowupCount,
+      };
     });
+    const hasSupplements = linkRows.some((r) => r.supplementCount > 0 || r.supplementFollowupCount > 0);
 
     const validPaidRows = linkRows.filter((r) => !r.missing);
     if (!state.hourlyPaidHour || !linkRows.some((r) => r.hour === state.hourlyPaidHour)) {
@@ -2662,8 +6354,9 @@
           <div class="item-head">
             ${activeLink?.pict_url ? `<img class="item-thumb item-thumb-lg" src="${esc(activeLink.pict_url)}" referrerpolicy="no-referrer" alt="" />` : ""}
             <div>
-              <div class="card-title">关注商品 · 小时经营表 <span class="badge ${isDelta ? "amber" : "blue"}">${modeLabel}</span> <span class="badge ${state.hourlyAllSnapshots ? "amber" : ""}">${state.hourlyAllSnapshots ? "全量时间粒度" : "严格整点 ≤5m"}</span></div>
+              <div class="card-title">关注商品 · 小时经营表 <span class="badge ${isDelta ? "amber" : "blue"}">${modeLabel}</span> <span class="badge ${state.hourlyAllSnapshots ? "amber" : ""}">${state.hourlyAllSnapshots ? "全量时间粒度" : "严格整点 ≤5m"}</span>${hasSupplements ? `<span class="badge amber supplement-deduct-badge" title="${esc(SUPPLEMENT_DEDUCT_HINT)}">含补单扣除</span>` : ""}</div>
               <div class="card-sub">${activeLink ? `${activeLink.watched ? "★ 关注中 · " : ""}${activeLink.alias ? `[${esc(activeLink.alias)}] ` : ""}${esc(activeLink.title)}（${esc(activeLink.item_id)}）` : "暂无关注商品数据"}</div>
+              ${hasSupplements ? `<div class="card-sub supplement-deduct-note">补单扣除已计入本表：商品成交金额、支付件数、支付人数、访客各扣一次；同日同品同买家合并后按组只扣 1 笔（直通车扣直接成交笔数、归因金额、归因订单并保留点击花费，搜索按应扣买家/访客扣搜索买家与访客）；费比=推广花费÷扣减后商品成交金额，转化率按扣减后口径计算。</div>` : ""}
             </div>
           </div>
           <div class="toolbar">
@@ -2689,12 +6382,12 @@
               <th class="num col-group-start">成交金额</th>
               <th class="num">访客</th>
               <th class="num col-group-start">支付件数</th>
-              <th class="num">支付人数</th><th class="num col-rate">支付率</th>
+              <th class="num">支付人数</th><th class="num col-rate" title="支付率 = 补单扣减后支付人数 ÷ 补单扣减后访客">支付率</th>
               <th class="num col-group-start">加购</th><th class="num col-rate">加购率</th>
               <th class="num col-group-start">收藏</th><th class="num col-rate">收藏率</th>
               <th class="num col-group-start">搜索访客<span class="sub-code">商品及其他</span></th>
-              <th class="num">搜索成交</th><th class="num col-rate">搜索转化率</th>
-              <th class="num col-group-start">费比</th>
+              <th class="num">搜索成交</th><th class="num col-rate" title="搜索转化率 = 补单扣减后搜索成交 ÷ 补单扣减后搜索访客">搜索转化率</th>
+              <th class="num col-group-start" title="费比 = 推广花费 ÷ 补单扣减后商品成交金额；直通车补单保留点击花费">费比</th>
               <th class="num">ROI</th>
             </tr></thead>
             <tbody>
@@ -2707,7 +6400,7 @@
                   Object.values(r.paid.channels).some((ch) => ch.spend < 0 || ch.attributed < 0) ? "含负值" : "",
                 ].filter(Boolean);
                 return `<tr${r.missing ? ` style="opacity:0.55;"` : ""}>
-                  <td title="${esc(r.sourceLabel)}"><strong>${esc(r.hour)}</strong>${!r.missing && isDelta && r.span_hours && r.span_hours > 1.35 ? `<span class="span-tag" title="距上一有效快照 ${r.span_hours.toFixed(1)} 小时">${r.span_hours.toFixed(1)}h</span>` : ""}${warnParts.length ? `<span class="sub-code">${esc(warnParts.join(" · "))}</span>` : ""}</td>
+                  <td title="${esc(r.sourceLabel)}"><strong>${esc(r.hour)}</strong>${!r.missing && isDelta && r.span_hours && r.span_hours > 1.35 ? `<span class="span-tag" title="距上一有效快照 ${r.span_hours.toFixed(1)} 小时">${r.span_hours.toFixed(1)}h</span>` : ""}${renderSupplementDeductHint(r.supplementCount, r.supplementFollowupCount)}${warnParts.length ? `<span class="sub-code">${esc(warnParts.join(" · "))}</span>` : ""}</td>
                   <td class="num col-group-start"><strong>${fmtCny(m.pay_amt, 2)}</strong></td>
                   <td class="num"><strong>${fmtInt(m.uv)}</strong></td>
                   <td class="num col-group-start"><strong>${fmtInt(m.pay_units)}</strong></td>
@@ -2734,6 +6427,7 @@
               <div class="card-title">付费统计 · ${esc(paidRow?.hour || "—")} <span class="badge ${isDelta ? "amber" : "blue"}">${modeLabel}</span></div>
               <div class="card-sub" style="margin-top:3px;">直通车 · 人群推广 · 全站推广（万相台口径 · 直接成交笔数 · 点击下方任意整点行切换时段）</div>
               <div class="card-sub" style="margin-top:2px;">付费合计 <strong>${fmtCny(totalPaidSpend, 2)}</strong> ｜ 归因成交 <strong>${fmtCny(attributedAmount, 2)}</strong> ｜ 单品成交 <strong>${fmtCny(linkPayAmt, 2)}</strong></div>
+              ${hasSupplements ? `<div class="card-sub" style="margin-top:2px;">补单扣除：商品成交金额/件数/买家/访客各扣一次；同日同品同买家合并后按组只扣 1 笔（直通车扣直接成交笔数、归因金额、归因订单（保留点击花费）或搜索买家/访客）；费比=推广花费÷扣减后商品成交金额，转化率按扣减后口径计算。</div>` : ""}
             </div>
             <div class="paid-header-metrics">
               <div class="mini-kpi">
@@ -2752,8 +6446,8 @@
             <table>
               <thead><tr>
                 <th>整点</th>
-                <th class="num">直通车花费</th><th class="num">直通车ROI</th><th class="num">直通车PPC</th><th class="num">直通车点击</th>
-                <th class="num">直通车成交</th><th class="num">直通车转化率</th>
+                <th class="num">直通车花费</th><th class="num" title="直通车 ROI = 补单扣减后直通车归因成交金额 ÷ 直通车花费（点击花费保留）">直通车ROI</th><th class="num">直通车PPC</th><th class="num">直通车点击</th>
+                <th class="num" title="直通车直接成交笔数：同日同品同买家合并后按组只扣 1 笔，不按原单逐笔扣">直通车成交</th><th class="num" title="直通车转化率 = 补单扣减后直通车直接成交笔数 ÷ 点击（点击花费保留）">直通车转化率</th>
                 <th class="num">直通车加购</th><th class="num">直通车加购率</th>
                 <th class="num">直通车收藏</th><th class="num">直通车收藏率</th>
                 <th class="num">人群花费</th><th class="num">人群ROI</th><th class="num">人群PPC</th><th class="num">人群点击</th>
@@ -11943,6 +15637,1190 @@
     }
   }
 
+  // -------------------------------------------------------------------------
+  // 评价素材库（图片素材 / 商品链接 / 分类管理 / 导出）
+  // -------------------------------------------------------------------------
+
+  function raFilters() {
+    if (!state.reviewAssetFilters) {
+      state.reviewAssetFilters = {
+        product_id: "", style_id: "", display_form_id: "", link_id: "", used: "", copy: "", q: "",
+      };
+    }
+    return state.reviewAssetFilters;
+  }
+
+  function raResetFilters() {
+    state.reviewAssetFilters = {
+      product_id: "", style_id: "", display_form_id: "", link_id: "", used: "", copy: "", q: "",
+    };
+  }
+
+  function raQueryParams() {
+    const f = raFilters();
+    return {
+      product_id: f.product_id || "",
+      style_id: f.style_id || "",
+      display_form_id: f.display_form_id || "",
+      link_id: f.link_id || "",
+      used: f.used || "",
+      copy: f.copy || "",
+      q: String(f.q || "").trim(),
+    };
+  }
+
+  function raSafeHref(url) {
+    const text = String(url || "").trim();
+    return /^https?:\/\//i.test(text) ? text : "";
+  }
+
+  function raSafeAssetUrl(url) {
+    const text = String(url || "").trim();
+    return /^\/api\/review_assets\/\d+\/(?:thumb|original)$/.test(text) ? text : "";
+  }
+
+  function raCopySnippet(text, maxLen = 120) {
+    const clean = String(text || "").replace(/\s+/g, " ").trim();
+    if (!clean) return "";
+    return clean.length > maxLen ? `${clean.slice(0, maxLen)}…` : clean;
+  }
+
+  function raProductOptions(products, selected) {
+    const sel = String(selected ?? "");
+    return `<option value="">未指定商品</option>` + (products || []).map((p) => {
+      const label = p.short_name ? `${p.name}（${p.short_name}）` : p.name;
+      return `<option value="${p.product_id}" ${sel === String(p.product_id) ? "selected" : ""}>${esc(label)}</option>`;
+    }).join("");
+  }
+
+  function raStyleOptions(products, productId, selected) {
+    const sel = String(selected ?? "");
+    const pid = String(productId || "");
+    let list = [];
+    if (pid) {
+      const product = (products || []).find((p) => String(p.product_id) === pid);
+      list = (product?.styles || []).map((s) => ({ ...s, product_name: product?.name || "" }));
+    } else {
+      list = (products || []).flatMap((p) => (p.styles || []).map((s) => ({ ...s, product_name: p.name })));
+    }
+    return `<option value="">未指定款式/颜色</option>` + list.map((s) => (
+      `<option value="${s.style_id}" ${sel === String(s.style_id) ? "selected" : ""}>${esc(s.name)}${pid ? "" : `（${esc(s.product_name)}）`}</option>`
+    )).join("");
+  }
+
+  function raFormOptions(forms, selected) {
+    const sel = String(selected ?? "");
+    return `<option value="">未指定展示形式</option>` + (forms || []).map((f) => (
+      `<option value="${f.display_form_id}" ${sel === String(f.display_form_id) ? "selected" : ""}>${esc(f.name)}</option>`
+    )).join("");
+  }
+
+  function raOpenDialog(html) {
+    const root = $("raDialogRoot");
+    if (!root) return null;
+    root.innerHTML = html;
+    const dialog = root.querySelector("dialog");
+    if (!dialog) return null;
+    dialog.addEventListener("cancel", (ev) => { ev.preventDefault(); raCloseDialog(); });
+    dialog.addEventListener("click", (ev) => { if (ev.target === dialog) raCloseDialog(); });
+    dialog.querySelectorAll("[data-ra-close]").forEach((btn) => {
+      btn.addEventListener("click", () => raCloseDialog());
+    });
+    if (typeof dialog.showModal === "function") {
+      if (!dialog.open) dialog.showModal();
+    } else {
+      dialog.setAttribute("open", "");
+    }
+    return dialog;
+  }
+
+  function raCloseDialog() {
+    const root = $("raDialogRoot");
+    if (!root) return;
+    const dialog = root.querySelector("dialog");
+    if (dialog && typeof dialog.close === "function" && dialog.open) {
+      try { dialog.close(); } catch (_) {}
+    }
+    root.innerHTML = "";
+  }
+
+  function raConfirm(message, confirmText = "确认", danger = false) {
+    return new Promise((resolve) => {
+      const dialog = raOpenDialog(`
+        <dialog class="ra-dialog ra-dialog-small" aria-label="确认操作">
+          <div class="ra-dialog-head">
+            <div class="card-title">请确认</div>
+            <button type="button" class="btn btn-ghost" data-ra-close>关闭</button>
+          </div>
+          <div class="ra-dialog-body">
+            <p class="ra-confirm-text">${esc(message)}</p>
+          </div>
+          <div class="ra-dialog-foot">
+            <button type="button" class="btn btn-ghost" data-ra-close>取消</button>
+            <button type="button" class="btn ${danger ? "btn-danger" : "btn-primary"}" id="raConfirmOk">${esc(confirmText)}</button>
+          </div>
+        </dialog>`);
+      if (!dialog) { resolve(false); return; }
+      let settled = false;
+      const finish = (value) => {
+        if (settled) return;
+        settled = true;
+        raCloseDialog();
+        resolve(value);
+      };
+      dialog.querySelectorAll("[data-ra-close]").forEach((btn) => {
+        btn.addEventListener("click", () => finish(false));
+      });
+      dialog.querySelector("#raConfirmOk")?.addEventListener("click", () => finish(true));
+      dialog.addEventListener("close", () => finish(false));
+      dialog.addEventListener("cancel", (ev) => { ev.preventDefault(); finish(false); });
+    });
+  }
+
+  async function raMakeThumbnail(file) {
+    const maxSide = 480;
+    let source = null;
+    let objectUrl = "";
+    try {
+      if (typeof createImageBitmap === "function") {
+        try { source = await createImageBitmap(file); } catch (_) { source = null; }
+      }
+      if (!source) {
+        objectUrl = URL.createObjectURL(file);
+        source = await new Promise((resolve, reject) => {
+          const img = new Image();
+          img.onload = () => resolve(img);
+          img.onerror = () => reject(new Error("图片解码失败"));
+          img.src = objectUrl;
+        });
+      }
+      const width = source.width || source.naturalWidth || 0;
+      const height = source.height || source.naturalHeight || 0;
+      if (!width || !height) return null;
+      const scale = Math.min(1, maxSide / Math.max(width, height));
+      const targetW = Math.max(1, Math.round(width * scale));
+      const targetH = Math.max(1, Math.round(height * scale));
+      const canvas = document.createElement("canvas");
+      canvas.width = targetW;
+      canvas.height = targetH;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return null;
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, targetW, targetH);
+      ctx.drawImage(source, 0, 0, targetW, targetH);
+      if (typeof source.close === "function") source.close();
+      return await new Promise((resolve) => canvas.toBlob((blob) => resolve(blob), "image/jpeg", 0.82));
+    } finally {
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    }
+  }
+
+  function raCurrentImportDefaults() {
+    const dialog = document.querySelector("#raDialogRoot dialog");
+    if (!dialog) return {};
+    return {
+      product_id: dialog.querySelector("#raImportProduct")?.value || "",
+      style_id: dialog.querySelector("#raImportStyle")?.value || "",
+      display_form_id: dialog.querySelector("#raImportForm")?.value || "",
+    };
+  }
+
+  async function importReviewAssetFiles(fileList) {
+    if (state.reviewAssetImporting) return;
+    const supported = /\.(jpe?g|png|webp|gif)$/i;
+    const candidates = [];
+    let skipped = 0;
+    for (const file of Array.from(fileList || [])) {
+      if (!file || !file.name) continue;
+      if (!supported.test(file.name)) { skipped += 1; continue; }
+      candidates.push(file);
+    }
+    if (!candidates.length) {
+      showToast(skipped ? "没有可导入的图片（仅支持 jpg / png / webp / gif）" : "未选择文件", "info");
+      return;
+    }
+    const defaults = raCurrentImportDefaults();
+    state.reviewAssetImporting = true;
+    const progressEl = $("raImportProgress");
+    const dialog = document.querySelector("#raDialogRoot dialog");
+    dialog?.querySelectorAll("button:not([data-ra-close])").forEach((btn) => { btn.disabled = true; });
+    if (progressEl) {
+      progressEl.hidden = false;
+      progressEl.textContent = `准备导入 ${candidates.length} 张图片...`;
+    }
+    let okCount = 0;
+    const errors = [];
+    for (let i = 0; i < candidates.length; i += 1) {
+      const file = candidates[i];
+      if (progressEl) progressEl.textContent = `正在导入 ${i + 1}/${candidates.length}：${file.name}`;
+      try {
+        const qs = new URLSearchParams({ filename: file.name });
+        if (defaults.product_id) qs.set("product_id", defaults.product_id);
+        if (defaults.style_id) qs.set("style_id", defaults.style_id);
+        if (defaults.display_form_id) qs.set("display_form_id", defaults.display_form_id);
+        const res = await fetch(`/api/review_assets/import?${qs.toString()}`, {
+          method: "POST",
+          headers: { "Content-Type": file.type || "application/octet-stream" },
+          body: file,
+        });
+        const data = await parseApiResponse(res);
+        const assetId = data?.asset?.asset_id;
+        if (assetId) {
+          try {
+            const thumbBlob = await raMakeThumbnail(file);
+            if (thumbBlob) {
+              const thumbRes = await fetch(`/api/review_assets/${assetId}/thumbnail`, {
+                method: "POST",
+                headers: { "Content-Type": "image/jpeg" },
+                body: thumbBlob,
+              });
+              await parseApiResponse(thumbRes);
+            }
+          } catch (_) {
+            // 原图已保存成功，缩略图失败不阻断导入
+          }
+        }
+        okCount += 1;
+      } catch (err) {
+        errors.push(`${file.name}：${formatApiError(err, "导入失败")}`);
+      }
+    }
+    state.reviewAssetImporting = false;
+    if (progressEl) progressEl.hidden = true;
+    dialog?.querySelectorAll("button:not([data-ra-close])").forEach((btn) => { btn.disabled = false; });
+    const parts = [`已导入 ${okCount} 张`];
+    if (skipped) parts.push(`跳过 ${skipped} 个非图片文件`);
+    if (errors.length) parts.push(`失败 ${errors.length} 张（${errors[0]}）`);
+    showToast(parts.join("，"), errors.length ? "error" : "success", errors.length ? 7000 : 3400);
+    raCloseDialog();
+    await renderReviewAssets();
+  }
+
+  function openReviewAssetImportDialog(kind) {
+    const data = state.reviewAssetData || {};
+    const products = data.products || [];
+    const forms = data.display_forms || [];
+    const dialog = raOpenDialog(`
+      <dialog class="ra-dialog" aria-label="导入评价素材">
+        <div class="ra-dialog-head">
+          <div>
+            <div class="card-title">导入评价素材</div>
+            <div class="card-sub">${kind === "folder" ? "选择整个文件夹批量导入" : "可一次选择多张图片"} · 支持 jpg / png / webp / gif · 缩略图在浏览器本地生成</div>
+          </div>
+          <button type="button" class="btn btn-ghost" data-ra-close>关闭</button>
+        </div>
+        <div class="ra-dialog-body">
+          <div class="ra-form-grid ra-form-grid-3">
+            <label class="ra-field"><span>默认商品</span><select class="select" id="raImportProduct">${raProductOptions(products, "")}</select></label>
+            <label class="ra-field"><span>默认款式/颜色</span><select class="select" id="raImportStyle">${raStyleOptions(products, "", "")}</select></label>
+            <label class="ra-field"><span>默认展示形式</span><select class="select" id="raImportForm">${raFormOptions(forms, "")}</select></label>
+          </div>
+          <div class="ra-import-drop" id="raImportDrop">
+            <div class="ra-import-drop-title">${kind === "folder" ? "按文件名顺序批量导入文件夹里的图片" : "按选择顺序导入图片"}</div>
+            <div class="ra-import-drop-hint">原图保存在本地 data/review_assets/originals，可随时下载或导出；导入后可逐张修改分类与文案。</div>
+            <div class="toolbar">
+              <button type="button" class="btn btn-primary" id="raImportPickBtn">${kind === "folder" ? "选择文件夹..." : "选择图片..."}</button>
+            </div>
+            <div class="ra-import-progress" id="raImportProgress" hidden></div>
+          </div>
+          <p class="card-sub">也可以把图片文件直接拖到上面的区域（不支持拖文件夹）。</p>
+        </div>
+        <div class="ra-dialog-foot">
+          <button type="button" class="btn btn-ghost" data-ra-close>关闭</button>
+        </div>
+      </dialog>`);
+    if (!dialog) return;
+    const productSel = dialog.querySelector("#raImportProduct");
+    const styleSel = dialog.querySelector("#raImportStyle");
+    productSel?.addEventListener("change", () => {
+      if (styleSel) styleSel.innerHTML = raStyleOptions(products, productSel.value, "");
+    });
+    dialog.querySelector("#raImportPickBtn")?.addEventListener("click", () => {
+      const input = $(kind === "folder" ? "raFolderInput" : "raFileInput");
+      if (!input) return;
+      input.value = "";
+      input.click();
+    });
+    const drop = dialog.querySelector("#raImportDrop");
+    if (drop) {
+      drop.addEventListener("dragover", (ev) => { ev.preventDefault(); drop.classList.add("is-dragover"); });
+      drop.addEventListener("dragleave", () => drop.classList.remove("is-dragover"));
+      drop.addEventListener("drop", (ev) => {
+        ev.preventDefault();
+        drop.classList.remove("is-dragover");
+        const files = Array.from(ev.dataTransfer?.files || []);
+        importReviewAssetFiles(files);
+      });
+    }
+  }
+
+  function openReviewAssetExportDialog() {
+    const data = state.reviewAssetData || {};
+    const folder = state.reviewAssetExportFolder || data.default_export_folder || "";
+    const template = data.template || "{链接编号}_{商品简称}_{序号}";
+    const dialog = raOpenDialog(`
+      <dialog class="ra-dialog" aria-label="导出评价素材">
+        <div class="ra-dialog-head">
+          <div>
+            <div class="card-title">导出当前筛选素材</div>
+            <div class="card-sub">当前筛选共 ${data.total || 0} 张；原图复制到目标文件夹，并生成 文案.csv 与 文案.txt</div>
+          </div>
+          <button type="button" class="btn btn-ghost" data-ra-close>关闭</button>
+        </div>
+        <div class="ra-dialog-body">
+          <label class="ra-field"><span>导出文件夹（本机路径）</span>
+            <input class="input" id="raExportFolder" type="text" value="${esc(folder)}" placeholder="例如 /Users/you/Downloads/评价素材导出 或 D:\\评价素材导出" />
+          </label>
+          <label class="ra-field"><span>文件名模板（保存为下次默认）</span>
+            <input class="input" id="raExportTemplate" type="text" value="${esc(template)}" placeholder="{链接编号}_{商品简称}_{序号}" />
+          </label>
+          <div class="ra-template-help">
+            可用占位符：<code>{链接编号}</code> <code>{商品简称}</code> <code>{商品全称}</code> <code>{款式颜色}</code>
+            <code>{展示形式}</code> <code>{序号}</code> <code>{日期}</code>（<code>{01}</code> 可自定义补零位数）。
+            默认模板 <code>{链接编号}_{商品简称}_{序号}</code>，例如按链接 TB-2026-001 导出得到 <code>TB-2026-001_电吹风_01</code>；
+            <code>{序号}</code> 从 01 起两位编号，<code>{日期}</code> 为导出当天日期（YYYY-MM-DD）。
+            未按链接筛选时 <code>{链接编号}</code> 留空并自动收掉多余分隔符；商品未填简称时回退为商品名称。
+          </div>
+          <div id="raExportResult" class="ra-export-result hidden"></div>
+        </div>
+        <div class="ra-dialog-foot">
+          <button type="button" class="btn btn-ghost" data-ra-close>关闭</button>
+          <button type="button" class="btn btn-primary" id="raExportSubmitBtn">导出 ${data.total || 0} 张</button>
+        </div>
+      </dialog>`);
+    if (!dialog) return;
+    const submitBtn = dialog.querySelector("#raExportSubmitBtn");
+    submitBtn?.addEventListener("click", async () => {
+      const folderInput = dialog.querySelector("#raExportFolder");
+      const templateInput = dialog.querySelector("#raExportTemplate");
+      const folderVal = String(folderInput?.value || "").trim();
+      const templateVal = String(templateInput?.value || "").trim();
+      if (!folderVal) {
+        showToast("请填写导出文件夹路径", "error");
+        folderInput?.focus();
+        return;
+      }
+      const originalText = submitBtn.textContent;
+      submitBtn.disabled = true;
+      submitBtn.textContent = "正在导出...";
+      try {
+        const result = await postJson("/api/review_assets/export", {
+          filters: raQueryParams(),
+          folder: folderVal,
+          template: templateVal,
+        });
+        state.reviewAssetExportFolder = result.folder || folderVal;
+        try { localStorage.setItem("miao_review_asset_export_folder", state.reviewAssetExportFolder); } catch (_) {}
+        if (state.reviewAssetData) state.reviewAssetData.template = result.template || templateVal;
+        const box = dialog.querySelector("#raExportResult");
+        if (box) {
+          box.classList.remove("hidden");
+          box.innerHTML = `
+            <div class="ra-export-success"><span class="badge green">导出完成</span> 已导出 <strong>${result.count}</strong> 张到 <code>${esc(result.folder)}</code></div>
+            <div class="card-sub">已生成清单：<code>${esc(result.csv)}</code> 与 <code>${esc(result.txt)}</code></div>
+            <div class="toolbar"><button type="button" class="btn" id="raCopyExportPath">复制文件夹路径</button></div>`;
+          box.querySelector("#raCopyExportPath")?.addEventListener("click", async () => {
+            try {
+              await navigator.clipboard.writeText(result.folder);
+              showToast("已复制导出文件夹路径", "success");
+            } catch (_) {
+              showToast("复制失败，请手动选择路径文本", "error");
+            }
+          });
+        }
+        submitBtn.disabled = false;
+        submitBtn.textContent = "再次导出";
+        showToast(`已导出 ${result.count} 张素材到 ${result.folder}`, "success");
+      } catch (err) {
+        submitBtn.disabled = false;
+        submitBtn.textContent = originalText || "导出";
+        showToast(formatApiError(err, "导出失败"), "error");
+      }
+    });
+  }
+
+  function openReviewAssetDialog(assetId) {
+    const data = state.reviewAssetData || {};
+    const asset = (data.assets || []).find((item) => item.asset_id === assetId);
+    if (!asset) {
+      showToast("素材不存在或不在当前筛选结果中", "error");
+      return;
+    }
+    const products = data.products || [];
+    const links = data.links || [];
+    const selectedLinkIds = new Set((asset.link_ids || []).map(String));
+    const thumbUrl = raSafeAssetUrl(asset.thumb_url);
+    const originalUrl = raSafeAssetUrl(asset.original_url);
+    const dialog = raOpenDialog(`
+      <dialog class="ra-dialog ra-dialog-wide" aria-label="编辑素材">
+        <div class="ra-dialog-head">
+          <div>
+            <div class="card-title">编辑素材 #${asset.asset_id}</div>
+            <div class="card-sub">${esc(asset.original_name || "未命名")} · 导入于 ${esc(shortTs(asset.imported_at))}</div>
+          </div>
+          <button type="button" class="btn btn-ghost" data-ra-close>关闭</button>
+        </div>
+        <div class="ra-dialog-body ra-asset-editor">
+          <div class="ra-editor-preview">
+            ${thumbUrl ? `<img class="ra-editor-thumb" src="${esc(thumbUrl)}" alt="${esc(asset.original_name || "素材预览")}" />` : `<div class="ra-editor-thumb ra-thumb-placeholder">无缩略图</div>`}
+            <div class="toolbar">
+              ${originalUrl ? `<a class="btn" href="${esc(originalUrl)}" target="_blank" rel="noopener noreferrer">查看原图 ↗</a>` : ""}
+              ${originalUrl ? `<a class="btn btn-ghost" href="${esc(originalUrl)}?download=1">下载原图</a>` : ""}
+            </div>
+            <div class="card-sub">${esc(asset.mime_type || "")} · ${Math.max(1, Math.round(Number(asset.file_size || 0) / 1024))} KB</div>
+          </div>
+          <div class="ra-editor-fields">
+            <div class="ra-form-grid ra-form-grid-3">
+              <label class="ra-field"><span>商品</span><select class="select" id="raEditProduct">${raProductOptions(products, asset.product_id)}</select></label>
+              <label class="ra-field"><span>款式/颜色</span><select class="select" id="raEditStyle">${raStyleOptions(products, asset.product_id, asset.style_id)}</select></label>
+              <label class="ra-field"><span>展示形式</span><select class="select" id="raEditForm">${raFormOptions(data.display_forms || [], asset.display_form_id)}</select></label>
+            </div>
+            <label class="ra-field"><span>评价文案</span>
+              <textarea class="input ra-textarea" id="raEditCopy" rows="5" placeholder="填写这张图对应的评价文案（可多行）">${esc(asset.copy_text || "")}</textarea>
+            </label>
+            <label class="ra-field"><span>备注</span>
+              <input class="input" id="raEditNote" type="text" value="${esc(asset.note || "")}" placeholder="可选" />
+            </label>
+            <label class="ra-check">
+              <input type="checkbox" id="raEditUsedManual" ${asset.used_manual ? "checked" : ""} />
+              <span>手动标记为已使用（关联链接后会自动视为已使用）</span>
+            </label>
+            <div class="ra-link-picker">
+              <div class="ra-link-picker-head">
+                <strong>使用该素材的商品链接</strong>
+                <span class="card-sub">勾选 / 取消即可增删关联；同一张图可被多条链接复用</span>
+              </div>
+              ${links.length ? `<div class="ra-link-checklist">${links.map((link) => `
+                <label class="ra-link-check">
+                  <input type="checkbox" data-ra-edit-link value="${link.link_id}" ${selectedLinkIds.has(String(link.link_id)) ? "checked" : ""} />
+                  <span><strong>${esc(link.code)}</strong>${link.platform ? ` · ${esc(link.platform)}` : ""}${link.product_name ? ` · ${esc(link.product_name)}` : ""}</span>
+                </label>`).join("")}</div>` : `<div class="card-sub">还没有商品链接，请先到「商品链接」页新建。</div>`}
+            </div>
+          </div>
+        </div>
+        <div class="ra-dialog-foot ra-dialog-foot-split">
+          <button type="button" class="btn btn-danger" id="raEditDeleteBtn">删除素材</button>
+          <div class="toolbar">
+            <button type="button" class="btn btn-ghost" data-ra-close>取消</button>
+            <button type="button" class="btn btn-primary" id="raEditSaveBtn">保存修改</button>
+          </div>
+        </div>
+      </dialog>`);
+    if (!dialog) return;
+    const productSel = dialog.querySelector("#raEditProduct");
+    const styleSel = dialog.querySelector("#raEditStyle");
+    productSel?.addEventListener("change", () => {
+      if (styleSel) styleSel.innerHTML = raStyleOptions(products, productSel.value, "");
+    });
+    dialog.querySelector("#raEditSaveBtn")?.addEventListener("click", async () => {
+      const saveBtn = dialog.querySelector("#raEditSaveBtn");
+      saveBtn.disabled = true;
+      try {
+        await postJson("/api/review_assets", {
+          action: "save_asset",
+          asset_id: asset.asset_id,
+          product_id: dialog.querySelector("#raEditProduct")?.value || null,
+          style_id: dialog.querySelector("#raEditStyle")?.value || null,
+          display_form_id: dialog.querySelector("#raEditForm")?.value || null,
+          copy_text: dialog.querySelector("#raEditCopy")?.value || "",
+          note: dialog.querySelector("#raEditNote")?.value || "",
+          used_manual: Boolean(dialog.querySelector("#raEditUsedManual")?.checked),
+          link_ids: Array.from(dialog.querySelectorAll("[data-ra-edit-link]:checked")).map((el) => Number(el.value)),
+        });
+        raCloseDialog();
+        showToast("已保存素材修改", "success");
+        await renderReviewAssets();
+      } catch (err) {
+        saveBtn.disabled = false;
+        showToast(formatApiError(err, "保存失败"), "error");
+      }
+    });
+    dialog.querySelector("#raEditDeleteBtn")?.addEventListener("click", async () => {
+      const confirmed = await raConfirm(`确定删除素材「${asset.original_name || asset.asset_id}」？原图文件也会一并删除，且不可恢复。`, "删除素材", true);
+      if (!confirmed) return;
+      try {
+        await postJson("/api/review_assets", { action: "delete_asset", asset_id: asset.asset_id });
+        raCloseDialog();
+        showToast("已删除素材", "success");
+        await renderReviewAssets();
+      } catch (err) {
+        showToast(formatApiError(err, "删除失败"), "error");
+      }
+    });
+  }
+
+  function openReviewLinkDialog(linkId) {
+    const data = state.reviewAssetData || {};
+    const link = linkId ? (data.links || []).find((item) => item.link_id === linkId) : null;
+    if (linkId && !link) {
+      showToast("商品链接不存在", "error");
+      return;
+    }
+    const assets = data.assets || [];
+    const selectedAssetIds = new Set(((link?.asset_ids) || []).map(String));
+    const dialog = raOpenDialog(`
+      <dialog class="ra-dialog ra-dialog-wide" aria-label="${link ? "编辑商品链接" : "新建商品链接"}">
+        <div class="ra-dialog-head">
+          <div>
+            <div class="card-title">${link ? `编辑链接 ${esc(link.code)}` : "新建商品链接"}</div>
+            <div class="card-sub">一条链接可以使用多张素材，同一张素材也可以被多条链接复用</div>
+          </div>
+          <button type="button" class="btn btn-ghost" data-ra-close>关闭</button>
+        </div>
+        <div class="ra-dialog-body">
+          <div class="ra-form-grid ra-form-grid-3">
+            <label class="ra-field"><span>链接编号</span>
+              <input class="input" id="raLinkCode" type="text" value="${esc(link?.code || "")}" placeholder="如 TB-2026-001" />
+            </label>
+            <label class="ra-field"><span>平台</span>
+              <input class="input" id="raLinkPlatform" type="text" list="raPlatformList" value="${esc(link?.platform || "")}" placeholder="淘宝 / 天猫 / 拼多多 / 抖音..." />
+              <datalist id="raPlatformList">
+                <option value="淘宝"></option><option value="天猫"></option><option value="拼多多"></option>
+                <option value="抖音"></option><option value="京东"></option><option value="其他"></option>
+              </datalist>
+            </label>
+            <label class="ra-field"><span>商品</span>
+              <select class="select" id="raLinkProduct">${raProductOptions(data.products || [], link?.product_id)}</select>
+            </label>
+          </div>
+          <label class="ra-field"><span>URL</span>
+            <input class="input" id="raLinkUrl" type="text" value="${esc(link?.url || "")}" placeholder="https://..." />
+          </label>
+          <label class="ra-field"><span>该链接文案</span>
+            <textarea class="input ra-textarea" id="raLinkCopy" rows="4" placeholder="该链接使用的评价文案（可多行）">${esc(link?.copy_text || "")}</textarea>
+          </label>
+          <div class="ra-link-picker">
+            <div class="ra-link-picker-head">
+              <strong>该链接使用的素材（已选 <span id="raLinkAssetCount">${selectedAssetIds.size}</span> 张）</strong>
+              <span class="card-sub">直接勾选 / 取消即可增删关联</span>
+            </div>
+            ${assets.length ? `<div class="ra-asset-checklist">${assets.map((asset) => {
+              const thumb = raSafeAssetUrl(asset.thumb_url);
+              return `
+                <label class="ra-asset-check">
+                  <input type="checkbox" data-ra-link-asset value="${asset.asset_id}" ${selectedAssetIds.has(String(asset.asset_id)) ? "checked" : ""} />
+                  ${thumb ? `<img class="ra-mini-thumb" src="${esc(thumb)}" loading="lazy" alt="" />` : `<span class="ra-mini-thumb ra-thumb-placeholder">—</span>`}
+                  <span class="ra-asset-check-text">
+                    <strong>#${asset.asset_id}</strong> ${esc(asset.product_name || "未分类商品")}${asset.display_form_name ? ` · ${esc(asset.display_form_name)}` : ""}
+                    <small>${esc(raCopySnippet(asset.copy_text, 42) || "（无文案）")}</small>
+                  </span>
+                </label>`;
+            }).join("")}</div>` : `<div class="card-sub">还没有素材，请先到「素材库」导入图片。</div>`}
+          </div>
+        </div>
+        <div class="ra-dialog-foot ra-dialog-foot-split">
+          ${link ? `<button type="button" class="btn btn-danger" id="raLinkDeleteBtn">删除链接</button>` : `<span></span>`}
+          <div class="toolbar">
+            <button type="button" class="btn btn-ghost" data-ra-close>取消</button>
+            <button type="button" class="btn btn-primary" id="raLinkSaveBtn">${link ? "保存修改" : "创建链接"}</button>
+          </div>
+        </div>
+      </dialog>`);
+    if (!dialog) return;
+    dialog.querySelectorAll("[data-ra-link-asset]").forEach((box) => {
+      box.addEventListener("change", () => {
+        const count = dialog.querySelectorAll("[data-ra-link-asset]:checked").length;
+        const counter = dialog.querySelector("#raLinkAssetCount");
+        if (counter) counter.textContent = String(count);
+      });
+    });
+    dialog.querySelector("#raLinkSaveBtn")?.addEventListener("click", async () => {
+      const saveBtn = dialog.querySelector("#raLinkSaveBtn");
+      const code = String(dialog.querySelector("#raLinkCode")?.value || "").trim();
+      if (!code) {
+        showToast("请填写链接编号", "error");
+        dialog.querySelector("#raLinkCode")?.focus();
+        return;
+      }
+      saveBtn.disabled = true;
+      try {
+        await postJson("/api/review_assets", {
+          action: "save_link",
+          link_id: link?.link_id || null,
+          code,
+          platform: dialog.querySelector("#raLinkPlatform")?.value || "",
+          product_id: dialog.querySelector("#raLinkProduct")?.value || null,
+          url: dialog.querySelector("#raLinkUrl")?.value || "",
+          copy_text: dialog.querySelector("#raLinkCopy")?.value || "",
+          asset_ids: Array.from(dialog.querySelectorAll("[data-ra-link-asset]:checked")).map((el) => Number(el.value)),
+        });
+        raCloseDialog();
+        showToast(link ? "已保存商品链接" : "已创建商品链接", "success");
+        await renderReviewAssets();
+      } catch (err) {
+        saveBtn.disabled = false;
+        showToast(formatApiError(err, "保存失败"), "error");
+      }
+    });
+    dialog.querySelector("#raLinkDeleteBtn")?.addEventListener("click", async () => {
+      const confirmed = await raConfirm(`确定删除商品链接「${link.code}」？它与素材的关联也会一并移除，素材本身保留。`, "删除链接", true);
+      if (!confirmed) return;
+      try {
+        await postJson("/api/review_assets", { action: "delete_link", link_id: link.link_id });
+        raCloseDialog();
+        showToast("已删除商品链接", "success");
+        await renderReviewAssets();
+      } catch (err) {
+        showToast(formatApiError(err, "删除失败"), "error");
+      }
+    });
+  }
+
+  async function raRunAction(payload, successMessage) {
+    try {
+      await postJson("/api/review_assets", payload);
+      if (successMessage) showToast(successMessage, "success");
+      await renderReviewAssets();
+      return true;
+    } catch (err) {
+      showToast(formatApiError(err, "操作失败"), "error");
+      return false;
+    }
+  }
+
+  function raPageMarkup(data) {
+    const mode = state.reviewAssetMode;
+    const view = state.reviewAssetView;
+    const f = raFilters();
+    const products = data.products || [];
+    const links = data.links || [];
+    const filterBar = mode === "assets" ? `
+      <div class="ra-filter-bar">
+        <label class="ra-filter-field"><span>商品</span>
+          <select class="select" id="raFilterProduct">${raProductOptions(products, f.product_id)}</select>
+        </label>
+        <label class="ra-filter-field"><span>款式/颜色</span>
+          <select class="select" id="raFilterStyle">${raStyleOptions(products, f.product_id, f.style_id)}</select>
+        </label>
+        <label class="ra-filter-field"><span>展示形式</span>
+          <select class="select" id="raFilterForm">${raFormOptions(data.display_forms || [], f.display_form_id)}</select>
+        </label>
+        <label class="ra-filter-field"><span>链接</span>
+          <select class="select" id="raFilterLink">
+            <option value="">全部链接</option>
+            ${links.map((l) => `<option value="${l.link_id}" ${String(f.link_id) === String(l.link_id) ? "selected" : ""}>${esc(l.code)}${l.platform ? `（${esc(l.platform)}）` : ""}</option>`).join("")}
+          </select>
+        </label>
+        <label class="ra-filter-field"><span>是否已使用</span>
+          <select class="select" id="raFilterUsed">
+            <option value="" ${!f.used ? "selected" : ""}>全部</option>
+            <option value="yes" ${f.used === "yes" ? "selected" : ""}>已使用</option>
+            <option value="no" ${f.used === "no" ? "selected" : ""}>未使用</option>
+          </select>
+        </label>
+        <label class="ra-filter-field"><span>文案</span>
+          <select class="select" id="raFilterCopy">
+            <option value="" ${!f.copy ? "selected" : ""}>全部</option>
+            <option value="filled" ${f.copy === "filled" ? "selected" : ""}>有文案</option>
+            <option value="empty" ${f.copy === "empty" ? "selected" : ""}>文案为空</option>
+          </select>
+        </label>
+        <label class="ra-filter-field ra-filter-search"><span>搜索</span>
+          <input class="input" id="raFilterSearch" type="search" value="${esc(f.q || "")}" placeholder="文案关键词 / 商品名 / 备注" />
+        </label>
+        <button type="button" class="btn btn-ghost" id="raFilterReset">清空筛选</button>
+      </div>` : "";
+    return `
+      <div class="card ra-toolbar-card">
+        <div class="ra-top-row">
+          <div class="ra-summary">
+            <span class="badge blue">素材总数 ${data.all_total}</span>
+            <span class="badge green">已使用 ${data.used_total}</span>
+            <span class="badge">未使用 ${data.unused_total}</span>
+            <span class="badge amber">文案为空 ${data.copy_empty_total}</span>
+            ${mode === "assets" ? `<span class="badge" id="raFilteredCountBadge">当前筛选 ${data.total} 张</span>` : ""}
+          </div>
+          <div class="toolbar ra-actions">
+            <button type="button" class="btn btn-primary" id="raImportFilesBtn">＋ 导入图片</button>
+            <button type="button" class="btn" id="raImportFolderBtn">📁 导入文件夹</button>
+            ${mode === "assets" ? `<button type="button" class="btn" id="raExportBtn">导出当前筛选 (${data.total})</button>` : ""}
+            <button type="button" class="btn btn-ghost" id="raRefreshBtn">刷新</button>
+          </div>
+        </div>
+        <div class="ra-mode-row">
+          <div class="preset-group" id="raModeSeg" role="tablist" aria-label="买家秀素材库视图">
+            <button type="button" class="pill ${mode === "assets" ? "active" : ""}" data-ra-mode="assets">素材库 (${data.all_total})</button>
+            <button type="button" class="pill ${mode === "links" ? "active" : ""}" data-ra-mode="links">商品链接 (${links.length})</button>
+            <button type="button" class="pill ${mode === "taxonomy" ? "active" : ""}" data-ra-mode="taxonomy">分类管理</button>
+          </div>
+          ${mode === "assets" ? `
+            <div class="preset-group" id="raViewSeg" role="tablist" aria-label="素材视图">
+              <button type="button" class="pill ${view === "grid" ? "active" : ""}" data-ra-view="grid">卡片</button>
+              <button type="button" class="pill ${view === "list" ? "active" : ""}" data-ra-view="list">列表</button>
+            </div>` : ""}
+        </div>
+        ${filterBar}
+      </div>
+      <div id="raBody"></div>
+      <input type="file" id="raFileInput" accept="image/jpeg,image/png,image/webp,image/gif,.jpg,.jpeg,.png,.webp,.gif" multiple hidden />
+      <input type="file" id="raFolderInput" webkitdirectory multiple hidden />
+      <div id="raDialogRoot"></div>`;
+  }
+
+  function raAssetsBodyMarkup(data) {
+    const assets = data.assets || [];
+    if (!assets.length) {
+      const hint = data.all_total
+        ? "当前筛选条件下没有素材，试试清空筛选或调整条件。"
+        : "还没有素材，点击右上角「导入图片」或「导入文件夹」开始整理买家秀素材。";
+      return `<div class="card"><div class="empty-state">${esc(hint)}</div></div>`;
+    }
+    if (state.reviewAssetView === "list") {
+      return `
+        <div class="card ra-list-card">
+          <div class="table-wrap ra-list-wrap">
+            <table class="ra-table">
+              <thead>
+                <tr>
+                  <th>缩略图</th><th>商品 / 款式</th><th>展示形式</th><th>文案</th>
+                  <th>使用链接</th><th>状态</th><th>导入时间</th><th>操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${assets.map((asset) => {
+                  const thumb = raSafeAssetUrl(asset.thumb_url);
+                  const original = raSafeAssetUrl(asset.original_url);
+                  return `
+                    <tr>
+                      <td>${thumb
+                        ? `<img class="ra-list-thumb" src="${esc(thumb)}" loading="lazy" decoding="async" alt="${esc(asset.original_name || "素材")}" />`
+                        : `<span class="ra-list-thumb ra-thumb-placeholder">—</span>`}</td>
+                      <td>
+                        <div><strong>${esc(asset.product_name || "未分类商品")}</strong></div>
+                        <div class="sub-code">${esc(asset.style_name || "未设款式")}${asset.product_short_name ? ` · 简称 ${esc(asset.product_short_name)}` : ""}</div>
+                      </td>
+                      <td>${asset.display_form_name ? `<span class="badge amber">${esc(asset.display_form_name)}</span>` : `<span class="muted">未设</span>`}</td>
+                      <td class="ra-copy-cell">${asset.copy_text ? esc(raCopySnippet(asset.copy_text, 70)) : `<span class="muted">（无文案）</span>`}</td>
+                      <td>${(asset.links || []).length ? `<div class="ra-card-links">${asset.links.map((l) => `<span class="ra-link-chip">${esc(l.code)}</span>`).join("")}</div>` : `<span class="muted">—</span>`}</td>
+                      <td>${asset.is_used ? `<span class="badge green">已使用</span>${asset.used_manual ? `<span class="sub-code">手动标记</span>` : ""}` : `<span class="badge">未使用</span>`}</td>
+                      <td>${esc(shortTs(asset.imported_at))}</td>
+                      <td>
+                        <div class="toolbar">
+                          <button type="button" class="btn" data-ra-edit-asset="${asset.asset_id}">编辑 / 关联</button>
+                          ${original ? `<a class="btn btn-ghost" href="${esc(original)}?download=1">原图</a>` : ""}
+                        </div>
+                      </td>
+                    </tr>`;
+                }).join("")}
+              </tbody>
+            </table>
+          </div>
+        </div>`;
+    }
+    return `
+      <div class="ra-grid">
+        ${assets.map((asset) => {
+          const thumb = raSafeAssetUrl(asset.thumb_url);
+          const original = raSafeAssetUrl(asset.original_url);
+          return `
+            <article class="ra-card" data-ra-open-asset="${asset.asset_id}">
+              <div class="ra-card-thumb-wrap">
+                ${thumb
+                  ? `<img class="ra-card-thumb" src="${esc(thumb)}" loading="lazy" decoding="async" alt="${esc(asset.original_name || "素材")}" />`
+                  : `<div class="ra-card-thumb ra-thumb-placeholder">无缩略图</div>`}
+                <span class="ra-used-pill ${asset.is_used ? "is-used" : ""}">${asset.is_used ? "已使用" : "未使用"}</span>
+              </div>
+              <div class="ra-card-body">
+                <div class="ra-card-tags">
+                  ${asset.product_name ? `<span class="badge blue">${esc(asset.product_name)}</span>` : `<span class="badge">未分类商品</span>`}
+                  ${asset.style_name ? `<span class="badge">${esc(asset.style_name)}</span>` : ""}
+                  ${asset.display_form_name ? `<span class="badge amber">${esc(asset.display_form_name)}</span>` : `<span class="badge">未设形式</span>`}
+                </div>
+                <div class="ra-card-copy ${asset.copy_text ? "" : "is-empty"}">${asset.copy_text ? esc(raCopySnippet(asset.copy_text, 120)) : "（暂无文案）"}</div>
+                ${(asset.links || []).length ? `<div class="ra-card-links">${asset.links.map((l) => `<span class="ra-link-chip">${esc(l.code)}</span>`).join("")}</div>` : ""}
+                ${asset.note ? `<div class="ra-card-note">备注：${esc(raCopySnippet(asset.note, 60))}</div>` : ""}
+              </div>
+              <div class="ra-card-foot">
+                <button type="button" class="btn" data-ra-edit-asset="${asset.asset_id}">编辑 / 关联</button>
+                ${original ? `<a class="btn btn-ghost" href="${esc(original)}?download=1">下载原图</a>` : ""}
+              </div>
+            </article>`;
+        }).join("")}
+      </div>`;
+  }
+
+  function raLinksBodyMarkup(data) {
+    const links = data.links || [];
+    return `
+      <div class="card ra-links-card">
+        <div class="card-header">
+          <div>
+            <div class="card-title">商品链接（共 ${links.length} 条）</div>
+            <div class="card-sub">一行一条链接；一条链接可用多张素材，同一张图也可被多条链接复用</div>
+          </div>
+          <div class="toolbar">
+            <button type="button" class="btn btn-primary" id="raNewLinkBtn">＋ 新建链接</button>
+          </div>
+        </div>
+        ${links.length ? `
+          <div class="table-wrap ra-list-wrap">
+            <table class="ra-table">
+              <thead>
+                <tr><th>链接编号</th><th>平台</th><th>商品</th><th>URL</th><th>链接文案</th><th>使用素材</th><th>操作</th></tr>
+              </thead>
+              <tbody>
+                ${links.map((link) => {
+                  const safeHref = raSafeHref(link.url);
+                  const assetThumbs = (link.assets || []).slice(0, 4).map((asset) => {
+                    const thumb = raSafeAssetUrl(asset.thumb_url);
+                    return thumb
+                      ? `<img class="ra-mini-thumb" src="${esc(thumb)}" loading="lazy" decoding="async" alt="" title="#${asset.asset_id}" />`
+                      : `<span class="ra-mini-thumb ra-thumb-placeholder" title="#${asset.asset_id}">—</span>`;
+                  }).join("");
+                  return `
+                    <tr>
+                      <td><strong>${esc(link.code)}</strong></td>
+                      <td>${esc(link.platform || "—")}</td>
+                      <td>${esc(link.product_name || "—")}</td>
+                      <td class="ra-url-cell">${safeHref
+                        ? `<a href="${esc(safeHref)}" target="_blank" rel="noopener noreferrer">${esc(raCopySnippet(link.url, 42))}</a>`
+                        : esc(link.url || "—")}</td>
+                      <td class="ra-copy-cell">${link.copy_text ? esc(raCopySnippet(link.copy_text, 60)) : `<span class="muted">（无文案）</span>`}</td>
+                      <td>
+                        <div class="ra-link-assets">
+                          ${assetThumbs}
+                          ${(link.assets || []).length > 4 ? `<span class="badge">+${link.assets.length - 4}</span>` : ""}
+                          ${link.asset_count ? `<span class="badge blue">${link.asset_count} 张</span>` : `<span class="muted">未关联</span>`}
+                        </div>
+                      </td>
+                      <td>
+                        <div class="toolbar">
+                          <button type="button" class="btn" data-ra-edit-link="${link.link_id}">编辑 / 关联素材</button>
+                          <button type="button" class="btn btn-ghost" data-ra-delete-link="${link.link_id}">删除</button>
+                        </div>
+                      </td>
+                    </tr>`;
+                }).join("")}
+              </tbody>
+            </table>
+          </div>` : `<div class="empty-state">还没有商品链接，点击「新建链接」开始登记链接编号、平台与文案。</div>`}
+      </div>`;
+  }
+
+  function raTaxonomyBodyMarkup(data) {
+    const products = data.products || [];
+    const forms = data.display_forms || [];
+    return `
+      <div class="ra-taxonomy-grid">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <div class="card-title">商品与款式/颜色</div>
+              <div class="card-sub">一个商品可配置多个款式/颜色；简称用于导出文件名模板</div>
+            </div>
+          </div>
+          <div class="ra-inline-add">
+            <input class="input" id="raNewProductName" type="text" placeholder="商品名称" />
+            <input class="input" id="raNewProductShort" type="text" placeholder="简称（如 主推款）" />
+            <button type="button" class="btn btn-primary" id="raAddProductBtn">添加商品</button>
+          </div>
+          ${products.length ? products.map((product) => `
+            <div class="ra-product-block" data-ra-product-id="${product.product_id}">
+              <div class="ra-product-row">
+                <input class="input" data-ra-product-name type="text" value="${esc(product.name)}" placeholder="商品名称" />
+                <input class="input" data-ra-product-short type="text" value="${esc(product.short_name)}" placeholder="简称" />
+                <button type="button" class="btn" data-ra-save-product>保存</button>
+                <button type="button" class="btn btn-ghost" data-ra-delete-product>删除</button>
+              </div>
+              <div class="ra-style-list">
+                ${(product.styles || []).map((style) => `
+                  <div class="ra-style-row" data-ra-style-id="${style.style_id}">
+                    <input class="input" data-ra-style-name type="text" value="${esc(style.name)}" placeholder="款式/颜色" />
+                    <button type="button" class="btn" data-ra-save-style>保存</button>
+                    <button type="button" class="btn btn-ghost" data-ra-delete-style>删除</button>
+                  </div>`).join("")}
+                <div class="ra-style-row ra-style-add">
+                  <input class="input" data-ra-new-style type="text" placeholder="新增款式/颜色，如 黑色 / XL" />
+                  <button type="button" class="btn" data-ra-add-style>添加款式</button>
+                </div>
+              </div>
+            </div>`).join("") : `<div class="empty-state">还没有商品，先在上方添加一个商品。</div>`}
+        </div>
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <div class="card-title">展示形式</div>
+              <div class="card-sub">单选维度；默认 平铺 / 模特 / 场景 / 其他，可增删</div>
+            </div>
+          </div>
+          <div class="ra-inline-add">
+            <input class="input" id="raNewFormName" type="text" placeholder="新增展示形式" />
+            <button type="button" class="btn btn-primary" id="raAddFormBtn">添加</button>
+          </div>
+          ${forms.length ? forms.map((form) => `
+            <div class="ra-form-row" data-ra-form-id="${form.display_form_id}">
+              <input class="input" data-ra-form-name type="text" value="${esc(form.name)}" />
+              <span class="badge ${form.asset_count ? "amber" : ""}">${form.asset_count} 张</span>
+              <button type="button" class="btn" data-ra-save-form>保存</button>
+              <button type="button" class="btn btn-ghost" data-ra-delete-form ${form.asset_count ? `disabled title="仍被 ${form.asset_count} 张素材使用，请先调整素材分类"` : ""}>删除</button>
+            </div>`).join("") : `<div class="empty-state">暂无展示形式，先添加一个。</div>`}
+        </div>
+      </div>`;
+  }
+
+  function bindReviewAssetAssetsBody(root, data) {
+    root.querySelectorAll("[data-ra-edit-asset]").forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        openReviewAssetDialog(Number(btn.dataset.raEditAsset));
+      });
+    });
+    root.querySelectorAll("[data-ra-open-asset]").forEach((card) => {
+      card.addEventListener("click", (ev) => {
+        if (ev.target.closest("a, button")) return;
+        openReviewAssetDialog(Number(card.dataset.raOpenAsset));
+      });
+    });
+  }
+
+  function bindReviewAssetLinksBody(root) {
+    root.querySelector("#raNewLinkBtn")?.addEventListener("click", () => openReviewLinkDialog(null));
+    root.querySelectorAll("[data-ra-edit-link]").forEach((btn) => {
+      btn.addEventListener("click", () => openReviewLinkDialog(Number(btn.dataset.raEditLink)));
+    });
+    root.querySelectorAll("[data-ra-delete-link]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const linkId = Number(btn.dataset.raDeleteLink);
+        const link = (state.reviewAssetData?.links || []).find((item) => item.link_id === linkId);
+        const confirmed = await raConfirm(`确定删除商品链接「${link?.code || linkId}」？它与素材的关联也会移除，素材本身保留。`, "删除链接", true);
+        if (!confirmed) return;
+        await raRunAction({ action: "delete_link", link_id: linkId }, "已删除商品链接");
+      });
+    });
+  }
+
+  function bindReviewAssetTaxonomyBody(root) {
+    root.querySelector("#raAddProductBtn")?.addEventListener("click", async () => {
+      const name = String(root.querySelector("#raNewProductName")?.value || "").trim();
+      const shortName = String(root.querySelector("#raNewProductShort")?.value || "").trim();
+      if (!name) { showToast("请填写商品名称", "error"); return; }
+      await raRunAction({ action: "save_product", name, short_name: shortName }, "已添加商品");
+    });
+    root.querySelectorAll("[data-ra-save-product]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const block = btn.closest("[data-ra-product-id]");
+        if (!block) return;
+        const name = String(block.querySelector("[data-ra-product-name]")?.value || "").trim();
+        const shortName = String(block.querySelector("[data-ra-product-short]")?.value || "").trim();
+        if (!name) { showToast("商品名称不能为空", "error"); return; }
+        await raRunAction({
+          action: "save_product",
+          product_id: Number(block.dataset.raProductId),
+          name,
+          short_name: shortName,
+        }, "已保存商品");
+      });
+    });
+    root.querySelectorAll("[data-ra-delete-product]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const block = btn.closest("[data-ra-product-id]");
+        if (!block) return;
+        const productId = Number(block.dataset.raProductId);
+        const product = (state.reviewAssetData?.products || []).find((item) => item.product_id === productId);
+        const confirmed = await raConfirm(`确定删除商品「${product?.name || productId}」？其款式/颜色也会删除，素材与链接保留但会清空对应分类。`, "删除商品", true);
+        if (!confirmed) return;
+        await raRunAction({ action: "delete_product", product_id: productId }, "已删除商品");
+      });
+    });
+    root.querySelectorAll("[data-ra-add-style]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const block = btn.closest("[data-ra-product-id]");
+        if (!block) return;
+        const name = String(block.querySelector("[data-ra-new-style]")?.value || "").trim();
+        if (!name) { showToast("请填写款式/颜色名称", "error"); return; }
+        await raRunAction({
+          action: "save_style",
+          product_id: Number(block.dataset.raProductId),
+          name,
+        }, "已添加款式/颜色");
+      });
+    });
+    root.querySelectorAll("[data-ra-save-style]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const row = btn.closest("[data-ra-style-id]");
+        const block = btn.closest("[data-ra-product-id]");
+        if (!row || !block) return;
+        const name = String(row.querySelector("[data-ra-style-name]")?.value || "").trim();
+        if (!name) { showToast("款式/颜色名称不能为空", "error"); return; }
+        await raRunAction({
+          action: "save_style",
+          style_id: Number(row.dataset.raStyleId),
+          product_id: Number(block.dataset.raProductId),
+          name,
+        }, "已保存款式/颜色");
+      });
+    });
+    root.querySelectorAll("[data-ra-delete-style]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const row = btn.closest("[data-ra-style-id]");
+        if (!row) return;
+        const styleId = Number(row.dataset.raStyleId);
+        const confirmed = await raConfirm("确定删除这个款式/颜色？使用它的素材会清空款式/颜色，素材本身保留。", "删除款式/颜色", true);
+        if (!confirmed) return;
+        await raRunAction({ action: "delete_style", style_id: styleId }, "已删除款式/颜色");
+      });
+    });
+    root.querySelector("#raAddFormBtn")?.addEventListener("click", async () => {
+      const name = String(root.querySelector("#raNewFormName")?.value || "").trim();
+      if (!name) { showToast("请填写展示形式名称", "error"); return; }
+      await raRunAction({ action: "save_display_form", name }, "已添加展示形式");
+    });
+    root.querySelectorAll("[data-ra-save-form]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const row = btn.closest("[data-ra-form-id]");
+        if (!row) return;
+        const name = String(row.querySelector("[data-ra-form-name]")?.value || "").trim();
+        if (!name) { showToast("展示形式名称不能为空", "error"); return; }
+        await raRunAction({
+          action: "save_display_form",
+          display_form_id: Number(row.dataset.raFormId),
+          name,
+        }, "已保存展示形式");
+      });
+    });
+    root.querySelectorAll("[data-ra-delete-form]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const row = btn.closest("[data-ra-form-id]");
+        if (!row) return;
+        const formId = Number(row.dataset.raFormId);
+        const confirmed = await raConfirm("确定删除这个展示形式？", "删除展示形式", true);
+        if (!confirmed) return;
+        await raRunAction({ action: "delete_display_form", display_form_id: formId }, "已删除展示形式");
+      });
+    });
+  }
+
+  function paintReviewAssetBody() {
+    const root = $("raBody");
+    if (!root) return;
+    const data = state.reviewAssetData;
+    if (!data) return;
+    if (state.reviewAssetMode === "links") {
+      root.innerHTML = raLinksBodyMarkup(data);
+      bindReviewAssetLinksBody(root);
+      return;
+    }
+    if (state.reviewAssetMode === "taxonomy") {
+      root.innerHTML = raTaxonomyBodyMarkup(data);
+      bindReviewAssetTaxonomyBody(root);
+      return;
+    }
+    root.innerHTML = raAssetsBodyMarkup(data);
+    bindReviewAssetAssetsBody(root, data);
+  }
+
+  async function loadReviewAssetData() {
+    const seq = ++state.reviewAssetSeq;
+    const params = state.reviewAssetMode === "assets" ? raQueryParams() : {};
+    const data = await api("/api/review_assets", params);
+    if (seq !== state.reviewAssetSeq) return null;
+    state.reviewAssetData = data;
+    if (!state.reviewAssetExportFolder) {
+      let saved = "";
+      try { saved = localStorage.getItem("miao_review_asset_export_folder") || ""; } catch (_) {}
+      state.reviewAssetExportFolder = saved || data.default_export_folder || "";
+    }
+    return data;
+  }
+
+  async function reloadAndPaintReviewAssets() {
+    const startTab = state.tab;
+    try {
+      const data = await loadReviewAssetData();
+      if (!data || state.tab !== startTab) return;
+      const countBadge = $("raFilteredCountBadge");
+      if (countBadge) countBadge.textContent = `当前筛选 ${data.total} 张`;
+      const exportBtn = $("raExportBtn");
+      if (exportBtn) exportBtn.textContent = `导出当前筛选 (${data.total})`;
+      paintReviewAssetBody();
+    } catch (err) {
+      showToast(formatApiError(err, "加载素材失败"), "error");
+    }
+  }
+
+  function bindReviewAssetPage() {
+    $("raModeSeg")?.querySelectorAll("[data-ra-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const mode = btn.dataset.raMode || "assets";
+        if (mode === state.reviewAssetMode) return;
+        state.reviewAssetMode = mode;
+        renderReviewAssets();
+      });
+    });
+    $("raViewSeg")?.querySelectorAll("[data-ra-view]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const view = btn.dataset.raView || "grid";
+        if (view === state.reviewAssetView) return;
+        state.reviewAssetView = view;
+        $("raViewSeg")?.querySelectorAll("[data-ra-view]").forEach((b) => b.classList.toggle("active", b.dataset.raView === view));
+        paintReviewAssetBody();
+      });
+    });
+    $("raImportFilesBtn")?.addEventListener("click", () => openReviewAssetImportDialog("files"));
+    $("raImportFolderBtn")?.addEventListener("click", () => openReviewAssetImportDialog("folder"));
+    $("raExportBtn")?.addEventListener("click", () => openReviewAssetExportDialog());
+    $("raRefreshBtn")?.addEventListener("click", () => renderReviewAssets());
+    const f = raFilters();
+    $("raFilterProduct")?.addEventListener("change", (ev) => {
+      f.product_id = ev.target.value || "";
+      const product = (state.reviewAssetData?.products || []).find((p) => String(p.product_id) === String(f.product_id));
+      if (f.style_id && (!product || !(product.styles || []).some((s) => String(s.style_id) === String(f.style_id)))) {
+        f.style_id = "";
+      }
+      renderReviewAssets();
+    });
+    $("raFilterStyle")?.addEventListener("change", (ev) => { f.style_id = ev.target.value || ""; reloadAndPaintReviewAssets(); });
+    $("raFilterForm")?.addEventListener("change", (ev) => { f.display_form_id = ev.target.value || ""; reloadAndPaintReviewAssets(); });
+    $("raFilterLink")?.addEventListener("change", (ev) => { f.link_id = ev.target.value || ""; reloadAndPaintReviewAssets(); });
+    $("raFilterUsed")?.addEventListener("change", (ev) => { f.used = ev.target.value || ""; reloadAndPaintReviewAssets(); });
+    $("raFilterCopy")?.addEventListener("change", (ev) => { f.copy = ev.target.value || ""; reloadAndPaintReviewAssets(); });
+    const searchEl = $("raFilterSearch");
+    if (searchEl) {
+      bindImeSearchInput(searchEl, {
+        onSearch: (val) => { f.q = val || ""; reloadAndPaintReviewAssets(); },
+        delay: 240,
+      });
+      searchEl.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter") {
+          ev.preventDefault();
+          f.q = searchEl.value || "";
+          reloadAndPaintReviewAssets();
+        }
+      });
+    }
+    $("raFilterReset")?.addEventListener("click", () => {
+      raResetFilters();
+      renderReviewAssets();
+    });
+    $("raFileInput")?.addEventListener("change", (ev) => {
+      const files = Array.from(ev.target.files || []);
+      ev.target.value = "";
+      importReviewAssetFiles(files);
+    });
+    $("raFolderInput")?.addEventListener("change", (ev) => {
+      const files = Array.from(ev.target.files || []);
+      ev.target.value = "";
+      importReviewAssetFiles(files);
+    });
+  }
+
+  async function renderReviewAssets() {
+    const startTab = state.tab;
+    let data;
+    try {
+      data = await loadReviewAssetData();
+    } catch (err) {
+      if (state.tab === startTab) {
+        $("viewRoot").innerHTML = `<div class="card"><div class="empty-state">加载失败：${esc(formatApiError(err, "加载素材失败"))}</div></div>`;
+      }
+      return;
+    }
+    if (!data || state.tab !== startTab) return;
+    $("viewRoot").innerHTML = raPageMarkup(data);
+    bindReviewAssetPage();
+    paintReviewAssetBody();
+  }
+
   async function renderActiveTab() {
     dismissAiModal?.();
     if (state.tab !== "watched_reviews") {
@@ -11951,16 +16829,19 @@
       resetReviewExclusionsOnLeave();
       resetReviewProductContextOnLeave();
     }
+    if (state.tab !== "watched_supplements") stopSupplementLookupTasks();
     $("pageTitle").textContent = TAB_TITLES[state.tab] || "喵助理";
     $("historyDateControls").classList.toggle("hidden", !["overview", "analysis", "explorer"].includes(state.tab));
     $("viewRoot").innerHTML = `<div class="empty-state">加载中...</div>`;
     try {
       if (state.tab === "watched") await renderWatched();
       else if (state.tab === "watched_daily") await renderWatchedDaily();
+      else if (state.tab === "watched_supplements") await renderWatchedSupplements();
       else if (state.tab === "watched_sku") await renderWatchedSku();
       else if (state.tab === "watched_title") await renderWatchedTitle();
       else if (state.tab === "watched_ads") await renderWatchedAds();
       else if (state.tab === "watched_reviews") await renderWatchedReviews();
+      else if (state.tab === "review_assets") await renderReviewAssets();
       else if (state.tab === "ab_test") await renderAbTest();
       else if (state.tab === "sync") await renderSyncCenter();
       else if (state.tab === "auth") await renderAuth();
@@ -12083,8 +16964,10 @@
       document.documentElement.setAttribute("data-theme", dark ? "light" : "dark");
       localStorage.setItem("miao_theme", dark ? "light" : "dark");
     });
-    $("watchedGroupToggle")?.addEventListener("click", () => {
-      $("watchedNavGroup")?.classList.toggle("open");
+    $("mainNav")?.querySelectorAll(".nav-group-head").forEach((head) => {
+      head.addEventListener("click", () => {
+        head.closest(".nav-group")?.classList.toggle("open");
+      });
     });
     $("mainNav").querySelectorAll(".nav-item").forEach((btn) => btn.addEventListener("click", () => {
       $("mainNav").querySelectorAll(".nav-item").forEach((b) => b.classList.remove("active"));

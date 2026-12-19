@@ -1454,6 +1454,13 @@ def _snapshot_window(
     }
 
 
+def _observation_regressed(observed_at: str | None, previous_at: str | None) -> bool:
+    """Whether a snapshot's observation time is older than the accepted baseline."""
+    if not observed_at or not previous_at:
+        return False
+    return _local_time(observed_at) < _local_time(previous_at)
+
+
 def _snapshot_delta(current: float | None, previous: float | None, window: dict[str, Any]) -> float | None:
     if current is None or window["span_hours"] is None:
         return None
@@ -1611,9 +1618,10 @@ def list_watched_items(conn: sqlite3.Connection, shop: str | None = None) -> dic
     """Return watched products and candidate catalog items for the shop."""
     active_shop = _default_shop(conn, shop)
     watched: list[dict[str, Any]] = []
+    watched_columns: set[str] = set()
     try:
-        columns = {row[1] for row in conn.execute("PRAGMA table_info(watched_items)")}
-        has_sort = "sort_order" in columns
+        watched_columns = {row[1] for row in conn.execute("PRAGMA table_info(watched_items)")}
+        has_sort = "sort_order" in watched_columns
         order = "w.sort_order, w.added_at, w.item_id" if has_sort else "w.added_at, w.item_id"
         sort_column = "w.sort_order AS sort_order," if has_sort else ""
         rows = conn.execute(
@@ -1637,9 +1645,17 @@ def list_watched_items(conn: sqlite3.Connection, shop: str | None = None) -> dic
 
     candidates: list[dict[str, Any]] = []
     try:
+        catalog_columns = {
+            row[1] for row in conn.execute("PRAGMA table_info(latest_qn_catalog)")
+        }
+        select_columns = ["item_id", "title", "state", "price", "stock", "sales_30d"]
+        if "pict_url" in catalog_columns:
+            select_columns.append("pict_url")
+        if "attrs" in catalog_columns:
+            select_columns.append("attrs")
         crows = conn.execute(
-            """
-            SELECT item_id, title, state, price, stock, sales_30d
+            f"""
+            SELECT {", ".join(select_columns)}
             FROM latest_qn_catalog
             WHERE shop = ?
             ORDER BY CASE WHEN state = '出售中' THEN 0 ELSE 1 END,
@@ -1647,7 +1663,44 @@ def list_watched_items(conn: sqlite3.Connection, shop: str | None = None) -> dic
             """,
             (active_shop,),
         ).fetchall()
-        candidates = [dict(r) for r in crows]
+        watched_pictures: dict[str, str] = {}
+        if "pict_url" in watched_columns:
+            try:
+                for row in conn.execute(
+                    "SELECT item_id, pict_url FROM watched_items WHERE shop = ?",
+                    (active_shop,),
+                ):
+                    if row[1]:
+                        watched_pictures[str(row[0])] = str(row[1]).strip()
+            except sqlite3.OperationalError:
+                watched_pictures = {}
+        for r in crows:
+            item = dict(r)
+            attrs_raw = item.pop("attrs", None)
+            direct_pict = str(item.pop("pict_url", "") or "").strip()
+            pict_url = watched_pictures.get(str(item["item_id"]), "")
+            if not pict_url:
+                pict_url = direct_pict
+            if not pict_url and attrs_raw:
+                try:
+                    attrs = json.loads(attrs_raw) if isinstance(attrs_raw, str) else attrs_raw
+                except (TypeError, ValueError):
+                    attrs = None
+                if isinstance(attrs, dict):
+                    for key in (
+                        "pict_url", "pictUrl", "pic_url", "picUrl",
+                        "image_url", "imageUrl", "main_image", "mainImage",
+                        "main_pic", "mainPic",
+                    ):
+                        value = attrs.get(key)
+                        if value:
+                            pict_url = str(value).strip()
+                            if pict_url:
+                                break
+                if pict_url.startswith("//"):
+                    pict_url = "https:" + pict_url
+            item["pict_url"] = pict_url
+            candidates.append(item)
     except sqlite3.OperationalError:
         candidates = []
 
@@ -1721,20 +1774,32 @@ def get_hourly_live(
     prev_ad_map = {}
     prev_ad_availability = None
     prev_site_missing = False
+    accepted_ad_at: dict[Any, str] = {}
+    accepted_ad_scope: dict[Any, str] = {}
     for hour, scope in ad_slots:
         observed_at = ad_scopes[scope]["observed_at"]
         cur_map = ad_snap_data.get(scope, {})
         availability = _batch_availability(ad_scopes[scope], len(cur_map))
         site_missing = bool(ad_scopes[scope]["site_missing"])
+        regressed = _observation_regressed(observed_at, prev_ad_ts)
         window = _snapshot_window(target_date, scope, observed_at, prev_ad_ts, prev_ad_scope)
         campaigns = []
+        next_prev_ad_map: dict[Any, dict[str, Any]] = {}
+        next_accepted_ad_at = dict(accepted_ad_at)
+        next_accepted_ad_scope = dict(accepted_ad_scope)
         for cid in cur_map.keys() | prev_ad_map.keys():
             cur = cur_map.get(cid)
             prv = prev_ad_map.get(cid)
             meta = cur or prv
+            cur_at = (cur or {}).get("observed_at") or observed_at
+            accepted_at = accepted_ad_at.get(cid)
+            plan_regressed = bool(
+                cur is not None and _observation_regressed(cur_at, accepted_at)
+            )
             campaign_window = _snapshot_window(
-                target_date, scope, (cur or {}).get("observed_at") or observed_at,
-                (prv or {}).get("observed_at") or prev_ad_ts, prev_ad_scope,
+                target_date, scope, cur_at,
+                accepted_at or (prv or {}).get("observed_at") or prev_ad_ts,
+                accepted_ad_scope.get(cid) or prev_ad_scope,
             )
             measures = _snapshot_measures(cur, prv, campaign_window, ad_fields)
             attrs = meta["attrs"]
@@ -1751,6 +1816,14 @@ def get_hourly_live(
                 **{f"{mode}_{key}": value for mode in ("cum", "delta")
                    for key, value in _ad_ratios(measures, mode).items()},
             })
+            if not regressed and cur is not None:
+                if plan_regressed:
+                    if prv is not None:
+                        next_prev_ad_map[cid] = prv
+                else:
+                    next_prev_ad_map[cid] = cur
+                    next_accepted_ad_at[cid] = cur_at
+                    next_accepted_ad_scope[cid] = scope
         campaigns.sort(key=lambda c: (-(c["delta_spend"] or 0), -(c["cum_spend"] or 0), c["campaign_id"]))
 
         def ad_total(mode: str) -> dict[str, Any]:
@@ -1781,8 +1854,10 @@ def get_hourly_live(
             "cumulative": {**ad_total("cum"), "campaign_count": len(cur_map)},
             "campaigns": campaigns,
         })
-        prev_ad_ts, prev_ad_map, prev_ad_availability = observed_at, cur_map, availability
-        prev_ad_scope, prev_site_missing = scope, site_missing
+        if not regressed:
+            prev_ad_ts, prev_ad_map, prev_ad_availability = observed_at, next_prev_ad_map, availability
+            prev_ad_scope, prev_site_missing = scope, site_missing
+            accepted_ad_at, accepted_ad_scope = next_accepted_ad_at, next_accepted_ad_scope
 
     # Keep a separate sequence for ranked and direct item observations before merging slots.
     rank_scopes = {
@@ -1819,6 +1894,8 @@ def get_hourly_live(
     def item_stream(slots, scopes, data, source):
         stream = []
         previous: dict[str, Any] = {}
+        accepted_at_by_item: dict[str, Any] = {}
+        accepted_scope_by_item: dict[str, Any] = {}
         previous_at = None
         previous_scope = None
         previous_availability = None
@@ -1826,12 +1903,20 @@ def get_hourly_live(
             current = data.get(scope, {})
             batch = scopes[scope]
             observed = batch["observed_at"]
+            batch_regressed = _observation_regressed(observed, previous_at)
             items = {}
+            next_previous: dict[str, Any] = {}
+            next_accepted_at = dict(accepted_at_by_item)
+            next_accepted_scope = dict(accepted_scope_by_item)
             for iid in current.keys() | previous.keys():
                 cur, prv = current.get(iid), previous.get(iid)
                 at = (cur or {}).get("observed_at") or observed
-                prev_at = (prv or {}).get("observed_at") or previous_at
-                window = _snapshot_window(target_date, scope, at, prev_at, previous_scope)
+                prev_at = accepted_at_by_item.get(iid) or ((prv or {}).get("observed_at") or previous_at)
+                prev_scope = accepted_scope_by_item.get(iid) or previous_scope
+                item_regressed = bool(
+                    cur is not None and _observation_regressed(at, accepted_at_by_item.get(iid))
+                )
+                window = _snapshot_window(target_date, scope, at, prev_at, prev_scope)
                 value = cur or {}
                 pay_pct = value.get("payPct")
                 if source == "overview" and pay_pct is None:
@@ -1843,14 +1928,26 @@ def get_hourly_live(
                     "cum_payRate": _round(value.get("payRate"), 4),
                     "cum_payPct": _round(pay_pct, 2),
                 }
+                if not batch_regressed and cur is not None:
+                    if item_regressed:
+                        if prv is not None:
+                            next_previous[iid] = prv
+                    else:
+                        next_previous[iid] = cur
+                        next_accepted_at[iid] = at
+                        next_accepted_scope[iid] = scope
             availability = _batch_availability(batch, len(current))
             stream.append({
                 "hour": hour, **_snapshot_window(target_date, scope, observed, previous_at, previous_scope), "items": items,
                 "availability": availability, "prev_availability": previous_availability,
                 "job_slot": bool(batch["job_slot"]),
             })
-            previous_at, previous_scope, previous = observed, scope, current
-            previous_availability = availability
+            if not batch_regressed:
+                previous = next_previous
+                accepted_at_by_item = next_accepted_at
+                accepted_scope_by_item = next_accepted_scope
+                previous_at, previous_scope = observed, scope
+                previous_availability = availability
         return stream
 
     rank_stream = item_stream(rank_slots, rank_scopes, rank_data, "rank")
@@ -1898,8 +1995,11 @@ def get_hourly_live(
     prev_fl_at = None
     prev_fl_scope = None
     previous_flow = {}
+    prev_fl_at_by_item: dict[str, Any] = {}
+    prev_fl_scope_by_item: dict[str, Any] = {}
     for hour, scope in flow_slots:
         observed = flow_scopes[scope]["observed_at"]
+        batch_regressed = _observation_regressed(observed, prev_fl_at)
         current_flow: dict[str, dict[str, Any]] = {}
         for eid, row in flow_data.get(scope, {}).items():
             attrs = row["attrs"]
@@ -1912,10 +2012,19 @@ def get_hourly_live(
                 pid = str(attrs.get("pageId") or eid.split(":", 1)[-1])
                 item["channels"][pid] = row
         items = {}
+        next_previous_flow: dict[str, dict[str, Any]] = {}
+        next_prev_fl_at = dict(prev_fl_at_by_item)
+        next_prev_fl_scope = dict(prev_fl_scope_by_item)
         for iid in current_flow.keys() | previous_flow.keys():
             cur, prv = current_flow.get(iid, {}), previous_flow.get(iid, {})
+            cur_at = cur.get("observed_at") or observed
+            prev_at = prev_fl_at_by_item.get(iid) or (prv.get("observed_at") or prev_fl_at)
+            prev_scope = prev_fl_scope_by_item.get(iid) or prev_fl_scope
+            item_regressed = bool(
+                cur and _observation_regressed(cur_at, prev_fl_at_by_item.get(iid))
+            )
             window = _snapshot_window(
-                target_date, scope, cur.get("observed_at", observed), prv.get("observed_at", prev_fl_at), prev_fl_scope,
+                target_date, scope, cur_at, prev_at, prev_scope,
             )
             cur_channels, prv_channels = cur.get("channels", {}), prv.get("channels", {})
             channels = []
@@ -1947,6 +2056,14 @@ def get_hourly_live(
                 "availability": "missing" if not cur else ("available" if cur_channels else "empty"),
                 "summary": summary, "channels": channels,
             }
+            if not batch_regressed and cur:
+                if item_regressed:
+                    if prv:
+                        next_previous_flow[iid] = prv
+                else:
+                    next_previous_flow[iid] = cur
+                    next_prev_fl_at[iid] = cur_at
+                    next_prev_fl_scope[iid] = scope
         availability = _batch_availability(flow_scopes[scope], len(flow_data.get(scope, {})))
         if availability == "available" and not any(it["channels"] for it in current_flow.values()):
             availability = "empty"
@@ -1956,7 +2073,11 @@ def get_hourly_live(
             "availability": availability,
             "items": items,
         })
-        prev_fl_at, prev_fl_scope, previous_flow = observed, scope, current_flow
+        if not batch_regressed:
+            previous_flow = next_previous_flow
+            prev_fl_at_by_item = next_prev_fl_at
+            prev_fl_scope_by_item = next_prev_fl_scope
+            prev_fl_at, prev_fl_scope = observed, scope
 
     # --- 4. Unified per-link hourly operating board (combines rank + flow + keyword-ad campaigns) ---
     ad_by_scope_item = {}
@@ -2086,8 +2207,8 @@ def get_hourly_live(
             if not (it_rec or fl_rec or ad_channels) and (all_snapshots or iid not in watched_order):
                 continue
 
-            rank_timing = it_rec or it_slot
-            flow_timing = fl_rec or fl_slot
+            rank_timing = it_rec
+            flow_timing = fl_rec
             timings = {
                 "rank": rank_timing, "ad": ad_slot, "flow": flow_timing,
             }
@@ -2103,13 +2224,29 @@ def get_hourly_live(
             }
             ad_channel_windows = {}
             for channel, camps in ad_channels.items():
+                # Cumulative channel metrics need only a common observation cutoff.
+                # Delta metrics still require a common full window; their measures are
+                # already emptied by _aggregate_measures when those windows differ.
+                observed = {c["observed_at"] for c in camps}
                 windows = {(c["prev_snapshot_at"], c["observed_at"]): c for c in camps}
-                ad_channel_windows[channel] = (
-                    {field: next(iter(windows.values()))[field]
-                     for field in ("window", "span_hours", "observed_at", "prev_snapshot_at", "logical_slot",
-                                   "prev_logical_slot")}
-                    if len(windows) == 1 else None
-                )
+                if len(observed) != 1:
+                    ad_channel_windows[channel] = None
+                elif len(windows) == 1:
+                    ad_channel_windows[channel] = {
+                        field: next(iter(windows.values()))[field]
+                        for field in ("window", "span_hours", "observed_at", "prev_snapshot_at",
+                                      "logical_slot", "prev_logical_slot")
+                    }
+                else:
+                    sample = camps[0]
+                    ad_channel_windows[channel] = {
+                        "window": None,
+                        "span_hours": None,
+                        "observed_at": sample["observed_at"],
+                        "prev_snapshot_at": None,
+                        "logical_slot": sample["logical_slot"],
+                        "prev_logical_slot": None,
+                    }
             row = {
                 "hour": hr, "missing": missing,
                 **{f"{name}_window": timing["window"] if timing else None for name, timing in timings.items()},

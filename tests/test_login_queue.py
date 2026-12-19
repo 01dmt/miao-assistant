@@ -36,3 +36,4 @@ class QueueLoginTests(unittest.TestCase):
         self.assertEqual(first.state, "done")
         self.assertFalse(queue.waiting)
         self.assertFalse(queue.blocked)
+

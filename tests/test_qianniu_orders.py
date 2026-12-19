@@ -1,0 +1,2290 @@
+"""千牛已卖出订单只读适配器测试：接口解析、付款时间、商品 ID、错误与导出后备。"""
+from __future__ import annotations
+
+import copy
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+from miao import qianniu_orders as qo
+from miao import qianniu_page_import as qpi
+from miao import supplements as sp
+
+SHOP = "测试店铺"
+OTHER_SHOP = "其他店铺"
+ORDER = "9000000000000000001"
+ORDER_OLD = "9000000000000000002"
+ITEM = "100000000001"
+ITEM_2 = "100000000002"
+ORDER_REAL = "5127467979613004201"
+ITEM_REAL = "1103152902343"
+SUB_REAL_1 = "5127467979613004202"
+SUB_REAL_2 = "5127467979613004203"
+CREATE_TIME = "2026-12-17 09:40:37"
+PAY_TIME = "2026-12-17 09:42:51"
+
+
+class FakeResponse:
+    def __init__(self, *, status=200, json_data=None, text=None, headers=None, url=""):
+        self.status_code = status
+        self._json_data = json_data
+        self.text = text if text is not None else (
+            json.dumps(json_data, ensure_ascii=False) if json_data is not None else ""
+        )
+        self.headers = headers or {}
+        self.url = url
+
+    def json(self):
+        if self._json_data is None:
+            raise ValueError("not json")
+        return self._json_data
+
+
+def list_payload(*orders):
+    return {"error": "", "mainOrders": list(orders)}
+
+
+def order_payload(
+    order_id=ORDER,
+    *,
+    title="测试商品标题",
+    sku="测试规格A",
+    actual_fee="164.27",
+    real_total="193.27",
+    quantity="1",
+    trade_id=None,
+):
+    sub = {
+        "idStr": trade_id or order_id,
+        "quantity": quantity,
+        "priceInfo": {"realTotal": real_total},
+        "itemInfo": {
+            "title": title,
+            "skuText": [{"visible": "SOLID", "name": "商品规格", "value": sku}],
+        },
+    }
+    return {
+        "id": order_id,
+        "orderInfo": {"id": order_id, "createTime": CREATE_TIME},
+        "payInfo": {"actualFee": actual_fee},
+        "subOrders": [sub],
+    }
+
+
+def detail_payload(
+    order_id=ORDER,
+    *,
+    seller=SHOP,
+    title="测试商品标题",
+    sku="测试规格A",
+    paid_time=PAY_TIME,
+    trade_id=None,
+    item_sku=True,
+):
+    lines = [
+        {"type": "namevalue", "value": {"name": "订单编号:", "value": order_id}},
+        {"type": "namevalue", "value": {"name": "成交时间:", "value": CREATE_TIME}},
+    ]
+    if paid_time is not None:
+        lines.append({"type": "namevalue", "value": {"name": "付款时间:", "value": paid_time}})
+    sku_text = []
+    if item_sku:
+        sku_text = [{
+            "type": "line",
+            "content": [{
+                "type": "namevalue",
+                "value": {"name": "商品规格：", "value": sku},
+            }],
+        }]
+    sub = {
+        "idStr": trade_id or order_id,
+        "quantity": "1",
+        "priceInfo": "193.27<br>",
+        "itemInfo": {
+            "title": title,
+            "skuText": sku_text,
+            "snapUrl": f"//trade.taobao.com/trade/detail/tradeSnap.htm?tradeID={trade_id or order_id}",
+            "itemUrl": (
+                f"//trade.taobao.com/trade/detail/tradeSnap.htm"
+                f"?tradeID={trade_id or order_id}&mi_id=test-mi-id"
+            ),
+        },
+    }
+    return {
+        "mainOrder": {
+            "seller": {"nick": seller, "id": 123},
+            "orderInfo": {"lines": [{"type": "line", "content": lines}]},
+            "subOrders": [sub],
+        },
+        "orderBar": {
+            "nodes": [
+                {"date": CREATE_TIME, "text": "买家下单"},
+                {"date": paid_time or CREATE_TIME, "text": "买家付款"},
+            ],
+        },
+    }
+
+
+def same_item_order_payload(
+    order_id=ORDER_REAL,
+    *,
+    item_id=ITEM_REAL,
+    sids=(SUB_REAL_1, SUB_REAL_2),
+    actual_fee="328.54",
+    title="同款商品",
+    sku="白色",
+):
+    """Build a realistic order with two distinct sub-orders for the same item."""
+    order = order_payload(order_id, actual_fee=actual_fee)
+    order["subOrders"] = []
+    detail = detail_payload(order_id)
+    detail["mainOrder"]["subOrders"] = []
+    for sid in sids:
+        order_sub = order_payload(
+            order_id, trade_id=sid, quantity="1", title=title, sku=sku,
+        )["subOrders"][0]
+        detail_sub = detail_payload(
+            order_id, trade_id=sid, title=title, sku=sku,
+        )["mainOrder"]["subOrders"][0]
+        if item_id is not None:
+            order_sub["itemInfo"]["itemId"] = item_id
+            detail_sub["itemInfo"]["itemId"] = item_id
+        order["subOrders"].append(order_sub)
+        detail["mainOrder"]["subOrders"].append(detail_sub)
+    return order, detail
+
+
+def attach_buyer(order, detail, encode_id, *, detail_encode_id=None):
+    """模拟真实千牛列表/详情里的 buyer 对象（含敏感字段用于隐私边界测试）。"""
+    list_buyer = {"nick": "隐私买家", "phone": "13800000000"}
+    if encode_id is not None:
+        list_buyer["encodeId"] = encode_id
+    detail_buyer = {"nick": "隐私买家", "address": "秘密路1号"}
+    value = encode_id if detail_encode_id is None else detail_encode_id
+    if value is not None:
+        detail_buyer["encodeId"] = value
+    order["buyer"] = list_buyer
+    detail["mainOrder"]["buyer"] = detail_buyer
+    return order, detail
+
+
+class FakeSession:
+    def __init__(
+        self,
+        *,
+        list_payloads=None,
+        detail=None,
+        snap_locations=None,
+        list_response=None,
+        detail_response=None,
+        snap_response=None,
+        get_error=None,
+        post_error=None,
+    ):
+        self.list_payloads = list(list_payloads if list_payloads is not None else [list_payload(order_payload())])
+        self.detail = detail if detail is not None else detail_payload()
+        self.snap_locations = snap_locations if snap_locations is not None else {
+            ORDER: f"https://detail.tmall.com/item.htm?_u=test&id={ITEM}",
+        }
+        self.list_response = list_response
+        self.detail_response = detail_response
+        self.snap_response = snap_response
+        self.get_error = get_error
+        self.post_error = post_error
+        self.calls = []
+        self.closed = False
+
+    def post(self, url, data=None, headers=None, timeout=None):
+        self.calls.append(("POST", url, data, headers, timeout))
+        if self.post_error:
+            raise self.post_error
+        if self.list_response is not None:
+            return self.list_response
+        payload = self.list_payloads.pop(0) if self.list_payloads else list_payload()
+        return FakeResponse(json_data=payload, url=url)
+
+    def get(self, url, params=None, headers=None, timeout=None, allow_redirects=True):
+        self.calls.append(("GET", url, params, allow_redirects))
+        if self.get_error:
+            raise self.get_error
+        if url.startswith(qo.TRADE_SNAP_URL):
+            if self.snap_response is not None:
+                return self.snap_response
+            trade_id = str((params or {}).get("tradeID") or "")
+            location = self.snap_locations.get(trade_id)
+            if location:
+                return FakeResponse(status=302, headers={"Location": location}, url=url)
+            return FakeResponse(status=200, text="", url=url)
+        if url.startswith(qo.ORDER_DETAIL_URL):
+            if self.detail_response is not None:
+                return self.detail_response
+            return FakeResponse(json_data=self.detail, url=url)
+        raise AssertionError(f"unexpected GET {url}")
+
+    def close(self):
+        self.closed = True
+
+
+class LiveLookupTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.db_path = Path(tmp.name) / "miao.sqlite3"
+        self.db_path.write_bytes(b"not-a-real-db")
+        self._env = patch.dict(os.environ, {}, clear=False)
+        self._env.start()
+        self.addCleanup(self._env.stop)
+        for key in (
+            "MIAO_QIANNIU_ORDER_EXPORT",
+            "MIAO_QIANNIU_EXPORT_FILE",
+            "MIAO_QIANNIU_EXPORT_DIR",
+        ):
+            os.environ.pop(key, None)
+
+    def test_live_lookup_returns_contract_fields_and_payment_time(self):
+        session = FakeSession()
+        with patch.object(qo, "_open_session", return_value=session):
+            result = qo.lookup_order(self.db_path, f" {SHOP} ", f" {ORDER} ")
+
+        self.assertEqual(set(result), {"shop", "order_id", "items"})
+        self.assertEqual((result["shop"], result["order_id"]), (SHOP, ORDER))
+        self.assertEqual(len(result["items"]), 1)
+        item = result["items"][0]
+        self.assertEqual(set(item), {"item_id", "title", "sku", "paid_at", "amount", "units"})
+        self.assertEqual(item, {
+            "item_id": ITEM,
+            "title": "测试商品标题",
+            "sku": "测试规格A",
+            "paid_at": "2026-12-17T09:42",
+            "amount": 164.27,
+            "units": 1,
+        })
+        # 必须用付款时间，不能用创建/成交时间。
+        self.assertEqual(item["paid_at"], "2026-12-17T09:42")
+        self.assertNotEqual(item["paid_at"], "2026-12-17T09:40")
+        self.assertNotIn(CREATE_TIME, json.dumps(result, ensure_ascii=False))
+
+        post_calls = [call for call in session.calls if call[0] == "POST"]
+        self.assertEqual(len(post_calls), 1)
+        form = post_calls[0][2]
+        self.assertEqual(form["unionSearch"], ORDER)
+        self.assertEqual(form["tabCode"], "latest3Months")
+        self.assertEqual(form["action"], "itemlist/SoldQueryAction")
+        self.assertTrue(session.closed)
+
+        detail_calls = [call for call in session.calls if call[0] == "GET" and "orderDetailQianNiu" in call[1]]
+        self.assertEqual(len(detail_calls), 1)
+        self.assertIn(f"bizOrderId={ORDER}", detail_calls[0][1])
+        snap_calls = [call for call in session.calls if call[0] == "GET" and "tradeSnap" in call[1]]
+        self.assertEqual(len(snap_calls), 1)
+        self.assertEqual(snap_calls[0][2]["tradeID"], ORDER)
+        self.assertFalse(snap_calls[0][3])
+
+    def test_lookup_never_writes_database(self):
+        before = self.db_path.read_bytes()
+        session = FakeSession()
+        with patch.object(qo, "_open_session", return_value=session):
+            qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertEqual(self.db_path.read_bytes(), before)
+
+    def test_unpaid_order_returns_no_registrable_items_and_never_uses_create_time(self):
+        detail = detail_payload(paid_time=None)
+        detail["orderBar"]["nodes"] = [{"date": CREATE_TIME, "text": "买家下单"}]
+        session = FakeSession(detail=detail)
+        with patch.object(qo, "_open_session", return_value=session):
+            result = qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertEqual(result["items"], [])
+        self.assertNotIn(CREATE_TIME, json.dumps(result, ensure_ascii=False))
+
+    def test_waiting_payment_node_with_date_is_not_treated_as_paid(self):
+        detail = detail_payload(paid_time=None)
+        detail["orderBar"]["nodes"] = [
+            {"date": "2026-12-17 10:00:00", "text": "等待买家付款"},
+        ]
+        session = FakeSession(detail=detail)
+        with patch.object(qo, "_open_session", return_value=session):
+            result = qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertEqual(result["items"], [])
+        self.assertNotIn("10:00", json.dumps(result, ensure_ascii=False))
+
+    def test_payment_deadline_field_is_not_treated_as_paid(self):
+        detail = detail_payload(paid_time=None)
+        detail["mainOrder"]["orderInfo"] = {"lines": [{"type": "line", "content": [
+            {"type": "namevalue", "value": {"name": "订单编号:", "value": ORDER}},
+            {"type": "namevalue", "value": {"name": "最迟付款时间:", "value": "2026-12-01 10:00"}},
+        ]}]}
+        detail["orderBar"]["nodes"] = [{"date": CREATE_TIME, "text": "买家下单"}]
+        session = FakeSession(detail=detail)
+        with patch.object(qo, "_open_session", return_value=session):
+            result = qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertEqual(result["items"], [])
+        self.assertNotIn("10:00", json.dumps(result, ensure_ascii=False))
+
+    def test_pending_status_blocks_paid_field_prefill(self):
+        detail = detail_payload()
+        detail["mainOrder"]["statusInfo"] = {"text": "订单状态: 等待买家付款"}
+        session = FakeSession(detail=detail)
+        with patch.object(qo, "_open_session", return_value=session):
+            result = qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertEqual(result["items"], [])
+
+    def test_conflicting_payment_times_are_not_prefilled(self):
+        detail = detail_payload()
+        detail["orderBar"]["nodes"][1]["date"] = "2026-12-17 09:43:51"
+        session = FakeSession(detail=detail)
+        with patch.object(qo, "_open_session", return_value=session):
+            result = qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertEqual(result["items"], [])
+
+    def test_duplicate_identical_list_and_detail_sub_orders_are_deduped(self):
+        order = order_payload()
+        order["subOrders"].append(dict(order["subOrders"][0]))
+        detail = detail_payload()
+        detail["mainOrder"]["subOrders"].append(dict(detail["mainOrder"]["subOrders"][0]))
+        session = FakeSession(list_payloads=[list_payload(order)], detail=detail)
+        with patch.object(qo, "_open_session", return_value=session):
+            result = qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertEqual(len(result["items"]), 1)
+        self.assertEqual(result["items"][0]["units"], 1)
+
+    def test_detail_only_duplicate_sub_order_is_deduped(self):
+        order = order_payload()
+        order["subOrders"] = []
+        detail = detail_payload()
+        detail["mainOrder"]["subOrders"].append(dict(detail["mainOrder"]["subOrders"][0]))
+        session = FakeSession(list_payloads=[list_payload(order)], detail=detail)
+        with patch.object(qo, "_open_session", return_value=session):
+            result = qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertEqual(len(result["items"]), 1)
+        self.assertEqual(result["items"][0]["units"], 1)
+
+    def test_conflicting_duplicate_sub_order_is_rejected(self):
+        detail = detail_payload()
+        duplicate = dict(detail["mainOrder"]["subOrders"][0])
+        duplicate["quantity"] = "2"
+        detail["mainOrder"]["subOrders"].append(duplicate)
+        session = FakeSession(detail=detail)
+        with patch.object(qo, "_open_session", return_value=session):
+            with self.assertRaises(qo.LookupUnavailable):
+                qo.lookup_order(self.db_path, SHOP, ORDER)
+
+    def test_multiple_unidentified_sub_orders_are_rejected(self):
+        order = order_payload()
+        order["subOrders"] = [
+            {"itemInfo": {"title": "无编号一"}, "quantity": "1"},
+            {"itemInfo": {"title": "无编号二"}, "quantity": "1"},
+        ]
+        detail = detail_payload()
+        detail["mainOrder"]["subOrders"] = []
+        session = FakeSession(list_payloads=[list_payload(order)], detail=detail)
+        with patch.object(qo, "_open_session", return_value=session):
+            with self.assertRaises(qo.LookupUnavailable):
+                qo.lookup_order(self.db_path, SHOP, ORDER)
+
+    def test_snapshot_html_item_id_is_parsed_when_page_returns_200(self):
+        detail = detail_payload()
+        detail["mainOrder"]["subOrders"][0]["itemInfo"].pop("itemUrl", None)
+        detail["mainOrder"]["subOrders"][0]["itemInfo"].pop("snapUrl", None)
+        order = order_payload()
+        order["subOrders"][0]["itemInfo"].pop("itemUrl", None)
+        session = FakeSession(
+            list_payloads=[list_payload(order)],
+            detail=detail,
+            snap_locations={},
+            snap_response=FakeResponse(
+                status=200,
+                text='<script>var data = JSON.parse(\'{"itemSnapDO":{"itemId":1103152902343}}\');</script>',
+            ),
+        )
+        with patch.object(qo, "_open_session", return_value=session):
+            result = qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertEqual(result["items"][0]["item_id"], "1103152902343")
+        snap_calls = [call for call in session.calls if call[0] == "GET" and "tradeSnap" in call[1]]
+        self.assertEqual(snap_calls[0][2]["snapShot"], "true")
+
+    def test_paid_time_is_normalized_to_beijing_minute(self):
+        detail = detail_payload(paid_time="2026-12-17T01:42:51Z")
+        session = FakeSession(detail=detail)
+        with patch.object(qo, "_open_session", return_value=session):
+            result = qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertEqual(result["items"][0]["paid_at"], "2026-12-17T09:42")
+
+    def test_missing_item_id_stays_null_without_guessing_from_title(self):
+        detail = detail_payload()
+        detail["mainOrder"]["subOrders"][0]["itemInfo"]["itemUrl"] = (
+            f"//trade.taobao.com/trade/detail/tradeSnap.htm?tradeID={ORDER}"
+        )
+        session = FakeSession(
+            detail=detail,
+            snap_response=FakeResponse(status=200, text="<html>没有商品链接</html>"),
+        )
+        with patch.object(qo, "_open_session", return_value=session):
+            result = qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertIsNone(result["items"][0]["item_id"])
+        self.assertEqual(result["items"][0]["title"], "测试商品标题")
+
+    def test_missing_title_and_sku_stay_null(self):
+        order = order_payload()
+        order["subOrders"][0]["itemInfo"] = {}
+        detail = detail_payload(item_sku=False)
+        detail["mainOrder"]["subOrders"][0]["itemInfo"].pop("title", None)
+        session = FakeSession(list_payloads=[list_payload(order)], detail=detail)
+        with patch.object(qo, "_open_session", return_value=session):
+            result = qo.lookup_order(self.db_path, SHOP, ORDER)
+        item = result["items"][0]
+        self.assertIsNone(item["title"])
+        self.assertIsNone(item["sku"])
+        self.assertEqual(item["item_id"], ITEM)
+
+    def test_multiple_sub_orders_resolve_each_real_item_id(self):
+        first = order_payload(title="商品一", sku="规格一", real_total="60.00", actual_fee="100.00")
+        second = order_payload(
+            title="商品二", sku="规格二", real_total="40.00", actual_fee="100.00",
+            quantity="2", trade_id=ORDER + "1",
+        )
+        order = order_payload(actual_fee="100.00")
+        order["subOrders"] = [first["subOrders"][0], second["subOrders"][0]]
+        detail = detail_payload()
+        detail["mainOrder"]["subOrders"] = [
+            detail_payload(title="商品一", sku="规格一")["mainOrder"]["subOrders"][0],
+            detail_payload(
+                title="商品二", sku="规格二", trade_id=ORDER + "1",
+            )["mainOrder"]["subOrders"][0],
+        ]
+        session = FakeSession(
+            list_payloads=[list_payload(order)],
+            detail=detail,
+            snap_locations={
+                ORDER: f"https://detail.tmall.com/item.htm?id={ITEM}",
+                ORDER + "1": f"https://detail.tmall.com/item.htm?id={ITEM_2}",
+            },
+        )
+        with patch.object(qo, "_open_session", return_value=session):
+            result = qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertEqual([item["item_id"] for item in result["items"]], [ITEM, ITEM_2])
+        self.assertEqual([item["title"] for item in result["items"]], ["商品一", "商品二"])
+        self.assertEqual([item["units"] for item in result["items"]], [1, 2])
+        # 多商品行不能把父单实付按比例分摊，也不能回退到原价。
+        self.assertEqual([item["amount"] for item in result["items"]], [None, None])
+        snap_calls = [call for call in session.calls if call[0] == "GET" and "tradeSnap" in call[1]]
+        self.assertEqual([call[2]["tradeID"] for call in snap_calls], [ORDER, ORDER + "1"])
+
+    def test_live_same_item_suborders_merge_and_use_parent_fee_once(self):
+        order, detail = same_item_order_payload()
+        session = FakeSession(list_payloads=[list_payload(order)], detail=detail)
+        with patch.object(qo, "_open_session", return_value=session):
+            result = qo.lookup_order(self.db_path, SHOP, ORDER_REAL)
+        self.assertEqual(result, {
+            "shop": SHOP,
+            "order_id": ORDER_REAL,
+            "items": [{
+                "item_id": ITEM_REAL,
+                "title": "同款商品",
+                "sku": "白色",
+                "paid_at": "2026-12-17T09:42",
+                "amount": 328.54,
+                "units": 2,
+            }],
+        })
+        snap_calls = [call for call in session.calls if call[0] == "GET" and "tradeSnap" in call[1]]
+        self.assertEqual(snap_calls, [])
+
+    def test_live_same_item_suborders_resolved_from_snapshots_merge_once(self):
+        order, detail = same_item_order_payload(item_id=None)
+        session = FakeSession(
+            list_payloads=[list_payload(order)],
+            detail=detail,
+            snap_locations={
+                sid: f"https://detail.tmall.com/item.htm?id={ITEM_REAL}"
+                for sid in (SUB_REAL_1, SUB_REAL_2)
+            },
+        )
+        with patch.object(qo, "_open_session", return_value=session):
+            result = qo.lookup_order(self.db_path, SHOP, ORDER_REAL)
+        self.assertEqual(result["items"], [{
+            "item_id": ITEM_REAL,
+            "title": "同款商品",
+            "sku": "白色",
+            "paid_at": "2026-12-17T09:42",
+            "amount": 328.54,
+            "units": 2,
+        }])
+        snap_calls = [call for call in session.calls if call[0] == "GET" and "tradeSnap" in call[1]]
+        self.assertEqual(
+            sorted(call[2]["tradeID"] for call in snap_calls),
+            sorted((SUB_REAL_1, SUB_REAL_2)),
+        )
+
+    def test_live_same_item_conflicting_descriptions_are_blank_after_merge(self):
+        order, detail = same_item_order_payload()
+        order["subOrders"][0]["itemInfo"]["title"] = "标题甲"
+        order["subOrders"][0]["itemInfo"]["skuText"][0]["value"] = "白色"
+        order["subOrders"][1]["itemInfo"]["title"] = "标题乙"
+        order["subOrders"][1]["itemInfo"]["skuText"][0]["value"] = "黑色"
+        session = FakeSession(list_payloads=[list_payload(order)], detail=detail)
+        with patch.object(qo, "_open_session", return_value=session):
+            result = qo.lookup_order(self.db_path, SHOP, ORDER_REAL)
+        self.assertEqual(len(result["items"]), 1)
+        self.assertEqual(result["items"][0]["item_id"], ITEM_REAL)
+        self.assertIsNone(result["items"][0]["title"])
+        self.assertIsNone(result["items"][0]["sku"])
+        self.assertEqual(result["items"][0]["amount"], 328.54)
+        self.assertEqual(result["items"][0]["units"], 2)
+
+    def test_live_same_item_missing_units_merge_units_blank(self):
+        order, detail = same_item_order_payload()
+        order["subOrders"][1]["quantity"] = None
+        detail["mainOrder"]["subOrders"][1]["quantity"] = None
+        session = FakeSession(list_payloads=[list_payload(order)], detail=detail)
+        with patch.object(qo, "_open_session", return_value=session):
+            result = qo.lookup_order(self.db_path, SHOP, ORDER_REAL)
+        self.assertEqual(len(result["items"]), 1)
+        self.assertEqual(result["items"][0]["item_id"], ITEM_REAL)
+        self.assertEqual(result["items"][0]["amount"], 328.54)
+        self.assertIsNone(result["items"][0]["units"])
+
+    def test_live_same_item_missing_or_conflicting_id_stays_separate_and_blank(self):
+        order, detail = same_item_order_payload(item_id=None)
+        session = FakeSession(
+            list_payloads=[list_payload(order)],
+            detail=detail,
+            snap_locations={SUB_REAL_1: f"https://detail.tmall.com/item.htm?id={ITEM_REAL}"},
+        )
+        with patch.object(qo, "_open_session", return_value=session):
+            result = qo.lookup_order(self.db_path, SHOP, ORDER_REAL)
+        self.assertEqual([item["item_id"] for item in result["items"]], [ITEM_REAL, None])
+        self.assertEqual([item["amount"] for item in result["items"]], [None, None])
+        self.assertEqual([item["units"] for item in result["items"]], [1, 1])
+
+        order, detail = same_item_order_payload()
+        detail["mainOrder"]["subOrders"][0]["itemInfo"]["itemId"] = ITEM_2
+        session = FakeSession(
+            list_payloads=[list_payload(order)],
+            detail=detail,
+            snap_locations={SUB_REAL_1: f"https://detail.tmall.com/item.htm?id={ITEM_REAL}"},
+        )
+        with patch.object(qo, "_open_session", return_value=session):
+            result = qo.lookup_order(self.db_path, SHOP, ORDER_REAL)
+        self.assertEqual([item["item_id"] for item in result["items"]], [None, ITEM_REAL])
+        self.assertEqual([item["amount"] for item in result["items"]], [None, None])
+        snap_calls = [call for call in session.calls if call[0] == "GET" and "tradeSnap" in call[1]]
+        self.assertEqual(snap_calls, [])
+
+    def test_live_same_item_conflicting_parent_fees_stay_unallocated(self):
+        order, detail = same_item_order_payload()
+        detail["mainOrder"]["payInfo"] = {"actualFee": "300.00"}
+        session = FakeSession(list_payloads=[list_payload(order)], detail=detail)
+        with patch.object(qo, "_open_session", return_value=session):
+            result = qo.lookup_order(self.db_path, SHOP, ORDER_REAL)
+        self.assertEqual([item["item_id"] for item in result["items"]], [ITEM_REAL, ITEM_REAL])
+        self.assertEqual([item["amount"] for item in result["items"]], [None, None])
+        self.assertEqual([item["units"] for item in result["items"]], [1, 1])
+
+    def test_live_same_item_extra_unaccounted_detail_suborders_keep_parent_fee_blank(self):
+        order, detail = same_item_order_payload()
+        extra = detail_payload(trade_id=SUB_REAL_2)["mainOrder"]["subOrders"][0]
+        extra.pop("idStr", None)
+        extra["itemInfo"]["itemId"] = ITEM_2
+        detail["mainOrder"]["subOrders"].append(extra)
+        session = FakeSession(list_payloads=[list_payload(order)], detail=detail)
+        with patch.object(qo, "_open_session", return_value=session):
+            result = qo.lookup_order(self.db_path, SHOP, ORDER_REAL)
+        self.assertEqual(
+            [(item["item_id"], item["amount"], item["units"]) for item in result["items"]],
+            [(ITEM_REAL, None, 1), (ITEM_REAL, None, 1)],
+        )
+
+        order, detail = same_item_order_payload()
+        order["subOrders"][1].pop("idStr", None)
+        extra = detail_payload(trade_id="5127467979613004204")["mainOrder"]["subOrders"][0]
+        extra["itemInfo"]["itemId"] = ITEM_2
+        detail["mainOrder"]["subOrders"].append(extra)
+        session = FakeSession(list_payloads=[list_payload(order)], detail=detail)
+        with patch.object(qo, "_open_session", return_value=session):
+            result = qo.lookup_order(self.db_path, SHOP, ORDER_REAL)
+        self.assertEqual(
+            [(item["item_id"], item["amount"], item["units"]) for item in result["items"]],
+            [(ITEM_REAL, None, 1), (ITEM_REAL, None, 1)],
+        )
+
+    def test_supplement_lookup_same_item_result_stays_one_row(self):
+        order, detail = same_item_order_payload()
+        session = FakeSession(list_payloads=[list_payload(order)], detail=detail)
+        with patch.object(qo, "_open_session", return_value=session):
+            result = sp.lookup_order(self.db_path, {"shop": SHOP, "order_id": ORDER_REAL})
+        self.assertEqual(len(result["items"]), 1)
+        self.assertEqual(result["items"][0]["item_id"], ITEM_REAL)
+        self.assertEqual(result["items"][0]["amount"], 328.54)
+        self.assertEqual(result["items"][0]["units"], 2)
+
+    def test_detail_sub_order_order_does_not_swap_item_fields(self):
+        def sub(item_id, title, qty, sid):
+            return {
+                "idStr": sid,
+                "quantity": qty,
+                "priceInfo": {"total": "80"},
+                "itemInfo": {"title": title, "itemId": item_id},
+            }
+
+        order = order_payload(actual_fee="100")
+        order["subOrders"] = [
+            sub(ITEM, "商品一", 2, "sub-A"),
+            sub(ITEM_2, "商品二", 1, "sub-B"),
+        ]
+        detail = detail_payload()
+        detail["mainOrder"]["subOrders"] = [
+            sub(ITEM_2, "商品二", 1, "sub-B"),
+            sub(ITEM, "商品一", 2, "sub-A"),
+        ]
+        session = FakeSession(list_payloads=[list_payload(order)], detail=detail)
+        with patch.object(qo, "_open_session", return_value=session):
+            result = qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertEqual(
+            [(i["item_id"], i["title"], i["units"]) for i in result["items"]],
+            [(ITEM, "商品一", 2), (ITEM_2, "商品二", 1)],
+        )
+        self.assertEqual([i["amount"] for i in result["items"]], [None, None])
+
+    def test_order_history_tab_is_used_when_recent_tab_is_empty(self):
+        session = FakeSession(list_payloads=[list_payload(), list_payload(order_payload(ORDER_OLD))])
+        session.detail = detail_payload(ORDER_OLD)
+        session.snap_locations = {ORDER_OLD: f"https://detail.tmall.com/item.htm?id={ITEM}"}
+        with patch.object(qo, "_open_session", return_value=session):
+            result = qo.lookup_order(self.db_path, SHOP, ORDER_OLD)
+        self.assertEqual(result["order_id"], ORDER_OLD)
+        posts = [call for call in session.calls if call[0] == "POST"]
+        self.assertEqual([call[2]["tabCode"] for call in posts], ["latest3Months", "before3Months"])
+        self.assertEqual(posts[1][2]["action"], "itemlist/SoldHisQueryAction")
+
+    def test_not_found_is_value_error_and_lookup_error(self):
+        session = FakeSession(list_payloads=[list_payload(), list_payload()])
+        with patch.object(qo, "_open_session", return_value=session):
+            with self.assertRaises(qo.OrderNotFound) as ctx:
+                qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertIsInstance(ctx.exception, ValueError)
+        self.assertIsInstance(ctx.exception, LookupError)
+        self.assertIn("未找到订单", str(ctx.exception))
+        self.assertEqual(
+            [call[2]["tabCode"] for call in session.calls if call[0] == "POST"],
+            ["latest3Months", "before3Months"],
+        )
+
+    def test_shop_mismatch_is_rejected_without_leaking_order_data(self):
+        detail = detail_payload(seller=OTHER_SHOP)
+        session = FakeSession(detail=detail)
+        with patch.object(qo, "_open_session", return_value=session):
+            with self.assertRaises(qo.OrderIdentityError) as ctx:
+                qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertIsInstance(ctx.exception, ValueError)
+        message = str(ctx.exception)
+        self.assertIn("不一致", message)
+        self.assertNotIn("测试商品标题", message)
+        self.assertNotIn("测试规格A", message)
+
+    def test_missing_seller_or_order_id_is_unavailable_not_success(self):
+        detail = detail_payload()
+        detail["mainOrder"].pop("seller", None)
+        session = FakeSession(detail=detail)
+        with patch.object(qo, "_open_session", return_value=session):
+            with self.assertRaises(qo.LookupUnavailable) as ctx:
+                qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertIsInstance(ctx.exception, RuntimeError)
+        self.assertIn("缺少店铺信息", str(ctx.exception))
+
+        detail = detail_payload()
+        detail["mainOrder"]["orderInfo"]["lines"][0]["content"] = [
+            {"type": "namevalue", "value": {"name": "成交时间:", "value": CREATE_TIME}},
+        ]
+        session = FakeSession(detail=detail)
+        with patch.object(qo, "_open_session", return_value=session):
+            with self.assertRaises(qo.LookupUnavailable) as ctx:
+                qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertIn("缺少订单号", str(ctx.exception))
+
+    def test_detail_order_id_mismatch_is_identity_error(self):
+        detail = detail_payload()
+        detail["mainOrder"]["orderInfo"]["lines"][0]["content"][0]["value"]["value"] = ORDER_OLD
+        session = FakeSession(detail=detail)
+        with patch.object(qo, "_open_session", return_value=session):
+            with self.assertRaises(qo.OrderIdentityError):
+                qo.lookup_order(self.db_path, SHOP, ORDER)
+
+    def test_unknown_live_response_is_unavailable_not_not_found(self):
+        session = FakeSession(
+            list_response=FakeResponse(json_data={}, url=qo.ORDER_LIST_URL),
+        )
+        with patch.object(qo, "_open_session", return_value=session):
+            with self.assertRaises(qo.LookupUnavailable) as ctx:
+                qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertIsInstance(ctx.exception, RuntimeError)
+        self.assertNotIsInstance(ctx.exception, qo.OrderNotFound)
+        self.assertIn("格式异常", str(ctx.exception))
+
+    def test_untrusted_item_link_is_never_accepted_as_item_id(self):
+        self.assertIsNone(qo._extract_item_id_from_url("https://example.invalid/login?id=111111"))
+        self.assertIsNone(
+            qo._extract_item_id_from_url("https://detail.tmall.com.evil.com/item.htm?id=111111")
+        )
+        self.assertEqual(
+            qo._extract_item_id_from_url("https://detail.tmall.com/item.htm?id=111111"),
+            "111111",
+        )
+        detail = detail_payload()
+        session = FakeSession(
+            detail=detail,
+            snap_response=FakeResponse(
+                status=302,
+                headers={"Location": "https://example.invalid/login?id=111111"},
+            ),
+        )
+        with patch.object(qo, "_open_session", return_value=session):
+            result = qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertIsNone(result["items"][0]["item_id"])
+
+    def test_missing_sub_order_id_does_not_fall_back_to_parent_order_id(self):
+        order = order_payload()
+        order["subOrders"][0].pop("idStr", None)
+        order["subOrders"][0]["itemInfo"] = {"title": "无子单号商品"}
+        detail = detail_payload()
+        detail["mainOrder"]["subOrders"][0].pop("idStr", None)
+        detail["mainOrder"]["subOrders"][0]["itemInfo"] = {"title": "无子单号商品"}
+        session = FakeSession(list_payloads=[list_payload(order)], detail=detail)
+        with patch.object(qo, "_open_session", return_value=session):
+            result = qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertIsNone(result["items"][0]["item_id"])
+        self.assertFalse(
+            [call for call in session.calls if call[0] == "GET" and "tradeSnap" in call[1]]
+        )
+
+    def test_parent_amount_is_never_allocated_across_multiple_items(self):
+        a = {"priceInfo": {"total": "80"}}
+        b = {"priceInfo": {"total": "20"}}
+        self.assertEqual(qo._allocate_amounts(100, [a, b]), [None, None])
+        self.assertEqual(qo._allocate_amounts(0.02, [a, b, a, b]), [None, None, None, None])
+        self.assertEqual(qo._allocate_amounts(100, [a]), [100])
+
+    def test_missing_actual_fee_never_falls_back_to_original_price(self):
+        order = order_payload(actual_fee=None)
+        session = FakeSession(list_payloads=[list_payload(order)])
+        with patch.object(qo, "_open_session", return_value=session):
+            result = qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertEqual(result["items"][0]["amount"], None)
+        self.assertEqual(result["items"][0]["paid_at"], "2026-12-17T09:42")
+
+    def test_conflicting_parent_actual_fees_are_not_used(self):
+        order = order_payload(actual_fee="100")
+        detail = detail_payload()
+        detail["mainOrder"]["payInfo"] = {"actualFee": "90"}
+        session = FakeSession(list_payloads=[list_payload(order)], detail=detail)
+        with patch.object(qo, "_open_session", return_value=session):
+            result = qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertEqual(result["items"][0]["amount"], None)
+
+    def test_identity_error_is_preserved_by_supplement_layer(self):
+        from miao import supplements
+
+        with patch.object(qo, "_lookup_live", side_effect=qo.OrderIdentityError("店铺身份不一致")):
+            with self.assertRaises(qo.OrderIdentityError):
+                supplements.lookup_order(self.db_path, {"shop": SHOP, "order_id": ORDER})
+        self.assertTrue(supplements.is_order_identity_error(qo.OrderIdentityError("x")))
+
+    def test_login_expired_and_risk_errors_are_friendly_and_safe(self):
+        login = FakeResponse(
+            status=302,
+            text="",
+            headers={"Location": "https://login.taobao.com/member/login.jhtml?token=secret-token"},
+            url="https://login.taobao.com/member/login.jhtml?token=secret-token",
+        )
+        session = FakeSession(list_response=login)
+        with patch.object(qo, "_open_session", return_value=session):
+            with self.assertRaises(qo.LookupUnavailable) as ctx:
+                qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertIsInstance(ctx.exception, RuntimeError)
+        message = str(ctx.exception)
+        self.assertIn("登录", message)
+        self.assertNotIn("secret-token", message)
+        self.assertNotIn("cookie", message.lower())
+
+        risk = FakeResponse(
+            status=200,
+            text="<html>rgv587_flag 滑块 验证码 buyer=隐私买家 token=secret-token</html>",
+            url=qo.ORDER_LIST_URL,
+        )
+        session = FakeSession(list_response=risk)
+        with patch.object(qo, "_open_session", return_value=session):
+            with self.assertRaises(qo.LookupUnavailable) as ctx:
+                qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertIsInstance(ctx.exception, RuntimeError)
+        message = str(ctx.exception)
+        self.assertIn("验证", message)
+        self.assertNotIn("隐私买家", message)
+        self.assertNotIn("secret-token", message)
+
+    def test_provider_error_text_is_not_echoed(self):
+        session = FakeSession(
+            list_response=FakeResponse(
+                status=200,
+                json_data={"error": "token=secret-token buyer=隐私买家"},
+                url=qo.ORDER_LIST_URL,
+            )
+        )
+        with patch.object(qo, "_open_session", return_value=session):
+            with self.assertRaises(qo.LookupUnavailable) as ctx:
+                qo.lookup_order(self.db_path, SHOP, ORDER)
+        message = str(ctx.exception)
+        self.assertNotIn("secret-token", message)
+        self.assertNotIn("隐私买家", message)
+
+    def test_network_exception_is_wrapped_without_raw_details(self):
+        session = FakeSession(post_error=RuntimeError("cookie=abc token=secret buyer=张三"))
+        with patch.object(qo, "_open_session", return_value=session):
+            with self.assertRaises(qo.LookupUnavailable) as ctx:
+                qo.lookup_order(self.db_path, SHOP, ORDER)
+        message = str(ctx.exception)
+        self.assertIn("无法连接千牛", message)
+        self.assertNotIn("cookie", message.lower())
+        self.assertNotIn("secret", message)
+        self.assertNotIn("张三", message)
+
+    def test_output_whitelists_fields_and_drops_buyer_privacy(self):
+        order = order_payload()
+        order["buyer"] = {"nick": "隐私买家", "phone": "13800000000"}
+        order["subOrders"][0]["itemInfo"]["buyer"] = "隐私买家"
+        detail = detail_payload()
+        detail["mainOrder"]["buyer"] = {"nick": "隐私买家", "address": "秘密路1号"}
+        detail["mainOrder"]["seller"]["mail"] = "secret@example.com"
+        session = FakeSession(list_payloads=[list_payload(order)], detail=detail)
+        with patch.object(qo, "_open_session", return_value=session):
+            result = qo.lookup_order(self.db_path, SHOP, ORDER)
+        encoded = json.dumps(result, ensure_ascii=False)
+        for secret in ("隐私买家", "13800000000", "秘密路1号", "secret@example.com", "buyer", "created_at"):
+            self.assertNotIn(secret, encoded)
+
+    def test_live_buyer_tag_is_same_for_same_buyer_and_store_and_hides_identifier(self):
+        buyer_id = "ENC_BUYER_A_9f3c"
+        order1, detail1 = order_payload(ORDER), detail_payload(ORDER)
+        attach_buyer(order1, detail1, buyer_id)
+        order2, detail2 = order_payload(ORDER_OLD), detail_payload(ORDER_OLD)
+        attach_buyer(order2, detail2, buyer_id)
+        sessions = [
+            FakeSession(list_payloads=[list_payload(order1)], detail=detail1),
+            FakeSession(list_payloads=[list_payload(order2)], detail=detail2),
+        ]
+        with patch.object(qo, "_open_session", side_effect=sessions):
+            first = qo.lookup_order(self.db_path, SHOP, ORDER)
+            second = qo.lookup_order(self.db_path, SHOP, ORDER_OLD)
+        tag = first["buyer_tag"]
+        self.assertIsInstance(tag, str)
+        self.assertRegex(tag, r"^[0-9a-f]{64}$")
+        self.assertEqual(second["buyer_tag"], tag)
+        self.assertNotEqual(tag, buyer_id)
+        self.assertNotIn(buyer_id, tag)
+        encoded = json.dumps([first, second], ensure_ascii=False)
+        for secret in (buyer_id, "隐私买家", "13800000000", "秘密路1号"):
+            self.assertNotIn(secret, encoded)
+        self.assertEqual(set(first), {"shop", "order_id", "items", "buyer_tag"})
+        self.assertEqual(first["items"][0]["item_id"], ITEM)
+
+        # 不同买家、不同店铺（即使 buyer.encodeId 相同）都不能得到相同标记。
+        order3, detail3 = order_payload(ORDER), detail_payload(ORDER)
+        attach_buyer(order3, detail3, "ENC_BUYER_B_other")
+        order4, detail4 = order_payload(ORDER), detail_payload(ORDER, seller=OTHER_SHOP)
+        attach_buyer(order4, detail4, buyer_id)
+        sessions = [
+            FakeSession(list_payloads=[list_payload(order3)], detail=detail3),
+            FakeSession(list_payloads=[list_payload(order4)], detail=detail4),
+        ]
+        with patch.object(qo, "_open_session", side_effect=sessions):
+            other_buyer = qo.lookup_order(self.db_path, SHOP, ORDER)
+            other_shop = qo.lookup_order(self.db_path, OTHER_SHOP, ORDER)
+        self.assertNotEqual(other_buyer["buyer_tag"], tag)
+        self.assertNotEqual(other_shop["buyer_tag"], tag)
+        self.assertEqual(other_shop["shop"], OTHER_SHOP)
+
+    def test_live_buyer_tag_omitted_when_missing_inconsistent_or_invalid(self):
+        buyer_id = "ENC_VALID_BUYER"
+        cases = [
+            ("missing-both", None, None),
+            ("list-only", buyer_id, ""),
+            ("detail-only", "", buyer_id),
+            ("mismatch", buyer_id, "ENC_OTHER_BUYER"),
+            ("guest-cn", "游客", "游客"),
+            ("guest-en", "guest", "guest"),
+            ("guest-anon", "anonymous", "anonymous"),
+            ("masked-stars", "abc***def", "abc***def"),
+            ("masked-unicode-ellipsis", "abc…xyz", "abc…xyz"),
+            ("masked-unicode-cdots", "abc⋯xyz", "abc⋯xyz"),
+            ("masked-dots", "abc...xyz", "abc...xyz"),
+            ("masked-emdash", "abc—xyz", "abc—xyz"),
+            ("masked-word", "masked-buyer", "masked-buyer"),
+            ("placeholder-null", "null", "null"),
+            ("placeholder-word", "placeholder", "placeholder"),
+            ("placeholder-cn", "占位", "占位"),
+            ("placeholder-zero", "0", "0"),
+            ("whitespace", "   ", "   "),
+            ("non-string", 12345, 12345),
+        ]
+        for label, list_value, detail_value in cases:
+            with self.subTest(case=label):
+                order, detail = order_payload(ORDER), detail_payload(ORDER)
+                if list_value is not None or detail_value is not None:
+                    attach_buyer(order, detail, list_value, detail_encode_id=detail_value)
+                session = FakeSession(list_payloads=[list_payload(order)], detail=detail)
+                with patch.object(qo, "_open_session", return_value=session):
+                    result = qo.lookup_order(self.db_path, SHOP, ORDER)
+                self.assertEqual(result["items"][0]["item_id"], ITEM)
+                self.assertNotIn("buyer_tag", result)
+                self.assertNotIn("buyer", json.dumps(result, ensure_ascii=False))
+
+        # 显式游客标记即使 encodeId 看起来正常也不生成标记。
+        order, detail = order_payload(ORDER), detail_payload(ORDER)
+        attach_buyer(order, detail, buyer_id)
+        order["buyer"]["isGuest"] = True
+        session = FakeSession(list_payloads=[list_payload(order)], detail=detail)
+        with patch.object(qo, "_open_session", return_value=session):
+            result = qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertNotIn("buyer_tag", result)
+
+    def test_live_buyer_tag_rejects_string_guest_flags_and_alias_conflicts(self):
+        buyer_id = "ENC_FLAG_BUYER"
+
+        def lookup(order, detail):
+            session = FakeSession(list_payloads=[list_payload(order)], detail=detail)
+            with patch.object(qo, "_open_session", return_value=session):
+                return qo.lookup_order(self.db_path, SHOP, ORDER)
+
+        for flag, value in (
+            ("isGuest", "true"),
+            ("isGuest", "TRUE"),
+            ("isGuest", "1"),
+            ("isGuest", "yes"),
+            ("guest", "true"),
+            ("guestUser", True),
+            ("guestUser", "true"),
+            ("guestUser", "TRUE"),
+            ("guestUser", "1"),
+            ("guestUser", "yes"),
+            ("guest_user", True),
+            ("guest_user", "true"),
+            ("isVisitor", "true"),
+            ("buyerType", "guest"),
+        ):
+            with self.subTest(flag=flag, value=value):
+                order, detail = order_payload(ORDER), detail_payload(ORDER)
+                attach_buyer(order, detail, buyer_id)
+                order["buyer"][flag] = value
+                result = lookup(order, detail)
+                self.assertEqual(result["items"][0]["item_id"], ITEM)
+                self.assertNotIn("buyer_tag", result)
+
+        # 明确的 false 游客标志不阻止正常标签。
+        order, detail = order_payload(ORDER), detail_payload(ORDER)
+        attach_buyer(order, detail, buyer_id)
+        order["buyer"]["isGuest"] = "false"
+        self.assertIn("buyer_tag", lookup(order, detail))
+
+        # 真实形态 guestUser/guest_user 为 false 时仍正常生成标签。
+        for flag, value in (
+            ("guestUser", False),
+            ("guestUser", "false"),
+            ("guest_user", False),
+            ("guest_user", "false"),
+        ):
+            with self.subTest(allowed_flag=flag, allowed_value=value):
+                order, detail = order_payload(ORDER), detail_payload(ORDER)
+                attach_buyer(order, detail, buyer_id)
+                order["buyer"][flag] = value
+                detail["mainOrder"]["buyer"][flag] = value
+                self.assertIn("buyer_tag", lookup(order, detail))
+
+        # 详情侧真实形态的 guestUser 真值同样阻断标签。
+        for flag, value in (
+            ("guestUser", True),
+            ("guestUser", "true"),
+            ("guest_user", True),
+            ("guest_user", "true"),
+        ):
+            with self.subTest(detail_flag=flag, detail_value=value):
+                order, detail = order_payload(ORDER), detail_payload(ORDER)
+                attach_buyer(order, detail, buyer_id)
+                detail["mainOrder"]["buyer"][flag] = value
+                self.assertNotIn("buyer_tag", lookup(order, detail))
+
+        # encodeId 与 encode_id 冲突（任一订单对象）时不生成标签。
+        for where in ("list", "detail"):
+            with self.subTest(conflict=where):
+                order, detail = order_payload(ORDER), detail_payload(ORDER)
+                attach_buyer(order, detail, buyer_id)
+                if where == "list":
+                    order["buyer"]["encode_id"] = "ENC_CONFLICT"
+                else:
+                    detail["mainOrder"]["buyer"]["encode_id"] = "ENC_CONFLICT"
+                self.assertNotIn("buyer_tag", lookup(order, detail))
+
+        # 两个别名一致，或只提供 encode_id 时仍可生成标签。
+        order, detail = order_payload(ORDER), detail_payload(ORDER)
+        attach_buyer(order, detail, buyer_id)
+        order["buyer"]["encode_id"] = buyer_id
+        detail["mainOrder"]["buyer"]["encode_id"] = buyer_id
+        tag = lookup(order, detail)["buyer_tag"]
+        order, detail = order_payload(ORDER), detail_payload(ORDER)
+        attach_buyer(order, detail, buyer_id)
+        for buyer in (order["buyer"], detail["mainOrder"]["buyer"]):
+            buyer["encode_id"] = buyer.pop("encodeId")
+        self.assertEqual(lookup(order, detail)["buyer_tag"], tag)
+
+    def test_cold_start_concurrent_key_initialization_is_stable(self):
+        entered = threading.Event()
+        release = threading.Event()
+        results: dict[str, str | None] = {}
+
+        def delayed_rng(size: int) -> bytes:
+            if threading.current_thread().name == "request-A":
+                entered.set()
+                if not release.wait(3):
+                    raise RuntimeError("fixture timeout")
+                return b"A" * size
+            return b"B" * size
+
+        def tagged(name: str) -> None:
+            fixture = {"buyer": {"encodeId": "ENC_RACE_BUYER"}}
+            results[name] = qo._buyer_tag_for(fixture, fixture, SHOP)
+
+        with patch.object(qo, "_BUYER_TAG_KEY", None), \
+                patch.object(qo.secrets, "token_bytes", side_effect=delayed_rng):
+            first = threading.Thread(target=tagged, args=("A",), name="request-A", daemon=True)
+            second = threading.Thread(target=tagged, args=("B",), name="request-B", daemon=True)
+            first.start()
+            self.assertTrue(entered.wait(3))
+            second.start()
+            second.join(3)
+            release.set()
+            first.join(3)
+            self.assertFalse(second.is_alive())
+            self.assertFalse(first.is_alive())
+            tagged("later")
+        self.assertIsNotNone(results["A"])
+        self.assertEqual(results["B"], results["A"])
+        self.assertEqual(results["later"], results["A"])
+
+    def test_subprocess_reuses_parent_key_via_env_and_never_leaks_in_command_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scripts = root / "scripts"
+            scripts.mkdir()
+            (scripts / "tb.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+            completed = type("Completed", (), {
+                "returncode": 0,
+                "stdout": json.dumps({"result": {
+                    "shop": SHOP, "order_id": ORDER, "items": [], "buyer_tag": "tag",
+                }}),
+                "stderr": "",
+            })()
+            with patch.object(qo, "ALIMAMA_ROOT", root), \
+                    patch.object(qo.shutil, "which", return_value="/usr/bin/uv"), \
+                    patch.object(qo.subprocess, "run", return_value=completed) as run, \
+                    patch.object(qo, "_BUYER_TAG_KEY", None):
+                qo._lookup_live_via_subprocess(self.db_path, SHOP, ORDER)
+                qo._lookup_live_via_subprocess(self.db_path, SHOP, ORDER_OLD)
+        self.assertEqual(run.call_count, 2)
+        keys = [call.kwargs["env"][qo._BUYER_TAG_KEY_ENV] for call in run.call_args_list]
+        self.assertRegex(keys[0], r"^[0-9a-f]{64}$")
+        self.assertEqual(keys[0], keys[1])
+        for call in run.call_args_list:
+            command_text = " ".join(str(part) for part in call.args[0])
+            self.assertNotIn(keys[0], command_text)
+            self.assertNotIn(qo._BUYER_TAG_KEY_ENV, command_text)
+
+    def test_subprocess_env_key_matches_parent_tag_across_orders(self):
+        buyer_id = "ENC_CHILD_SAME_BUYER"
+        order1, detail1 = order_payload(ORDER), detail_payload(ORDER)
+        attach_buyer(order1, detail1, buyer_id)
+        order2, detail2 = order_payload(ORDER_OLD), detail_payload(ORDER_OLD)
+        attach_buyer(order2, detail2, buyer_id)
+        with patch.object(qo, "_BUYER_TAG_KEY", None), \
+                patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(qo._BUYER_TAG_KEY_ENV, None)
+            parent_tag = qo._buyer_tag_for(order1, detail1["mainOrder"], SHOP)
+            parent_tag2 = qo._buyer_tag_for(order2, detail2["mainOrder"], SHOP)
+            parent_key = qo._BUYER_TAG_KEY.hex()
+        self.assertEqual(parent_tag, parent_tag2)
+        with patch.object(qo, "_BUYER_TAG_KEY", None), \
+                patch.dict(os.environ, {qo._BUYER_TAG_KEY_ENV: parent_key}):
+            child_tag = qo._buyer_tag_for(order1, detail1["mainOrder"], SHOP)
+            child_tag2 = qo._buyer_tag_for(order2, detail2["mainOrder"], SHOP)
+            child_other_shop = qo._buyer_tag_for(order1, detail1["mainOrder"], OTHER_SHOP)
+        self.assertEqual(child_tag, parent_tag)
+        self.assertEqual(child_tag2, parent_tag2)
+        self.assertNotEqual(child_other_shop, parent_tag)
+
+    def test_input_validation_rejects_bad_values_without_network(self):
+        with patch.object(qo, "_open_session", side_effect=AssertionError("不应打开会话")):
+            bad = [
+                ("", ORDER),
+                ("  ", ORDER),
+                (123, ORDER),
+                (SHOP, ""),
+                (SHOP, "  "),
+                (SHOP, 123),
+                (SHOP, "bad id"),
+                (SHOP, "bad\nid"),
+                (SHOP, "abc"),
+                (SHOP, "1" * 65),
+                ("店" * 201, ORDER),
+            ]
+            for shop, order_id in bad:
+                with self.subTest(shop=shop, order_id=order_id):
+                    with self.assertRaises(ValueError):
+                        qo.lookup_order(self.db_path, shop, order_id)
+
+    def test_subprocess_fallback_is_used_when_cookie_module_missing(self):
+        expected = {"shop": SHOP, "order_id": ORDER, "items": []}
+        with patch.object(qo, "_open_session", side_effect=qo._NeedSubprocess()), \
+                patch.object(qo, "_lookup_live_via_subprocess", return_value=expected) as subprocess_lookup:
+            result = qo._lookup_live(self.db_path, SHOP, ORDER)
+        self.assertEqual(result, expected)
+        subprocess_lookup.assert_called_once_with(self.db_path, SHOP, ORDER)
+
+    def test_subprocess_helper_parses_only_final_order_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scripts = root / "scripts"
+            scripts.mkdir()
+            (scripts / "tb.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+            completed = type("Completed", (), {
+                "returncode": 0,
+                "stdout": json.dumps({"result": {"shop": SHOP, "order_id": ORDER, "items": []}}),
+                "stderr": "",
+            })()
+            with patch.object(qo, "ALIMAMA_ROOT", root), \
+                    patch.object(qo.shutil, "which", return_value="/usr/bin/uv"), \
+                    patch.object(qo.subprocess, "run", return_value=completed) as run:
+                result = qo._lookup_live_via_subprocess(self.db_path, SHOP, ORDER)
+        self.assertEqual(result, {"shop": SHOP, "order_id": ORDER, "items": []})
+        command = run.call_args[0][0]
+        self.assertIn("--offline", command)
+        self.assertIn("--python", command)
+        self.assertIn("3.12", command)
+        self.assertIn("browser-cookie3", command)
+        self.assertIn("curl-cffi", command)
+
+    def test_subprocess_helper_preserves_identity_error_type(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scripts = root / "scripts"
+            scripts.mkdir()
+            (scripts / "tb.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+            completed = type("Completed", (), {
+                "returncode": 0,
+                "stdout": json.dumps({"identity_error": "当前千牛登录店铺与所选店铺不一致"}),
+                "stderr": "",
+            })()
+            with patch.object(qo, "ALIMAMA_ROOT", root), \
+                    patch.object(qo.shutil, "which", return_value="/usr/bin/uv"), \
+                    patch.object(qo.subprocess, "run", return_value=completed):
+                with self.assertRaises(qo.OrderIdentityError):
+                    qo._lookup_live_via_subprocess(self.db_path, SHOP, ORDER)
+
+    def test_subprocess_helper_preserves_unavailable_and_invalid_types(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scripts = root / "scripts"
+            scripts.mkdir()
+            (scripts / "tb.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+            cases = [
+                ({"unavailable_error": "千牛登录已失效"}, qo.LookupUnavailable),
+                ({"invalid_error": "order_id 不是有效的订单号"}, ValueError),
+            ]
+            for payload, expected in cases:
+                with self.subTest(payload=payload):
+                    completed = type("Completed", (), {
+                        "returncode": 0,
+                        "stdout": json.dumps(payload),
+                        "stderr": "",
+                    })()
+                    with patch.object(qo, "ALIMAMA_ROOT", root), \
+                            patch.object(qo.shutil, "which", return_value="/usr/bin/uv"), \
+                            patch.object(qo.subprocess, "run", return_value=completed):
+                        with self.assertRaises(expected):
+                            qo._lookup_live_via_subprocess(self.db_path, SHOP, ORDER)
+
+
+class ExportFallbackTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp_path = Path(tmp.name)
+        self.db_path = self.tmp_path / "miao.sqlite3"
+        self._env = patch.dict(os.environ, {}, clear=False)
+        self._env.start()
+        self.addCleanup(self._env.stop)
+        for key in (
+            "MIAO_QIANNIU_ORDER_EXPORT",
+            "MIAO_QIANNIU_EXPORT_FILE",
+            "MIAO_QIANNIU_EXPORT_DIR",
+        ):
+            os.environ.pop(key, None)
+
+    def write_csv(self, name, text, encoding="utf-8-sig"):
+        path = self.tmp_path / name
+        path.write_bytes(text.encode(encoding))
+        return path
+
+    def test_csv_fallback_when_live_channel_unavailable(self):
+        csv_path = self.write_csv(
+            "orders.csv",
+            "订单编号,店铺名称,商品ID,宝贝标题,商品规格,付款时间,成交时间,买家实付金额,购买数量,买家昵称,收货人,手机号\n"
+            f"{ORDER},{SHOP},{ITEM},导出商品,导出规格,2026-12-17 09:42:51,2026-12-17 09:42:37,164.27,2,隐私买家,张三,13800000000\n",
+        )
+        os.environ["MIAO_QIANNIU_ORDER_EXPORT"] = str(csv_path)
+        with patch.object(
+            qo, "_open_session",
+            side_effect=qo._LiveUnavailable("未找到 Chrome 的千牛登录，请先在 Chrome 打开千牛并登录后重试"),
+        ):
+            result = qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertEqual(result, {
+            "shop": SHOP,
+            "order_id": ORDER,
+            "items": [{
+                "item_id": ITEM,
+                "title": "导出商品",
+                "sku": "导出规格",
+                "paid_at": "2026-12-17T09:42",
+                "amount": 164.27,
+                "units": 2,
+            }],
+        })
+        encoded = json.dumps(result, ensure_ascii=False)
+        for secret in ("隐私买家", "张三", "13800000000", "2026-12-17 09:42:37"):
+            self.assertNotIn(secret, encoded)
+
+    def test_export_without_paid_time_column_is_unavailable_even_with_create_time(self):
+        csv_path = self.write_csv(
+            "orders.csv",
+            "订单编号,店铺名称,商品ID,宝贝标题,成交时间,买家实付金额,购买数量\n"
+            f"{ORDER},{SHOP},{ITEM},导出商品,2026-12-17 09:42:37,164.27,1\n",
+        )
+        os.environ["MIAO_QIANNIU_ORDER_EXPORT"] = str(csv_path)
+        with patch.object(qo, "_open_session", side_effect=qo._LiveUnavailable("实时查询不可用")):
+            with self.assertRaises(qo.LookupUnavailable) as ctx:
+                qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertNotIn("2026-12-17 09:42:37", str(ctx.exception))
+
+    def test_export_unpaid_row_returns_no_registrable_items(self):
+        csv_path = self.write_csv(
+            "orders.csv",
+            "订单编号,店铺名称,商品ID,宝贝标题,付款时间,成交时间,买家实付金额,购买数量\n"
+            f"{ORDER},{SHOP},{ITEM},导出商品,,2026-12-17 09:42:37,164.27,1\n",
+        )
+        os.environ["MIAO_QIANNIU_ORDER_EXPORT"] = str(csv_path)
+        with patch.object(qo, "_open_session", side_effect=qo._LiveUnavailable("实时查询不可用")):
+            result = qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertEqual(result["items"], [])
+        self.assertNotIn("2026-12-17 09:42:37", json.dumps(result, ensure_ascii=False))
+
+    def test_export_is_used_when_live_lookup_returns_not_found(self):
+        csv_path = self.write_csv(
+            "orders.csv",
+            "订单编号,店铺名称,商品ID,宝贝标题,付款时间,买家实付金额,购买数量\n"
+            f"{ORDER},{SHOP},{ITEM},导出商品,2026-12-17 09:42:51,88.5,1\n",
+        )
+        os.environ["MIAO_QIANNIU_ORDER_EXPORT"] = str(csv_path)
+        session = FakeSession(list_payloads=[list_payload(), list_payload()])
+        with patch.object(qo, "_open_session", return_value=session):
+            result = qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertEqual(result["items"][0]["title"], "导出商品")
+        self.assertEqual(result["items"][0]["amount"], 88.5)
+
+    def test_default_export_directory_next_to_db_is_searched(self):
+        export_dir = self.tmp_path / "qianniu_exports"
+        export_dir.mkdir()
+        (export_dir / "sold.csv").write_bytes(
+            (
+                "订单编号,店铺名称,商品ID,宝贝标题,付款时间,买家实付金额,购买数量\n"
+                f"{ORDER},{SHOP},{ITEM},默认目录商品,2026-12-17 09:42:51,10,1\n"
+            ).encode("gb18030")
+        )
+        with patch.object(qo, "_open_session", side_effect=qo._LiveUnavailable("实时查询不可用")):
+            result = qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertEqual(result["items"][0]["title"], "默认目录商品")
+        self.assertEqual(result["items"][0]["item_id"], ITEM)
+
+    def test_export_item_id_can_come_from_official_item_link(self):
+        csv_path = self.write_csv(
+            "orders.csv",
+            "订单编号,店铺名称,宝贝链接,宝贝标题,付款时间,买家实付金额,购买数量\n"
+            f"{ORDER},{SHOP},https://detail.tmall.com/item.htm?id={ITEM},链接商品,2026-12-17 09:42:51,20,1\n",
+        )
+        os.environ["MIAO_QIANNIU_ORDER_EXPORT"] = str(csv_path)
+        with patch.object(qo, "_open_session", side_effect=qo._LiveUnavailable("实时查询不可用")):
+            result = qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertEqual(result["items"][0]["item_id"], ITEM)
+
+    def test_export_shop_mismatch_does_not_return_other_shop_order(self):
+        csv_path = self.write_csv(
+            "orders.csv",
+            "订单编号,店铺名称,商品ID,宝贝标题,付款时间,买家实付金额,购买数量\n"
+            f"{ORDER},其他店铺,{ITEM},别家商品,2026-12-17 09:42:51,20,1\n",
+        )
+        os.environ["MIAO_QIANNIU_ORDER_EXPORT"] = str(csv_path)
+        with patch.object(qo, "_open_session", side_effect=qo._LiveUnavailable("实时查询不可用")):
+            with self.assertRaises(qo.OrderIdentityError):
+                qo.lookup_order(self.db_path, SHOP, ORDER)
+
+    def test_export_without_shop_column_is_unavailable_for_every_shop(self):
+        csv_path = self.write_csv(
+            "orders.csv",
+            "订单编号,商品ID,宝贝标题,付款时间,买家实付金额,购买数量\n"
+            f"{ORDER},{ITEM},无店铺商品,2026-12-17 09:42:51,20,1\n",
+        )
+        os.environ["MIAO_QIANNIU_ORDER_EXPORT"] = str(csv_path)
+        with patch.object(qo, "_open_session", side_effect=qo._LiveUnavailable("实时查询不可用")):
+            for shop in (SHOP, OTHER_SHOP):
+                with self.subTest(shop=shop):
+                    with self.assertRaises(qo.LookupUnavailable):
+                        qo.lookup_order(self.db_path, shop, ORDER)
+
+    def test_live_identity_conflict_never_falls_back_to_export(self):
+        csv_path = self.write_csv(
+            "orders.csv",
+            "订单编号,店铺名称,商品ID,宝贝标题,付款时间,买家实付金额,购买数量\n"
+            f"{ORDER},{SHOP},{ITEM},导出商品,2026-12-17 09:42:51,20,1\n",
+        )
+        os.environ["MIAO_QIANNIU_ORDER_EXPORT"] = str(csv_path)
+        session = FakeSession(detail=detail_payload(seller=OTHER_SHOP))
+        with patch.object(qo, "_open_session", return_value=session):
+            with self.assertRaises(qo.OrderIdentityError):
+                qo.lookup_order(self.db_path, SHOP, ORDER)
+
+    def test_export_order_total_is_not_repeated_across_multiple_rows(self):
+        csv_path = self.write_csv(
+            "orders.csv",
+            "订单编号,店铺名称,商品ID,宝贝标题,订单金额,付款时间,购买数量\n"
+            f"{ORDER},{SHOP},{ITEM},商品一,100,2026-12-17 09:42:51,1\n"
+            f"{ORDER},{SHOP},{ITEM_2},商品二,100,2026-12-17 09:42:51,1\n",
+        )
+        os.environ["MIAO_QIANNIU_ORDER_EXPORT"] = str(csv_path)
+        with patch.object(qo, "_open_session", side_effect=qo._LiveUnavailable("实时查询不可用")):
+            result = qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertEqual([item["item_id"] for item in result["items"]], [ITEM, ITEM_2])
+        self.assertEqual([item["amount"] for item in result["items"]], [None, None])
+
+    def test_export_buyer_paid_total_is_not_repeated_across_multiple_rows(self):
+        csv_path = self.write_csv(
+            "orders.csv",
+            "订单编号,店铺名称,商品ID,宝贝标题,买家实付金额,付款时间,购买数量\n"
+            f"{ORDER},{SHOP},{ITEM},商品一,100,2026-12-17 09:42:51,1\n"
+            f"{ORDER},{SHOP},{ITEM_2},商品二,100,2026-12-17 09:42:51,1\n",
+        )
+        os.environ["MIAO_QIANNIU_ORDER_EXPORT"] = str(csv_path)
+        with patch.object(qo, "_open_session", side_effect=qo._LiveUnavailable("实时查询不可用")):
+            result = qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertEqual([item["amount"] for item in result["items"]], [None, None])
+
+    def test_export_single_row_may_use_parent_amount(self):
+        csv_path = self.write_csv(
+            "orders.csv",
+            "订单编号,店铺名称,商品ID,宝贝标题,订单金额,付款时间,购买数量\n"
+            f"{ORDER},{SHOP},{ITEM},单商品,100,2026-12-17 09:42:51,1\n",
+        )
+        os.environ["MIAO_QIANNIU_ORDER_EXPORT"] = str(csv_path)
+        with patch.object(qo, "_open_session", side_effect=qo._LiveUnavailable("实时查询不可用")):
+            result = qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertEqual(result["items"][0]["amount"], 100)
+
+    def test_export_uses_explicit_per_item_amount_for_multiple_rows(self):
+        csv_path = self.write_csv(
+            "orders.csv",
+            "订单编号,店铺名称,商品ID,宝贝标题,商品实付金额,付款时间,购买数量\n"
+            f"{ORDER},{SHOP},{ITEM},商品一,80,2026-12-17 09:42:51,2\n"
+            f"{ORDER},{SHOP},{ITEM_2},商品二,20,2026-12-17 09:42:51,1\n",
+        )
+        os.environ["MIAO_QIANNIU_ORDER_EXPORT"] = str(csv_path)
+        with patch.object(qo, "_open_session", side_effect=qo._LiveUnavailable("实时查询不可用")):
+            result = qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertEqual([item["amount"] for item in result["items"]], [80, 20])
+
+    def test_duplicate_export_sub_order_rows_are_deduped(self):
+        csv_path = self.write_csv(
+            "orders.csv",
+            "店铺名称,订单编号,商品ID,子订单编号,付款时间,购买数量,订单金额,商品实付金额\n"
+            f"{SHOP},{ORDER},{ITEM},S1,2026-12-17 09:42:51,2,100,80\n"
+            f"{SHOP},{ORDER},{ITEM},S1,2026-12-17 09:42:51,2,100,80\n",
+        )
+        os.environ["MIAO_QIANNIU_ORDER_EXPORT"] = str(csv_path)
+        with patch.object(qo, "_open_session", side_effect=qo._LiveUnavailable("实时查询不可用")):
+            result = qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertEqual(len(result["items"]), 1)
+        self.assertEqual(result["items"][0]["amount"], 80)
+        self.assertEqual(result["items"][0]["units"], 2)
+
+    def test_conflicting_duplicate_export_sub_order_rows_are_rejected(self):
+        csv_path = self.write_csv(
+            "orders.csv",
+            "店铺名称,订单编号,商品ID,子订单编号,付款时间,购买数量,商品实付金额\n"
+            f"{SHOP},{ORDER},{ITEM},S1,2026-12-17 09:42:51,2,80\n"
+            f"{SHOP},{ORDER},{ITEM},S1,2026-12-17 09:42:51,3,90\n",
+        )
+        os.environ["MIAO_QIANNIU_ORDER_EXPORT"] = str(csv_path)
+        with patch.object(qo, "_open_session", side_effect=qo._LiveUnavailable("实时查询不可用")):
+            with self.assertRaises(qo.LookupUnavailable):
+                qo.lookup_order(self.db_path, SHOP, ORDER)
+
+    def test_export_same_item_distinct_sub_orders_merge_once_in_supplement_layer(self):
+        csv_path = self.write_csv(
+            "orders.csv",
+            "店铺名称,订单编号,商品ID,子订单编号,付款时间,购买数量,商品实付金额\n"
+            f"{SHOP},{ORDER},{ITEM},S1,2026-12-17 09:42:51,2,80\n"
+            f"{SHOP},{ORDER},{ITEM},S2,2026-12-17 09:42:51,1,20\n",
+        )
+        os.environ["MIAO_QIANNIU_ORDER_EXPORT"] = str(csv_path)
+        with patch.object(qo, "_open_session", side_effect=qo._LiveUnavailable("实时查询不可用")):
+            result = sp.lookup_order(self.db_path, {"shop": SHOP, "order_id": ORDER})
+        self.assertEqual(len(result["items"]), 1)
+        self.assertEqual(result["items"][0]["amount"], 100)
+        self.assertEqual(result["items"][0]["units"], 3)
+
+    def test_export_same_item_without_sub_order_ids_is_not_stacked(self):
+        csv_path = self.write_csv(
+            "orders.csv",
+            "店铺名称,订单编号,商品ID,付款时间,购买数量,商品实付金额\n"
+            f"{SHOP},{ORDER},{ITEM},2026-12-17 09:42:51,2,80\n"
+            f"{SHOP},{ORDER},{ITEM},2026-12-17 09:42:51,1,20\n",
+        )
+        os.environ["MIAO_QIANNIU_ORDER_EXPORT"] = str(csv_path)
+        with patch.object(qo, "_open_session", side_effect=qo._LiveUnavailable("实时查询不可用")):
+            with self.assertRaises(qo.LookupUnavailable):
+                qo.lookup_order(self.db_path, SHOP, ORDER)
+
+    def test_no_export_and_no_live_returns_friendly_error(self):
+        with patch.object(qo, "_open_session", side_effect=qo._LiveUnavailable("未找到 Chrome 的千牛登录")):
+            with self.assertRaises(qo.LookupUnavailable) as ctx:
+                qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertIsInstance(ctx.exception, RuntimeError)
+        self.assertIn("未找到 Chrome 的千牛登录", str(ctx.exception))
+
+
+class PageImportTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp_path = Path(tmp.name)
+        self.db_path = self.tmp_path / "miao.sqlite3"
+        self.db_path.write_bytes(b"not-a-real-db")
+        self._env = patch.dict(os.environ, {}, clear=False)
+        self._env.start()
+        self.addCleanup(self._env.stop)
+        for key in (
+            "MIAO_QIANNIU_ORDER_EXPORT",
+            "MIAO_QIANNIU_EXPORT_FILE",
+            "MIAO_QIANNIU_EXPORT_DIR",
+        ):
+            os.environ.pop(key, None)
+
+    def page_payload(
+        self,
+        *,
+        shop=SHOP,
+        order_id=ORDER,
+        order=None,
+        detail=None,
+        snapshots=None,
+    ):
+        return {
+            "schema": qpi.PAGE_IMPORT_SCHEMA,
+            "captured_at": "2026-12-17T12:00:00+08:00",
+            "order_id": order_id,
+            "shop": shop,
+            "order": order if order is not None else order_payload(order_id),
+            "detail": detail if detail is not None else detail_payload(order_id),
+            "snapshots": (
+                {order_id: {
+                    "item_id": ITEM,
+                    "trade_id": order_id,
+                    "order_id": order_id,
+                    "source": "itemSnapDO",
+                }}
+                if snapshots is None
+                else snapshots
+            ),
+        }
+
+    def write_import(self, payload, name="qianniu-order.json"):
+        path = self.tmp_path / name
+        path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        os.environ["MIAO_QIANNIU_ORDER_EXPORT"] = str(path)
+        return path
+
+    def lookup(self, shop=SHOP, order_id=ORDER):
+        with patch.object(qo, "_open_session", side_effect=qo._LiveUnavailable("实时查询不可用")):
+            return qo.lookup_order(self.db_path, shop, order_id)
+
+    def test_page_import_returns_contract_fields_and_drops_buyer_data(self):
+        payload = self.page_payload()
+        payload["order"]["buyer"] = {"nick": "PRIVATE_BUYER", "phone": "13800000000"}
+        payload["detail"]["mainOrder"]["buyer"] = {"nick": "PRIVATE_BUYER", "address": "PRIVATE_ADDRESS"}
+        self.write_import(payload)
+        result = self.lookup()
+        self.assertEqual(result, {
+            "shop": SHOP,
+            "order_id": ORDER,
+            "items": [{
+                "item_id": ITEM,
+                "title": "测试商品标题",
+                "sku": "测试规格A",
+                "paid_at": "2026-12-17T09:42",
+                "amount": 164.27,
+                "units": 1,
+            }],
+        })
+        encoded = json.dumps(result, ensure_ascii=False)
+        for secret in ("PRIVATE_BUYER", "PRIVATE_ADDRESS", "13800000000"):
+            self.assertNotIn(secret, encoded)
+
+    def test_page_import_and_preview_never_return_buyer_tag(self):
+        payload = self.page_payload()
+        payload["order"]["buyer"] = {
+            "encodeId": "ENC_IMPORT_BUYER", "nick": "PRIVATE_BUYER",
+        }
+        payload["detail"]["mainOrder"]["buyer"] = {
+            "encodeId": "ENC_IMPORT_BUYER", "nick": "PRIVATE_BUYER",
+        }
+        preview = qo.preview_snapshot(SHOP, ORDER, payload)
+        self.assertNotIn("buyer_tag", preview)
+        self.assertNotIn("ENC_IMPORT_BUYER", json.dumps(preview, ensure_ascii=False))
+        self.write_import(payload)
+        result = self.lookup()
+        self.assertNotIn("buyer_tag", result)
+        encoded = json.dumps(result, ensure_ascii=False)
+        for secret in ("ENC_IMPORT_BUYER", "PRIVATE_BUYER", "buyer"):
+            self.assertNotIn(secret, encoded)
+
+    def same_item_page_payload(self, *, snapshots=None, detail_fee=None, order=None, detail=None):
+        if order is None or detail is None:
+            order, detail = same_item_order_payload(item_id=None)
+        detail["mainOrder"]["subOrders"] = list(reversed(detail["mainOrder"]["subOrders"]))
+        if detail_fee is not None:
+            detail["mainOrder"]["payInfo"] = {"actualFee": detail_fee}
+        if snapshots is None:
+            snapshots = {
+                sid: {
+                    "item_id": ITEM_REAL,
+                    "trade_id": sid,
+                    "order_id": ORDER_REAL,
+                    "source": "itemSnapDO",
+                }
+                for sid in (SUB_REAL_1, SUB_REAL_2)
+            }
+        return self.page_payload(
+            order=order,
+            detail=detail,
+            snapshots=snapshots,
+            order_id=ORDER_REAL,
+        )
+
+    def test_page_import_merges_same_item_suborders_with_parent_fee_once(self):
+        payload = self.same_item_page_payload()
+        expected = {
+            "shop": SHOP,
+            "order_id": ORDER_REAL,
+            "items": [{
+                "item_id": ITEM_REAL,
+                "title": "同款商品",
+                "sku": "白色",
+                "paid_at": "2026-12-17T09:42",
+                "amount": 328.54,
+                "units": 2,
+            }],
+        }
+        self.assertEqual(qo.preview_snapshot(SHOP, ORDER_REAL, payload), expected)
+        self.write_import(payload)
+        self.assertEqual(self.lookup(order_id=ORDER_REAL), expected)
+
+    def test_page_import_same_item_different_or_missing_id_stays_blank(self):
+        payload = self.same_item_page_payload(snapshots={
+            SUB_REAL_1: {
+                "item_id": ITEM_REAL,
+                "trade_id": SUB_REAL_1,
+                "order_id": ORDER_REAL,
+                "source": "itemSnapDO",
+            },
+            SUB_REAL_2: {
+                "item_id": ITEM_2,
+                "trade_id": SUB_REAL_2,
+                "order_id": ORDER_REAL,
+                "source": "itemSnapDO",
+            },
+        })
+        result = qo.preview_snapshot(SHOP, ORDER_REAL, payload)
+        self.assertEqual([item["item_id"] for item in result["items"]], [ITEM_REAL, ITEM_2])
+        self.assertEqual([item["amount"] for item in result["items"]], [None, None])
+        self.assertEqual([item["units"] for item in result["items"]], [1, 1])
+
+        payload = self.same_item_page_payload(snapshots={
+            SUB_REAL_1: {
+                "item_id": ITEM_REAL,
+                "trade_id": SUB_REAL_1,
+                "order_id": ORDER_REAL,
+                "source": "itemSnapDO",
+            },
+        })
+        result = qo.preview_snapshot(SHOP, ORDER_REAL, payload)
+        self.assertEqual([item["item_id"] for item in result["items"]], [ITEM_REAL, None])
+        self.assertEqual([item["amount"] for item in result["items"]], [None, None])
+
+    def test_page_import_same_item_conflicting_fees_stay_blank(self):
+        payload = self.same_item_page_payload(detail_fee="300.00")
+        result = qo.preview_snapshot(SHOP, ORDER_REAL, payload)
+        self.assertEqual([item["item_id"] for item in result["items"]], [ITEM_REAL, ITEM_REAL])
+        self.assertEqual([item["amount"] for item in result["items"]], [None, None])
+        self.assertEqual([item["units"] for item in result["items"]], [1, 1])
+
+    def test_page_import_same_item_unaccounted_suborders_keep_parent_fee_blank(self):
+        payload = self.same_item_page_payload()
+        extra = detail_payload(trade_id=SUB_REAL_2)["mainOrder"]["subOrders"][0]
+        extra.pop("idStr", None)
+        extra["itemInfo"]["itemId"] = ITEM_2
+        payload["detail"]["mainOrder"]["subOrders"].append(extra)
+        result = qo.preview_snapshot(SHOP, ORDER_REAL, payload)
+        self.assertEqual(
+            [(item["item_id"], item["amount"], item["units"]) for item in result["items"]],
+            [(ITEM_REAL, None, 1), (ITEM_REAL, None, 1)],
+        )
+
+        payload = self.same_item_page_payload()
+        payload["order"]["subOrders"][1].pop("idStr", None)
+        payload["order"]["subOrders"][1]["itemInfo"]["itemId"] = ITEM_REAL
+        extra = detail_payload(trade_id="5127467979613004204")["mainOrder"]["subOrders"][0]
+        extra["itemInfo"]["itemId"] = ITEM_2
+        payload["detail"]["mainOrder"]["subOrders"].append(extra)
+        result = qo.preview_snapshot(SHOP, ORDER_REAL, payload)
+        self.assertEqual(
+            [(item["item_id"], item["amount"], item["units"]) for item in result["items"]],
+            [(ITEM_REAL, None, 1), (ITEM_REAL, None, 1)],
+        )
+
+    def test_page_import_uses_snapshot_item_id_only_when_verified(self):
+        self.write_import(self.page_payload(snapshots={}))
+        self.assertIsNone(self.lookup()["items"][0]["item_id"])
+
+        self.write_import(self.page_payload(snapshots={
+            ORDER: {
+                "item_id": ITEM,
+                "trade_id": ORDER,
+                "order_id": ORDER,
+                "source": "itemSnapDO",
+            },
+        }), name="good-snapshot.json")
+        self.assertEqual(self.lookup()["items"][0]["item_id"], ITEM)
+
+        self.write_import(self.page_payload(snapshots={
+            ORDER: {"itemId": ITEM, "tradeId": ORDER},
+        }), name="alias-snapshot.json")
+        self.assertEqual(self.lookup()["items"][0]["item_id"], ITEM)
+
+        for label, entry in (
+            ("old-string", ITEM),
+            ("url", {
+                "item_id": "https://example.invalid/item.htm?id=111111",
+                "trade_id": ORDER,
+                "source": "itemSnapDO",
+            }),
+            ("wrong-trade", {"item_id": ITEM, "trade_id": ORDER_OLD, "source": "itemSnapDO"}),
+            ("wrong-order", {
+                "item_id": ITEM,
+                "trade_id": ORDER,
+                "order_id": ORDER_OLD,
+                "source": "itemSnapDO",
+            }),
+            ("missing-trade", {"item_id": ITEM}),
+            ("bad-source", {"item_id": ITEM, "trade_id": ORDER, "source": "recommended"}),
+        ):
+            with self.subTest(case=label):
+                self.write_import(self.page_payload(snapshots={ORDER: entry}), name=f"{label}.json")
+                with self.assertRaises(qo.LookupUnavailable):
+                    self.lookup()
+
+    def test_page_import_root_shop_mismatch_is_identity_error(self):
+        self.write_import(self.page_payload(shop=OTHER_SHOP))
+        with self.assertRaises(qo.OrderIdentityError):
+            self.lookup()
+
+    def test_page_import_detail_seller_mismatch_is_identity_error(self):
+        self.write_import(self.page_payload(detail=detail_payload(seller=OTHER_SHOP)))
+        with self.assertRaises(qo.OrderIdentityError):
+            self.lookup()
+
+    def test_page_import_detail_order_id_mismatch_is_identity_error(self):
+        self.write_import(self.page_payload(detail=detail_payload(order_id=ORDER_OLD)))
+        with self.assertRaises(qo.OrderIdentityError):
+            self.lookup()
+
+    def test_page_import_list_order_id_mismatch_is_identity_error(self):
+        payload = self.page_payload()
+        payload["order"]["id"] = ORDER_OLD
+        payload["order"]["payInfo"]["actualFee"] = "999"
+        payload["detail"]["mainOrder"]["payInfo"] = {}
+        self.write_import(payload)
+        with self.assertRaises(qo.OrderIdentityError):
+            self.lookup()
+        with self.assertRaises(qo.OrderIdentityError):
+            qo.preview_snapshot(SHOP, ORDER, payload)
+
+        payload = self.page_payload()
+        payload["order"]["orderInfo"]["id"] = ORDER_OLD
+        with self.assertRaises(qo.OrderIdentityError):
+            qo.preview_snapshot(SHOP, ORDER, payload)
+
+        payload = self.page_payload()
+        payload["order"]["orderInfo"] = {"lines": [{"type": "line", "content": [
+            {"type": "namevalue", "value": {"name": "订单编号:", "value": ORDER_OLD}},
+        ]}]}
+        with self.assertRaises(qo.OrderIdentityError):
+            qo.preview_snapshot(SHOP, ORDER, payload)
+
+    def test_page_import_missing_list_order_id_is_unavailable(self):
+        payload = self.page_payload()
+        payload["order"].pop("id", None)
+        payload["order"].pop("orderInfo", None)
+        self.write_import(payload)
+        with self.assertRaises(qo.LookupUnavailable):
+            self.lookup()
+        with self.assertRaises(qo.LookupUnavailable):
+            qo.preview_snapshot(SHOP, ORDER, payload)
+
+    def test_page_import_missing_identity_is_unavailable(self):
+        detail = detail_payload()
+        del detail["mainOrder"]["seller"]
+        self.write_import(self.page_payload(detail=detail))
+        with self.assertRaises(qo.LookupUnavailable):
+            self.lookup()
+
+        detail = detail_payload()
+        detail["mainOrder"].pop("orderInfo", None)
+        self.write_import(self.page_payload(detail=detail), name="missing-order-id.json")
+        with self.assertRaises(qo.LookupUnavailable):
+            self.lookup()
+
+    def test_page_import_deadline_or_pending_or_conflict_returns_no_items(self):
+        detail = detail_payload(paid_time=None)
+        detail["mainOrder"]["orderInfo"] = {"lines": [{"type": "line", "content": [
+            {"type": "namevalue", "value": {"name": "订单编号:", "value": ORDER}},
+            {"type": "namevalue", "value": {"name": "最迟付款时间:", "value": "2026-12-01 10:00"}},
+        ]}]}
+        detail["orderBar"]["nodes"] = [{"date": CREATE_TIME, "text": "买家下单"}]
+        self.write_import(self.page_payload(detail=detail), name="deadline.json")
+        self.assertEqual(self.lookup()["items"], [])
+
+        detail = detail_payload()
+        detail["mainOrder"]["statusInfo"] = {"text": "订单状态: 等待买家付款"}
+        self.write_import(self.page_payload(detail=detail), name="pending.json")
+        self.assertEqual(self.lookup()["items"], [])
+
+        detail = detail_payload()
+        detail["orderBar"]["nodes"][1]["date"] = "2026-12-17 09:43:51"
+        self.write_import(self.page_payload(detail=detail), name="conflict.json")
+        self.assertEqual(self.lookup()["items"], [])
+
+    def test_page_import_malformed_or_unknown_schema_is_unavailable(self):
+        path = self.tmp_path / "broken.json"
+        path.write_text("{not json", encoding="utf-8")
+        os.environ["MIAO_QIANNIU_ORDER_EXPORT"] = str(path)
+        with self.assertRaises(qo.LookupUnavailable) as ctx:
+            self.lookup()
+        self.assertIn("格式", str(ctx.exception))
+
+        payload = self.page_payload()
+        payload["schema"] = "unknown.v1"
+        self.write_import(payload, name="unknown-schema.json")
+        with self.assertRaises(qo.LookupUnavailable):
+            self.lookup()
+
+    def test_page_import_default_directory_next_to_db_is_searched(self):
+        export_dir = self.tmp_path / "qianniu_exports"
+        export_dir.mkdir()
+        payload = self.page_payload()
+        (export_dir / "qianniu-order.json").write_text(
+            json.dumps(payload, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        result = self.lookup()
+        self.assertEqual(result["items"][0]["item_id"], ITEM)
+
+    def test_live_identity_conflict_never_falls_back_to_page_import(self):
+        self.write_import(self.page_payload())
+        session = FakeSession(detail=detail_payload(seller=OTHER_SHOP))
+        with patch.object(qo, "_open_session", return_value=session):
+            with self.assertRaises(qo.OrderIdentityError):
+                qo.lookup_order(self.db_path, SHOP, ORDER)
+
+    def test_page_import_for_other_order_is_not_used(self):
+        self.write_import(self.page_payload(
+            order_id=ORDER_OLD,
+            order=order_payload(ORDER_OLD),
+            detail=detail_payload(ORDER_OLD),
+            snapshots={ORDER_OLD: {
+                "item_id": ITEM,
+                "trade_id": ORDER_OLD,
+                "order_id": ORDER_OLD,
+                "source": "itemSnapDO",
+            }},
+        ))
+        session = FakeSession(list_payloads=[list_payload()])
+        with patch.object(qo, "_open_session", return_value=session):
+            with self.assertRaises(qo.OrderNotFound):
+                qo.lookup_order(self.db_path, SHOP, ORDER)
+
+    def test_preview_snapshot_matches_lookup_and_never_touches_network_or_disk(self):
+        payload = self.page_payload()
+        payload["order"]["buyer"] = {"nick": "PRIVATE_BUYER", "phone": "13800000000"}
+        payload["detail"]["mainOrder"]["buyer"] = {"nick": "PRIVATE_BUYER"}
+        before = copy.deepcopy(payload)
+        with (
+            patch.object(qo, "_open_session", side_effect=AssertionError("network")),
+            patch.object(qo, "_read_page_import", side_effect=AssertionError("disk")),
+            patch("builtins.open", side_effect=AssertionError("disk")),
+            patch("socket.socket", side_effect=AssertionError("network")),
+        ):
+            result = qo.preview_snapshot(f" {SHOP} ", f" {ORDER} ", payload)
+        self.assertEqual(payload, before)
+        self.assertEqual(result, {
+            "shop": SHOP,
+            "order_id": ORDER,
+            "items": [{
+                "item_id": ITEM,
+                "title": "测试商品标题",
+                "sku": "测试规格A",
+                "paid_at": "2026-12-17T09:42",
+                "amount": 164.27,
+                "units": 1,
+            }],
+        })
+
+    def test_preview_snapshot_rejects_invalid_inputs_without_io(self):
+        with patch("builtins.open", side_effect=AssertionError("disk")):
+            for bad in (None, [], "path", Path("/tmp/qianniu.json")):
+                with self.subTest(bad=type(bad).__name__):
+                    with self.assertRaises(qo.LookupUnavailable):
+                        qo.preview_snapshot(SHOP, ORDER, bad)
+            payload = self.page_payload()
+            payload.pop("schema")
+            with self.assertRaises(qo.LookupUnavailable):
+                qo.preview_snapshot(SHOP, ORDER, payload)
+            payload = self.page_payload()
+            payload["schema"] = "unknown.v1"
+            with self.assertRaises(qo.LookupUnavailable):
+                qo.preview_snapshot(SHOP, ORDER, payload)
+            for key in ("order_id", "shop"):
+                payload = self.page_payload()
+                payload.pop(key)
+                with self.subTest(missing=key):
+                    with self.assertRaises(qo.LookupUnavailable):
+                        qo.preview_snapshot(SHOP, ORDER, payload)
+            payload = self.page_payload()
+            with self.assertRaises(ValueError):
+                qo.preview_snapshot("", ORDER, payload)
+            with self.assertRaises(ValueError):
+                qo.preview_snapshot(SHOP, "bad id!", payload)
+
+    def test_preview_snapshot_identity_conflicts_are_identity_errors(self):
+        cases = []
+        payload = self.page_payload()
+        payload["shop"] = OTHER_SHOP
+        cases.append(("root-shop", payload))
+        payload = self.page_payload()
+        payload["order_id"] = ORDER_OLD
+        cases.append(("root-order", payload))
+        cases.append(("detail-seller", self.page_payload(detail=detail_payload(seller=OTHER_SHOP))))
+        cases.append(("detail-order", self.page_payload(detail=detail_payload(order_id=ORDER_OLD))))
+        for label, payload in cases:
+            with self.subTest(case=label):
+                with self.assertRaises(qo.OrderIdentityError):
+                    qo.preview_snapshot(SHOP, ORDER, payload)
+
+    def test_preview_snapshot_missing_identity_and_structure_is_unavailable(self):
+        detail = detail_payload()
+        del detail["mainOrder"]["seller"]
+        with self.assertRaises(qo.LookupUnavailable):
+            qo.preview_snapshot(SHOP, ORDER, self.page_payload(detail=detail))
+        detail = detail_payload()
+        detail["mainOrder"].pop("orderInfo", None)
+        with self.assertRaises(qo.LookupUnavailable):
+            qo.preview_snapshot(SHOP, ORDER, self.page_payload(detail=detail))
+        payload = self.page_payload()
+        payload.pop("order")
+        with self.assertRaises(qo.LookupUnavailable):
+            qo.preview_snapshot(SHOP, ORDER, payload)
+        payload = self.page_payload()
+        payload["detail"] = {}
+        with self.assertRaises(qo.LookupUnavailable):
+            qo.preview_snapshot(SHOP, ORDER, payload)
+        payload = self.page_payload()
+        payload["snapshots"] = []
+        with self.assertRaises(qo.LookupUnavailable):
+            qo.preview_snapshot(SHOP, ORDER, payload)
+
+    def test_preview_snapshot_payment_and_dedupe_rules_match_page_import(self):
+        detail = detail_payload(paid_time=None)
+        detail["mainOrder"]["orderInfo"] = {"lines": [{"type": "line", "content": [
+            {"type": "namevalue", "value": {"name": "订单编号:", "value": ORDER}},
+            {"type": "namevalue", "value": {"name": "最迟付款时间:", "value": "2026-12-01 10:00"}},
+        ]}]}
+        detail["orderBar"]["nodes"] = [{"date": CREATE_TIME, "text": "买家下单"}]
+        self.assertEqual(
+            qo.preview_snapshot(SHOP, ORDER, self.page_payload(detail=detail))["items"],
+            [],
+        )
+        detail = detail_payload()
+        detail["mainOrder"]["statusInfo"] = {"text": "订单状态: 等待买家付款"}
+        self.assertEqual(
+            qo.preview_snapshot(SHOP, ORDER, self.page_payload(detail=detail))["items"],
+            [],
+        )
+        detail = detail_payload()
+        detail["orderBar"]["nodes"][1]["date"] = "2026-12-17 09:43:51"
+        self.assertEqual(
+            qo.preview_snapshot(SHOP, ORDER, self.page_payload(detail=detail))["items"],
+            [],
+        )
+        order = order_payload()
+        order["subOrders"].append(dict(order["subOrders"][0]))
+        detail = detail_payload()
+        detail["mainOrder"]["subOrders"].append(dict(detail["mainOrder"]["subOrders"][0]))
+        result = qo.preview_snapshot(
+            SHOP, ORDER, self.page_payload(order=order, detail=detail),
+        )
+        self.assertEqual(len(result["items"]), 1)
+        self.assertEqual(result["items"][0]["units"], 1)
+        detail = detail_payload()
+        duplicate = dict(detail["mainOrder"]["subOrders"][0])
+        duplicate["quantity"] = "2"
+        detail["mainOrder"]["subOrders"].append(duplicate)
+        with self.assertRaises(qo.LookupUnavailable):
+            qo.preview_snapshot(SHOP, ORDER, self.page_payload(detail=detail))
+
+    def test_preview_snapshot_rejects_untrusted_snapshot_without_request(self):
+        payload = self.page_payload(snapshots={
+            ORDER: "https://example.invalid/item.htm?id=111111",
+        })
+        with (
+            patch.object(qo, "_open_session", side_effect=AssertionError("network")),
+            patch("socket.socket", side_effect=AssertionError("network")),
+        ):
+            with self.assertRaises(qo.LookupUnavailable):
+                qo.preview_snapshot(SHOP, ORDER, payload)
+
+    def test_snapshot_html_parser_accepts_escaped_embedded_json(self):
+        html = (
+            'var data = JSON.parse(\'{\\"baseSnapDO\\":{\\"gsnapshot\\":\\"\\\\/\\\\/gsnapshot.alicdn.com\\"},'
+            '\\"itemSnapDO\\":{\\"itemId\\":1103152902343,\\"invoice\\":\\"\\u6709\\"}}\');'
+        )
+        self.assertEqual(qo._item_id_from_snapshot_html(html), "1103152902343")
+        self.assertIsNone(qo._item_id_from_snapshot_html("<html>没有商品</html>"))
+        self.assertIsNone(qo._item_id_from_snapshot_html(
+            '<script>recommended={"itemId":"333333"};</script>'
+        ))
+
+    def test_bookmarklet_is_fixed_readonly_and_never_exports_credentials(self):
+        bookmarklet = qpi.bookmarklet()
+        self.assertEqual(qpi.build_bookmarklet(), bookmarklet)
+        self.assertTrue(bookmarklet.startswith("javascript:"))
+        for endpoint in (
+            "trade/itemlist/asyncSold.htm",
+            "detail/orderDetailQianNiu.htm",
+            "trade/detail/tradeSnap.htm",
+        ):
+            self.assertIn(endpoint, bookmarklet)
+        hosts = set(re.findall(r"https://[^\"'/]+", bookmarklet))
+        self.assertEqual(hosts, {"https://qn.taobao.com", "https://trade.taobao.com"})
+        for forbidden in (
+            "document.cookie",
+            "localStorage",
+            "chrome.",
+            "eval(",
+            "new Function",
+            "http://",
+        ):
+            self.assertNotIn(forbidden, bookmarklet)
+        self.assertIn("credentials: \"include\"", bookmarklet)
+        self.assertIn("TextDecoder(\"gbk\")", bookmarklet)
+        self.assertIn("location.pathname.replace", bookmarklet)
+        self.assertIn("订单列表与详情的店铺信息不一致，已停止导出。", bookmarklet)
+        self.assertIn("订单列表订单号与查询订单号不一致，已停止导出。", bookmarklet)
+        self.assertIn("订单详情订单号与查询订单号不一致，已停止导出。", bookmarklet)
+        self.assertNotIn("shop = nick(main) || nick(order)", bookmarklet)
+        self.assertNotIn("if (!match) match = html.match(/itemId", bookmarklet)
+        self.assertNotIn("slice(idx, idx + 12000)", bookmarklet)
+        self.assertNotIn("blockHasId", bookmarklet)
+        self.assertIn("JSON.parse(decodeJsString(raw))", bookmarklet)
+        self.assertEqual(bookmarklet.count("redirect: \"error\""), 3)
+
+    def test_bookmarklet_rejects_seller_conflict_and_unbound_snapshots(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is required to execute bookmarklet regression")
+        bookmarklet = qpi.bookmarklet()
+        self.assertTrue(bookmarklet.startswith("javascript:"))
+        js_path = self.tmp_path / "bookmarklet.js"
+        js_path.write_text(bookmarklet[len("javascript:"):], encoding="utf-8")
+        harness_path = self.tmp_path / "bookmarklet_harness.cjs"
+        harness_path.write_text(_BOOKMARKLET_HARNESS, encoding="utf-8")
+        proc = subprocess.run(
+            [node, str(harness_path), str(js_path)],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        results = json.loads(proc.stdout)
+
+        for name in (
+            "valid_single",
+            "valid_multi",
+            "no_list_seller",
+            "direct_tradeid",
+            "valid_escaped",
+        ):
+            with self.subTest(case=name):
+                result = results[name]
+                self.assertIsNotNone(result["payload"], result["alerts"])
+                for call in result["calls"]:
+                    self.assertEqual(call["redirect"], "error")
+                snapshots = result["payload"]["snapshots"]
+                self.assertEqual(len(snapshots), 1)
+                entry = next(iter(snapshots.values()))
+                self.assertEqual(entry["item_id"], "111111")
+                self.assertEqual(entry["source"], "itemSnapDO")
+                self.assertEqual(entry["trade_id"], next(iter(snapshots)))
+                encoded = json.dumps(result["payload"])
+                self.assertNotIn("BUYER_SENTINEL", encoded)
+                self.assertNotIn("ADDRESS_SENTINEL", encoded)
+
+        self.assertEqual(
+            results["valid_single"]["payload"]["order"]["seller"],
+            {"nick": "SHOP_A"},
+        )
+        self.assertEqual(results["valid_single"]["payload"]["shop"], "SHOP_A")
+        self.assertEqual(
+            results["valid_single"]["payload"]["detail"]["mainOrder"]["seller"],
+            {"nick": "SHOP_A"},
+        )
+        self.assertIsNone(results["no_list_seller"]["payload"]["order"]["seller"])
+        self.assertEqual(results["no_list_seller"]["payload"]["shop"], "SHOP_A")
+        self.assertEqual(
+            results["no_list_seller"]["payload"]["detail"]["mainOrder"]["seller"],
+            {"nick": "SHOP_A"},
+        )
+        self.assertEqual(
+            results["valid_multi"]["payload"]["snapshots"]["123456789002"]["order_id"],
+            "123456789001",
+        )
+
+        conflict = results["seller_conflict"]
+        self.assertIsNone(conflict["payload"])
+        self.assertEqual(len(conflict["calls"]), 2)
+        self.assertFalse(any("tradeSnap" in call["url"] for call in conflict["calls"]))
+        self.assertTrue(any("不一致" in alert for alert in conflict["alerts"]))
+
+        wrong_trade = results["wrong_trade"]
+        self.assertEqual(wrong_trade["payload"]["snapshots"], {})
+        snapshot_calls = [call for call in wrong_trade["calls"] if "tradeSnap" in call["url"]]
+        self.assertEqual(len(snapshot_calls), 1)
+        self.assertIn("tradeID=123456789002", snapshot_calls[0]["url"])
+        self.assertNotIn("123456789999", snapshot_calls[0]["url"])
+        self.assertEqual(results["wrong_response"]["payload"]["snapshots"], {})
+        self.assertEqual(results["multi_no_response_url"]["payload"]["snapshots"], {})
+        self.assertEqual(results["generic_item"]["payload"]["snapshots"], {})
+        self.assertEqual(results["neighbor_object"]["payload"]["snapshots"], {})
+        self.assertEqual(results["conflicting_ids"]["payload"]["snapshots"], {})
+
+        wrong_location = results["wrong_location"]
+        self.assertIsNone(wrong_location["payload"])
+        self.assertEqual(wrong_location["calls"], [])
+        self.assertTrue(any("已卖出订单页面" in alert for alert in wrong_location["alerts"]))
+
+        list_conflict = results["list_id_conflict"]
+        self.assertIsNone(list_conflict["payload"])
+        self.assertEqual(len(list_conflict["calls"]), 1)
+        self.assertTrue(any("订单列表订单号" in alert for alert in list_conflict["alerts"]))
+        detail_conflict = results["detail_id_conflict"]
+        self.assertIsNone(detail_conflict["payload"])
+        self.assertEqual(len(detail_conflict["calls"]), 2)
+        self.assertTrue(any("订单详情订单号" in alert for alert in detail_conflict["alerts"]))
+
+
+_BOOKMARKLET_HARNESS = r"""
+const fs = require("fs");
+const vm = require("vm");
+const code = fs.readFileSync(process.argv[2], "utf8");
+const ascii = obj => JSON.stringify(obj).replace(
+  /[^\x00-\x7F]/g,
+  ch => "\\u" + ch.charCodeAt(0).toString(16).padStart(4, "0")
+);
+
+async function run(cfg) {
+  const orderId = cfg.orderId || "123456789001";
+  const subId = cfg.subId || orderId;
+  const calls = [];
+  const alerts = [];
+  let blob = null;
+  class MockURL extends URL {
+    static createObjectURL(x) { blob = x; return "blob:local"; }
+    static revokeObjectURL() {}
+  }
+  const sub = {
+    idStr: subId,
+    quantity: 2,
+    itemInfo: { title: "fixture", skuText: [], itemUrl: cfg.itemUrl || "" }
+  };
+  const order = {
+    id: orderId,
+    payInfo: { actualFee: 100 },
+    subOrders: [sub],
+    buyer: { nick: "BUYER_SENTINEL" }
+  };
+  if (cfg.listSeller) order.seller = { nick: cfg.listSeller };
+  if (cfg.listOrderId !== undefined) order.id = cfg.listOrderId;
+  if (cfg.listOrderInfoId !== undefined) order.orderInfo = { id: cfg.listOrderInfoId };
+  const detail = {
+    mainOrder: {
+      seller: { nick: cfg.detailSeller || "SHOP_A" },
+      payInfo: { actualFee: 100 },
+      subOrders: [sub],
+      orderInfo: [
+        { name: "订单号", value: cfg.detailOrderId || orderId },
+        { name: "付款时间", value: "2026-12-01 10:35" }
+      ],
+      buyer: { address: "ADDRESS_SENTINEL" }
+    },
+    orderBar: { nodes: [{ text: "买家付款", date: "2026-12-01 10:35:00" }] }
+  };
+  const ctx = {
+    location: {
+      origin: "https://qn.taobao.com",
+      pathname: cfg.pathname || "/home.htm/trade-platform/tp/sold"
+    },
+    prompt: () => orderId,
+    alert: x => alerts.push(String(x)),
+    URL: MockURL,
+    URLSearchParams,
+    TextDecoder,
+    Blob,
+    fetch: async (url, options) => {
+      const u = String(url);
+      calls.push({
+        url: u,
+        method: (options && options.method) || "GET",
+        redirect: (options && options.redirect) || "default"
+      });
+      let text = "";
+      let responseUrl;
+      if (u.includes("asyncSold")) {
+        text = ascii({ mainOrders: [order] });
+      } else if (u.includes("orderDetail")) {
+        text = ascii(detail);
+      } else {
+        text = cfg.snapshotHtml || "";
+        if (cfg.responseUrl === "request") responseUrl = u;
+        else if (cfg.responseUrl) responseUrl = cfg.responseUrl;
+      }
+      return { ok: true, url: responseUrl, arrayBuffer: async () => Buffer.from(text) };
+    },
+    document: {
+      createElement: () => ({ click() {}, remove() {} }),
+      body: { appendChild() {} }
+    },
+    setTimeout: () => 0
+  };
+  await vm.runInNewContext(code, ctx, { timeout: 1000 });
+  let payload = null;
+  if (blob) payload = JSON.parse(await blob.text());
+  return { alerts, calls, payload };
+}
+
+(async () => {
+  const snap = '<script>itemSnapDO={"itemId":"111111","shopDetailUrl":"//trade.taobao.com/trade/json/asyncShopDetail.htm?biz_order_id=123456789001"};</script>';
+  const directSnap = '<script>itemSnapDO={"tradeID":"123456789001","itemId":"111111"};</script>';
+  const embedded = JSON.stringify({
+    itemSnapDO: {
+      itemId: "111111",
+      shopDetailUrl: "//trade.taobao.com/trade/json/asyncShopDetail.htm?biz_order_id=123456789001"
+    }
+  });
+  const escapedSnap = "<script>var data = JSON.parse('" +
+    embedded.replace(/\\/g, "\\\\").replace(/'/g, "\\'").replace(/"/g, '\\"') +
+    "');</script>";
+  const out = {};
+  out.valid_single = await run({ listSeller: "SHOP_A", detailSeller: "SHOP_A", snapshotHtml: snap });
+  out.valid_multi = await run({ subId: "123456789002", listSeller: "SHOP_A", detailSeller: "SHOP_A", snapshotHtml: snap, responseUrl: "request" });
+  out.direct_tradeid = await run({ listSeller: "SHOP_A", detailSeller: "SHOP_A", snapshotHtml: directSnap });
+  out.valid_escaped = await run({ listSeller: "SHOP_A", detailSeller: "SHOP_A", snapshotHtml: escapedSnap });
+  out.seller_conflict = await run({ listSeller: "SHOP_A", detailSeller: "SHOP_B", snapshotHtml: snap });
+  out.wrong_trade = await run({
+    subId: "123456789002",
+    listSeller: "SHOP_A",
+    detailSeller: "SHOP_A",
+    itemUrl: "https://trade.taobao.com/trade/detail/tradeSnap.htm?tradeID=123456789999",
+    snapshotHtml: '<script>itemSnapDO={"itemId":"222222"};</script>'
+  });
+  out.wrong_response = await run({
+    subId: "123456789002",
+    listSeller: "SHOP_A",
+    detailSeller: "SHOP_A",
+    snapshotHtml: snap,
+    responseUrl: "https://trade.taobao.com/trade/detail/tradeSnap.htm?tradeID=123456789999&snapShot=true"
+  });
+  out.multi_no_response_url = await run({
+    subId: "123456789002",
+    listSeller: "SHOP_A",
+    detailSeller: "SHOP_A",
+    snapshotHtml: snap
+  });
+  out.generic_item = await run({
+    listSeller: "SHOP_A",
+    detailSeller: "SHOP_A",
+    snapshotHtml: '<script>recommended={"itemId":"333333"};</script>'
+  });
+  out.neighbor_object = await run({
+    subId: "123456789002",
+    listSeller: "SHOP_A",
+    detailSeller: "SHOP_A",
+    snapshotHtml: '<script>itemSnapDO={"tradeID":"123456789999","itemId":"222222"};</script><script>related={"tradeID":"123456789002","itemId":"111111"};</script>'
+  });
+  out.conflicting_ids = await run({
+    listSeller: "SHOP_A",
+    detailSeller: "SHOP_A",
+    snapshotHtml: '<script>itemSnapDO={"tradeID":"123456789001","itemId":"111111","bizOrderId":"123456789999"};</script>'
+  });
+  out.list_id_conflict = await run({
+    listSeller: "SHOP_A",
+    detailSeller: "SHOP_A",
+    snapshotHtml: snap,
+    listOrderInfoId: "123456789999"
+  });
+  out.detail_id_conflict = await run({
+    listSeller: "SHOP_A",
+    detailSeller: "SHOP_A",
+    snapshotHtml: snap,
+    detailOrderId: "123456789999"
+  });
+  out.wrong_location = await run({
+    listSeller: "SHOP_A",
+    detailSeller: "SHOP_A",
+    snapshotHtml: snap,
+    pathname: "/other-qianniu-page"
+  });
+  out.no_list_seller = await run({ detailSeller: "SHOP_A", snapshotHtml: snap });
+  process.stdout.write(JSON.stringify(out));
+})().catch(err => { console.error(err); process.exit(1); });
+"""
+
+
+if __name__ == "__main__":
+    unittest.main()

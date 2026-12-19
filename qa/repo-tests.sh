@@ -59,7 +59,7 @@ run_suite() {
 
 run_suite python "$qa_python" -B -m unittest discover -s tests -v &
 python_pid=$!
-run_suite node "$qa_node" --test tests/test_report_frontend.cjs &
+run_suite node "$qa_node" --test tests/test_report_frontend.cjs tests/test_supplement_ui.cjs &
 node_pid=$!
 rc=0
 wait "$python_pid" || rc=1

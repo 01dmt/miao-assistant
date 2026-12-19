@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 import hmac
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
 import io
 import json
 import logging
@@ -21,7 +22,7 @@ import sys
 import threading
 import time
 from typing import Any, Callable
-from urllib.parse import parse_qs, urlparse, urlsplit
+from urllib.parse import parse_qs, quote, urlparse, urlsplit
 from urllib.request import urlopen
 import uuid
 import webbrowser
@@ -31,8 +32,8 @@ from .collection_lock import (
 )
 from .db import initialize_journal, local_storage_confirmed, read_connection, write_connection
 from . import (
-    ab_test, ai, auth, backup, browser, collector, db, login_recovery, notify, query as mq, review_exclusions,
-    review_product_context, reviews, sysops, tray, updater,
+    ab_test, ai, auth, backup, browser, collector, db, login_recovery, notify, query as mq,
+    review_assets, review_exclusions, review_product_context, reviews, supplements, sysops, tray, updater,
 )
 from .config import ALIMAMA_ROOT, CN, DEFAULT_DB, ROOT
 from .schema import ensure_miao_schema
@@ -54,6 +55,57 @@ _EMPTY_SYNC: dict[str, object] = {
 _ACTIVE_SYNCS: dict[Path, dict[str, object]] = {}
 _INFLIGHT_FETCHES = 0
 RESTART_LEAD_SECONDS = 180
+PREVIEW_BODY_LIMIT = 1024 * 1024
+
+
+def _is_loopback_ip(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    text = value.strip()
+    if not text:
+        return False
+    try:
+        address = ipaddress.ip_address(text.split("%", 1)[0])
+    except ValueError:
+        return False
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    return address.is_loopback
+
+
+def _is_local_host_header(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    text = value.strip()
+    if not text or any(ord(ch) < 32 or ch.isspace() for ch in text):
+        return False
+    try:
+        parsed = urlsplit(f"//{text}")
+        _ = parsed.port
+    except ValueError:
+        return False
+    if parsed.path or parsed.query or parsed.fragment or parsed.username or parsed.password:
+        return False
+    hostname = parsed.hostname
+    if not hostname:
+        return False
+    if hostname.rstrip(".").lower() == "localhost":
+        return True
+    return _is_loopback_ip(hostname)
+
+
+def _local_lookup_allowed(
+    client_address: object, host_header: object, password: str, *, proxied: bool = False,
+) -> bool:
+    """When auth is off, only local loopback callers with a local Host may lookup."""
+    if password:
+        return True
+    if proxied:
+        return False
+    client_host = ""
+    if isinstance(client_address, (tuple, list)) and client_address:
+        client_host = client_address[0]
+    return _is_loopback_ip(client_host) and _is_local_host_header(host_header)
 
 
 def _sync_snapshot(db_path: Path) -> dict[str, object]:
@@ -608,14 +660,43 @@ def make_handler(
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+
+        def _send_file(self, target: Path, content_type: str, download_name: str | None = None,
+                       *, cache: str = "no-store") -> None:
+            size = target.stat().st_size
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(size))
+            self.send_header("Cache-Control", cache)
+            self.send_header("X-Content-Type-Options", "nosniff")
+            if download_name:
+                suffix = Path(download_name).suffix
+                fallback = "download" + (suffix if suffix.isascii() else "")
+                encoded = quote(download_name, safe="")
+                self.send_header(
+                    "Content-Disposition",
+                    f'attachment; filename="{fallback}"; filename*=UTF-8\'\'{encoded}',
+                )
+            self.end_headers()
+            with target.open("rb") as fh:
+                while True:
+                    chunk = fh.read(65536)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
             return False
 
-        def _send_json(self, payload: object, status: int = HTTPStatus.OK, *, compact=False) -> None:
+        def _send_json(
+            self, payload: object, status: int = HTTPStatus.OK, *, compact=False, close: bool = False,
+        ) -> None:
             body = encode_summary(payload) if compact else json.dumps(payload, ensure_ascii=False).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(body)))
+            if close:
+                self.send_header("Connection", "close")
+                self.close_connection = True
             if getattr(getattr(self, "_task_observation", None), "state", None) == "failed":
                 self.send_header("X-Miao-Task-Error-Recorded", "1")
             self.end_headers()
@@ -634,6 +715,49 @@ def make_handler(
             if reject_duplicate_keys:
                 return json.loads(raw, object_pairs_hook=_reject_duplicate_json_keys)
             return json.loads(raw)
+
+        def _lookup_access_allowed(self) -> bool:
+            return _local_lookup_allowed(
+                self.client_address,
+                self.headers.get("Host"),
+                password,
+                proxied=any(
+                    self.headers.get(name)
+                    for name in ("Forwarded", "X-Forwarded-For", "X-Real-IP")
+                ),
+            )
+
+        def _read_preview_json(self):
+            lengths = self.headers.get_all("Content-Length", [])
+            if self.headers.get("Transfer-Encoding") is not None or len(lengths) != 1:
+                raise ValueError("无效的查单预览请求")
+            raw_length = lengths[0].strip()
+            if not raw_length.isascii() or not raw_length.isdecimal():
+                raise ValueError("无效的查单预览请求")
+            length = int(raw_length)
+            if length > PREVIEW_BODY_LIMIT:
+                return None, length
+            if length < 1:
+                raise ValueError("查单预览请求必须为 JSON 对象")
+            raw = self.rfile.read(length)
+            if len(raw) != length:
+                raise ValueError("查单预览请求不完整")
+            try:
+                return json.loads(raw.decode("utf-8")), None
+            except (ValueError, UnicodeDecodeError, RecursionError):
+                raise ValueError("查单预览请求必须为 JSON 对象") from None
+
+        def _drain_preview_body(self, length: int) -> None:
+            remaining = min(length, PREVIEW_BODY_LIMIT * 4)
+            try:
+                self.connection.settimeout(0.25)
+                while remaining > 0:
+                    chunk = self.rfile.read(min(remaining, 65536))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+            except Exception:
+                pass
 
         def _task_control_body(self, parsed):
             if "?" in self.path or parsed.params:
@@ -686,6 +810,30 @@ def make_handler(
             self.end_headers()
             self.wfile.write(body)
 
+        def _send_file(self, target: Path, content_type: str, download_name: str | None = None,
+                       *, cache: str = "no-store") -> None:
+            size = target.stat().st_size
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(size))
+            self.send_header("Cache-Control", cache)
+            self.send_header("X-Content-Type-Options", "nosniff")
+            if download_name:
+                suffix = Path(download_name).suffix
+                fallback = "download" + (suffix if suffix.isascii() else "")
+                encoded = quote(download_name, safe="")
+                self.send_header(
+                    "Content-Disposition",
+                    f'attachment; filename="{fallback}"; filename*=UTF-8\'\'{encoded}',
+                )
+            self.end_headers()
+            with target.open("rb") as fh:
+                while True:
+                    chunk = fh.read(65536)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+
         def _serve_static(self, rel_path: str) -> None:
             target = (web_dir / (rel_path or "index.html")).resolve()
             if not str(target).startswith(str(web_dir.resolve())) or not target.is_file():
@@ -703,12 +851,43 @@ def make_handler(
             self.end_headers()
             self.wfile.write(body)
 
+        def _send_file(self, target: Path, content_type: str, download_name: str | None = None,
+                       *, cache: str = "no-store") -> None:
+            size = target.stat().st_size
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(size))
+            self.send_header("Cache-Control", cache)
+            self.send_header("X-Content-Type-Options", "nosniff")
+            if download_name:
+                suffix = Path(download_name).suffix
+                fallback = "download" + (suffix if suffix.isascii() else "")
+                encoded = quote(download_name, safe="")
+                self.send_header(
+                    "Content-Disposition",
+                    f'attachment; filename="{fallback}"; filename*=UTF-8\'\'{encoded}',
+                )
+            self.end_headers()
+            with target.open("rb") as fh:
+                while True:
+                    chunk = fh.read(65536)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+
         def do_GET(self) -> None:
             if not self._check_basic_auth():
                 return
             parsed = urlparse(self.path)
             path = parsed.path
             qs = parse_qs(parsed.query)
+            if path == "/api/supplements/bookmarklet" and not self._lookup_access_allowed():
+                self._send_json(
+                    {"error": "查单接口仅允许本机访问", "code": "lookup_local_only"},
+                    HTTPStatus.FORBIDDEN,
+                    close=True,
+                )
+                return
             if not path.startswith("/api/"):
                 self._serve_static(path.lstrip("/") or "index.html")
                 return
@@ -747,6 +926,39 @@ def make_handler(
                     except ValueError as exc:
                         self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
                     return
+                if path == "/api/review_assets":
+                    try:
+                        self._send_json(review_assets.list_assets(db_path, {
+                            "product_id": _first(qs, "product_id"),
+                            "style_id": _first(qs, "style_id"),
+                            "display_form_id": _first(qs, "display_form_id"),
+                            "link_id": _first(qs, "link_id"),
+                            "used": _first(qs, "used"),
+                            "copy": _first(qs, "copy"),
+                            "q": _first(qs, "q"),
+                        }))
+                    except ValueError as exc:
+                        self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                    return
+                if path.startswith("/api/review_assets/"):
+                    parts = [part for part in path.split("/") if part]
+                    if len(parts) == 4 and parts[2].isdigit() and parts[3] in ("original", "thumb"):
+                        try:
+                            file_path, mime, download_name = review_assets.asset_file(
+                                db_path, int(parts[2]), parts[3]
+                            )
+                        except review_assets.AssetNotFound as exc:
+                            self._send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
+                            return
+                        want_download = parts[3] == "original" and (
+                            (_first(qs, "download") or "").lower() in ("1", "true", "yes")
+                        )
+                        self._send_file(
+                            file_path, mime,
+                            download_name if want_download else None,
+                            cache="private, max-age=3600" if parts[3] == "thumb" else "no-store",
+                        )
+                        return
                 if path == "/api/update/status":
                     rst = get_restart_status() if get_restart_status is not None else {}
                     if (_first(qs, "check") or "").lower() in ("1", "true", "yes"):
@@ -775,6 +987,22 @@ def make_handler(
                     return
                 if path == "/api/capabilities":
                     self._send_json({"capabilities": collector.list_capabilities()})
+                    return
+                if path == "/api/supplements/bookmarklet":
+                    try:
+                        value = supplements.bookmarklet()
+                    except Exception as exc:
+                        self._send_json(
+                            {
+                                "error": supplements.safe_lookup_error(
+                                    exc, "千牛查单书签暂不可用，请稍后重试",
+                                ),
+                                "code": "lookup_unavailable",
+                            },
+                            HTTPStatus.SERVICE_UNAVAILABLE,
+                        )
+                        return
+                    self._send_json({"bookmarklet": value})
                     return
                 if path == "/api/auth/config":
                     self._send_json({
@@ -1025,6 +1253,8 @@ def make_handler(
                         self._send_csv(fname, cols, rows_csv)
                     elif path == "/api/watched":
                         self._send_json(mq.list_watched_items(conn, shop))
+                    elif path == "/api/supplements":
+                        self._send_json({"items": supplements.list_orders(conn, shop)})
                     elif path == "/api/jobs":
                         hourly_enabled, hourly_source = resolve_builtin_hourly_scheduler()
                         self._send_json({
@@ -1120,6 +1350,14 @@ def make_handler(
             queue_mode = self.headers.get("X-Miao-Queue") == "1"
             self._task_observation = None
             try:
+                if path in ("/api/supplements/lookup", "/api/supplements/preview") \
+                        and not self._lookup_access_allowed():
+                    self._send_json(
+                        {"error": "查单接口仅允许本机访问", "code": "lookup_local_only"},
+                        HTTPStatus.FORBIDDEN,
+                        close=True,
+                    )
+                    return
                 if path.startswith("/api/tasks/"):
                     action = path.removeprefix("/api/tasks/")
                     result = queue.control(action, self._task_control_body(parsed))
@@ -1166,7 +1404,111 @@ def make_handler(
                         fields = reviews.body_fields(body, {"shop", "enabled"})
                         self._send_json(reviews.set_config(db_path, **fields))
                     return
+                if path == "/api/review_assets/import":
+                    try:
+                        length = int(self.headers.get("Content-Length") or "0")
+                    except ValueError:
+                        raise ValueError("无效的 Content-Length") from None
+                    if length <= 0:
+                        raise ValueError("缺少图片内容")
+                    if length > review_assets.MAX_ASSET_BYTES:
+                        self._send_json({"error": "图片过大"}, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+                        return
+                    qs = parse_qs(parsed.query)
+                    result = review_assets.import_asset_stream(
+                        db_path, self.rfile, length, _first(qs, "filename") or "",
+                        product_id=_first(qs, "product_id"),
+                        style_id=_first(qs, "style_id"),
+                        display_form_id=_first(qs, "display_form_id"),
+                        note=_first(qs, "note") or "",
+                    )
+                    self._send_json(result, HTTPStatus.CREATED)
+                    return
+                if path.startswith("/api/review_assets/") and path.endswith("/thumbnail"):
+                    parts = [part for part in path.split("/") if part]
+                    if len(parts) != 4 or not parts[2].isdigit():
+                        self._send_json({"error": "无效的素材缩略图接口"}, HTTPStatus.NOT_FOUND)
+                        return
+                    try:
+                        length = int(self.headers.get("Content-Length") or "0")
+                    except ValueError:
+                        raise ValueError("无效的 Content-Length") from None
+                    if length <= 0:
+                        raise ValueError("缺少缩略图内容")
+                    if length > review_assets.MAX_THUMB_BYTES:
+                        self._send_json({"error": "缩略图过大"}, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+                        return
+                    result = review_assets.store_thumbnail_stream(
+                        db_path, int(parts[2]), self.rfile, length
+                    )
+                    self._send_json(result)
+                    return
+                if path == "/api/supplements/preview":
+                    try:
+                        body, oversize_length = self._read_preview_json()
+                    except ValueError as exc:
+                        self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                        return
+                    if oversize_length is not None:
+                        self._send_json(
+                            {"error": "查单预览请求体不能超过 1MB", "code": "payload_too_large"},
+                            HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                            close=True,
+                        )
+                        self._drain_preview_body(oversize_length)
+                        return
+                    if not isinstance(body, dict):
+                        self._send_json(
+                            {"error": "查单预览请求必须为 JSON 对象"},
+                            HTTPStatus.BAD_REQUEST,
+                        )
+                        return
+                    self._send_json(supplements.preview_order(body))
+                    return
                 body = self._read_json()
+                if path == "/api/review_assets":
+                    action = str(body.get("action") or "").strip()
+                    self._send_json(review_assets.handle_action(db_path, action, body))
+                    return
+                if path == "/api/review_assets/export":
+                    raw_filters = body.get("filters")
+                    filters = raw_filters if isinstance(raw_filters, dict) else {}
+                    raw_template = body.get("template")
+                    template = raw_template if isinstance(raw_template, str) else None
+                    self._send_json(review_assets.export_assets(
+                        db_path, filters, str(body.get("folder") or ""), template,
+                    ))
+                    return
+                if path == "/api/supplements/lookup":
+                    if not isinstance(body, dict):
+                        self._send_json({"error": "查单请求必须为 JSON 对象"}, HTTPStatus.BAD_REQUEST)
+                        return
+                    self._send_json(supplements.lookup_order(db_path, body))
+                    return
+                if path == "/api/supplements":
+                    if not isinstance(body, dict):
+                        self._send_json({"error": "补单请求必须为 JSON 对象"}, HTTPStatus.BAD_REQUEST)
+                        return
+                    action = str(body.get("action") or "").strip()
+                    if action == "add":
+                        target_shop = supplements.add_order(db_path, body)["shop"]
+                    elif action == "add_group":
+                        target_shop = supplements.add_group(db_path, body)["shop"]
+                    elif action == "append_group":
+                        target_shop = supplements.append_group(db_path, body)["shop"]
+                    elif action == "remove":
+                        target_shop = supplements.remove_order(db_path, body)
+                    elif action == "set_channel":
+                        target_shop = supplements.set_channel(db_path, body)["shop"]
+                    else:
+                        self._send_json(
+                            {"error": "action 仅支持 add / add_group / append_group / remove / set_channel"},
+                            HTTPStatus.BAD_REQUEST,
+                        )
+                        return
+                    with sq_ro(db_path) as conn:
+                        self._send_json({"items": supplements.list_orders(conn, target_shop)})
+                    return
                 if path == "/api/watched":
                     action = str(body.get("action") or "").strip()
                     shop = str(body.get("shop") or "").strip() or None
@@ -1486,6 +1828,8 @@ def make_handler(
                     self._send_json({"error": f"未知接口：{path}"}, HTTPStatus.NOT_FOUND)
             except QueueError as exc:
                 self._send_json(queue.error_payload(exc), exc.status)
+            except review_assets.AssetNotFound as exc:
+                self._send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
             except reviews.ReviewNotFound as exc:
                 self._send_json({"error": str(exc)}, HTTPStatus.NOT_FOUND)
             except reviews.BindingRequired as exc:
@@ -1498,10 +1842,55 @@ def make_handler(
                 self._send_json({"code": exc.code, "error": str(exc)}, HTTPStatus.CONFLICT)
             except CollectionBusy as exc:
                 self._send_json({"error": str(exc), "code": "collection_busy"}, HTTPStatus.CONFLICT)
+            except supplements.LookupShopMismatch as exc:
+                self._send_json(
+                    {
+                        "error": supplements.safe_lookup_error(exc, "订单与店铺不匹配"),
+                        "code": "shop_order_mismatch",
+                    },
+                    HTTPStatus.CONFLICT,
+                )
+            except supplements.LookupUnavailable as exc:
+                self._send_json(
+                    {"error": str(exc), "code": "lookup_unavailable"},
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                )
+            except RuntimeError as exc:
+                if path in ("/api/supplements/lookup", "/api/supplements/preview"):
+                    self._send_json(
+                        {
+                            "error": supplements.safe_lookup_error(exc, "千牛订单查询暂不可用，请稍后重试"),
+                            "code": "lookup_unavailable",
+                        },
+                        HTTPStatus.SERVICE_UNAVAILABLE,
+                    )
+                else:
+                    self._send_json({"error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
             except ValueError as exc:
-                self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                if path in ("/api/supplements/lookup", "/api/supplements/preview"):
+                    if supplements.is_order_identity_error(exc):
+                        self._send_json(
+                            {
+                                "error": supplements.safe_lookup_error(exc, "订单与店铺身份不一致"),
+                                "code": "shop_order_mismatch",
+                            },
+                            HTTPStatus.CONFLICT,
+                        )
+                    else:
+                        self._send_json(
+                            {"error": supplements.safe_lookup_error(exc, "查单参数无效")},
+                            HTTPStatus.BAD_REQUEST,
+                        )
+                else:
+                    self._send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
             except Exception as exc:
-                self._send_json({"error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                if path in ("/api/supplements/lookup", "/api/supplements/preview"):
+                    self._send_json(
+                        {"error": "千牛订单查询失败，请稍后重试", "code": "lookup_unavailable"},
+                        HTTPStatus.SERVICE_UNAVAILABLE,
+                    )
+                else:
+                    self._send_json({"error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
     return MiaoHandler
 

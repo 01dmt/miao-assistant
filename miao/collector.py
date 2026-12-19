@@ -930,18 +930,22 @@ def watch_add(
     iid = item_id.strip()
     if not iid.isascii() or not iid.isdigit():
         raise ValueError(f"商品 ID 必须为纯数字：{item_id}")
+    explicit_shop = shop.strip() if isinstance(shop, str) else ""
     active_shop = _collection_shop(db_path, shop) if verify_live else _infer_shop(db_path, shop)
     now = datetime.now(CN).isoformat(timespec="seconds")
     title = ""
     pict_url = ""
     verified_by = "local_catalog"
+    catalog_hit = False
 
     with write_connection(db_path) as conn:
         ensure_miao_schema(conn)
         try:
             r = conn.execute("SELECT title FROM latest_qn_catalog WHERE shop=? AND item_id=?", (active_shop, iid)).fetchone()
-            if r and r[0]:
-                title = str(r[0])
+            if r is not None:
+                catalog_hit = True
+                if r[0]:
+                    title = str(r[0])
         except sqlite3.OperationalError:
             pass
         try:
@@ -951,7 +955,12 @@ def watch_add(
         except sqlite3.OperationalError:
             pass
 
-    if verify_live and (not title or not pict_url):
+    # A caller that explicitly names the shop may add an item already present in
+    # that same shop's trusted local catalog without touching the online bridge.
+    # Keep the normal shop/binding resolution above intact so this cannot bypass
+    # a configured tenant boundary or read another shop's catalog row.
+    offline_catalog = bool(verify_live and explicit_shop and active_shop == explicit_shop and catalog_hit)
+    if verify_live and not offline_catalog and (not title or not pict_url):
         try:
             found = _verify_item_via_sycm(db_path, iid)
         except Exception as exc:
@@ -966,7 +975,7 @@ def watch_add(
             if found["pict_url"]:
                 pict_url = found["pict_url"]
             verified_by = "sycm_live_api"
-    elif not title:
+    elif not title and not offline_catalog:
         raise ValueError(f"本地商品主档中未找到商品 ID：{iid}")
 
     _collection.session.verify(check_remote=True)

@@ -1451,7 +1451,9 @@ def _daily_summary(conn: sqlite3.Connection, shop: str, target_date: str) -> _Me
     for link, metrics in details[:5]:
         label = link.get("alias") or str(link.get("title") or link.get("item_id"))[:12]
         buyers, visitors = metrics.get("pay_buyers"), metrics.get("uv")
-        cvr = buyers / visitors if buyers is not None and visitors else None
+        cvr = buyers / visitors if (
+            buyers is not None and visitors is not None and buyers >= 0 and visitors > 0
+        ) else None
         item_paid = calculate_paid_metrics(metrics)
         channels = [
             f"{name}{_money(metrics[f'{key}_spend'])}"

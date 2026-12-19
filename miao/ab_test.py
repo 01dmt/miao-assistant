@@ -18,6 +18,7 @@ import uuid
 
 from .db import write_connection
 from . import _base_query as _bq
+from . import query as mq
 from .config import CN
 from .report_metrics import calculate_paid_metrics, round_roi
 from .schema import ensure_miao_schema
@@ -402,7 +403,7 @@ def _extract_item_hourly_rows(
 ) -> dict[int, dict[str, Any]]:
     """Return {hour_int: row_dict} (non-missing rows only) for item_id on day_str."""
     if day_str not in hourly_cache:
-        hourly_cache[day_str] = _bq.get_hourly_live(
+        hourly_cache[day_str] = mq.get_hourly_live(
             conn, shop, day_str, all_snapshots=False, max_delay_minutes=20
         )
     data = hourly_cache[day_str]
@@ -512,6 +513,7 @@ def _compute_window_stats(
     ]
     sums: dict[str, float] = {}
     has_key: set[str] = set()
+    unknown_keys: set[str] = set()
     covered_hours = 0
     segment_notes: list[str] = []
 
@@ -558,16 +560,22 @@ def _compute_window_stats(
             else:
                 sv = start_cum.get(k)
                 if sv is None:
-                    # If the channel/metric wasn't active at start_h but appeared by end_h, treat start as 0
-                    # only when the snapshot itself existed (which it did, since start_h is in day_rows).
-                    # For ad channels that weren't running at start_h, cumulative at start_h is 0.
-                    sv = 0.0
+                    channel = k.split("_", 1)[0]
+                    if channel in _AD_CHANNELS and start_cum.get(f"{channel}_active") is False:
+                        # An explicitly inactive ad channel had zero cumulative spend at start_h.
+                        sv = 0.0
+                    else:
+                        # A null start value (missing source or over-deducted supplement)
+                        # cannot be treated as zero in the cumulative difference.
+                        unknown_keys.add(k)
+                        continue
             sums[k] = sums.get(k, 0.0) + (float(ev) - float(sv))
             has_key.add(k)
 
     metrics = _empty_metrics_dict()
     for k in has_key:
-        metrics[k] = sums[k]
+        if k not in unknown_keys:
+            metrics[k] = sums[k]
     _finalize_derived_metrics(metrics)
 
     per_hour = _compute_per_hour_metrics(metrics, covered_hours)
@@ -1022,8 +1030,6 @@ def get_item_overview_curve(
     test_id: str | None = None,
 ) -> dict[str, Any]:
     """Return single-link overview KPIs + recent curve in either 'live' (hourly) or 'daily' granularity."""
-    from . import query as mq
-
     active_shop = _resolve_shop(conn, shop)
     iid = str(item_id or "").strip()
     if not iid:
@@ -1037,7 +1043,9 @@ def get_item_overview_curve(
 
     if gran == "live":
         hourly_cache: dict[str, dict[str, Any]] = {}
-        probe = _bq.get_hourly_live(conn, active_shop, report_date or None, all_snapshots=False, max_delay_minutes=20)
+        probe = mq.get_hourly_live(
+            conn, active_shop, report_date or None, all_snapshots=False, max_delay_minutes=20
+        )
         avail_dates = probe.get("available_dates") or []
         target_date = probe.get("report_date") or ""
         if target_date:

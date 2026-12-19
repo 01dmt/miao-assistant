@@ -404,11 +404,46 @@ ALTER TABLE watched_reviews ADD COLUMN is_default INTEGER NOT NULL DEFAULT 0 CHE
 CREATE INDEX IF NOT EXISTS watched_reviews_default ON watched_reviews(shop, is_default) WHERE is_default=1;
 """
 
+SUPPLEMENTS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS supplement_orders (
+    shop TEXT NOT NULL CHECK(length(trim(shop)) > 0),
+    item_id TEXT NOT NULL CHECK(length(trim(item_id)) > 0),
+    order_id TEXT NOT NULL CHECK(length(trim(order_id)) > 0),
+    paid_at TEXT NOT NULL CHECK(
+        paid_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]'
+    ),
+    amount NUMERIC NOT NULL CHECK(amount >= 0),
+    units INTEGER NOT NULL CHECK(units > 0),
+    buyers INTEGER NOT NULL CHECK(buyers IN (0, 1)),
+    uv INTEGER NOT NULL CHECK(uv IN (0, 1)),
+    channel TEXT NOT NULL DEFAULT 'none' CHECK(channel IN ('none', 'ztc', 'search')),
+    group_id TEXT CHECK(group_id IS NULL OR length(trim(group_id)) > 0),
+    PRIMARY KEY(shop, item_id, order_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS supplement_orders_shop_paid_at
+    ON supplement_orders(shop, paid_at);
+
+"""
+
+SUPPLEMENT_CHANNEL_MIGRATION = """
+ALTER TABLE supplement_orders ADD COLUMN channel TEXT NOT NULL DEFAULT 'none'
+    CHECK(channel IN ('none', 'ztc', 'search'));
+CREATE INDEX IF NOT EXISTS supplement_orders_shop_paid_at
+    ON supplement_orders(shop, paid_at);
+"""
+
+SUPPLEMENT_GROUP_MIGRATION = """
+ALTER TABLE supplement_orders ADD COLUMN group_id TEXT
+    CHECK(group_id IS NULL OR length(trim(group_id)) > 0);
+CREATE INDEX IF NOT EXISTS supplement_orders_group_id
+    ON supplement_orders(group_id) WHERE group_id IS NOT NULL;
+"""
+
 # 评价管理按店铺独立的订单号排除名单。订单号是字符串（保留前导零），由服务层按
 # 1..32 位 ASCII 数字校验；这里再做一层 CHECK 兜底。主键 (shop, order_id) 同时
 # 覆盖「本店名单是否为空」和「本店是否包含某订单号」两种索引查找。
-# 表只新增、不改旧数据；保持 SCHEMA_VERSION=7，由 ensure_miao_schema 幂等补建，
-# 旧 v7 库无需升版本也能在启动时自动获得此表。
+# 表只新增、不改旧数据；由 ensure_miao_schema 幂等补建，
+# 已有 v8 库无需升版本也能在启动时自动获得此表。
 REVIEW_EXCLUSIONS_SCHEMA = """
 CREATE TABLE IF NOT EXISTS review_order_exclusions (
     shop TEXT NOT NULL,
@@ -419,8 +454,8 @@ CREATE TABLE IF NOT EXISTS review_order_exclusions (
 """
 
 # 评价管理按店铺 + 关注商品保存运营手工补充的优缺点，供 AI 理解商品语境。
-# 只新增、不改旧数据；保持 SCHEMA_VERSION=7，由 ensure_miao_schema 幂等补建，
-# 旧 v7 库无需升版本也能在启动时自动获得此表。没有记录视为优缺点均为空。
+# 只新增、不改旧数据；由 ensure_miao_schema 幂等补建，
+# 已有 v8 库无需升版本也能在启动时自动获得此表。没有记录视为优缺点均为空。
 REVIEW_PRODUCT_CONTEXT_SCHEMA = """
 CREATE TABLE IF NOT EXISTS review_product_context (
     shop TEXT,
@@ -431,7 +466,81 @@ CREATE TABLE IF NOT EXISTS review_product_context (
 );
 """
 
-SCHEMA_VERSION = 7
+REVIEW_ASSET_SCHEMA = """
+CREATE TABLE IF NOT EXISTS review_products (
+    product_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    short_name TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS review_products_name ON review_products(name);
+
+CREATE TABLE IF NOT EXISTS review_styles (
+    style_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    product_id INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(product_id, name)
+);
+CREATE INDEX IF NOT EXISTS review_styles_product ON review_styles(product_id);
+
+CREATE TABLE IF NOT EXISTS review_display_forms (
+    form_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS review_assets (
+    asset_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    product_id INTEGER,
+    style_id INTEGER,
+    form_id INTEGER,
+    copy_text TEXT NOT NULL DEFAULT '',
+    note TEXT NOT NULL DEFAULT '',
+    used_manual INTEGER NOT NULL DEFAULT 0 CHECK(used_manual IN (0, 1)),
+    original_name TEXT NOT NULL DEFAULT '',
+    original_file TEXT NOT NULL,
+    thumb_file TEXT NOT NULL DEFAULT '',
+    mime_type TEXT NOT NULL DEFAULT '',
+    file_size INTEGER NOT NULL DEFAULT 0,
+    imported_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS review_assets_product ON review_assets(product_id);
+CREATE INDEX IF NOT EXISTS review_assets_form ON review_assets(form_id);
+
+CREATE TABLE IF NOT EXISTS review_links (
+    link_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    code TEXT NOT NULL UNIQUE,
+    platform TEXT NOT NULL DEFAULT '',
+    product_id INTEGER,
+    url TEXT NOT NULL DEFAULT '',
+    copy_text TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS review_asset_links (
+    asset_id INTEGER NOT NULL,
+    link_id INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(asset_id, link_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS review_asset_links_link ON review_asset_links(link_id);
+"""
+
+SCHEMA_VERSION = 8
+
+
+def _seed_review_display_forms(conn: sqlite3.Connection) -> None:
+    now = datetime.now(CN).isoformat(timespec="seconds")
+    conn.executemany(
+        "INSERT OR IGNORE INTO review_display_forms(name, sort_order, created_at) VALUES(?, ?, ?)",
+        [("平铺", 0, now), ("模特", 1, now), ("场景", 2, now), ("其他", 3, now)],
+    )
 
 
 def _mark_default_reviews(conn: sqlite3.Connection) -> None:
@@ -536,6 +645,23 @@ def _ensure_review_product_context(conn: sqlite3.Connection) -> None:
     _run_schema(conn, REVIEW_PRODUCT_CONTEXT_SCHEMA)
 
 
+def _migrate_supplement_channel(conn: sqlite3.Connection) -> None:
+    """Add the channel column to an existing supplement table without touching rows."""
+    if "channel" not in _columns(conn, "supplement_orders"):
+        _run_schema(conn, SUPPLEMENT_CHANNEL_MIGRATION)
+
+
+def _migrate_supplement_group(conn: sqlite3.Connection) -> None:
+    """Add the nullable group_id column to an existing supplement table."""
+    if "group_id" not in _columns(conn, "supplement_orders"):
+        _run_schema(conn, SUPPLEMENT_GROUP_MIGRATION)
+        return
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS supplement_orders_group_id"
+        " ON supplement_orders(group_id) WHERE group_id IS NOT NULL"
+    )
+
+
 def _ensure_device_state(conn: sqlite3.Connection) -> None:
     """Assign legacy browser evidence to one OS, never clone it to other devices."""
     from . import auth
@@ -592,8 +718,13 @@ def ensure_miao_schema(conn: sqlite3.Connection) -> None:
         exclusions_missing = not _table_exists(conn, "review_order_exclusions")
         device_missing = "platform" not in _columns(conn, "review_shop_bindings")
         product_context_missing = not _table_exists(conn, "review_product_context")
-        if missing or device_missing or review_missing or exclusions_missing or product_context_missing:
+        asset_missing = not _columns(conn, "review_assets")
+        if (missing or device_missing or review_missing or exclusions_missing or product_context_missing
+                or asset_missing or not {"group_id","channel"} <= _columns(conn, "supplement_orders")):
             with immediate_transaction(conn):
+                _run_schema(conn, SUPPLEMENTS_SCHEMA)
+                _migrate_supplement_channel(conn)
+                _migrate_supplement_group(conn)
                 _ensure_review_columns(conn)
                 _ensure_device_state(conn)
                 if exclusions_missing:
@@ -602,6 +733,9 @@ def ensure_miao_schema(conn: sqlite3.Connection) -> None:
                     _ensure_review_product_context(conn)
                 if "is_default" in review_missing:
                     _mark_default_reviews(conn)
+                if asset_missing:
+                    _run_schema(conn, REVIEW_ASSET_SCHEMA)
+                    _seed_review_display_forms(conn)
         return
     with immediate_transaction(conn):
         version = conn.execute("PRAGMA user_version").fetchone()[0]
@@ -637,7 +771,17 @@ def ensure_miao_schema(conn: sqlite3.Connection) -> None:
         # 从旧版逐级升级时，v5 迁移已经使用最新模板标记过正文。
         if version == 6:
             _mark_default_reviews(conn)
-        conn.execute("PRAGMA user_version=7")
+        _run_schema(conn, SUPPLEMENTS_SCHEMA)
+        _migrate_supplement_channel(conn)
+        _migrate_supplement_group(conn)
+        if version < 7:
+            conn.execute("PRAGMA user_version=7")
+            version = 7
+        if version == 7:
+            _ensure_review_columns(conn)
+            _run_schema(conn, REVIEW_ASSET_SCHEMA)
+            _seed_review_display_forms(conn)
+            conn.execute("PRAGMA user_version=8")
         _ensure_review_exclusions(conn)
         _ensure_review_product_context(conn)
         _ensure_device_state(conn)

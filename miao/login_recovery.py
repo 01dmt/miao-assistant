@@ -288,3 +288,4 @@ def check_completed(path, diagnostics, *, retry=True):
         with write_connection(path) as conn:
             conn.execute("BEGIN IMMEDIATE")
             reviews._set_pause(conn, row["shop"], None, None)
+
