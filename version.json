@@ -1,11 +1,11 @@
 {
-  "version": "1.0.43",
-  "released_at": "2026-12-18",
-  "notes": "支持万相台、生意参谋、千牛、淘宝官网共用登录，按系统保存检测记录，登录失效暂停队列并尝试恢复。新增评价双源采集、订单排除和商品优劣势。Windows 绿色版更新后请在实际取数的浏览器中重新加载取数桥至 0.10.3，再到「账号与连接」一键检测。",
+  "version": "1.0.44",
+  "released_at": "2026-12-21",
+  "notes": "新增多店授权、独立个人账号与竞品变化监控，简化账号与连接页面。支持补单和买家秀素材库，修复实时 SKU 超过 10 条时取数不全。数据库自动升级至 v8，请先备份。更新后请在采集浏览器中重新加载取数桥 0.10.9。",
   "repo": "01dmt/miao-assistant",
   "branch": "main",
-  "components_rev": "2026-12-18-1",
-  "components_zip_url": "https://github.com/01dmt/miao-assistant/releases/download/v1.0.43/miao-components-v1.0.43.zip",
+  "components_rev": "2026-12-21-1",
+  "components_zip_url": "https://github.com/01dmt/miao-assistant/releases/download/v1.0.44/miao-components-v1.0.44.zip",
   "mirrors": [
     "https://ghfast.top/",
     "https://gh-proxy.com/"

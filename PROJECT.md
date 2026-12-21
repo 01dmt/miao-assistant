@@ -8,9 +8,9 @@
   - 广告成交统一区分万相台「直接成交笔数 (`alipayDirNum`)」与总归因成交，搜索渠道默认聚焦「手淘搜索-商品及其他」。
 - **技术栈**：核心查询、采集调度、本地 Web 服务均使用 Python 标准库 + SQLite（零重型依赖），MCP 服务复用同一套语义查询层 `miao/query.py`。
 
-## 当前基线（截至 v1.0.43）
+## 当前基线（截至 v1.0.44）
 
-- 当前版本为 `1.0.43`。更新器读取 `main` 的 `version.json`。若包含新版组件，先上传对应版本的组件包并验证下载，再推送版本号。发布脚本不会自动创建 Git 标签。
+- 当前版本为 `1.0.44`。更新器读取 `main` 的 `version.json`。若包含新版组件，先上传对应版本的组件包并验证下载，再推送版本号。发布脚本不会自动创建 Git 标签。
 - **数据库**：`miao/schema.py` 的 `SCHEMA_VERSION = 8`，服务启动时自动迁移。
 - **生产库保持 `delete` 模式，不强开 WAL**：Unraid NAS 的 `/mnt/user/appdata` 位于 `fuse.shfs`，容器内 SQLite 为 `3.46.1`，既不满足「数据库与全部读写进程同机本地文件系统」，也不满足 WAL-reset 修复版本要求，因此 NAS 上不设 `MIAO_SQLITE_LOCAL_STORAGE`、不切 WAL（见下方「SQLite 与采集账号绑定」）。
 - **Mac 测试端 LaunchAgent**：`~/Library/LaunchAgents/com.miao.assistant.server.plist` 必须同时设置 `MIAO_ENABLE_HOURLY_SCHEDULER=0`、`MIAO_ENABLE_DAILY_SCHEDULER=0`、`MIAO_ENABLE_BACKUP=0`；另外 `sys.platform == "darwin"` 时评价自动调度（`MIAO_ENABLE_REVIEW_SCHEDULER`）强制关闭，防止与 NAS 生产端重复采集与重复通知。
