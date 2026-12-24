@@ -871,6 +871,32 @@ def prepare_dedicated_profile(
         pass
 
 
+def _is_linux_container_or_root() -> bool:
+    """Return True on Linux when running as root or inside a container (needs --no-sandbox / --disable-dev-shm-usage)."""
+    if not sys.platform.startswith("linux"):
+        return False
+    if os.environ.get("MIAO_CHROME_NO_SANDBOX", "").strip() == "1":
+        return True
+    try:
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            return True
+    except OSError:
+        pass
+    try:
+        if Path("/.dockerenv").exists():
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def _has_linux_display() -> bool:
+    """Return True when a GUI display is available (always True on macOS/Windows)."""
+    if not sys.platform.startswith("linux"):
+        return True
+    return bool((os.environ.get("DISPLAY") or "").strip() or (os.environ.get("WAYLAND_DISPLAY") or "").strip())
+
+
 def build_launch_args(
     binary_path: str,
     profile_dir: Path,
@@ -938,6 +964,14 @@ def build_launch_args(
         # 会导致 Chrome for Testing 的 Cookies 无法落盘或跨模式解密失败；
         # 统一使用 mock keychain 确保可见登录窗与后台无头模式共享同一加密密钥。
         args.append("--use-mock-keychain")
+    if sys.platform.startswith("linux"):
+        if browser_id == "cft":
+            # Linux 无桌面 / Docker 环境通常没有 GNOME Keyring / KWallet，
+            # 统一使用 basic password store 确保 Cookies 稳定加密落盘与跨模式读取。
+            args.append("--password-store=basic")
+        if _is_linux_container_or_root():
+            args.append("--no-sandbox")
+            args.append("--disable-dev-shm-usage")
     if browser_id == "cft" and load_extension_dir:
         ext_path = Path(load_extension_dir)
         if ext_path.exists():
@@ -2436,6 +2470,15 @@ class ManagedBrowserManager:
     @session_operation(method=True)
     def open_setup_or_login(self, db_path: Path = DEFAULT_DB, *, force_setup: bool = False) -> dict[str, Any]:
         """Show the dedicated browser window for first-time extension setup or Taobao/SYCM QR login."""
+        if sys.platform.startswith("linux") and not _has_linux_display():
+            return {
+                "ok": False,
+                "error": (
+                    "当前 Linux 环境无图形桌面（未检测到 DISPLAY/WAYLAND_DISPLAY），"
+                    "无法直接弹出本地登录窗；请在带桌面环境或按需启动网页浏览器（4321 端口）完成登录后再切回无感后台"
+                ),
+                "status": self.get_status(db_path),
+            }
         cfg = self._config(db_path)
         profile_dir = self._profile_dir(db_path)
         bid, _ = self._resolve_binary(cfg, db_path=db_path)
@@ -3174,6 +3217,7 @@ class ManagedBrowserManager:
             return {
                 "role": self.role,
                 "platform": _platform_name(),
+                "has_display": _has_linux_display(),
                 "supported": bool(binary) if self.role == "buyer" else is_supported(self.role, db_path=db_path),
                 "config": cfg,
                 "detected_browsers": detected,

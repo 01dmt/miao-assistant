@@ -1,5 +1,35 @@
 services:
+  miao-assistant:
+    build:
+      context: ./miao-assistant
+      dockerfile: Dockerfile
+    image: miao-assistant:local
+    container_name: miao-assistant
+    restart: unless-stopped
+    shm_size: "1gb"
+    ports:
+      - "4320:4320" # 喵助理 Web 看板（内置 CfT 无头浏览器按需唤醒，闲置 0 进程）
+    environment:
+      - TZ=Asia/Shanghai
+      - MIAO_HOST=0.0.0.0
+      - MIAO_PORT=4320
+      - MIAO_ALIMAMA_ROOT=/app/alimama
+      - MIAO_SYCM_ROOT=/app/sycm-cli
+      - MIAO_ENABLE_HOURLY_SCHEDULER=1
+      - MIAO_CHROME_NO_SANDBOX=1
+      # 如需加访问密码，取消下方注释并修改密码：
+      # - MIAO_PASSWORD=your-password
+    volumes:
+      - ./miao-assistant:/app/miao-assistant
+      - ./alimama:/app/alimama
+      - ./sycm-cli:/app/sycm-cli
+
+  # 可选：仅首次扫码或遇到验证码需要网页桌面登录时按需启动：
+  #   docker compose --profile vnc up -d miao-chromium
+  # 登录完成保存快照后即可停止释放内存：
+  #   docker compose stop miao-chromium
   miao-chromium:
+    profiles: ["vnc"]
     image: lscr.io/linuxserver/chrome:latest
     container_name: miao-chromium
     restart: unless-stopped
@@ -18,30 +48,5 @@ services:
       - ./chromium-config:/config
       - ./alimama/extension/unpacked:/extensions/taobao-bridge:ro
     ports:
-      - "4320:4320" # 喵助理 Web 看板
       - "4321:3001" # 网页版 Chrome (Selkies HTTPS，打开 https://NAS_IP:4321/)
       - "4322:3000" # 网页版 Chrome HTTP 备用端口
-
-  miao-assistant:
-    build:
-      context: ./miao-assistant
-      dockerfile: Dockerfile
-    image: miao-assistant:local
-    container_name: miao-assistant
-    restart: unless-stopped
-    network_mode: "service:miao-chromium"
-    depends_on:
-      - miao-chromium
-    environment:
-      - TZ=Asia/Shanghai
-      - MIAO_HOST=0.0.0.0
-      - MIAO_PORT=4320
-      - MIAO_ALIMAMA_ROOT=/app/alimama
-      - MIAO_SYCM_ROOT=/app/sycm-cli
-      - MIAO_ENABLE_HOURLY_SCHEDULER=1
-      # 如需加访问密码，取消下方注释并修改密码：
-      # - MIAO_PASSWORD=your-password
-    volumes:
-      - ./miao-assistant:/app/miao-assistant
-      - ./alimama:/app/alimama
-      - ./sycm-cli:/app/sycm-cli
