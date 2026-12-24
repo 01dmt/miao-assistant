@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 from miao import competitors, schema, server
 from miao.config import CN
@@ -71,7 +72,9 @@ class FakeSource:
         return item_id, f"https://item.taobao.com/item.htm?id={item_id}"
 
     def fetch_competitor(self, canonical_url, *, buyer_instance,
-                         expected_buyer_fingerprint):
+                         expected_buyer_fingerprint, rendered=False, had_five_portraits=False):
+        self.had_five = had_five_portraits
+        self.last_rendered = rendered
         self.fetch_calls.append((canonical_url, buyer_instance, expected_buyer_fingerprint))
         if self.block:
             self.fetched.set()
@@ -303,15 +306,15 @@ CREATE TABLE competitor_config (
             service.fetch_token(ITEM)
         self.assertEqual(ctx.exception.code, "buyer_identity_required")
         self.assertEqual(ctx.exception.status, 409)
-        # Rebinding creates a new identity and hides every unbound legacy row.
+        # Rebinding creates a new identity while preserving item-scoped snapshot history.
         service.save_config({"buyer_instance": "buyer-1"})
         payload = service.list_competitors(ITEM)
         row = payload["items"][0]
-        self.assertIsNone(row["latest"])
+        self.assertEqual(row["latest"]["title"], "旧快照")
         self.assertIsNone(row["last_checked_at"])
         self.assertIsNone(row["last_success_at"])
         self.assertIsNone(row["last_error"])
-        self.assertEqual(payload["history"], [])
+        self.assertEqual(len(payload["history"]), 1)
         with read_connection(self.path) as conn:
             self.assertEqual(conn.execute(
                 "SELECT COUNT(*) FROM competitor_snapshots WHERE item_id=? AND buyer_fingerprint=''",
@@ -414,7 +417,7 @@ class ServiceTests(CompetitorBase):
             "skus": self.source.result["skus"],
             "missing": ["main_video_url"],
             "detail_images": None,
-            "changes": {"baseline_at": None, "events": [], "unavailable": [], "detail_status": "unavailable"},
+            "changes": {"baseline_at": None, "events": [], "unavailable": [], "detail_status": "not_requested"},
         })
         self.assertEqual(item["history"], [row["latest"]])
         self.assertEqual(row["history"], [row["latest"]])
@@ -518,12 +521,100 @@ class ServiceTests(CompetitorBase):
             conn.execute("ALTER TABLE competitor_snapshots DROP COLUMN changes_json")
             schema.ensure_miao_schema(conn)
             schema.ensure_miao_schema(conn)
-        self.assertEqual(self.service.list_competitors(ITEM)["history"][0]["changes"],
+        # History is independent of buyer account: all 3 snapshots remain visible across buyer switches.
+        history = self.service.list_competitors(ITEM)["history"]
+        self.assertEqual(len(history), 3)
+        self.assertEqual(history[0]["changes"],
                          {"baseline_at": None, "events": [], "unavailable": []})
         self.configure("buyer-1")
-        changes = self.service.list_competitors(ITEM)["history"][0]["changes"]
-        self.assertEqual(changes["baseline_at"], start)
-        self.assertEqual([(e["kind"], e["to_position"]) for e in changes["events"]], [("added", 1)])
+        history_after = self.service.list_competitors(ITEM)["history"]
+        self.assertEqual(len(history_after), 3)
+        self.assertEqual(history_after[1]["changes"]["baseline_at"], start)
+        self.assertEqual([(e["kind"], e["to_position"]) for e in history_after[1]["changes"]["events"]], [("added", 1)])
+
+    def test_capture_reopens_once_only_before_writes_and_never_repeats_fetch(self):
+        self.save({"url": RAW})
+        self.configure()
+        token = self.service.fetch_token(ITEM)
+        failure = competitors.sqlite3.OperationalError("disk I/O error")
+        attempts = iter([True, False])
+        def begin_transaction(conn):
+            if next(attempts):
+                raise failure
+            return immediate_transaction(conn)
+
+        with patch.object(competitors.sys, "platform", "darwin"), \
+                patch.object(competitors, "immediate_transaction",
+                             side_effect=begin_transaction) as begin:
+            self.assertTrue(self.service.execute_fetch(token)["ok"])
+            self.assertEqual(begin.call_count, 2)
+        self.assertEqual(len(self.source.fetch_calls), 1)
+        with patch.object(competitors.sys, "platform", "darwin"), \
+                patch.object(competitors, "compare_snapshots", side_effect=failure) as compare:
+            with self.assertRaises(competitors.sqlite3.OperationalError):
+                self.service.execute_fetch(token)
+            self.assertEqual(compare.call_count, 1)
+        self.assertEqual(len(self.snapshot_rows()), 1)
+
+    def test_view_does_not_count_removed_captures_as_success(self):
+        self.save({"url": RAW})
+        self.configure("buyer-1")
+        first = self.service.execute_fetch(self.service.fetch_token(ITEM))
+        self.configure("buyer-2")
+        with write_connection(self.path) as conn:
+            conn.execute("UPDATE competitor_states SET last_success_at=? WHERE item_id=?",
+                         ("2026-01-02T10:33:39+08:00", ITEM))
+        self.assertIsNone(self.service.list_competitors(ITEM)["items"][0]["last_success_at"])
+        self.configure("buyer-1")
+        view = self.service.list_competitors(ITEM)["items"][0]
+        self.assertEqual(view["last_success_at"], first["captured_at"])
+        with read_connection(self.path) as conn:
+            self.assertEqual(conn.execute(
+                "SELECT last_success_at FROM competitor_states WHERE item_id=?",
+                (ITEM,)).fetchone()[0], "2026-01-02T10:33:39+08:00")
+
+    def test_five_to_three_rejects_capture_and_preserves_success(self):
+        self.save({"url": RAW})
+        self.configure()
+        portraits = [f"https://img.example/{n}.jpg" for n in range(5)]
+        self.source.result.update(main_images_3x4=portraits[:3], missing=[])
+        self.assertTrue(self.service.execute_fetch(self.service.fetch_token(ITEM))["ok"])
+        self.assertFalse(self.source.had_five)
+        self.clock.advance(minutes=1)
+        self.source.result.update(main_images_3x4=portraits)
+        before = self.service.execute_fetch(self.service.fetch_token(ITEM))
+        self.clock.advance(minutes=1)
+        self.source.result.update(main_images_3x4=portraits[:3], title="不应记录的变化")
+        result = self.service.execute_fetch(self.service.fetch_token(ITEM))
+        self.assertTrue(self.source.had_five)
+        self.assertEqual(result["code"], "risk")
+        item = self.service.list_competitors(ITEM)["items"][0]
+        self.assertEqual(item["risk_stage"], "gallery_truncated")
+        self.assertEqual(item["last_success_at"], before["captured_at"])
+        self.assertEqual(item["latest"]["main_images_3x4"], portraits)
+        self.assertEqual(len(item["history"]), 2)
+        self.assertIsNone(self.service.retry_token(ITEM))
+
+    def test_shorter_gallery_with_video_and_sale_price_loss_is_ambiguous(self):
+        self.save({"url": RAW})
+        self.configure()
+        images = [f"https://img.example/{n}.jpg" for n in range(5)]
+        def capture(count, partial, title):
+            self.clock.advance(minutes=1)
+            self.source.result.update(
+                title=title, main_images_3x4=images[:count],
+                main_video_url=None if partial else "https://video.example/v.mp4",
+                skus=[{"sku_id": "s1", "sale_price": None if partial else "20.00"}],
+                missing=["main_video_url", "sku_sale_price"] if partial else [])
+            result = self.service.execute_fetch(self.service.fetch_token(ITEM))
+            return result["snapshot"]["changes"]
+
+        capture(4, False, "原商品")
+        for changes in (capture(2, True, "新商品"), capture(4, False, "原商品")):
+            self.assertIn("main_images_3x4", changes["unavailable"])
+            self.assertEqual([e["field"] for e in changes["events"]], ["title"])
+        self.assertEqual([e["kind"] for e in capture(2, False, "原商品")["events"]],
+                         ["removed", "removed"])
 
     def test_missing_section_is_not_recorded_as_removed(self):
         self.save({"url": RAW})
@@ -548,7 +639,7 @@ class ServiceTests(CompetitorBase):
         for images in ([a, b], [b, image("renamed.jpg", "a")], None, [a, c]):
             self.clock.advance(minutes=1)
             result["detail_images"] = images
-            self.service.execute_fetch(self.service.fetch_token(ITEM))
+            self.service.execute_fetch({**self.service.fetch_token(ITEM), "rendered": True})
         last, failed, reordered, first = self.service.list_competitors(ITEM)["history"]
         self.assertEqual(first["changes"]["detail_status"], "baseline")
         self.assertEqual(reordered["changes"]["events"], [])
@@ -839,7 +930,7 @@ class ServiceTests(CompetitorBase):
         self.assertEqual(row["last_error"], "timeout")
         self.assertEqual(row["last_success_at"], "2026-01-01T10:00:00+08:00")
         self.assertEqual(row["latest"]["title"], "合成暖手宝")
-        # Rebinding a different buyer identity starts with a clean, isolated view.
+        # Rebinding a different buyer identity resets per-buyer state while keeping item history intact.
         self.source.error = None
         self.source.result["title"] = "竞品 B"
         self.configure("buyer-2")
@@ -851,30 +942,30 @@ class ServiceTests(CompetitorBase):
         self.assertIsNone(row["last_success_at"])
         self.assertIsNone(row["last_error"])
         self.assertEqual(row["next_run_at"], "2026-01-01T11:01:00+08:00")
-        self.assertIsNone(row["latest"])
-        self.assertEqual(payload["history"], [])
+        self.assertEqual(row["latest"]["title"], "合成暖手宝")
+        self.assertEqual(len(payload["history"]), 1)
         with read_connection(self.path) as conn:
             rows = conn.execute(
                 "SELECT buyer_fingerprint FROM competitor_snapshots WHERE item_id=?",
                 (ITEM,),
             ).fetchall()
         self.assertEqual([r[0] for r in rows], [first_fp])
-        # Fetching with B only appends B history for the current identity.
+        # Fetching with B appends onto the same item history seamlessly.
         self.clock.advance(minutes=1)
         result = self.service.execute_fetch(self.service.fetch_token(ITEM))
         self.assertEqual(result["status"], "ok")
         payload = self.service.list_competitors(ITEM)
-        self.assertEqual(len(payload["history"]), 1)
+        self.assertEqual(len(payload["history"]), 2)
         self.assertEqual(payload["history"][0]["title"], "竞品 B")
         self.assertEqual(payload["items"][0]["latest"]["title"], "竞品 B")
-        # Switching back to A restores only A's isolated state and history.
+        # Switching back to A restores A's per-buyer state while keeping all item snapshots visible.
         self.configure("buyer-1")
         payload = self.service.list_competitors(ITEM)
         row = payload["items"][0]
         self.assertEqual(row["last_error"], "timeout")
         self.assertEqual(row["last_success_at"], "2026-01-01T10:00:00+08:00")
-        self.assertEqual(row["latest"]["title"], "合成暖手宝")
-        self.assertEqual(len(payload["history"]), 1)
+        self.assertEqual(row["latest"]["title"], "竞品 B")
+        self.assertEqual(len(payload["history"]), 2)
         self.assertEqual(len(self.snapshot_rows()), 2)
         # Same browser instance switched to another account fails before read.
         self.source.uid_by_instance["buyer-1"] = "uid-other-account"
@@ -897,8 +988,8 @@ class ServiceTests(CompetitorBase):
             self.service.fetch_token(ITEM)
         self.assertEqual(ctx.exception.code, "buyer_instance_required")
         payload = self.service.list_competitors(ITEM)
-        self.assertIsNone(payload["items"][0]["latest"])
-        self.assertEqual(payload["history"], [])
+        self.assertEqual(payload["items"][0]["latest"]["title"], "竞品 B")
+        self.assertEqual(len(payload["history"]), 2)
         with read_connection(self.path) as conn:
             self.assertEqual(conn.execute(
                 "SELECT COUNT(*) FROM competitor_snapshots WHERE item_id=?", (ITEM,)
@@ -1881,6 +1972,35 @@ class ApiTests(CompetitorBase):
                 return payload
             time.sleep(0.02)
         self.fail("competitor fetch did not finish")
+
+    def test_rendered_is_opt_in_and_risk_does_not_replace_snapshot(self):
+        self.save({"url": RAW})
+        self.configure()
+        queue = get_queue(self.path)
+        path = "/api/competitors/fetch"
+        for invalid in ("true", 1, None, {}):
+            self.assertEqual(self.request("POST", path, {"item_id": ITEM, "rendered": invalid})[0], 400)
+        with self.assertRaises(competitors.CompetitorError):
+            competitors.submit_fetch(queue, self.service, ITEM, trigger="schedule", rendered=True)
+        def fetch(body, expected):
+            self.clock.advance(minutes=1)
+            status, job = self.request("POST", path, {"item_id": ITEM, **body})
+            self.assertEqual(status, 202)
+            self.wait_task_terminal(queue, job["task_id"], {expected})
+            return self.service.list_competitors(ITEM)["items"][0]
+
+        before = fetch({}, "done")
+        self.assertFalse(self.source.last_rendered)
+        self.assertEqual(before["latest"]["changes"]["detail_status"], "not_requested")
+        self.source.error = FakeSourceError("risk")
+        self.source.error.risk_stage = "item_page"
+        failed = fetch({"rendered": True}, "failed")
+        self.assertTrue(self.source.last_rendered)
+        self.assertEqual(failed["risk_stage"], "item_page")
+        self.assertEqual(failed["latest"], before["latest"])
+        self.assertIsNone(self.service.retry_token(ITEM))
+        self.source.error = None
+        self.assertNotIn("risk_stage", fetch({}, "done"))
 
     def test_management_api_end_to_end(self):
         status, created = self.request("POST", "/api/competitors/item", {"url": RAW, "label": "竞品"})

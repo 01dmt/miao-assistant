@@ -40,6 +40,13 @@ from .config import ALIMAMA_ROOT, CN, DEFAULT_DB, ROOT
 from .schema import ensure_miao_schema
 from .task_queue import CollectionBinding, QueueError, Task, TaskSpec, encode_summary, get_queue
 
+try:
+    from . import cft_runtime
+except ImportError:
+    cft_runtime = None
+_INITIAL_CFT_RUNTIME = cft_runtime
+_INITIAL_BROWSER_CFT_RUNTIME = getattr(browser, "cft_runtime", None)
+
 WEB_DIR = ROOT / "web"
 
 _SYNC_LOCK = threading.Lock()
@@ -57,6 +64,15 @@ _ACTIVE_SYNCS: dict[Path, dict[str, object]] = {}
 _INFLIGHT_FETCHES = 0
 RESTART_LEAD_SECONDS = 180
 PREVIEW_BODY_LIMIT = 1024 * 1024
+JSON_BODY_LIMIT = 128 * 1024
+
+
+class _PayloadTooLargeError(ValueError):
+    """Raised when a JSON request body exceeds JSON_BODY_LIMIT."""
+
+    def __init__(self, length: int):
+        self.length = int(length)
+        super().__init__(f"请求体不能超过 {JSON_BODY_LIMIT // 1024}KB")
 
 
 def _is_loopback_ip(value: object) -> bool:
@@ -299,6 +315,180 @@ def _first(qs: dict[str, list[str]], key: str, default: str | None = None) -> st
         return default
     v = vals[0].strip()
     return v if v else default
+
+
+def _browser_role(value: object) -> str:
+    """Strictly validate an explicitly supplied managed-browser role."""
+    if not isinstance(value, str):
+        raise ValueError("不支持的浏览器角色")
+    role = value.strip()
+    if role not in ("shop", "buyer"):
+        raise ValueError("不支持的浏览器角色")
+    return role
+
+
+def _query_browser_role(parsed) -> str:
+    """Only a missing role query key defaults to shop; blank/invalid is an error."""
+    args = parse_qs(parsed.query, keep_blank_values=True)
+    if "role" not in args:
+        return "shop"
+    values = args["role"]
+    if len(values) != 1:
+        raise ValueError("不支持的浏览器角色")
+    return _browser_role(values[0])
+
+
+def _body_browser_role(body: dict) -> str:
+    """Only a missing role body key defaults to shop; blank/invalid is an error."""
+    if "role" not in body:
+        return "shop"
+    return _browser_role(body.get("role"))
+
+
+def _browser_manager(role: str = "shop"):
+    """Return the role's managed browser manager (never fall back to shop)."""
+    role = _browser_role(role)
+    if role == "buyer":
+        return browser.get_buyer_manager()
+    return browser.get_manager(role="shop")
+
+
+def _save_browser_config_for_role(
+    db_path: Path, payload: dict[str, Any], role: str,
+) -> dict[str, Any]:
+    role = _browser_role(role)
+    return browser.save_browser_config(db_path, payload, role=role)
+
+
+def _browser_profile_dir(db_path: Path, role: str) -> Path:
+    role = _browser_role(role)
+    return browser.get_profile_dir(db_path, role=role)
+
+
+def _cft_runtime_module():
+    """Resolve the CfT runtime module, honoring test doubles patched on server or browser."""
+    server_runtime = globals().get("cft_runtime")
+    browser_runtime = getattr(browser, "cft_runtime", None)
+    if server_runtime is not None and server_runtime is not _INITIAL_CFT_RUNTIME:
+        return server_runtime
+    if browser_runtime is not None and browser_runtime is not _INITIAL_BROWSER_CFT_RUNTIME:
+        return browser_runtime
+    return server_runtime if server_runtime is not None else browser_runtime
+
+
+def _cft_install_failure_message(payload: object) -> str:
+    """Return a non-empty error message when an install response/state indicates immediate failure."""
+    if not isinstance(payload, dict):
+        return ""
+    if payload.get("ok") is False:
+        return str(payload.get("error") or payload.get("message") or "Chrome for Testing 安装启动失败")
+    status_text = str(payload.get("status") or "").strip().lower()
+    stage_text = str(payload.get("stage") or "").strip().lower()
+    if status_text == "error" or stage_text == "error":
+        return str(payload.get("error") or payload.get("message") or "Chrome for Testing 安装失败")
+    error_text = str(payload.get("error") or "").strip()
+    if error_text and payload.get("installing") is not True:
+        return error_text
+    return ""
+
+
+def _buyer_browser_status(db_path: Path) -> dict[str, Any]:
+    try:
+        status = _browser_manager("buyer").get_status(db_path)
+    except Exception:
+        logging.getLogger(__name__).warning("读取托管买家浏览器状态失败", exc_info=True)
+        return {}
+    return dict(status) if isinstance(status, dict) else {}
+
+
+def _verify_buyer_hide_binding(
+    db_path: Path, mgr, res: dict[str, Any],
+) -> dict[str, Any]:
+    """Require a valid non-conflicting buyer binding before enabling wake mode."""
+    if not isinstance(res, dict):
+        return {"ok": False, "error": "买家专用浏览器隐藏失败"}
+    if not res.get("ok"):
+        return res
+    status = res.get("status")
+    if not isinstance(status, dict):
+        try:
+            status = mgr.get_status(db_path)
+        except Exception:
+            status = {}
+    binding = str(status.get("effective_binding") or "").strip()
+    if not binding:
+        return {
+            **res,
+            "ok": False,
+            "error": "未识别到有效的买家浏览器实例编号，未开启按需唤醒；请先在买家专用浏览器中加载取数桥插件并重新登录买家账号",
+            "status": status,
+        }
+    if competitors._buyer_instance_conflict(db_path, binding):
+        return {
+            **res,
+            "ok": False,
+            "error": "买家浏览器实例与店铺专用浏览器实例冲突，已拒绝开启按需唤醒；请为买家浏览器单独加载取数桥插件并重新登录",
+            "status": status,
+        }
+    return {**res, "status": status}
+
+
+def _buyer_hide_effective_binding(res: dict[str, Any]) -> str:
+    """Pick the buyer browser instance id reported by a hide action response."""
+    status = res.get("status")
+    status = status if isinstance(status, dict) else {}
+    for value in (
+        res.get("instance_id"),
+        status.get("effective_binding"),
+        status.get("detected_instance_id"),
+    ):
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
+def _sync_buyer_binding_after_hide(
+    db_path: Path, mgr, res: dict[str, Any], competitor_service,
+) -> dict[str, Any]:
+    """Save the hidden buyer browser instance as the competitor buyer binding.
+
+    The hide action already succeeded (wake mode enabled), so binding sync errors
+    are reported on the response without turning the action into a failure.
+    ``collection_lock`` is re-entrant on the same thread, so ``save_buyer`` can
+    safely take its own lease while the caller holds one.
+    """
+    effective_binding = _buyer_hide_effective_binding(res)
+    if not effective_binding:
+        return res
+    try:
+        existing = competitors.get_buyer(db_path, service=competitor_service)
+        binding = existing.get("binding") if isinstance(existing, dict) else {}
+        old_label = ""
+        if isinstance(binding, dict):
+            old_label = str(binding.get("label") or "").strip()
+        save_payload: dict[str, Any] = {"buyer_instance": effective_binding}
+        if old_label:
+            save_payload["buyer_label"] = old_label
+        saved_buyer = competitors.save_buyer(
+            db_path, save_payload, service=competitor_service,
+        )
+    except Exception as exc:
+        return {
+            **res,
+            "binding_synced": False,
+            "binding_error": str(exc) or "同步买家绑定失败",
+            "binding_error_code": getattr(exc, "code", ""),
+        }
+    try:
+        status = mgr.get_status(db_path)
+    except Exception:
+        status = res.get("status")
+    return {
+        **res,
+        "binding_synced": True,
+        "buyer": saved_buyer,
+        "status": status,
+    }
 
 
 def _reject_duplicate_json_keys(pairs):
@@ -847,8 +1037,22 @@ def make_handler(
                     yield observation
 
         def _read_json(self, *, reject_duplicate_keys: bool = False) -> dict:
-            length = int(self.headers.get("Content-Length") or "0")
-            raw = self.rfile.read(min(length, 131072)).decode("utf-8") if length > 0 else "{}"
+            lengths = self.headers.get_all("Content-Length", [])
+            if self.headers.get("Transfer-Encoding") is not None or len(lengths) > 1:
+                raise ValueError("无效的请求体长度")
+            raw_length = (lengths[0] if lengths else "0").strip()
+            if not raw_length.isascii() or not raw_length.isdecimal():
+                raise ValueError("无效的请求体长度")
+            length = int(raw_length)
+            if length > JSON_BODY_LIMIT:
+                raise _PayloadTooLargeError(length)
+            if length > 0:
+                raw_bytes = self.rfile.read(length)
+                if len(raw_bytes) != length:
+                    raise ValueError("请求体不完整")
+                raw = raw_bytes.decode("utf-8")
+            else:
+                raw = "{}"
             if reject_duplicate_keys:
                 return json.loads(raw, object_pairs_hook=_reject_duplicate_json_keys)
             return json.loads(raw)
@@ -886,6 +1090,18 @@ def make_handler(
 
         def _drain_preview_body(self, length: int) -> None:
             remaining = min(length, PREVIEW_BODY_LIMIT * 4)
+            try:
+                self.connection.settimeout(0.25)
+                while remaining > 0:
+                    chunk = self.rfile.read(min(remaining, 65536))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+            except Exception:
+                pass
+
+        def _drain_oversize_body(self, length: int) -> None:
+            remaining = min(max(int(length), 0), JSON_BODY_LIMIT * 2)
             try:
                 self.connection.settimeout(0.25)
                 while remaining > 0:
@@ -1083,8 +1299,17 @@ def make_handler(
                     try:
                         if parsed.query:
                             raise competitors.CompetitorError("invalid_request")
-                        self._send_json(competitors.get_buyer(
-                            db_path, service=competitor_service))
+                        payload = competitors.get_buyer(
+                            db_path, service=competitor_service)
+                        # Keep the legacy binding/coverage response shape on this
+                        # endpoint; browser runtime status is exposed separately
+                        # through /api/auth/status and /api/browser/status unless
+                        # the managed buyer browser is actually enabled.
+                        status = payload.get("buyer_browser")
+                        config = status.get("config") if isinstance(status, dict) else None
+                        if not (isinstance(config, dict) and config.get("enabled")):
+                            payload.pop("buyer_browser", None)
+                        self._send_json(payload)
                     except competitors.CompetitorError as exc:
                         self._send_json(exc.payload(), exc.status)
                     return
@@ -1202,6 +1427,7 @@ def make_handler(
                 if path == "/api/auth/status":
                     self._send_json({"connections": auth.get_auth_connections(db_path),
                                      "buyer": competitor_service.buyer_status(),
+                                     "buyer_browser": _buyer_browser_status(db_path),
                                      "login_recovery": login_recovery.status(db_path)})
                     return
                 if path == "/api/auth/avatar":
@@ -1227,7 +1453,16 @@ def make_handler(
                     return
                 if path == "/api/browser/status":
                     inc_mem = (_first(qs, "memory") or "").lower() in ("1", "true", "yes")
-                    self._send_json(browser.get_manager().get_status(db_path, include_memory=inc_mem))
+                    try:
+                        role = _query_browser_role(parsed)
+                    except ValueError as exc:
+                        self._send_json({"error": str(exc), "code": "invalid_request",
+                                         "message": str(exc)},
+                                        HTTPStatus.BAD_REQUEST)
+                        return
+                    self._send_json(
+                        _browser_manager(role).get_status(db_path, include_memory=inc_mem)
+                    )
                     return
                 if path == "/api/notify/config":
                     self._send_json({
@@ -1575,13 +1810,15 @@ def make_handler(
                             self._send_json(competitors.save_config(
                                 db_path, body, service=competitor_service))
                         else:
-                            if set(body) != {"item_id"}:
+                            if (set(body) - {"item_id", "rendered"} or "item_id" not in body
+                                    or not isinstance(body.get("rendered", False), bool)):
                                 raise competitors.CompetitorError("invalid_request")
                             item_id = body["item_id"]
                             if not isinstance(item_id, str) or not item_id:
                                 raise competitors.CompetitorError("invalid_item_id")
                             result = competitors.submit_fetch(
-                                queue, competitor_service, item_id, trigger="manual")
+                                queue, competitor_service, item_id, trigger="manual",
+                                rendered=body.get("rendered", False))
                             self._send_json(result, HTTPStatus.ACCEPTED)
                     except competitors.CompetitorError as exc:
                         self._send_json(exc.payload(), exc.status)
@@ -2008,18 +2245,114 @@ def make_handler(
                 elif path == "/api/auth/account":
                     self._send_json(auth.manage_account(db_path, str(body.get("action") or ""), str(body.get("name") or "")))
                 elif path == "/api/browser/config":
+                    try:
+                        role = _body_browser_role(body)
+                    except ValueError as exc:
+                        self._send_json({"error": str(exc), "code": "invalid_request",
+                                         "message": str(exc)},
+                                        HTTPStatus.BAD_REQUEST)
+                        return
                     with collection_lock(db_path):
-                        saved = browser.save_browser_config(db_path, body)
-                        mgr = browser.get_manager()
+                        saved = _save_browser_config_for_role(db_path, body, role)
+                        mgr = _browser_manager(role)
                         if saved.get("enabled") and body.get("start_now") and not saved.get("idle_release"):
-                            ext = browser.inspect_profile_extension(browser.get_profile_dir(db_path))
+                            ext = browser.inspect_profile_extension(_browser_profile_dir(db_path, role))
                             if ext.get("installed") and ext.get("enabled") and not mgr.is_running(db_path):
                                 mgr.start(db_path, visible=False)
                         self._send_json({"ok": True, "config": saved, "status": mgr.get_status(db_path)})
                 elif path == "/api/browser/action":
+                    if not _same_origin_write(self.headers):
+                        self._send_json(
+                            {"ok": False, "error": "跨源写请求被拒绝", "code": "forbidden",
+                             "message": "跨源写请求被拒绝"},
+                            HTTPStatus.FORBIDDEN,
+                        )
+                        return
+                    if not isinstance(body, dict):
+                        self._send_json(
+                            {"ok": False, "error": "请求体必须为 JSON 对象", "code": "invalid_request",
+                             "message": "请求体必须为 JSON 对象"},
+                            HTTPStatus.BAD_REQUEST,
+                        )
+                        return
+                    try:
+                        role = _body_browser_role(body)
+                    except ValueError as exc:
+                        self._send_json({"error": str(exc), "code": "invalid_request",
+                                         "message": str(exc)},
+                                        HTTPStatus.BAD_REQUEST)
+                        return
+                    action = str(body.get("action") or "").strip().lower()
+                    if action == "install_cft":
+                        # 仅触发浏览器安装包异步下载，不占用 collection_lock，也不碰取数桥与采集。
+                        mgr = _browser_manager(role)
+                        runtime = _cft_runtime_module()
+                        if runtime is None:
+                            self._send_json(
+                                {"ok": False, "error": "Chrome for Testing 安装组件不可用",
+                                 "status": mgr.get_status(db_path)},
+                                HTTPStatus.BAD_REQUEST,
+                            )
+                            return
+                        try:
+                            install_res = runtime.start_install_async(db_path)
+                        except Exception as exc:
+                            cft_state: dict[str, Any] = {}
+                            try:
+                                raw_state = runtime.get_install_state()
+                                if isinstance(raw_state, dict):
+                                    cft_state = dict(raw_state)
+                            except Exception:
+                                cft_state = {}
+                            error = str(exc) or "Chrome for Testing 安装启动失败"
+                            if not cft_state.get("error"):
+                                cft_state["error"] = error
+                            self._send_json(
+                                {"ok": False, "error": error, "cft": cft_state,
+                                 "status": mgr.get_status(db_path)},
+                                HTTPStatus.BAD_REQUEST,
+                            )
+                            return
+                        cft_payload = install_res if isinstance(install_res, dict) else {}
+                        failure = _cft_install_failure_message(cft_payload)
+                        if not failure:
+                            try:
+                                raw_state = runtime.get_install_state()
+                            except Exception:
+                                raw_state = None
+                            if isinstance(raw_state, dict):
+                                failure = _cft_install_failure_message(raw_state)
+                                if failure:
+                                    cft_payload = {**cft_payload, **raw_state}
+                                elif not cft_payload:
+                                    cft_payload = dict(raw_state)
+                        if failure:
+                            self._send_json(
+                                {"ok": False, "error": failure, "cft": cft_payload,
+                                 "status": mgr.get_status(db_path)},
+                                HTTPStatus.BAD_REQUEST,
+                            )
+                            return
+                        self._send_json({
+                            "ok": True,
+                            "cft": cft_payload,
+                            "status": mgr.get_status(db_path),
+                        })
+                        return
+                    idle_release_value: bool | None = None
+                    if action == "hide" and role == "shop" and "idle_release" in body:
+                        raw_idle_release = body.get("idle_release")
+                        if not isinstance(raw_idle_release, bool):
+                            self._send_json(
+                                {"ok": False, "error": "idle_release 必须为布尔值",
+                                 "code": "invalid_request",
+                                 "message": "idle_release 必须为布尔值"},
+                                HTTPStatus.BAD_REQUEST,
+                            )
+                            return
+                        idle_release_value = raw_idle_release
                     with collection_lock(db_path):
-                        action = str(body.get("action") or "").strip().lower()
-                        mgr = browser.get_manager()
+                        mgr = _browser_manager(role)
                         if action == "setup":
                             res = mgr.open_setup_or_login(db_path, force_setup=True)
                         elif action in ("show", "login"):
@@ -2027,14 +2360,65 @@ def make_handler(
                         elif action == "start_hidden":
                             res = mgr.start(db_path, visible=False)
                         elif action == "hide":
-                            res = mgr.hide(db_path, auto_bind=True)
-                            if res.get("ok") and body.get("enable"):
-                                browser.save_browser_config(db_path, {"enabled": True})
+                            enable = bool(body.get("enable"))
+                            previous_idle_release: bool | None = None
+                            idle_release_saved = False
+                            if role == "shop" and idle_release_value is not None:
+                                try:
+                                    previous_cfg = browser.get_browser_config(
+                                        db_path, role="shop")
+                                except Exception:
+                                    previous_cfg = {}
+                                previous_idle_release = bool(
+                                    previous_cfg.get("idle_release", False)
+                                ) if isinstance(previous_cfg, dict) else False
+                                # hide() 依据 idle_release 决定切回后台还是直接休眠，
+                                # 必须先落盘再调用，失败或异常时回滚，避免留下脏配置。
+                                _save_browser_config_for_role(
+                                    db_path, {"idle_release": idle_release_value}, role)
+                                idle_release_saved = True
+                            try:
+                                res = mgr.hide(db_path, auto_bind=True)
+                            except Exception:
+                                if idle_release_saved:
+                                    try:
+                                        _save_browser_config_for_role(
+                                            db_path,
+                                            {"idle_release": bool(previous_idle_release)},
+                                            role,
+                                        )
+                                    except Exception:
+                                        logging.getLogger(__name__).warning(
+                                            "隐藏异常后回滚 idle_release 配置失败", exc_info=True)
+                                raise
+                            if not res.get("ok") and idle_release_saved:
+                                try:
+                                    _save_browser_config_for_role(
+                                        db_path,
+                                        {"idle_release": bool(previous_idle_release)},
+                                        role,
+                                    )
+                                except Exception:
+                                    logging.getLogger(__name__).warning(
+                                        "隐藏失败后回滚 idle_release 配置失败", exc_info=True)
+                            if role == "buyer" and enable:
+                                res = _verify_buyer_hide_binding(db_path, mgr, res)
+                            if res.get("ok") and enable:
+                                config_payload: dict[str, Any] = {"enabled": True}
+                                if role == "shop" and idle_release_value is not None:
+                                    config_payload["idle_release"] = idle_release_value
+                                _save_browser_config_for_role(
+                                    db_path, config_payload, role)
                                 res["status"] = mgr.get_status(db_path)
+                            if (role == "buyer" and enable and res.get("ok")
+                                    and bool(body.get("sync_binding"))):
+                                res = _sync_buyer_binding_after_hide(
+                                    db_path, mgr, res, competitor_service)
                         elif action == "stop":
                             res = mgr.stop(db_path, reason="manual")
                         elif action == "refresh_binding":
-                            inst = mgr._maybe_persist_instance_binding(db_path, browser.get_profile_dir(db_path))
+                            inst = mgr._maybe_persist_instance_binding(
+                                db_path, _browser_profile_dir(db_path, role))
                             res = {
                                 "ok": True,
                                 "instance_id": inst,
@@ -2184,6 +2568,13 @@ def make_handler(
                     )
                 else:
                     self._send_json({"error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+            except _PayloadTooLargeError as exc:
+                self._send_json(
+                    {"error": str(exc), "code": "payload_too_large"},
+                    HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                    close=True,
+                )
+                self._drain_oversize_body(exc.length)
             except ValueError as exc:
                 if path in ("/api/supplements/lookup", "/api/supplements/preview"):
                     if supplements.is_order_identity_error(exc):
@@ -2477,6 +2868,11 @@ def main(argv: list[str] | None = None) -> int:
                                 f"[{datetime.now(CN).strftime('%H:%M:%S')}] 专用后台浏览器闲置已超时，已优雅关闭释放内存（下次采集自动隐身唤醒）",
                                 flush=True,
                             )
+                        try:
+                            browser.get_buyer_manager().maybe_idle_release(
+                                args.db, is_busy=not safe_idle)
+                        except Exception:
+                            pass
                     except Exception:
                         pass
                 if not pending and tick % 6 == 0:

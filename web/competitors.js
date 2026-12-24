@@ -6,6 +6,11 @@
   const MAX_INTERVAL = 1440;
   const LIST_POLL_MS = 2000;
   const LIST_POLL_MAX = 60;
+  const RISK_STAGES = new Map([
+    ["identity", "核验买家身份"], ["item_html", "读取商品信息"], ["sku_html", "读取 SKU 价格"],
+    ["item_page", "打开商品页"], ["shop_page", "打开店铺页"], ["desc_page", "打开图文详情"],
+    ["degraded", "商品页提示访问异常"],
+  ]);
   const ERROR_HINTS = Object.freeze({
     invalid_request: "请求内容无效，请刷新页面后重试",
     invalid_url: "商品链接无效，请输入淘宝或天猫商品链接",
@@ -297,6 +302,7 @@
       last_success_at: asText(raw.last_success_at) || null,
       next_run_at: asText(raw.next_run_at) || null,
       last_error: asText(raw.last_error),
+      risk_stage: asText(raw.risk_stage),
       latest: raw.latest && typeof raw.latest === "object" ? normalizeSnapshot(raw.latest) : null,
       last_change: raw.last_change && Array.isArray(raw.last_change.events) ? {
         snapshot_id: asText(raw.last_change.snapshot_id), captured_at: asText(raw.last_change.captured_at),
@@ -781,6 +787,9 @@
     const badges = [];
     if (fetching) badges.push(`<span class="badge amber">抓取中</span>`);
     if (item.last_error) badges.push(`<span class="badge red">异常</span>`);
+    else if (item.latest?.missing.length || item.latest?.changes?.detail_status === "unavailable") {
+      badges.push(`<span class="badge amber">部分缺失</span>`);
+    }
     if (!item.enabled) badges.push(`<span class="badge">已暂停</span>`);
     if (!fetching && !item.last_error && item.enabled) {
       if (item.last_success_at) badges.push(`<span class="badge green">监控中</span>`);
@@ -794,6 +803,13 @@
     if (client) return client;
     const raw = asText(item.last_error);
     if (!raw) return "";
+    if (raw === "risk") {
+      if (item.risk_stage === "gallery_truncated") {
+        return "疑似风控降级，竖图从 5 张变为 3 张。本次未更新，仍显示上次成功快照。";
+      }
+      const stage = RISK_STAGES.get(item.risk_stage);
+      return `检测到可能的访问限制${stage ? "（" + stage + "）" : ""}。请在买家浏览器确认并处理验证后再抓取。`;
+    }
     return `采集失败：${describeErrorCode(raw, "请稍后重试")}`;
   }
 
@@ -870,7 +886,9 @@
   function buildItemCard(item) {
     const id = item.item_id;
     const latest = item.latest;
+    const squares = latest?.main_images_1x1.slice(0, 5) || [];
     const portraits = latest?.main_images_3x4.slice(0, 5) || [];
+    const onlySquareGallery = !portraits.length && squares.length > 0;
     const price = focusPrice(item);
     const change = lastChange(item);
     const tiles = changeTiles(change, latest);
@@ -889,10 +907,13 @@
           ${cardError ? `<span class="comp-item-error" data-comp-item-error="${esc(id)}">${esc(cardError)}</span>` : ""}
         </span>
         <span class="comp-thumb-gallery">
-          ${listThumb(latest?.main_images_1x1[0], "1:1", "comp-thumb-square")}
+          ${onlySquareGallery
+            ? squares.map((url, index) =>
+              listThumb(url, index === 0 ? "1:1" : "", "comp-thumb-square")).join("")
+            : `${listThumb(squares[0], "1:1", "comp-thumb-square")}
           ${portraits.length ? portraits.map((url, index) =>
             listThumb(url, index === 0 ? "3:4" : "", "comp-thumb-tall")).join("")
-            : listThumb("", "3:4", "comp-thumb-tall")}
+            : listThumb("", "3:4", "comp-thumb-tall")}`}
         </span>
       </button>
       <div class="comp-row-price">
@@ -959,11 +980,14 @@
         </div>
         <div class="comp-detail-actions">
           <button type="button" class="btn" data-comp-screen="history" data-comp-focus="open-history">查看变更历史</button>
+          <button type="button" class="btn" data-comp-fetch="${esc(id)}" data-comp-rendered
+            data-comp-focus="rendered:${esc(id)}" ${busy.fetch || fetching ? "disabled" : ""}>打开页面补充</button>
           <button type="button" class="btn btn-primary" data-comp-fetch="${esc(id)}" data-comp-focus="detail-fetch:${esc(id)}"
             aria-label="${fetching ? "正在抓取监控对象" : "立即抓取监控对象"} ${esc(id)}"
             ${busy.fetch || fetching ? "disabled" : ""}>${fetching ? "抓取中..." : "立即抓取"}</button>
         </div>
       </header>
+      <div class="comp-hint">立即抓取和定时监控仅读取基础信息。需要补充价格、方图或图文详情时，可选「打开页面补充」，平台可能要求验证。</div>
       ${itemError ? `<div class="comp-alert is-error" data-comp-item-error-detail="${esc(id)}" role="alert"><span>${esc(itemError)}</span></div>` : ""}
       ${detailLoadError ? `<div class="comp-alert is-error" role="alert">
         <span>加载详情失败：${esc(detailLoadError)}</span>
@@ -1050,7 +1074,8 @@
   function buildChanges(changes) {
     if (!changes) return "";
     const { baseline_at: baseline, events, unavailable } = changes;
-    const description = changes.detail_status === "baseline" ? "图文详情 · 已建立基准"
+    const description = changes.detail_status === "not_requested" ? "基础抓取未比较图文详情"
+      : changes.detail_status === "baseline" ? "图文详情 · 已建立基准"
       : changes.detail_status === "unavailable" ? "图文详情 · 未取得完整图片，本次不比较" : "";
     const detailNote = description ? `<div class="comp-change-note">${esc(description)}</div>` : "";
     if (!baseline) return `<div class="comp-change-status">基准记录 · 无上一条可比较${detailNote}</div>`;
@@ -1077,10 +1102,19 @@
   function buildSnapshot(snapshot, item) {
     const missing = Array.isArray(snapshot.missing) ? snapshot.missing : [];
     const events = snapshot.changes?.events || [];
+    const hasTallEvents = events.some((e) => e.field === "main_images_3x4");
+    const onlySquareMedia = !snapshot.main_images_3x4.length && snapshot.main_images_1x1.length > 0 && !hasTallEvents;
+    const activeMediaTab = onlySquareMedia && state.mediaTab === "tall" ? "square" : state.mediaTab;
+    const mediaTabs = onlySquareMedia
+      ? { square: "1:1 主图", video: "主视频" }
+      : { square: "1:1 主图", tall: "3:4 主图", video: "主视频" };
     const price = focusPrice(item, snapshot);
     const change = lastChange(item);
-    const missingHtml = missing.length
-      ? `<div class="comp-missing-line"><span class="comp-missing-label">未获取项</span>${missing.map((m) => `<span class="badge amber comp-missing-chip">${esc(missingLabel(m))}</span>`).join("")}</div>`
+    const displayMissing = onlySquareMedia
+      ? missing.filter((m) => m !== "main_images_3x4")
+      : missing;
+    const missingHtml = displayMissing.length
+      ? `<div class="comp-missing-line"><span class="comp-missing-label">未获取项</span>${displayMissing.map((m) => `<span class="badge amber comp-missing-chip">${esc(missingLabel(m))}</span>`).join("")}</div>`
       : "";
     return `<div class="comp-snapshot">
       <div class="comp-detail-summary">
@@ -1099,12 +1133,12 @@
       ${missingHtml}
       ${buildChanges(snapshot.changes)}
       <div class="comp-media-tabs comp-filters" aria-label="切换商品媒体">
-        ${Object.entries({ square: "1:1 主图", tall: "3:4 主图", video: "主视频" }).map(([key, label]) =>
-          `<button type="button" data-comp-media-tab="${key}" data-comp-focus="media-tab:${key}" aria-pressed="${state.mediaTab === key}">${label}</button>`).join("")}
+        ${Object.entries(mediaTabs).map(([key, label]) =>
+          `<button type="button" data-comp-media-tab="${key}" data-comp-focus="media-tab:${key}" aria-pressed="${activeMediaTab === key}">${label}</button>`).join("")}
       </div>
-      <div class="comp-media-sections" data-media-tab="${state.mediaTab}">
+      <div class="comp-media-sections" data-media-tab="${activeMediaTab}">
         ${buildMediaSection("1:1 主图", "1x1", snapshot.main_images_1x1, "1x1", events.filter((e) => e.field === "main_images_1x1"))}
-        ${buildMediaSection("3:4 主图", "3x4", snapshot.main_images_3x4, "3x4", events.filter((e) => e.field === "main_images_3x4"))}
+        ${onlySquareMedia ? "" : buildMediaSection("3:4 主图", "3x4", snapshot.main_images_3x4, "3x4", events.filter((e) => e.field === "main_images_3x4"))}
         ${buildVideoSection(snapshot.main_video_url, events.some((e) => e.field === "main_video_url"))}
       </div>
       <div class="comp-detail-content">
@@ -1257,6 +1291,7 @@
     const removed = events.filter((event) => event.kind === "removed");
     const stateLabel = {
       baseline: "已建立图文基准",
+      not_requested: "基础抓取不读取详情图，可选择「打开页面补充」",
       unavailable: "本次未取得完整图片",
       compared: events.length ? "" : "未发现增减",
     }[snapshot.changes?.detail_status] || "";
@@ -1397,7 +1432,7 @@
       ${record.detail_count || changes?.detail_status ? `<div class="comp-description-changes">
         <strong>图文详情</strong>
         ${changes?.detail_status === "compared" ? `<span class="comp-diff-count added">新增 ${added.length} 张</span><span class="comp-diff-count removed">减少 ${removed.length} 张</span>`
-          : `<span class="comp-muted">${changes?.detail_status === "unavailable" ? "本次未取得完整图片" : "图文基准记录"}</span>`}
+          : `<span class="comp-muted">${changes?.detail_status === "not_requested" ? "基础抓取未请求详情图" : changes?.detail_status === "unavailable" ? "本次未取得完整图片" : "图文基准记录"}</span>`}
         ${changes?.detail_baseline_at && changes.detail_baseline_at !== changes.baseline_at ? `<span class="comp-muted">对比上次完整记录 ${esc(formatTime(changes.detail_baseline_at))}</span>` : ""}
         ${descriptions.length ? `<div class="comp-description-diff-grid">${[...added, ...removed].map((event, index) =>
           `<div><small>${event.kind === "added" ? `新增 · 第 ${event.to_position} 位` : `减少 · 原第 ${event.from_position} 位`}</small>
@@ -1712,7 +1747,10 @@
         } else {
           delete state.itemErrors[id];
           paint();
-          showToast("抓取完成，快照已更新", "success");
+          const partial = current.latest?.missing.length || current.latest?.changes?.detail_status === "unavailable";
+          if (partial) showToast("快照已更新，部分字段未获取，可在详情查看", "info");
+          else showToast(current.latest?.changes?.detail_status === "not_requested"
+            ? "基础信息已更新" : "抓取完成，快照已更新", "success");
         }
         return;
       }
@@ -1739,7 +1777,7 @@
     }
   }
 
-  async function triggerFetch(id) {
+  async function triggerFetch(id, rendered = false) {
     const key = asText(id);
     const item = getItemById(key);
     if (!item || state.busy[key]?.fetch || state.fetching[key]) return;
@@ -1747,7 +1785,9 @@
     delete state.itemErrors[key];
     paint();
     try {
-      const res = await requestJson("POST", "/api/competitors/fetch", { item_id: key });
+      const payload = { item_id: key };
+      if (rendered) payload.rendered = true;
+      const res = await requestJson("POST", "/api/competitors/fetch", payload);
       if (!isActive()) return;
       const rawTaskId = res && typeof res === "object" ? res.task_id : undefined;
       if (rawTaskId === undefined || rawTaskId === null || asText(rawTaskId) === "") {
@@ -1983,7 +2023,7 @@
     }
     const fetchBtn = t.closest("[data-comp-fetch]");
     if (fetchBtn) {
-      triggerFetch(fetchBtn.getAttribute("data-comp-fetch"));
+      triggerFetch(fetchBtn.getAttribute("data-comp-fetch"), fetchBtn.hasAttribute("data-comp-rendered"));
       return;
     }
     const mediaRetry = t.closest("[data-comp-media-retry]");

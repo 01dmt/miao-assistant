@@ -601,6 +601,7 @@ CREATE TABLE IF NOT EXISTS competitor_states (
     last_success_at TEXT,
     next_run_at TEXT,
     last_error TEXT,
+    risk_stage TEXT,
     PRIMARY KEY (item_id, buyer_fingerprint)
 );
 """
@@ -729,6 +730,8 @@ def _migrate_supplement_group(conn: sqlite3.Connection) -> None:
 def _ensure_competitor_schema(conn: sqlite3.Connection) -> None:
     """Create or repair competitor monitoring tables (idempotent, keeps v8)."""
     _run_schema(conn, COMPETITOR_SCHEMA)
+    if "risk_stage" not in _columns(conn, "competitor_states"):
+        conn.execute("ALTER TABLE competitor_states ADD COLUMN risk_stage TEXT")
     if "featured_sku_id" not in _columns(conn, "competitor_monitors"):
         conn.execute("ALTER TABLE competitor_monitors ADD COLUMN featured_sku_id TEXT NOT NULL DEFAULT ''")
     config_cols = _columns(conn, "competitor_config")
@@ -874,7 +877,7 @@ def ensure_miao_schema(conn: sqlite3.Connection) -> None:
         competitor_incomplete = (
             competitor_missing
             or "featured_sku_id" not in _columns(conn, "competitor_monitors")
-            or not _table_exists(conn, "competitor_states")
+            or "risk_stage" not in _columns(conn, "competitor_states")
             or "buyer_fingerprint" not in _columns(conn, "competitor_config")
             or "paused_reason" not in _columns(conn, "competitor_config")
             or "paused_at" not in _columns(conn, "competitor_config")

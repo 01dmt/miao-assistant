@@ -18,10 +18,12 @@ import ctypes
 from ctypes import wintypes
 from datetime import datetime
 import json
+import logging
 import os
 from pathlib import Path
 import platform
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -37,21 +39,42 @@ from urllib.request import Request, urlopen
 
 from .collection_lock import session_operation
 from .db import read_connection, write_connection
-from .config import ALIMAMA_ROOT, CN, DATA_DIR, DEFAULT_DB, DEFAULT_EXTENSION_ID
+from .config import ALIMAMA_ROOT, CN, DATA_DIR, DEFAULT_DB, DEFAULT_EXTENSION_ID, SYCM_ROOT
 from .schema import ensure_miao_schema
 
+try:
+    from . import cft_runtime
+except ImportError:
+    cft_runtime = None
+
+try:
+    from . import autofill_recovery
+except ImportError:
+    autofill_recovery = None
+
+_LOGGER = logging.getLogger(__name__)
+
+BROWSER_ROLES = ("shop", "buyer")
 SETTINGS_KEY = "managed_browser_config"
+BUYER_SETTINGS_KEY = "managed_buyer_browser_config"
 PROFILE_DIR_NAME = "browser-profile"
+BUYER_PROFILE_DIR_NAME = "browser_profile_buyer"
 STATE_FILENAME = ".miao_browser_state.json"
+BUYER_HOME_URL = "https://www.taobao.com/"
+EXTENSION_DIR_MISSING_ERROR = (
+    "缺少取数桥插件目录 extension/unpacked，无法自动加载取数桥插件；请修复安装包或手动加载取数桥插件"
+)
 
 DEFAULT_MANAGED_BROWSER_CONFIG: dict[str, Any] = {
     "enabled": False,
-    "browser": "auto",        # auto (优先 Edge，再 Chrome) | edge | chrome | custom
+    "browser": "auto",        # auto (优先 Edge，再 Chrome) | edge | chrome | cft | custom
     "binary_path": "",
     "idle_release": False,    # 省内存模式：闲置超过 idle_minutes 后优雅关闭，下次采集前自动拉起
     "idle_minutes": 10,
     "auto_start": True,       # 喵助理启动时（enabled=True 且非省内存模式）自动隐身启动
     "bind_instance": "",      # 专用浏览器取数桥插件 instanceId（自动检测或手动指定，用于 TB_BROWSER 绑定）
+    "vault_account": "",      # 取数桥扩展 chrome.storage.local 会话 Cookie 快照名（如 miao_shop_managed）
+    "auto_relogin": True,     # 二级掉登自动恢复：一级快照回灌失效时通过 CDP 自动填充已保存账号密码重新登录
 }
 
 # Win32 constants
@@ -78,6 +101,10 @@ _SAVED_WIN_RECTS: dict[int, tuple[int, int, int, int]] = {}
 
 _INSTANCE_ID_RE = re.compile(rb'instanceId.{0,48}?"([0-9a-f]{8})"', re.DOTALL)
 _KNOWN_EXT_IDS = (DEFAULT_EXTENSION_ID, "gifdenhgccikkfbodclkdbohicghfhco")
+# 会话 Cookie 快照名严格白名单：禁止空白与 `-` 开头（防 CLI 参数注入）。
+_VAULT_ACCOUNT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+# 传给取数桥账号命令的实例编号同样只允许安全字符，禁止空白与 `-` 开头。
+_BRIDGE_INSTANCE_RE = re.compile(r"^[0-9a-z][0-9a-z_.:-]{0,159}$")
 
 
 def _platform_name() -> str:
@@ -89,23 +116,86 @@ def _platform_name() -> str:
     return "linux"
 
 
-def get_profile_dir(db_path: Path = DEFAULT_DB) -> Path:
+def _normalize_role(role: str) -> str:
+    normalized = str(role or "shop").strip().lower()
+    if normalized not in BROWSER_ROLES:
+        raise ValueError("浏览器角色仅支持 shop / buyer")
+    return normalized
+
+
+def _normalize_vault_account(value: object) -> str:
+    """Return a safe vault snapshot slot name, or ``""`` when empty/invalid."""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if not _VAULT_ACCOUNT_RE.fullmatch(text):
+        return ""
+    return text
+
+
+def _validate_vault_account(value: object) -> str:
+    """Validate a vault snapshot slot name for config writes; raise ValueError when invalid."""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if not _VAULT_ACCOUNT_RE.fullmatch(text):
+        raise ValueError(
+            "会话 Cookie 快照名仅允许字母、数字、下划线、点和短横线，须以字母或数字开头且不超过 64 位"
+        )
+    return text
+
+
+def _settings_key_for(role: str) -> str:
+    return BUYER_SETTINGS_KEY if _normalize_role(role) == "buyer" else SETTINGS_KEY
+
+
+def _default_browser_config(role: str) -> dict[str, Any]:
+    role = _normalize_role(role)
+    if role == "shop":
+        return dict(DEFAULT_MANAGED_BROWSER_CONFIG)
+    # 竞品买家专用：默认优先 Chrome（macOS/Linux），默认省内存按需唤醒，与店铺设置完全隔离
+    return {
+        **DEFAULT_MANAGED_BROWSER_CONFIG,
+        "browser": "auto" if _platform_name() == "windows" else "chrome",
+        "idle_release": True,
+        "idle_minutes": 10,
+    }
+
+
+DEFAULT_BUYER_BROWSER_CONFIG: dict[str, Any] = _default_browser_config("buyer")
+
+
+def _profile_dir_for(db_path: Path, role: str) -> Path:
     data_dir = db_path.parent if db_path else DATA_DIR
-    return (data_dir / PROFILE_DIR_NAME).resolve()
+    dir_name = BUYER_PROFILE_DIR_NAME if role == "buyer" else PROFILE_DIR_NAME
+    return (data_dir / dir_name).resolve()
+
+
+def _validate_profile_isolation(db_path: Path = DEFAULT_DB) -> None:
+    if _profile_dir_for(db_path, "shop") == _profile_dir_for(db_path, "buyer"):
+        raise ValueError("买家托管浏览器与店铺浏览器 Profile 目录冲突，已拒绝使用")
+
+
+def get_profile_dir(db_path: Path = DEFAULT_DB, *, role: str = "shop") -> Path:
+    role = _normalize_role(role)
+    _validate_profile_isolation(db_path)
+    return _profile_dir_for(db_path, role)
 
 
 def _state_file(profile_dir: Path) -> Path:
     return profile_dir / STATE_FILENAME
 
 
-def get_browser_config(db_path: Path = DEFAULT_DB) -> dict[str, Any]:
-    cfg = dict(DEFAULT_MANAGED_BROWSER_CONFIG)
+def get_browser_config(db_path: Path = DEFAULT_DB, *, role: str = "shop") -> dict[str, Any]:
+    role = _normalize_role(role)
+    cfg = _default_browser_config(role)
+    settings_key = _settings_key_for(role)
     if db_path.is_file():
         try:
             with read_connection(db_path) as conn:
                 row = conn.execute(
                     "SELECT value_json FROM miao_settings WHERE key = ?",
-                    (SETTINGS_KEY,),
+                    (settings_key,),
                 ).fetchone()
                 if row:
                     saved = json.loads(row[0])
@@ -117,7 +207,7 @@ def get_browser_config(db_path: Path = DEFAULT_DB) -> dict[str, Any]:
             pass
     cfg["enabled"] = bool(cfg.get("enabled", False))
     browser = str(cfg.get("browser") or "auto").strip().lower()
-    cfg["browser"] = browser if browser in ("auto", "edge", "chrome", "custom") else "auto"
+    cfg["browser"] = browser if browser in ("auto", "edge", "chrome", "cft", "custom") else "auto"
     cfg["binary_path"] = str(cfg.get("binary_path") or "").strip()
     cfg["idle_release"] = bool(cfg.get("idle_release", False))
     try:
@@ -127,19 +217,142 @@ def get_browser_config(db_path: Path = DEFAULT_DB) -> dict[str, Any]:
     cfg["idle_minutes"] = max(3, min(120, idle_min))
     cfg["auto_start"] = bool(cfg.get("auto_start", True))
     cfg["bind_instance"] = str(cfg.get("bind_instance") or "").strip().lower()
+    cfg["vault_account"] = _normalize_vault_account(cfg.get("vault_account"))
+    raw_auto_relogin = cfg.get("auto_relogin", True)
+    cfg["auto_relogin"] = raw_auto_relogin if isinstance(raw_auto_relogin, bool) else True
     return cfg
 
 
+def _normalize_instance_token(value: object) -> str:
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    if not text or len(text) > 160 or not text.isprintable() or any(ch.isspace() for ch in text):
+        return ""
+    if text.startswith("-"):
+        # 禁止以短横线开头，避免被下游当作 CLI 参数解析。
+        return ""
+    return text.lower()
+
+
+def _walk_merchant_instance_values(value: object, add) -> None:
+    """Recursively collect seller browser instance ids from auth/legacy settings JSON."""
+    if isinstance(value, dict):
+        for key, child in value.items():
+            name = str(key).lower()
+            if name in {"browser_binding", "instance_id", "bind_instance"}:
+                add(child)
+            if isinstance(child, (dict, list)):
+                _walk_merchant_instance_values(child, add)
+    elif isinstance(value, list):
+        for child in value:
+            _walk_merchant_instance_values(child, add)
+
+
+def collect_merchant_instances(db_path: Path = DEFAULT_DB) -> set[str]:
+    """Collect every locally known merchant/shop bridge instance id (never buyer-only ones)."""
+    instances: set[str] = set()
+
+    def add(value: object) -> None:
+        inst = _normalize_instance_token(value)
+        if inst:
+            instances.add(inst)
+
+    # 1) Shop dedicated Profile's bridge instance id (read-only scan)
+    try:
+        add(detect_profile_instance_id(_profile_dir_for(db_path, "shop")))
+    except Exception:
+        pass
+    # 2) Shop managed browser config's explicit bind_instance
+    try:
+        add(get_browser_config(db_path, role="shop").get("bind_instance"))
+    except Exception:
+        pass
+    # 3) Local SQLite merchant bindings (tables may be absent on older databases)
+    try:
+        if db_path and db_path.is_file():
+            with read_connection(db_path) as conn:
+                try:
+                    for row in conn.execute("SELECT instance_id FROM review_shop_bindings").fetchall():
+                        add(row[0] if row else "")
+                except sqlite3.Error:
+                    pass
+                try:
+                    cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(account_sources)").fetchall()}
+                except sqlite3.Error:
+                    cols = set()
+                if "instance_id" in cols:
+                    query = "SELECT instance_id FROM account_sources"
+                    if "enabled" in cols:
+                        query += " WHERE enabled = 1"
+                    try:
+                        for row in conn.execute(query).fetchall():
+                            add(row[0] if row else "")
+                    except sqlite3.Error:
+                        pass
+                try:
+                    rows = conn.execute("SELECT key, value_json FROM miao_settings").fetchall()
+                except sqlite3.Error:
+                    rows = []
+                current_source_key = f"account_sources:{_platform_name()}"
+                for row in rows:
+                    if not row:
+                        continue
+                    key = row[0]
+                    raw = row[1] if len(row) > 1 else None
+                    if not isinstance(key, str):
+                        continue
+                    if key == current_source_key:
+                        try:
+                            data = json.loads(raw) if isinstance(raw, str) else {}
+                        except (TypeError, ValueError):
+                            continue
+                        shops = data.get("shops") if isinstance(data, dict) else None
+                        if not isinstance(shops, dict):
+                            continue
+                        for rec in shops.values():
+                            if isinstance(rec, dict) and rec.get("enabled") is True:
+                                add(rec.get("instance_id"))
+                        continue
+                    base = key.split(":", 1)[0]
+                    if base not in {
+                        "auth_config",
+                        "auth_last_check",
+                        "auth_account_checks",
+                        "managed_browser_config",
+                    }:
+                        continue
+                    try:
+                        data = json.loads(raw) if isinstance(raw, str) else {}
+                    except (TypeError, ValueError):
+                        continue
+                    _walk_merchant_instance_values(data, add)
+    except (OSError, sqlite3.Error, ValueError):
+        pass
+    return instances
+
+
+def is_buyer_instance_conflict(db_path: Path = DEFAULT_DB, instance_id: str = "") -> bool:
+    """Whether ``instance_id`` is already used by any local merchant/shop binding."""
+    inst = _normalize_instance_token(instance_id)
+    if not inst:
+        return False
+    return inst in collect_merchant_instances(db_path)
+
+
 @session_operation
-def save_browser_config(db_path: Path, payload: dict[str, Any]) -> dict[str, Any]:
-    cur = get_browser_config(db_path)
+def save_browser_config(db_path: Path, payload: dict[str, Any], *, role: str = "shop") -> dict[str, Any]:
+    role = _normalize_role(role)
+    _validate_profile_isolation(db_path)
+    settings_key = _settings_key_for(role)
+    cur = get_browser_config(db_path, role=role)
     merged = dict(cur)
     if "enabled" in payload:
         merged["enabled"] = bool(payload["enabled"])
     if "browser" in payload:
         b = str(payload["browser"] or "auto").strip().lower()
-        if b not in ("auto", "edge", "chrome", "custom"):
-            raise ValueError("浏览器类型仅支持 auto / edge / chrome / custom")
+        if b not in ("auto", "edge", "chrome", "cft", "custom"):
+            raise ValueError("浏览器类型仅支持 auto / edge / chrome / cft / custom")
         merged["browser"] = b
     if "binary_path" in payload:
         merged["binary_path"] = str(payload["binary_path"] or "").strip()
@@ -157,7 +370,16 @@ def save_browser_config(db_path: Path, payload: dict[str, Any]) -> dict[str, Any
         raw_inst = str(payload["bind_instance"] or "").strip().lower()
         if raw_inst and not re.fullmatch(r"[0-9a-f]{6,16}", raw_inst):
             raise ValueError("插件实例编号应为 8 位十六进制字符（可留空自动识别）")
+        if role == "buyer" and raw_inst and is_buyer_instance_conflict(db_path, raw_inst):
+            raise ValueError("买家托管浏览器实例与店铺实例冲突")
         merged["bind_instance"] = raw_inst
+    if "vault_account" in payload:
+        merged["vault_account"] = _validate_vault_account(payload["vault_account"])
+    if "auto_relogin" in payload:
+        auto_relogin = payload["auto_relogin"]
+        if not isinstance(auto_relogin, bool):
+            raise ValueError("auto_relogin 必须为布尔值")
+        merged["auto_relogin"] = auto_relogin
 
     now = datetime.now(CN).isoformat()
     db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -169,17 +391,178 @@ def save_browser_config(db_path: Path, payload: dict[str, Any]) -> dict[str, Any
                 INSERT INTO miao_settings(key, value_json, updated_at) VALUES(?, ?, ?)
                 ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at
                 """,
-                (SETTINGS_KEY, json.dumps({**merged, "platform": _platform_name()}, ensure_ascii=False), now),
+                (settings_key, json.dumps({**merged, "platform": _platform_name()}, ensure_ascii=False), now),
             )
     return merged
 
 
+_CFT_INFO_DEFAULTS: dict[str, Any] = {
+    "installed": False,
+    "version": "",
+    "platform": "",
+    "binary_path": "",
+    "root_dir": "",
+}
+_CFT_INSTALL_STATE_DEFAULTS: dict[str, Any] = {
+    "installing": False,
+    "stage": "",
+    "percent": 0,
+    "downloaded_mb": 0.0,
+    "total_mb": 0.0,
+    "error": "",
+}
+
+
+def _cft_find_installed(db_path: Path = DEFAULT_DB) -> dict[str, Any]:
+    """Return the CfT install info (never raises, always includes the contract keys)."""
+    result = dict(_CFT_INFO_DEFAULTS)
+    if cft_runtime is None:
+        return result
+    try:
+        info = cft_runtime.find_installed_cft(db_path)
+    except Exception:
+        return result
+    if isinstance(info, dict):
+        result.update(info)
+    return result
+
+
+def _cft_install_state() -> dict[str, Any]:
+    """Return the async CfT install progress state (never raises)."""
+    result = dict(_CFT_INSTALL_STATE_DEFAULTS)
+    if cft_runtime is None:
+        return result
+    try:
+        state = cft_runtime.get_install_state()
+    except Exception:
+        return result
+    if isinstance(state, dict):
+        result.update(state)
+    return result
+
+
+def _installed_cft_info(db_path: Path = DEFAULT_DB) -> dict[str, Any]:
+    """Return the CfT info dict only when an installed binary is available."""
+    info = _cft_find_installed(db_path)
+    if not info.get("installed"):
+        return {}
+    if not str(info.get("binary_path") or "").strip():
+        return {}
+    return info
+
+
+def _resolve_cft_info(
+    db_path: Path = DEFAULT_DB,
+    detected: list[dict[str, str]] | None = None,
+) -> dict[str, Any]:
+    info = _installed_cft_info(db_path)
+    if info:
+        return info
+    for item in detected or []:
+        if isinstance(item, dict) and item.get("id") == "cft" and item.get("path"):
+            return {
+                **_CFT_INFO_DEFAULTS,
+                "installed": True,
+                "version": str(item.get("version") or ""),
+                "binary_path": str(item["path"]),
+            }
+    return {}
+
+
+def _resolve_extension_unpacked_dir() -> Path | None:
+    """Locate an existing unpacked bridge extension directory for CfT auto-loading."""
+    for root in (ALIMAMA_ROOT, SYCM_ROOT):
+        ext_dir = Path(root) / "extension" / "unpacked"
+        if ext_dir.is_dir() and (ext_dir / "manifest.json").is_file():
+            return ext_dir
+    return None
+
+
+def _auto_extension_dir() -> Path | None:
+    """Backward-compatible alias for the resolved unpacked extension directory."""
+    return _resolve_extension_unpacked_dir()
+
+
+_CFT_SUPPORTED_PLATFORMS = frozenset({
+    "mac-arm64",
+    "mac-x64",
+    "win64",
+    "win32",
+    "linux64",
+    "linux-arm64",
+})
+
+
+def _cft_platform_supported() -> bool | None:
+    """Whether ``cft_runtime`` detects a supported CfT platform for the current host.
+
+    Returns ``None`` when the runtime has no platform detector at all (e.g. a minimal
+    test double), so callers can fall back to install detection.
+    """
+    if cft_runtime is None:
+        return False
+    detector = None
+    for attr in ("current_cft_platform", "detect_cft_platform", "get_cft_platform"):
+        candidate = getattr(cft_runtime, attr, None)
+        if callable(candidate):
+            detector = candidate
+            break
+    if detector is None:
+        return None
+    try:
+        platform_id = str(detector() or "").strip().lower()
+    except Exception:
+        return False
+    if not platform_id:
+        return False
+    layout = getattr(cft_runtime, "_PLATFORM_LAYOUT", None)
+    if isinstance(layout, dict) and layout:
+        return platform_id in {str(key).strip().lower() for key in layout}
+    supported = getattr(cft_runtime, "SUPPORTED_PLATFORMS", None)
+    if supported:
+        try:
+            return platform_id in {str(item).strip().lower() for item in supported}
+        except TypeError:
+            pass
+    return platform_id in _CFT_SUPPORTED_PLATFORMS
+
+
+def is_supported(role: str = "shop", *, db_path: Path = DEFAULT_DB) -> bool:
+    """Whether the managed browser is supported for this role on the current platform.
+
+    - Windows: always supported (Edge / Chrome / CfT).
+    - Buyer on any platform: unchanged, supported as long as a usable Chromium browser resolves.
+    - Shop on macOS / Linux: supported when the built-in CfT runtime is available (or CfT is installed),
+      so the dedicated profile can auto-load the bridge extension without manual setup.
+    """
+    role = _normalize_role(role)
+    if role == "buyer":
+        try:
+            cfg = get_browser_config(db_path, role="buyer")
+            _bid, binary = resolve_browser_binary(cfg, db_path=db_path, role="buyer")
+            if not binary and str(cfg.get("browser") or "").strip().lower() in ("auto", "chrome", "edge"):
+                _bid, binary = resolve_browser_binary(
+                    {**cfg, "browser": "auto"}, db_path=db_path, role="buyer"
+                )
+        except Exception:
+            return False
+        return bool(binary)
+    if os.name == "nt":
+        return True
+    platform_ok = _cft_platform_supported()
+    if platform_ok is not None:
+        # 明确检测到当前 OS/架构不受 CfT 支持（或运行时缺失）时直接判定不支持。
+        return bool(platform_ok)
+    return cft_runtime is not None or bool(_installed_cft_info(db_path))
+
+
 def detect_installed_browsers(
+    db_path: Path = DEFAULT_DB,
     *,
     is_windows: bool | None = None,
     env: dict[str, str] | None = None,
 ) -> list[dict[str, str]]:
-    """Detect installed Chromium browsers (Edge / Chrome) on the current machine."""
+    """Detect installed Chromium browsers (Edge / Chrome / Chrome for Testing) on this machine."""
     win = (os.name == "nt") if is_windows is None else is_windows
     cur_env = os.environ if env is None else env
     found: list[dict[str, str]] = []
@@ -233,6 +616,14 @@ def detect_installed_browsers(
             _add("chrome", "Google Chrome / Chromium", shutil.which(name))
             if any(x["id"] == "chrome" for x in found):
                 break
+    cft_info = _installed_cft_info(db_path)
+    if cft_info:
+        found.append({
+            "id": "cft",
+            "name": "Chrome for Testing（内置自动加载插件）",
+            "path": str(cft_info.get("binary_path") or ""),
+            "version": str(cft_info.get("version") or ""),
+        })
     return found
 
 
@@ -240,8 +631,11 @@ def resolve_browser_binary(
     cfg: dict[str, Any],
     *,
     detected: list[dict[str, str]] | None = None,
+    db_path: Path = DEFAULT_DB,
+    role: str = "shop",
 ) -> tuple[str, str]:
     """Return (browser_id, executable_path) or ('', '') if unavailable."""
+    role = _normalize_role(role)
     pref = str(cfg.get("browser") or "auto").strip().lower()
     custom_path = str(cfg.get("binary_path") or "").strip()
     if pref == "custom" and custom_path:
@@ -255,7 +649,22 @@ def resolve_browser_binary(
         bid = "edge" if "edge" in p.name.lower() else ("chrome" if "chrome" in p.name.lower() else "custom")
         return bid, str(p)
 
-    browsers = detect_installed_browsers() if detected is None else detected
+    cft_info = _resolve_cft_info(db_path, detected)
+    if pref == "cft":
+        if cft_info:
+            return "cft", str(cft_info["binary_path"])
+        return "", ""
+    if (
+        cft_info
+        and not custom_path
+        and pref in ("auto", "chrome")
+        and (role == "buyer" or os.name != "nt")
+    ):
+        # 买家（任意平台）与 macOS/Linux 店铺的自动/Chrome 配置优先使用 CfT：
+        # 每次启动自动 --load-extension，零手动装插件；Windows 店铺保持原有 Edge/Chrome 行为。
+        return "cft", str(cft_info["binary_path"])
+
+    browsers = detect_installed_browsers(db_path) if detected is None else detected
     if pref in ("edge", "chrome"):
         for item in browsers:
             if item["id"] == pref:
@@ -266,8 +675,10 @@ def resolve_browser_binary(
         for item in browsers:
             if item["id"] == bid:
                 return item["id"], item["path"]
-    if browsers:
-        return browsers[0]["id"], browsers[0]["path"]
+    # 店铺角色保持原有默认行为：不自动选用 CfT（除非显式 browser="cft"）。
+    candidates = browsers if role == "buyer" else [b for b in browsers if b.get("id") != "cft"]
+    if candidates:
+        return candidates[0]["id"], candidates[0]["path"]
     return "", ""
 
 
@@ -404,7 +815,12 @@ def detect_profile_instance_id(profile_dir: Path, extension_ids: tuple[str, ...]
     return ""
 
 
-def prepare_dedicated_profile(profile_dir: Path, *, is_running: bool = False) -> None:
+def prepare_dedicated_profile(
+    profile_dir: Path,
+    *,
+    is_running: bool = False,
+    restore_session: bool = True,
+) -> None:
     """Create profile directory and apply safe defaults (session restore + developer mode) when browser is stopped."""
     default_dir = profile_dir / "Default"
     default_dir.mkdir(parents=True, exist_ok=True)
@@ -430,7 +846,8 @@ def prepare_dedicated_profile(profile_dir: Path, *, is_running: bool = False) ->
     # 1. Keep session cookies (cookie2) across clean browser restarts
     session_cfg = prefs.setdefault("session", {})
     if isinstance(session_cfg, dict):
-        session_cfg["restore_on_startup"] = 1
+        # restore_session=False 时不恢复历史标签，改用 5（打开指定 URL/新标签），避免偏好层带出旧会话。
+        session_cfg["restore_on_startup"] = 1 if restore_session else 5
 
     # 2. Pre-enable Developer Mode on extensions page so first-time unpacked load takes 1 less click
     ext_cfg = prefs.setdefault("extensions", {})
@@ -462,8 +879,19 @@ def build_launch_args(
     visible: bool = False,
     urls: list[str] | None = None,
     debug_port: int | None = None,
+    role: str | None = None,
+    restore_session: bool = True,
+    load_extension_dir: Path | str | None = None,
 ) -> list[str]:
     """Build Chrome/Edge command-line arguments for the dedicated profile."""
+    if role is None:
+        # 未显式传入角色时按专用 Profile 目录名兜底识别买家目录；店铺目录保持既有行为。
+        role = "buyer" if Path(profile_dir).name == BUYER_PROFILE_DIR_NAME else "shop"
+    role = _normalize_role(role)
+    # 竞品买家与 macOS / Linux 上的 CfT 店铺在后台无头模式运行：
+    # 零窗口、零 Dock 弹跳、完整支持扩展与 Service Worker。
+    # 非 CfT 的店铺角色保持既有行为（Windows 隐身窗口 + 非 Windows 离屏窗口），确保向后兼容。
+    headless = (not visible) and os.name != "nt" and (role == "buyer" or browser_id == "cft")
     args = [
         str(binary_path),
         f"--user-data-dir={profile_dir}",
@@ -473,21 +901,77 @@ def build_launch_args(
         "--disable-backgrounding-occluded-windows",
         "--disable-renderer-backgrounding",
         "--disable-features=CalculateNativeWinOcclusion",
-        "--restore-last-session",
-        "--window-size=1120,760",
     ]
+    if restore_session:
+        args.append("--restore-last-session")
+    args.append("--window-size=1120,760")
+    if headless:
+        args.append("--headless=new")
+        args.append("--disable-gpu")
+    # 买家浏览器保留 Chrome 自带的版本信息和自动化标志，避免与真实环境不一致。
+    if headless and role == "shop":
+        args.append("--disable-blink-features=AutomationControlled")
+        # 去掉 --headless=new 默认的 HeadlessChrome UA 标记，保持与实际内核主版本一致避免 Sec-CH-UA 冲突。
+        major = "136"
+        m_ver = re.search(r"(\d{2,3})\.\d+\.\d+\.\d+", str(binary_path or ""))
+        if m_ver:
+            major = m_ver.group(1)
+        if sys.platform == "darwin":
+            args.append(
+                f"--user-agent=Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                f"AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"
+            )
+        else:
+            args.append(
+                f"--user-agent=Mozilla/5.0 (X11; Linux x86_64) "
+                f"AppleWebKit/537.36 (KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"
+            )
     if debug_port and int(debug_port) > 0:
         args.append(f"--remote-debugging-port={int(debug_port)}")
         args.append("--remote-debugging-address=127.0.0.1")
-    if not visible:
+    if not visible and not headless:
         args.append(f"--window-position={CLOAK_POS},{CLOAK_POS}")
     if browser_id == "edge":
         args.append("--no-service-autorun")
+    if browser_id == "cft" and sys.platform == "darwin":
+        # macOS 后台 LaunchAgent 与 --headless=new 无法稳定访问交互式 Keychain，
+        # 会导致 Chrome for Testing 的 Cookies 无法落盘或跨模式解密失败；
+        # 统一使用 mock keychain 确保可见登录窗与后台无头模式共享同一加密密钥。
+        args.append("--use-mock-keychain")
+    if browser_id == "cft" and load_extension_dir:
+        ext_path = Path(load_extension_dir)
+        if ext_path.exists():
+            ext_arg = str(ext_path)
+            args.append(f"--disable-extensions-except={ext_arg}")
+            args.append(f"--load-extension={ext_arg}")
     if urls:
         args.extend(urls)
     elif not visible and not (profile_dir / "Default" / "Sessions").is_dir():
         args.append("about:blank")
     return args
+
+
+def _run_bridge_account_cmd(
+    instance_id: str,
+    args: list[str],
+    *,
+    timeout: int = 25,
+) -> tuple[int, str]:
+    """Run ``tb account <args>`` against a specific bridge instance (never raises)."""
+    inst = _normalize_instance_token(instance_id)
+    if not inst or not _BRIDGE_INSTANCE_RE.fullmatch(inst):
+        return 1, "未识别到有效的取数桥实例编号"
+    # 延迟导入：auth 模块顶层反向导入了 browser，避免循环导入。
+    from . import auth
+
+    env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
+    env["TB_BROWSER"] = inst
+    env["TB_BRIDGE_INSTANCE"] = inst
+    env["SYCM_BRIDGE_INSTANCE"] = inst
+    try:
+        return auth._run_tb("alimama", ["account", *[str(a) for a in args]], env, timeout=timeout)
+    except Exception as exc:
+        return 1, str(exc) or "执行取数桥账号命令失败"
 
 
 def _pick_free_local_port() -> int:
@@ -594,19 +1078,255 @@ def _extensions_page_url(browser_id: str) -> str:
 # ---- Platform-specific process & window helpers ----
 
 
+_MANAGED_BROWSER_EXECUTABLE_KEYWORDS = (
+    "chrome", "chromium", "msedge", "edge",
+    "chrome-for-testing", "chrome for testing",
+)
+
+
+def _is_managed_browser_executable(executable: str) -> bool:
+    """Whether an executable path/basename looks like a supported Chromium browser."""
+    text = str(executable or "").strip().strip('"').strip("'")
+    if not text:
+        return False
+    name = text.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return any(keyword in name for keyword in _MANAGED_BROWSER_EXECUTABLE_KEYWORDS)
+
+
+def _command_line_executable(command_line: str) -> str:
+    """Extract the executable path from a process command line (paths may contain spaces)."""
+    text = str(command_line or "").strip()
+    if not text:
+        return ""
+    if text[0] in ('"', "'"):
+        quote = text[0]
+        end = text.find(quote, 1)
+        return text[1:end] if end > 0 else text[1:]
+    match = re.search(r'\s+(?:"|\')?--', text)
+    if match:
+        return text[:match.start()].strip()
+    return text.split(None, 1)[0]
+
+
+def _is_managed_browser_cmdline(command_line: str) -> bool:
+    """Whether a full process command line belongs to a managed Chromium browser."""
+    return _is_managed_browser_executable(_command_line_executable(command_line))
+
+
+def _command_line_has_exact_profile_arg(command_line: str, profile_dir: Path) -> bool:
+    """Match the complete ``--user-data-dir=<profile_dir>`` argument (never a substring/prefix).
+
+    macOS ``ps`` output does not escape spaces inside argv values, so raw boundary matching
+    (next token starts with ``--`` or end of line) is authoritative; ``shlex`` is only a fallback
+    for quoted command lines.
+    """
+    target = str(profile_dir)
+    if not command_line or not target:
+        return False
+    escaped = re.escape(target)
+    flags = re.IGNORECASE if os.name == "nt" else 0
+    target_pattern = "(?:\"" + escaped + "\"|'" + escaped + "'|" + escaped + ")"
+    pattern = re.compile(
+        r"(?:^|\s)--user-data-dir=" + target_pattern + r"(?=\s--|\s*$)",
+        flags,
+    )
+    if pattern.search(command_line):
+        return True
+    if os.name != "nt":
+        try:
+            tokens = shlex.split(command_line)
+        except ValueError:
+            tokens = None
+        if tokens is not None:
+            return any(tok == f"--user-data-dir={target}" for tok in tokens)
+    return False
+
+
+def _pid_command_lines(pids: list[int] | set[int] | tuple[int, ...]) -> list[str]:
+    """Best-effort command lines for the given PIDs (empty when unavailable)."""
+    targets: set[int] = set()
+    for raw in pids or []:
+        try:
+            pid = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if pid > 0:
+            targets.add(pid)
+    if not targets:
+        return []
+    if os.name == "nt":
+        pid_filter = " OR ".join(f"ProcessId = {pid}" for pid in sorted(targets))
+        ps_script = (
+            f"Get-CimInstance Win32_Process -Filter \"{pid_filter}\" | "
+            "ForEach-Object { $_.CommandLine }"
+        )
+        try:
+            proc = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps_script],
+                capture_output=True,
+                text=True,
+                timeout=6,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+            )
+            return [line.strip() for line in (proc.stdout or "").splitlines() if line.strip()]
+        except Exception:
+            return []
+    lines: list[str] = []
+    proc_root = Path("/proc")
+    if proc_root.is_dir():
+        for pid in sorted(targets):
+            try:
+                raw = (proc_root / str(pid) / "cmdline").read_bytes()
+            except OSError:
+                continue
+            if not raw:
+                continue
+            parts = [part.decode("utf-8", "ignore") for part in raw.split(b"\x00") if part]
+            if parts:
+                lines.append(" ".join(parts))
+    if lines:
+        return lines
+    try:
+        pid_list = ",".join(str(pid) for pid in sorted(targets))
+        proc = subprocess.run(
+            ["ps", "-p", pid_list, "-o", "command="],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        return [line.strip() for line in (proc.stdout or "").splitlines() if line.strip()]
+    except Exception:
+        return []
+
+
+def _normalize_path_for_match(value: str) -> str:
+    """Normalize a filesystem path for tolerant command-line comparisons."""
+    text = str(value or "").strip().strip('"').strip("'")
+    if not text:
+        return ""
+    text = text.replace("\\", "/")
+    try:
+        text = os.path.normpath(text)
+    except Exception:
+        pass
+    return text.replace("\\", "/").casefold()
+
+
+def _command_line_is_cft(command_line: str, *, cft_binary: str = "") -> bool:
+    """Whether the process executable is Chrome for Testing (or the installed CfT path)."""
+    text = str(command_line or "").strip()
+    if not text:
+        return False
+    lowered = text.lower()
+    if "chrome for testing" in lowered or "chrome-for-testing" in lowered:
+        return True
+    needle = str(cft_binary or "").strip().lower()
+    return bool(needle and needle in lowered)
+
+
+_LOAD_EXTENSION_ARG_RE = re.compile(
+    r"--load-extension(?:=|\s+)(.+?)(?=\s--|\s*$)", re.IGNORECASE
+)
+
+
+def _command_line_load_extension_values(command_line: str) -> list[str]:
+    """Extract raw values passed to --load-extension switches."""
+    values: list[str] = []
+    for match in _LOAD_EXTENSION_ARG_RE.finditer(str(command_line or "")):
+        raw = match.group(1).strip()
+        if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "\"'":
+            raw = raw[1:-1].strip()
+        if raw:
+            values.append(raw)
+    return values
+
+
+def _command_line_loads_extension_dir(
+    command_line: str,
+    extension_dir: Path | str | None,
+) -> bool:
+    """Whether --load-extension points at the existing target unpacked extension directory."""
+    if extension_dir is None:
+        return False
+    try:
+        ext_path = Path(extension_dir)
+        if not ext_path.is_dir():
+            return False
+    except OSError:
+        return False
+    targets: set[str] = set()
+    for candidate in (str(ext_path), os.path.realpath(ext_path)):
+        normalized = _normalize_path_for_match(candidate)
+        if normalized:
+            targets.add(normalized)
+    if not targets:
+        return False
+    text = str(command_line or "")
+    if not text:
+        return False
+    # Direct scan tolerates macOS ``ps`` output, which leaves spaces in argv values unquoted.
+    lowered = text.replace("\\", "/").casefold()
+    for target in targets:
+        start = 0
+        while True:
+            idx = lowered.find(target, start)
+            if idx < 0:
+                break
+            before = lowered[:idx]
+            after = lowered[idx + len(target):]
+            prefix_ok = any(
+                before.endswith(prefix)
+                for prefix in (
+                    "--load-extension=",
+                    "--load-extension=\"",
+                    "--load-extension='",
+                    "--load-extension ",
+                )
+            ) or bool(re.search(r"--load-extension=[^,]*,\s*[\"']?$", before))
+            boundary_ok = (
+                not after
+                or after[0] in "\"', \t\r\n "
+                or after.startswith("--")
+            )
+            if prefix_ok and boundary_ok:
+                return True
+            start = idx + 1
+    # Structured extraction also handles comma-separated extension lists.
+    for raw in _command_line_load_extension_values(text):
+        for part in raw.split(","):
+            candidate = part.strip().strip('"').strip("'")
+            if candidate and _normalize_path_for_match(candidate) in targets:
+                return True
+    return False
+
+
+def _running_process_uses_cft(
+    pids: list[int] | set[int] | tuple[int, ...],
+    *,
+    cft_binary: str = "",
+    extension_dir: Path | str | None = None,
+) -> bool:
+    """Whether any running PID is CfT that auto-loads the target bridge extension."""
+    lines = _pid_command_lines(pids)
+    if not lines:
+        return False
+    for line in lines:
+        if _command_line_is_cft(line, cft_binary=cft_binary) and _command_line_loads_extension_dir(
+            line, extension_dir
+        ):
+            return True
+    return False
+
+
 def _win_find_profile_pids(profile_dir: Path) -> list[int]:
     """Return main browser process PIDs (without --type=) running with this --user-data-dir on Windows."""
     if os.name != "nt":
         return []
-    needle = str(profile_dir).lower()
-    # Escape single quotes for PowerShell
-    ps_needle = needle.replace("'", "''")
     ps_script = (
-        f"$n = '{ps_needle}'; "
         "Get-CimInstance Win32_Process | Where-Object { "
-        "$_.CommandLine -and $_.CommandLine.ToLower().Contains($n) -and "
+        "$_.CommandLine -and $_.CommandLine.Contains('--user-data-dir=') -and "
         "(-not $_.CommandLine.ToLower().Contains('--type=')) "
-        "} | Select-Object -ExpandProperty ProcessId"
+        "} | ForEach-Object { \"$($_.ProcessId)`t$($_.CommandLine)\" }"
     )
     try:
         proc = subprocess.run(
@@ -619,30 +1339,108 @@ def _win_find_profile_pids(profile_dir: Path) -> list[int]:
         pids: list[int] = []
         for line in (proc.stdout or "").splitlines():
             s = line.strip()
-            if s.isdigit():
+            if not s:
+                continue
+            if "\t" in s:
+                pid_part, command_line = s.split("\t", 1)
+                if "--type=" in command_line.lower():
+                    continue
+                if not _is_managed_browser_cmdline(command_line):
+                    continue
+                if pid_part.strip().isdigit() and _command_line_has_exact_profile_arg(command_line, profile_dir):
+                    pids.append(int(pid_part.strip()))
+            elif s.isdigit():
+                # 兼容只输出 PID 的旧格式/测试桩（PowerShell 侧已按 --user-data-dir 预筛选）
                 pids.append(int(s))
         return pids
     except Exception:
         return []
 
 
+def _proc_find_profile_pids(profile_dir: Path, proc_root: str = "/proc") -> list[int] | None:
+    """Linux: read ``/proc/<pid>/cmdline`` argv tokens for an exact ``--user-data-dir=`` match."""
+    root = Path(proc_root)
+    if not root.is_dir():
+        return None
+    try:
+        entries = os.listdir(root)
+    except OSError:
+        return None
+    target_arg = f"--user-data-dir={profile_dir}"
+    pids: list[int] = []
+    for entry in entries:
+        if not str(entry).isdigit():
+            continue
+        try:
+            raw = (root / str(entry) / "cmdline").read_bytes()
+        except OSError:
+            continue
+        if not raw:
+            continue
+        args = [part.decode("utf-8", "ignore") for part in raw.split(b"\x00") if part]
+        if not args:
+            continue
+        if not _is_managed_browser_executable(args[0]):
+            continue
+        if any(arg.lower().startswith("--type=") for arg in args):
+            continue
+        if any(arg == target_arg for arg in args):
+            pids.append(int(entry))
+    return pids
+
+
 def _posix_find_profile_pids(profile_dir: Path) -> list[int]:
     if os.name == "nt":
         return []
-    needle = f"--user-data-dir={profile_dir}"
+    proc_pids = _proc_find_profile_pids(profile_dir)
+    if proc_pids is not None:
+        return proc_pids
     try:
-        proc = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True, timeout=5)
+        proc = subprocess.run(["ps", "-axo", "pid=,args="], capture_output=True, text=True, timeout=5)
         pids: list[int] = []
         for line in (proc.stdout or "").splitlines():
             s = line.strip()
-            if not s or needle not in s or "--type=" in s:
+            if not s:
                 continue
             parts = s.split(None, 1)
-            if parts and parts[0].isdigit():
+            if len(parts) != 2 or not parts[0].isdigit():
+                continue
+            command_line = parts[1]
+            if "--type=" in command_line.lower():
+                continue
+            if not _is_managed_browser_cmdline(command_line):
+                continue
+            if _command_line_has_exact_profile_arg(command_line, profile_dir):
                 pids.append(int(parts[0]))
         return pids
     except Exception:
         return []
+
+
+def _pid_is_zombie(pid: int) -> bool:
+    if pid <= 0 or os.name == "nt":
+        return False
+    proc_stat = Path(f"/proc/{int(pid)}/stat")
+    if proc_stat.is_file():
+        try:
+            text = proc_stat.read_text(encoding="utf-8", errors="ignore")
+            idx = text.rfind(")")
+            if idx >= 0:
+                state = text[idx + 2:idx + 3]
+                return state in ("Z", "X", "x")
+        except OSError:
+            return False
+    try:
+        proc = subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(int(pid))],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        stat = (proc.stdout or "").strip()
+        return bool(stat) and stat[0].upper() == "Z"
+    except Exception:
+        return False
 
 
 def _is_pid_alive(pid: int) -> bool:
@@ -673,9 +1471,11 @@ def _is_pid_alive(pid: int) -> bool:
             return False
     try:
         os.kill(pid, 0)
-        return True
     except OSError:
         return False
+    if _pid_is_zombie(pid):
+        return False
+    return True
 
 
 def _configure_user32():
@@ -876,7 +1676,10 @@ def _win_profile_memory_mb(profile_dir: Path) -> float | None:
 class ManagedBrowserManager:
     """Process & window lifecycle manager for the dedicated background browser."""
 
-    def __init__(self) -> None:
+    VAULT_RESTORE_RETRY_DELAY = 1.5
+
+    def __init__(self, role: str = "shop") -> None:
+        self.role = _normalize_role(role)
         self._lock = threading.RLock()
         self._proc: subprocess.Popen | None = None
         self._tracked_pid: int | None = None
@@ -886,6 +1689,442 @@ class ManagedBrowserManager:
         self._last_activity: float = 0.0
         self._last_error: str = ""
         self._started_at: str = ""
+        self._vault_restored_pid: int | None = None
+
+    def _profile_dir(self, db_path: Path = DEFAULT_DB) -> Path:
+        return get_profile_dir(db_path, role=self.role)
+
+    def _config(self, db_path: Path = DEFAULT_DB) -> dict[str, Any]:
+        return get_browser_config(db_path, role=self.role)
+
+    def _resolve_binary(
+        self,
+        cfg: dict[str, Any],
+        *,
+        detected: list[dict[str, str]] | None = None,
+        db_path: Path = DEFAULT_DB,
+    ) -> tuple[str, str]:
+        bid, binary = resolve_browser_binary(
+            cfg, detected=detected, db_path=db_path, role=self.role
+        )
+        if (
+            not binary
+            and self.role == "buyer"
+            and str(cfg.get("browser") or "").strip().lower() in ("auto", "chrome", "edge")
+        ):
+            # 买家优先使用配置的 Chrome/Edge；该浏览器未安装时回退到其它已安装 Chromium。
+            bid, binary = resolve_browser_binary(
+                {**cfg, "browser": "auto"}, detected=detected, db_path=db_path, role=self.role
+            )
+        return bid, binary
+
+    def _vault_instance_id(self, db_path: Path, instance_id: str = "") -> str:
+        """Resolve the bridge instance id used for vault snapshot save/restore.
+
+        An explicit id is accepted only when it is a safe token and (when the current
+        Profile already has a binding/detected instance) belongs to this Profile.
+        """
+        raw_explicit = str(instance_id or "").strip()
+        inst = _normalize_instance_token(instance_id)
+        if raw_explicit and not inst:
+            return ""
+        bound = ""
+        try:
+            bound = _normalize_instance_token(self._config(db_path).get("bind_instance"))
+        except Exception:
+            bound = ""
+        detected = ""
+        try:
+            detected = _normalize_instance_token(detect_profile_instance_id(self._profile_dir(db_path)))
+        except Exception:
+            detected = ""
+        known = {candidate for candidate in (bound, detected) if candidate}
+        if inst:
+            if not known or inst not in known:
+                _LOGGER.warning("拒绝使用无法确认归属当前 Profile 的取数桥实例编号：%s", inst)
+                return ""
+            return inst
+        return bound or detected
+
+    def _running_pid(self, profile_dir: Path, res: dict[str, Any] | None = None) -> int | None:
+        """Return the currently running browser PID for this profile (best effort)."""
+        if isinstance(res, dict):
+            try:
+                pid = int(res.get("pid") or 0)
+                if pid > 0:
+                    return pid
+            except (TypeError, ValueError):
+                pass
+        if self._tracked_pid and self._tracked_profile == profile_dir:
+            try:
+                pid = int(self._tracked_pid)
+                if pid > 0:
+                    return pid
+            except (TypeError, ValueError):
+                pass
+        try:
+            pids = self._active_pids(profile_dir)
+        except Exception:
+            pids = []
+        for raw in pids or []:
+            try:
+                pid = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if pid > 0:
+                return pid
+        return None
+
+    def _attempt_vault_restore(self, db_path: Path, *, instance_id: str = "") -> bool:
+        try:
+            res = self.restore_vault_snapshot(db_path, instance_id=instance_id)
+            return bool(isinstance(res, dict) and res.get("ok"))
+        except Exception:
+            _LOGGER.warning("回灌取数桥会话 Cookie 快照失败（已忽略）", exc_info=True)
+            return False
+
+    def _restore_vault_for_pid(
+        self,
+        db_path: Path,
+        *,
+        current_pid: int | None,
+        instance_id: str = "",
+        retry: bool = False,
+    ) -> bool:
+        """Restore the vault for ``current_pid``; only mark success when ``ok=True``.
+
+        A failed attempt leaves ``_vault_restored_pid`` unchanged so the same PID can be
+        retried by later collection checks. With ``retry=True`` a failed first attempt is
+        retried once after a short delay (e.g. cold-woken bridge WebSocket not yet ready).
+        """
+        if not current_pid:
+            return False
+        if self._attempt_vault_restore(db_path, instance_id=instance_id):
+            self._vault_restored_pid = int(current_pid)
+            return True
+        if retry:
+            try:
+                time.sleep(max(0.0, float(self.VAULT_RESTORE_RETRY_DELAY)))
+            except Exception:
+                pass
+            if self._attempt_vault_restore(db_path, instance_id=instance_id):
+                self._vault_restored_pid = int(current_pid)
+                return True
+        return False
+
+    def _confirm_restore_instance_id(
+        self,
+        db_path: Path,
+        profile_dir: Path,
+        instance_id: str = "",
+        *,
+        wait: bool = False,
+    ) -> str:
+        """Confirm the bridge instance id is recognized before restoring a vault snapshot."""
+        inst = _normalize_instance_token(instance_id)
+        if inst:
+            # 已识别到实例时仍校验其属于当前 Profile 的绑定/识别实例。
+            return self._vault_instance_id(db_path, inst)
+        inst = self._vault_instance_id(db_path)
+        if inst or not wait:
+            return inst
+        try:
+            time.sleep(max(0.0, float(self.VAULT_RESTORE_RETRY_DELAY)))
+        except Exception:
+            pass
+        try:
+            inst = _normalize_instance_token(
+                self._maybe_persist_instance_binding(db_path, profile_dir)
+            )
+        except Exception:
+            inst = ""
+        return inst or self._vault_instance_id(db_path)
+
+    def _best_effort_save_vault(self, db_path: Path, *, instance_id: str | None = None) -> bool:
+        """Save the session cookie snapshot without ever blocking the caller's lifecycle flow."""
+        try:
+            if instance_id is None:
+                res = self.save_vault_snapshot(db_path)
+            else:
+                res = self.save_vault_snapshot(db_path, instance_id=instance_id)
+            return bool(isinstance(res, dict) and res.get("ok"))
+        except Exception:
+            _LOGGER.warning("保存取数桥会话 Cookie 快照异常（已忽略）", exc_info=True)
+            return False
+
+    def save_vault_snapshot(
+        self,
+        db_path: Path,
+        *,
+        instance_id: str = "",
+        slot_name: str = "",
+    ) -> dict[str, Any]:
+        """Archive the browser's session cookies (incl. persistent=0) into extension storage."""
+        if self.role == "buyer":
+            # 买家淘宝 Cookie 为持久化 Cookie（--use-mock-keychain 跨重启保留），
+            # 无需也不应使用固定槽位覆盖，避免用户换买家号时被旧槽位顶掉。
+            return {"ok": False, "skipped": True, "reason": "buyer_uses_persistent_cookies"}
+        slot = str(slot_name or "").strip() or f"miao_{self.role}_managed"
+        if not _VAULT_ACCOUNT_RE.fullmatch(slot):
+            _LOGGER.warning("拒绝保存取数桥会话 Cookie 快照：非法的快照名 %s", slot[:80])
+            return {"ok": False, "error": "会话 Cookie 快照名不合法"}
+        inst = self._vault_instance_id(db_path, instance_id)
+        if not inst:
+            return {"ok": False, "skipped": True, "error": "未识别到有效的取数桥实例编号"}
+        try:
+            running = bool(self.is_running(db_path))
+        except Exception:
+            running = False
+        if not running:
+            return {"ok": False, "skipped": True, "error": "专用浏览器当前未运行"}
+        try:
+            rc, output = _run_bridge_account_cmd(inst, ["save", slot], timeout=20)
+        except Exception as exc:
+            _LOGGER.warning(
+                "保存取数桥会话 Cookie 快照失败：instance=%s slot=%s error=%s",
+                inst, slot, exc,
+            )
+            return {"ok": False, "error": str(exc) or "保存会话 Cookie 快照失败"}
+        if rc != 0:
+            detail = str(output or "").strip()
+            _LOGGER.warning(
+                "保存取数桥会话 Cookie 快照失败：instance=%s slot=%s rc=%s detail=%s",
+                inst, slot, rc, detail[:300],
+            )
+            return {"ok": False, "rc": rc, "error": detail or f"保存会话 Cookie 快照失败（rc={rc}）"}
+        try:
+            save_browser_config(db_path, {"vault_account": slot}, role=self.role)
+        except Exception as exc:
+            _LOGGER.warning(
+                "持久化取数桥会话 Cookie 快照名失败：slot=%s error=%s", slot, exc
+            )
+            return {"ok": False, "error": str(exc) or "保存会话 Cookie 快照配置失败"}
+        return {"ok": True, "vault_account": slot}
+
+    def restore_vault_snapshot(
+        self,
+        db_path: Path,
+        *,
+        instance_id: str = "",
+    ) -> dict[str, Any]:
+        """Restore the archived session cookies into a freshly woken headless browser."""
+        if self.role == "buyer":
+            return {"ok": False, "skipped": True, "reason": "buyer_uses_persistent_cookies"}
+        try:
+            cfg = self._config(db_path)
+        except Exception as exc:
+            _LOGGER.warning("读取会话 Cookie 快照配置失败：%s", exc)
+            return {"ok": False, "error": str(exc) or "读取浏览器配置失败"}
+        raw_vault = str(cfg.get("vault_account") or "").strip()
+        if not raw_vault:
+            return {"ok": False, "skipped": True}
+        if not _VAULT_ACCOUNT_RE.fullmatch(raw_vault):
+            _LOGGER.warning("拒绝回灌取数桥会话 Cookie 快照：非法的快照名 %s", raw_vault[:80])
+            return {"ok": False, "error": "会话 Cookie 快照名不合法"}
+        vault_account = raw_vault
+        inst = self._vault_instance_id(db_path, instance_id)
+        if not inst:
+            _LOGGER.warning("回灌会话 Cookie 快照跳过：未识别到有效的取数桥实例编号")
+            return {"ok": False, "skipped": True, "reason": "no_instance"}
+        try:
+            rc, output = _run_bridge_account_cmd(inst, ["use", vault_account], timeout=30)
+        except Exception as exc:
+            _LOGGER.warning(
+                "回灌取数桥会话 Cookie 快照失败：instance=%s slot=%s error=%s",
+                inst, vault_account, exc,
+            )
+            return {"ok": False, "error": str(exc) or "回灌会话 Cookie 快照失败"}
+        detail = str(output or "").strip()
+        if rc != 0:
+            _LOGGER.warning(
+                "回灌取数桥会话 Cookie 快照失败：instance=%s slot=%s rc=%s detail=%s",
+                inst, vault_account, rc, detail[:300],
+            )
+            return {"ok": False, "rc": rc, "error": detail or f"回灌会话 Cookie 快照失败（rc={rc}）"}
+        return {"ok": True, "restored": True, "vault_account": vault_account}
+
+    def _autofill_debug_port(self, profile_dir: Path) -> int:
+        """Return a usable local DevTools port (>0) for the running browser, or 0."""
+        port = 0
+        try:
+            if self._debug_port:
+                port = int(self._debug_port)
+        except (TypeError, ValueError):
+            port = 0
+        if port <= 0:
+            try:
+                port = int(_read_devtools_active_port(profile_dir) or 0)
+            except Exception:
+                port = 0
+        return port if port > 0 else 0
+
+    def _reset_autofill_cooldown(self, db_path: Path = DEFAULT_DB) -> None:
+        """Clear the secondary auto-login cooldown after a manual login/hide; never raises."""
+        if autofill_recovery is None:
+            return
+        reset = getattr(autofill_recovery, "reset_cooldown", None)
+        if not callable(reset):
+            return
+        try:
+            reset(db_path, role=self.role)
+        except Exception:
+            _LOGGER.warning("清除二级掉登自动恢复冷却失败（已忽略）", exc_info=True)
+
+    @session_operation(method=True)
+    def attempt_autofill_relogin(
+        self, db_path: Path = DEFAULT_DB, *, save_vault: bool = True,
+    ) -> dict[str, Any]:
+        """二级掉登自动恢复：通过 CDP 自动填充已保存账号密码重新登录。
+
+        任何前置门控不满足时直接返回 ``skipped=True``，绝不发起 CDP 调用；任何异常
+        都被吞掉并转为失败结果，绝不向调用方抛出未捕获异常。
+        """
+        if autofill_recovery is None:
+            return {"ok": False, "skipped": True, "reason": "unavailable"}
+        try:
+            cfg = self._config(db_path)
+        except Exception as exc:
+            _LOGGER.warning("读取浏览器配置失败，跳过二级自动登录：%s", exc)
+            return {"ok": False, "skipped": True, "reason": "config_error", "message": str(exc)}
+        if not cfg.get("enabled") or not cfg.get("auto_relogin"):
+            return {"ok": False, "skipped": True, "reason": "disabled"}
+        try:
+            bid, _binary = self._resolve_binary(cfg, db_path=db_path)
+        except Exception:
+            bid = ""
+        if bid != "cft":
+            return {"ok": False, "skipped": True, "reason": "not_cft"}
+        try:
+            running = bool(self.is_running(db_path))
+        except Exception:
+            running = False
+        if not running:
+            return {"ok": False, "skipped": True, "reason": "not_running"}
+        try:
+            profile_dir = self._profile_dir(db_path)
+        except Exception:
+            return {"ok": False, "skipped": True, "reason": "profile_error"}
+        port = self._autofill_debug_port(profile_dir)
+        if port <= 0:
+            return {"ok": False, "skipped": True, "reason": "no_debug_port"}
+        try:
+            res = autofill_recovery.attempt_cdp_autofill_login(
+                port, db_path=db_path, role=self.role
+            )
+        except Exception as exc:
+            _LOGGER.warning("二级自动填充登录异常（已忽略）：%s", exc, exc_info=True)
+            return {
+                "ok": False,
+                "reason": "error",
+                "message": str(exc) or "二级自动填充登录异常",
+            }
+        if not isinstance(res, dict):
+            res = {"ok": bool(res)}
+        if not res.get("ok"):
+            if str(res.get("reason") or "") == "challenge":
+                self._last_error = str(
+                    res.get("message")
+                    or "检测到滑块或安全验证，请打开登录窗手动完成验证"
+                )
+            return res
+        save_res: dict[str, Any] = {"ok": False}
+        if save_vault:
+            try:
+                raw_save = self.save_vault_snapshot(db_path)
+                if isinstance(raw_save, dict):
+                    save_res = raw_save
+            except Exception as exc:
+                _LOGGER.warning(
+                    "二级自动登录成功后刷新会话 Cookie 快照失败（已忽略）：%s", exc
+                )
+        try:
+            current_pid = self._running_pid(profile_dir)
+        except Exception:
+            current_pid = None
+        if current_pid:
+            self._vault_restored_pid = int(current_pid)
+        self._last_error = ""
+        return {**res, "vault_saved": bool(save_res.get("ok"))}
+
+    def _maybe_autofill_relogin_for_collection(
+        self,
+        db_path: Path,
+        cfg: dict[str, Any],
+        bid: str,
+        *,
+        vault_restore_failed: bool,
+        recover_login: bool,
+    ) -> dict[str, Any] | None:
+        """Secondary auto-login trigger for ensure_ready_for_collection.
+
+        Only fires when auto_relogin is enabled for a CfT browser and either the primary
+        vault restore failed (with vault_account configured) or the caller explicitly
+        asked to recover a dropped login (recover_login=True).
+        """
+        if not cfg.get("auto_relogin"):
+            return None
+        if bid != "cft":
+            return None
+        if not recover_login and not vault_restore_failed:
+            return None
+        try:
+            return self.attempt_autofill_relogin(db_path)
+        except Exception:
+            _LOGGER.warning("触发二级掉登自动恢复失败（已忽略）", exc_info=True)
+            return None
+
+    def _current_mode_visible(self, profile_dir: Path) -> bool:
+        """Whether the running process for this profile was launched as a visible window."""
+        if self._tracked_profile == profile_dir and self._proc is not None:
+            try:
+                if self._proc.poll() is None:
+                    return bool(self._visible)
+            except Exception:
+                pass
+        state = self._load_persisted_state(profile_dir)
+        if "visible" in state:
+            return bool(state.get("visible"))
+        return bool(self._visible)
+
+    def _buyer_conflict_error(self) -> str:
+        return (
+            "买家托管浏览器实例与店铺实例冲突，已拒绝使用；"
+            "请为买家浏览器单独加载取数桥插件并重新登录买家账号。"
+        )
+
+    def _buyer_conflict_error_for(self, db_path: Path, instance_id: str) -> str:
+        if self.role != "buyer":
+            return ""
+        if is_buyer_instance_conflict(db_path, instance_id):
+            return self._buyer_conflict_error()
+        return ""
+
+    def _buyer_conflict_for_candidates(
+        self,
+        db_path: Path,
+        *,
+        cfg: dict[str, Any] | None = None,
+        profile_dir: Path | None = None,
+        extra: tuple[object, ...] = (),
+    ) -> str:
+        if self.role != "buyer":
+            return ""
+        candidates: list[object] = list(extra)
+        if cfg is not None:
+            candidates.append(cfg.get("bind_instance"))
+        if profile_dir is not None:
+            candidates.append(detect_profile_instance_id(profile_dir))
+        for candidate in candidates:
+            conflict_error = self._buyer_conflict_error_for(db_path, str(candidate or ""))
+            if conflict_error:
+                return conflict_error
+        return ""
+
+    def _safe_status(self, db_path: Path = DEFAULT_DB) -> dict[str, Any]:
+        try:
+            return self.get_status(db_path)
+        except Exception as exc:
+            return {"role": self.role, "error": str(exc)}
 
     def _load_persisted_state(self, profile_dir: Path) -> dict[str, Any]:
         sf = _state_file(profile_dir)
@@ -953,31 +2192,51 @@ class ManagedBrowserManager:
 
     def _active_pids(self, profile_dir: Path) -> list[int]:
         pids: list[int] = []
-        if self._proc is not None and self._tracked_profile == profile_dir:
-            if self._proc.poll() is None and self._proc.pid:
-                pids.append(int(self._proc.pid))
+        # 先 poll() 回收自身子进程状态，避免僵尸进程被当成仍在运行
+        if self._proc is not None:
+            try:
+                exited = self._proc.poll() is not None
+            except Exception:
+                exited = True
+            if exited:
+                self._proc = None
+                if self._tracked_profile == profile_dir:
+                    self._tracked_pid = None
+        if self._proc is not None and self._tracked_profile == profile_dir and self._proc.pid:
+            own_pid = int(self._proc.pid)
+            if _is_pid_alive(own_pid):
+                pids.append(own_pid)
             else:
                 self._proc = None
-        if self._tracked_pid and self._tracked_profile == profile_dir and self._tracked_pid not in pids:
-            if _is_pid_alive(self._tracked_pid):
-                pids.append(self._tracked_pid)
-            else:
-                self._tracked_pid = None
-        if not pids:
-            saved_pid = self._load_persisted_pid(profile_dir)
-            if saved_pid and _is_pid_alive(saved_pid):
-                # Confirm it still matches this profile via process scan when possible
-                scanned = _win_find_profile_pids(profile_dir) if os.name == "nt" else _posix_find_profile_pids(profile_dir)
-                if scanned:
-                    pids.extend(scanned)
-                else:
-                    pids.append(saved_pid)
-            else:
-                scanned = _win_find_profile_pids(profile_dir) if os.name == "nt" else _posix_find_profile_pids(profile_dir)
-                pids.extend(scanned)
+        # 进程扫描是唯一可信来源：必须精确匹配当前 Profile 的 --user-data-dir
+        try:
+            scanned = (
+                _win_find_profile_pids(profile_dir)
+                if os.name == "nt"
+                else _posix_find_profile_pids(profile_dir)
+            )
+        except Exception:
+            scanned = []
+        scanned_pids: set[int] = set()
+        for raw_pid in scanned:
+            try:
+                pid = int(raw_pid)
+            except (TypeError, ValueError):
+                continue
+            scanned_pids.add(pid)
+            if pid in pids:
+                continue
+            if _is_pid_alive(pid):
+                pids.append(pid)
+        # 不再盲信持久化 saved_pid：只有扫描确认属于当前 Profile 且仍存活才会被采纳
+        saved_pid = self._load_persisted_pid(profile_dir)
+        if saved_pid and saved_pid not in pids and saved_pid in scanned_pids and _is_pid_alive(saved_pid):
+            pids.append(saved_pid)
         if pids:
             self._tracked_pid = pids[0]
             self._tracked_profile = profile_dir
+        elif self._tracked_profile == profile_dir:
+            self._tracked_pid = None
         return list(dict.fromkeys(pids))
 
     def mark_activity(self) -> None:
@@ -986,7 +2245,7 @@ class ManagedBrowserManager:
 
     def is_running(self, db_path: Path = DEFAULT_DB) -> bool:
         with self._lock:
-            return bool(self._active_pids(get_profile_dir(db_path)))
+            return bool(self._active_pids(self._profile_dir(db_path)))
 
     def _spawn_process(self, cmd: list[str], *, visible: bool) -> subprocess.Popen:
         kwargs: dict[str, Any] = {
@@ -1035,21 +2294,59 @@ class ManagedBrowserManager:
         *,
         visible: bool = False,
         urls: list[str] | None = None,
+        restore_session: bool = True,
     ) -> dict[str, Any]:
         with self._lock:
-            cfg = get_browser_config(db_path)
-            profile_dir = get_profile_dir(db_path)
-            bid, binary = resolve_browser_binary(cfg)
+            try:
+                cfg = self._config(db_path)
+                profile_dir = self._profile_dir(db_path)
+            except ValueError as exc:
+                self._last_error = str(exc)
+                return {"ok": False, "error": self._last_error, "status": self._safe_status(db_path)}
+            conflict_error = self._buyer_conflict_for_candidates(db_path, cfg=cfg, profile_dir=profile_dir)
+            if conflict_error:
+                self._last_error = conflict_error
+                return {"ok": False, "error": conflict_error, "status": self._safe_status(db_path)}
+            bid, binary = self._resolve_binary(cfg, db_path=db_path)
             if not binary:
                 self._last_error = "未检测到 Microsoft Edge 或 Google Chrome，请在设置中指定浏览器路径。"
                 return {"ok": False, "error": self._last_error, "status": self.get_status(db_path)}
 
+            effective_restore_session = bool(restore_session)
+            effective_urls = list(urls) if urls else None
+            if self.role == "buyer":
+                # 买家后台/无头启动与重启一律不恢复历史标签，只打开买家目标页，避免带出卖家页面或多余标签。
+                effective_restore_session = False
+                if not effective_urls:
+                    effective_urls = [BUYER_HOME_URL]
+
             existing = self._active_pids(profile_dir)
+            ext_dir = _resolve_extension_unpacked_dir() if bid == "cft" else None
+            if existing and os.name != "nt" and self._current_mode_visible(profile_dir) != bool(visible):
+                # 非 Windows 下可见窗口与无头后台模式不能混用：先优雅关闭旧进程，再按目标模式重启。
+                stop_res = self.stop(db_path, reason="mode_switch")
+                if not stop_res.get("ok"):
+                    error = str(stop_res.get("error") or "专用浏览器旧进程未能退出，请稍后重试")
+                    self._last_error = error
+                    return {"ok": False, "error": error, "status": self.get_status(db_path)}
+                existing = []
+            if existing and bid == "cft" and not _running_process_uses_cft(
+                existing, cft_binary=binary, extension_dir=ext_dir
+            ):
+                # 旧进程不是「CfT + 目标插件自动加载」：先安全停止再以 CfT 启动。
+                stop_res = self.stop(db_path, reason="cft_switch")
+                if not stop_res.get("ok"):
+                    error = str(stop_res.get("error") or "专用浏览器旧进程未能退出，请稍后重试")
+                    self._last_error = error
+                    return {"ok": False, "error": error, "status": self.get_status(db_path)}
+                existing = []
             if existing:
                 if visible:
-                    if urls:
+                    if effective_urls:
                         try:
-                            self._spawn_process([binary, f"--user-data-dir={profile_dir}", *urls], visible=True)
+                            self._spawn_process(
+                                [binary, f"--user-data-dir={profile_dir}", *effective_urls], visible=True
+                            )
                         except OSError:
                             pass
                         time.sleep(0.4)
@@ -1069,10 +2366,23 @@ class ManagedBrowserManager:
                     "status": self.get_status(db_path),
                 }
 
-            prepare_dedicated_profile(profile_dir, is_running=False)
-            debug_port = _pick_free_local_port() or None
+            prepare_dedicated_profile(
+                profile_dir, is_running=False, restore_session=effective_restore_session
+            )
+            # 买家无头模式不暴露 --remote-debugging-port，减少阿里 awsc/baxia 自动化指纹检测；
+            # 店铺模式与可见模式继续保留本地 127.0.0.1 调试端口（供标签清理与二级自动恢复使用）。
+            headless_buyer = (not visible) and self.role == "buyer" and os.name != "nt"
+            debug_port = None if headless_buyer else (_pick_free_local_port() or None)
             cmd = build_launch_args(
-                binary, profile_dir, browser_id=bid, visible=visible, urls=urls, debug_port=debug_port
+                binary,
+                profile_dir,
+                browser_id=bid,
+                visible=visible,
+                urls=effective_urls,
+                debug_port=debug_port,
+                role=self.role,
+                restore_session=effective_restore_session,
+                load_extension_dir=ext_dir,
             )
             try:
                 proc = self._spawn_process(cmd, visible=visible)
@@ -1088,39 +2398,233 @@ class ManagedBrowserManager:
             self._last_activity = time.monotonic()
             self._last_error = ""
             self._visible = visible
+            # 新 PID 启动：旧进程的回灌标记不再适用。
+            self._vault_restored_pid = None
+            if not self._wait_process_started(proc, profile_dir):
+                self._proc = None
+                self._tracked_pid = None
+                self._tracked_profile = None
+                self._debug_port = None
+                self._started_at = ""
+                self._visible = False
+                self._vault_restored_pid = None
+                self._save_persisted_state(profile_dir, None, False)
+                error = "专用浏览器启动后异常退出"
+                self._last_error = error
+                return {"ok": False, "error": error, "status": self.get_status(db_path)}
+
             self._save_persisted_state(profile_dir, int(proc.pid), visible, debug_port=debug_port)
 
             if not visible and os.name == "nt":
                 self._hide_until_ready(profile_dir, {int(proc.pid)}, timeout=8.0)
 
+            message = (
+                "已打开专用浏览器窗口（请完成插件加载或登录）"
+                if visible
+                else "专用浏览器已在后台隐身启动"
+            )
+            if self.role == "buyer" and bid == "cft" and ext_dir is None:
+                message = f"{message}；{EXTENSION_DIR_MISSING_ERROR}"
             return {
                 "ok": True,
                 "already_running": False,
                 "pid": int(proc.pid),
-                "message": "已打开专用浏览器窗口（请完成插件加载或登录）" if visible else "专用浏览器已在后台隐身启动",
+                "message": message,
                 "status": self.get_status(db_path),
             }
 
     @session_operation(method=True)
     def open_setup_or_login(self, db_path: Path = DEFAULT_DB, *, force_setup: bool = False) -> dict[str, Any]:
         """Show the dedicated browser window for first-time extension setup or Taobao/SYCM QR login."""
-        cfg = get_browser_config(db_path)
-        profile_dir = get_profile_dir(db_path)
-        bid, _ = resolve_browser_binary(cfg)
+        cfg = self._config(db_path)
+        profile_dir = self._profile_dir(db_path)
+        bid, _ = self._resolve_binary(cfg, db_path=db_path)
+        ext_dir = _resolve_extension_unpacked_dir() if bid == "cft" else None
+        auto_extension_loaded = bool(bid == "cft" and ext_dir is not None)
         ext = inspect_profile_extension(profile_dir)
         urls: list[str] = []
-        if force_setup or not ext.get("installed") or not ext.get("enabled"):
-            urls.append(_extensions_page_url(bid or "edge"))
-        urls.extend(["https://one.alimama.com/index.html", "https://sycm.taobao.com/"])
-        return self.start(db_path, visible=True, urls=urls)
+        if self.role == "buyer":
+            if not auto_extension_loaded:
+                if force_setup or not ext.get("installed") or not ext.get("enabled"):
+                    urls.append(_extensions_page_url(bid or "edge"))
+            # 竞品买家只登录个人淘宝账号，绝不打开商家后台（万相台 / 生意参谋）。
+            urls.append(BUYER_HOME_URL)
+            # 买家登录窗不恢复历史会话，避免把历史误开的卖家后台页面重新带出来。
+            res = self.start(db_path, visible=True, urls=urls, restore_session=False)
+            if isinstance(res, dict) and res.get("ok"):
+                # 手动打开登录窗即视为人工介入登录：清除二级自动恢复冷却。
+                self._reset_autofill_cooldown(db_path)
+            if bid == "cft" and not auto_extension_loaded:
+                hint = EXTENSION_DIR_MISSING_ERROR
+                if isinstance(res, dict):
+                    res["extension_auto_load_error"] = hint
+                    base_msg = str(res.get("message") or "")
+                    if hint not in base_msg:
+                        res["message"] = f"{base_msg}；{hint}" if base_msg else hint
+            return res
+        else:
+            # 店铺用内置 CfT 且 unpacked 插件目录存在时自动加载插件，无需再打开 chrome://extensions。
+            if auto_extension_loaded and not force_setup:
+                pass
+            elif force_setup or not ext.get("installed") or not ext.get("enabled"):
+                urls.append(_extensions_page_url(bid or "edge"))
+            urls.extend(["https://one.alimama.com/index.html", "https://sycm.taobao.com/"])
+            res = self.start(db_path, visible=True, urls=urls)
+            if isinstance(res, dict) and res.get("ok"):
+                # 手动打开登录窗即视为人工介入登录：清除二级自动恢复冷却。
+                self._reset_autofill_cooldown(db_path)
+            if bid == "cft" and not auto_extension_loaded:
+                hint = EXTENSION_DIR_MISSING_ERROR
+                if isinstance(res, dict):
+                    res["extension_auto_load_error"] = hint
+                    base_msg = str(res.get("message") or "")
+                    if hint not in base_msg:
+                        res["message"] = f"{base_msg}；{hint}" if base_msg else hint
+            return res
 
     @session_operation(method=True)
-    def hide(self, db_path: Path = DEFAULT_DB, *, auto_bind: bool = True, cleanup_tabs: bool = True) -> dict[str, Any]:
+    def hide(
+        self,
+        db_path: Path = DEFAULT_DB,
+        *,
+        auto_bind: bool = True,
+        cleanup_tabs: bool = True,
+        require_binding: bool = False,
+    ) -> dict[str, Any]:
         with self._lock:
-            profile_dir = get_profile_dir(db_path)
+            try:
+                profile_dir = self._profile_dir(db_path)
+            except ValueError as exc:
+                self._last_error = str(exc)
+                return {"ok": False, "error": str(exc), "status": self._safe_status(db_path)}
             pids = self._active_pids(profile_dir)
             if not pids:
                 return {"ok": False, "error": "专用浏览器当前未运行", "status": self.get_status(db_path)}
+            enforce_binding = bool(require_binding) or (self.role == "buyer" and auto_bind)
+            bound = ""
+            if auto_bind:
+                self._last_error = ""
+                bound = self._maybe_persist_instance_binding(db_path, profile_dir)
+                if enforce_binding and not bound:
+                    detected = detect_profile_instance_id(profile_dir)
+                    if not detected:
+                        error = (
+                            "未能识别有效实例编号，请先完成取数桥插件加载与买家账号登录后再隐藏"
+                            if self.role == "buyer"
+                            else "未能识别有效实例编号，请先完成取数桥插件加载后再隐藏"
+                        )
+                    else:
+                        error = (
+                            self._buyer_conflict_error_for(db_path, detected)
+                            or self._last_error
+                            or "买家浏览器实例编号无效"
+                        )
+                    self._last_error = error
+                    return {"ok": False, "error": error, "status": self._safe_status(db_path)}
+            elif enforce_binding:
+                cfg_now = self._config(db_path)
+                candidate = str(cfg_now.get("bind_instance") or "") or detect_profile_instance_id(profile_dir)
+                conflict_error = self._buyer_conflict_for_candidates(db_path, extra=(candidate,))
+                if conflict_error or not candidate:
+                    error = conflict_error or "未能识别有效实例编号"
+                    self._last_error = error
+                    return {"ok": False, "error": error, "status": self._safe_status(db_path)}
+            # 关闭可见窗口前先尽力把含 session Cookie 的登录态存档进扩展 storage，
+            # 这样即便后续进程退出导致 persistent=0 Cookie 丢失也能冷启动回灌。
+            vault_saved = False
+            if auto_bind:
+                try:
+                    cfg_vault = self._config(db_path)
+                    effective_now = ""
+                    try:
+                        effective_now = _normalize_instance_token(self.get_effective_binding(db_path))
+                    except Exception:
+                        effective_now = ""
+                    inst_for_vault = (
+                        _normalize_instance_token(bound)
+                        or self._vault_instance_id(db_path)
+                        or effective_now
+                    )
+                    bid_now, _binary_now = self._resolve_binary(cfg_vault, db_path=db_path)
+                    if bid_now == "cft" or inst_for_vault:
+                        vault_saved = self._best_effort_save_vault(
+                            db_path, instance_id=inst_for_vault
+                        )
+                except Exception:
+                    _LOGGER.warning("隐藏前保存会话 Cookie 快照失败（已忽略）", exc_info=True)
+                    vault_saved = False
+            if vault_saved:
+                # 成功保存快照说明用户已手动完成登录：清除二级自动恢复冷却。
+                self._reset_autofill_cooldown(db_path)
+            if os.name != "nt" and self._current_mode_visible(profile_dir):
+                # 非 Windows 可见窗口无法像 Win32 一样 SW_HIDE：先 auto_bind 再优雅关闭，
+                # 之后按配置决定切回无头后台常驻，或直接进入按需唤醒休眠态。
+                stopped = self.stop(db_path, reason="hide")
+                if not stopped.get("ok"):
+                    return {
+                        "ok": False,
+                        "error": stopped.get("error") or "无法关闭可见浏览器窗口",
+                        "status": self.get_status(db_path),
+                        "vault_saved": vault_saved,
+                    }
+                self._visible = False
+                self._last_activity = time.monotonic()
+                cfg = self._config(db_path)
+                if cfg.get("enabled") and not cfg.get("idle_release"):
+                    res = self.start(db_path, visible=False)
+                    if res.get("ok"):
+                        # 后台常驻重启后立即回灌刚保存的会话 Cookie 快照，
+                        # 避免新进程因 persistent=0 Cookie 丢失而掉登录态。
+                        vault_restored = False
+                        try:
+                            if _normalize_vault_account(cfg.get("vault_account")):
+                                restore_inst = self._vault_instance_id(db_path, bound)
+                                vault_restored = self._restore_vault_for_pid(
+                                    db_path,
+                                    current_pid=self._running_pid(profile_dir, res),
+                                    instance_id=restore_inst,
+                                    retry=False,
+                                )
+                        except Exception:
+                            _LOGGER.warning(
+                                "切换后台运行后回灌会话 Cookie 快照失败（已忽略）", exc_info=True
+                            )
+                            vault_restored = False
+                        msg = (
+                            "买家专用浏览器已关闭可见窗口并切回无头后台运行"
+                            if self.role == "buyer"
+                            else "专用浏览器已关闭可见窗口并切回后台运行"
+                        )
+                        return {
+                            "ok": True,
+                            "affected_windows": 1,
+                            "closed_tabs": 0,
+                            "message": msg,
+                            "status": self.get_status(db_path),
+                            "vault_saved": vault_saved,
+                            "vault_restored": vault_restored,
+                        }
+                    return {
+                        "ok": False,
+                        "error": res.get("error") or "切换后台运行失败",
+                        "affected_windows": 1,
+                        "closed_tabs": 0,
+                        "status": self.get_status(db_path),
+                        "vault_saved": vault_saved,
+                    }
+                msg = (
+                    "已关闭买家可见窗口，已切入后台按需唤醒（下次采集时自动无头拉起）"
+                    if self.role == "buyer"
+                    else "已关闭可见窗口，已切入后台按需唤醒（下次采集时自动拉起）"
+                )
+                return {
+                    "ok": True,
+                    "affected_windows": 1,
+                    "closed_tabs": 0,
+                    "message": msg,
+                    "status": self.get_status(db_path),
+                    "vault_saved": vault_saved,
+                }
             affected = _win_set_windows_visible(set(pids), False) if os.name == "nt" else 0
             closed_tabs = 0
             if cleanup_tabs:
@@ -1133,11 +2637,12 @@ class ManagedBrowserManager:
             self._visible = False
             self._last_activity = time.monotonic()
             self._save_persisted_state(profile_dir, pids[0], False)
-            if auto_bind:
-                self._maybe_persist_instance_binding(db_path, profile_dir)
             if os.name == "nt":
                 msg = (f"已隐藏专用浏览器到后台并清理 {closed_tabs} 个辅助标签，已保留你的业务网页"
                        if closed_tabs else "已隐藏专用浏览器到后台，你的业务网页保持打开")
+            elif self.role == "buyer":
+                msg = (f"买家专用浏览器已在后台无头运行，已清理 {closed_tabs} 个辅助标签"
+                       if closed_tabs else "买家专用浏览器已在后台无头运行")
             else:
                 msg = "已标记为后台模式，你的业务网页保持打开（请手动最小化浏览器窗口）"
             return {
@@ -1146,19 +2651,101 @@ class ManagedBrowserManager:
                 "closed_tabs": closed_tabs,
                 "message": msg,
                 "status": self.get_status(db_path),
+                "vault_saved": vault_saved,
             }
+
+    def _process_alive(self, proc: subprocess.Popen | None, profile_dir: Path) -> bool:
+        if proc is not None:
+            try:
+                if proc.poll() is None:
+                    return True
+            except Exception:
+                pass
+        try:
+            return bool(self._active_pids(profile_dir))
+        except Exception:
+            return False
+
+    def _wait_process_started(
+        self,
+        proc: subprocess.Popen,
+        profile_dir: Path,
+        *,
+        attempts: int = 3,
+        interval: float = 0.1,
+    ) -> bool:
+        """Wait briefly so immediate-exit wrappers (e.g. /usr/bin/false) are detected."""
+        if isinstance(proc, subprocess.Popen):
+            try:
+                proc.wait(timeout=max(0.05, attempts * interval))
+                return False  # 子进程在启动检查窗口内已退出
+            except subprocess.TimeoutExpired:
+                pass
+            except Exception:
+                pass
+            return self._process_alive(proc, profile_dir)
+        for _ in range(max(1, attempts)):
+            try:
+                if proc.poll() is not None:
+                    break
+            except Exception:
+                break
+            time.sleep(interval)
+        return self._process_alive(proc, profile_dir)
+
+    def _wait_pids_gone(self, pids: list[int], timeout: float, interval: float = 0.25) -> bool:
+        attempts = max(1, int(timeout / interval))
+        for _ in range(attempts):
+            if self._proc is not None:
+                try:
+                    if self._proc.poll() is not None:
+                        self._proc = None
+                except Exception:
+                    pass
+            if not any(_is_pid_alive(pid) for pid in pids):
+                return True
+            time.sleep(interval)
+        return not any(_is_pid_alive(pid) for pid in pids)
 
     @session_operation(method=True)
     def stop(self, db_path: Path = DEFAULT_DB, *, reason: str = "manual") -> dict[str, Any]:
         with self._lock:
-            profile_dir = get_profile_dir(db_path)
+            try:
+                profile_dir = self._profile_dir(db_path)
+            except ValueError as exc:
+                self._last_error = str(exc)
+                return {"ok": False, "error": str(exc), "status": self._safe_status(db_path)}
             pids = self._active_pids(profile_dir)
             if not pids:
                 self._proc = None
                 self._tracked_pid = None
                 self._visible = False
+                self._vault_restored_pid = None
                 self._save_persisted_state(profile_dir, None, False)
                 return {"ok": True, "already_stopped": True, "message": "专用浏览器未在运行", "status": self.get_status(db_path)}
+
+            # 空闲释放关闭进程前，刷新最新服务端换发的会话 Cookie 快照（失败绝不阻塞退出）。
+            if reason in ("idle", "idle_release"):
+                try:
+                    cfg_stop = self._config(db_path)
+                    should_save_vault = bool(str(cfg_stop.get("vault_account") or "").strip())
+                    if not should_save_vault:
+                        bid_stop, _binary_stop = self._resolve_binary(cfg_stop, db_path=db_path)
+                        if bid_stop == "cft":
+                            binding_stop = ""
+                            try:
+                                binding_stop = _normalize_instance_token(
+                                    self.get_effective_binding(db_path)
+                                )
+                            except Exception:
+                                binding_stop = ""
+                            if not binding_stop:
+                                binding_stop = self._vault_instance_id(db_path)
+                            should_save_vault = bool(binding_stop)
+                    if should_save_vault:
+                        self._best_effort_save_vault(db_path)
+                except Exception:
+                    _LOGGER.warning("空闲释放前保存会话 Cookie 快照失败（已忽略）", exc_info=True)
 
             # Graceful shutdown first so Chromium flushes session cookies (restore_on_startup=1)
             if os.name == "nt":
@@ -1169,27 +2756,65 @@ class ManagedBrowserManager:
                         os.kill(pid, signal.SIGTERM)
                     except OSError:
                         pass
+            # Reap our own child process with wait(timeout=...) to avoid leaving a zombie.
+            if self._proc is not None:
+                try:
+                    self._proc.wait(timeout=3.0)
+                except Exception:
+                    pass
+                try:
+                    if self._proc.poll() is not None:
+                        self._proc = None
+                except Exception:
+                    pass
+            self._wait_pids_gone(pids, timeout=5.0)
 
-            deadline = time.monotonic() + 8.0
-            while time.monotonic() < deadline:
-                if not any(_is_pid_alive(pid) for pid in pids):
-                    break
-                time.sleep(0.25)
+            # Force terminate any straggler, but re-scan first: only PIDs still verified to belong
+            # to this profile may receive SIGKILL (guards against PID reuse after graceful exit).
+            def _scan_profile_pids() -> set[int]:
+                try:
+                    raw = (
+                        _win_find_profile_pids(profile_dir)
+                        if os.name == "nt"
+                        else _posix_find_profile_pids(profile_dir)
+                    )
+                except Exception:
+                    raw = []
+                result: set[int] = set()
+                for value in raw or []:
+                    try:
+                        result.add(int(value))
+                    except (TypeError, ValueError):
+                        continue
+                return result
 
-            # Force terminate any straggler
             still_alive = [pid for pid in pids if _is_pid_alive(pid)]
             if still_alive:
-                if self._proc is not None and self._proc.poll() is None:
-                    try:
-                        self._proc.terminate()
-                        self._proc.wait(timeout=3)
-                    except Exception:
+                verified_now = _scan_profile_pids()
+                targets = [pid for pid in pids if pid in verified_now and _is_pid_alive(pid)]
+                if targets:
+                    if (
+                        self._proc is not None
+                        and self._proc.poll() is None
+                        and int(self._proc.pid) in targets
+                    ):
                         try:
-                            self._proc.kill()
+                            self._proc.terminate()
+                            self._proc.wait(timeout=3.0)
                         except Exception:
                             pass
-                else:
-                    for pid in still_alive:
+                        try:
+                            if self._proc is not None and self._proc.poll() is not None:
+                                self._proc = None
+                        except Exception:
+                            pass
+                    # Re-scan immediately before SIGKILL as well; a PID that stopped belonging to
+                    # this profile (exited and got reused) is never force-killed.
+                    verified_for_kill = _scan_profile_pids()
+                    kill_targets = [
+                        pid for pid in pids if pid in verified_for_kill and _is_pid_alive(pid)
+                    ]
+                    for pid in kill_targets:
                         try:
                             if os.name == "nt":
                                 subprocess.run(
@@ -1202,11 +2827,29 @@ class ManagedBrowserManager:
                                 os.kill(pid, signal.SIGKILL)
                         except Exception:
                             pass
+                    if self._proc is not None and int(self._proc.pid) in kill_targets:
+                        try:
+                            self._proc.wait(timeout=1.0)
+                        except Exception:
+                            pass
+                    self._wait_pids_gone(pids, timeout=3.0)
 
+            try:
+                if self._proc is not None and self._proc.poll() is not None:
+                    self._proc = None
+            except Exception:
+                pass
+            remaining = self._active_pids(profile_dir)
+            if remaining:
+                error = "专用浏览器旧进程未能退出，请稍后重试"
+                self._last_error = error
+                # 保留持久化状态，便于下次重试时继续识别并回收这些进程
+                return {"ok": False, "error": error, "status": self.get_status(db_path)}
             self._proc = None
             self._tracked_pid = None
             self._debug_port = None
             self._visible = False
+            self._vault_restored_pid = None
             self._save_persisted_state(profile_dir, None, False)
             label = "闲置超时自动释放内存" if reason == "idle_release" else "已优雅关闭专用浏览器"
             return {"ok": True, "message": label, "status": self.get_status(db_path)}
@@ -1216,44 +2859,202 @@ class ManagedBrowserManager:
         inst = detect_profile_instance_id(profile_dir)
         if not inst:
             return ""
-        cfg = get_browser_config(db_path)
+        conflict_error = self._buyer_conflict_error_for(db_path, inst)
+        if conflict_error:
+            # 隔离安全底线：买家实例编号不得与店铺专用 Profile 的实例编号相同。
+            self._last_error = conflict_error
+            return ""
+        cfg = self._config(db_path)
         if cfg.get("bind_instance") != inst:
-            save_browser_config(db_path, {"bind_instance": inst})
+            save_browser_config(db_path, {"bind_instance": inst}, role=self.role)
         return inst
 
     @session_operation(method=True)
-    def ensure_ready_for_collection(self, db_path: Path = DEFAULT_DB) -> dict[str, Any]:
+    def ensure_ready_for_collection(
+        self, db_path: Path = DEFAULT_DB, *, recover_login: bool = False
+    ) -> dict[str, Any]:
         """Auto-wake the dedicated hidden browser before running tb collection commands (if enabled)."""
-        cfg = get_browser_config(db_path)
+        try:
+            _validate_profile_isolation(db_path)
+        except ValueError as exc:
+            self._last_error = str(exc)
+            return {"managed": True, "ready": False, "error": str(exc)}
+        cfg = self._config(db_path)
         if not cfg.get("enabled"):
             return {"managed": False, "ready": True}
 
         with self._lock:
-            profile_dir = get_profile_dir(db_path)
+            try:
+                profile_dir = self._profile_dir(db_path)
+            except ValueError as exc:
+                self._last_error = str(exc)
+                return {"managed": True, "ready": False, "error": str(exc)}
             self._last_activity = time.monotonic()
+            if self.role == "buyer":
+                conflict_error = self._buyer_conflict_for_candidates(
+                    db_path, cfg=cfg, profile_dir=profile_dir
+                )
+                if conflict_error:
+                    self._last_error = conflict_error
+                    return {"managed": True, "ready": False, "error": conflict_error}
             pids = self._active_pids(profile_dir)
-            if pids:
+            bid, binary = self._resolve_binary(cfg, db_path=db_path)
+            ext_dir = _resolve_extension_unpacked_dir() if bid == "cft" else None
+            auto_extension_loaded = bool(bid == "cft" and ext_dir is not None)
+            ext = inspect_profile_extension(profile_dir)
+            need_cft_switch = bool(
+                pids
+                and bid == "cft"
+                and not _running_process_uses_cft(
+                    pids, cft_binary=binary, extension_dir=ext_dir
+                )
+            )
+            if pids and not need_cft_switch:
                 if not self._visible and os.name == "nt":
                     _win_set_windows_visible(set(pids), False)
-                self._maybe_persist_instance_binding(db_path, profile_dir)
-                return {"managed": True, "ready": True, "woke_up": False, "pid": pids[0]}
+                inst = self._maybe_persist_instance_binding(db_path, profile_dir)
+                if self.role == "buyer":
+                    conflict_error = self._buyer_conflict_for_candidates(
+                        db_path, extra=(inst, detect_profile_instance_id(profile_dir))
+                    )
+                    if conflict_error:
+                        self._last_error = conflict_error
+                        return {
+                            "managed": True,
+                            "ready": False,
+                            "error": conflict_error,
+                            "woke_up": False,
+                            "pid": pids[0],
+                        }
+                current_pid = int(pids[0])
+                vault_restored = False
+                vault_restore_failed = False
+                vault_account_configured = bool(
+                    _normalize_vault_account(cfg.get("vault_account"))
+                )
+                if vault_account_configured and self._vault_restored_pid != current_pid:
+                    # 同一 PID 上次回灌失败（或 hide 重启后尚未回灌成功）时继续重试，
+                    # 只有 restore_vault_snapshot 返回 ok=True 才记录已回灌。
+                    restore_inst = self._vault_instance_id(db_path, inst)
+                    if restore_inst:
+                        vault_restored = self._restore_vault_for_pid(
+                            db_path,
+                            current_pid=current_pid,
+                            instance_id=restore_inst,
+                            retry=False,
+                        )
+                        vault_restore_failed = not vault_restored
+                    else:
+                        vault_restore_failed = True
+                autofill_relogin = self._maybe_autofill_relogin_for_collection(
+                    db_path,
+                    cfg,
+                    bid,
+                    vault_restore_failed=vault_restore_failed,
+                    recover_login=recover_login,
+                )
+                result: dict[str, Any] = {
+                    "managed": True,
+                    "ready": True,
+                    "woke_up": False,
+                    "pid": current_pid,
+                    "vault_restored": vault_restored,
+                }
+                if autofill_relogin is not None:
+                    result["autofill_relogin"] = autofill_relogin
+                return result
 
-            ext = inspect_profile_extension(profile_dir)
-            if not ext.get("installed") or not ext.get("enabled"):
+            if not auto_extension_loaded and (not ext.get("installed") or not ext.get("enabled")):
+                error = (
+                    "买家专用后台浏览器尚未加载取数桥插件，请先打开买家浏览器登录/配置窗加载一次插件。"
+                    if self.role == "buyer"
+                    else "专用后台浏览器尚未加载取数桥插件，请先在「账号与连接 → 专用后台浏览器」点击「打开登录/配置窗」加载一次插件。"
+                )
+                if bid == "cft" and ext_dir is None:
+                    error = f"{error}{EXTENSION_DIR_MISSING_ERROR}"
                 return {
                     "managed": True,
                     "ready": False,
-                    "error": "专用后台浏览器尚未加载取数桥插件，请先在「账号与连接 → 专用后台浏览器」点击「打开登录/配置窗」加载一次插件。",
+                    "error": error,
                 }
 
-            res = self.start(db_path, visible=False)
+            if need_cft_switch:
+                # 买家 Profile 当前运行的是系统 Chrome/Edge 等非 CfT 进程：先安全停止，再以 CfT 启动。
+                stop_res = self.stop(db_path, reason="cft_switch")
+                if not stop_res.get("ok"):
+                    error = str(stop_res.get("error") or "专用浏览器旧进程未能退出，请稍后重试")
+                    self._last_error = error
+                    return {"managed": True, "ready": False, "error": error, "woke_up": False}
+
+            if self.role == "buyer":
+                res = self.start(
+                    db_path, visible=False, urls=[BUYER_HOME_URL], restore_session=False
+                )
+            else:
+                res = self.start(db_path, visible=False)
             if not res.get("ok"):
                 return {"managed": True, "ready": False, "error": res.get("error") or "专用浏览器启动失败"}
 
             # Give the extension service worker a brief moment to boot and connect to the bridge port
             time.sleep(3.5)
-            self._maybe_persist_instance_binding(db_path, profile_dir)
-            return {"managed": True, "ready": True, "woke_up": True, "pid": res.get("pid")}
+            if not self._process_alive(self._proc, profile_dir):
+                self._proc = None
+                self._tracked_pid = None
+                self._tracked_profile = None
+                self._debug_port = None
+                self._visible = False
+                self._vault_restored_pid = None
+                self._save_persisted_state(profile_dir, None, False)
+                error = "专用浏览器启动后异常退出"
+                self._last_error = error
+                return {"managed": True, "ready": False, "error": error, "woke_up": False}
+            inst = self._maybe_persist_instance_binding(db_path, profile_dir)
+            if self.role == "buyer":
+                conflict_error = self._buyer_conflict_for_candidates(
+                    db_path, extra=(inst, detect_profile_instance_id(profile_dir))
+                )
+                if conflict_error:
+                    self._last_error = conflict_error
+                    try:
+                        self.stop(db_path, reason="instance_conflict")
+                    except Exception:
+                        pass
+                    return {"managed": True, "ready": False, "error": conflict_error, "woke_up": False}
+            vault_restored = False
+            vault_restore_failed = False
+            vault_account_configured = bool(
+                _normalize_vault_account(cfg.get("vault_account"))
+            )
+            if vault_account_configured:
+                # 冷唤醒后先确认实例已识别，再回灌；首次失败等待后自动重试一次。
+                restore_inst = self._confirm_restore_instance_id(
+                    db_path, profile_dir, inst, wait=True
+                )
+                if restore_inst:
+                    vault_restored = self._restore_vault_for_pid(
+                        db_path,
+                        current_pid=self._running_pid(profile_dir, res),
+                        instance_id=restore_inst,
+                        retry=True,
+                    )
+                vault_restore_failed = not vault_restored
+            autofill_relogin = self._maybe_autofill_relogin_for_collection(
+                db_path,
+                cfg,
+                bid,
+                vault_restore_failed=vault_restore_failed,
+                recover_login=recover_login,
+            )
+            result = {
+                "managed": True,
+                "ready": True,
+                "woke_up": True,
+                "pid": res.get("pid"),
+                "vault_restored": vault_restored,
+            }
+            if autofill_relogin is not None:
+                result["autofill_relogin"] = autofill_relogin
+            return result
 
     @session_operation(method=True)
     def maybe_idle_release(
@@ -1264,7 +3065,7 @@ class ManagedBrowserManager:
         now_mono: float | None = None,
     ) -> dict[str, Any]:
         """Release dedicated browser memory when idle_release=True and idle threshold is exceeded."""
-        cfg = get_browser_config(db_path)
+        cfg = self._config(db_path)
         if not cfg.get("enabled") or not cfg.get("idle_release"):
             return {"released": False, "reason": "disabled"}
         if is_busy:
@@ -1272,12 +3073,17 @@ class ManagedBrowserManager:
             return {"released": False, "reason": "busy"}
 
         with self._lock:
-            profile_dir = get_profile_dir(db_path)
+            try:
+                profile_dir = self._profile_dir(db_path)
+            except ValueError as exc:
+                return {"released": False, "reason": "profile_conflict", "error": str(exc)}
             pids = self._active_pids(profile_dir)
             if not pids:
                 return {"released": False, "reason": "not_running"}
             # Never auto-close while the user has the login/setup window visibly open
             visible = self._visible or (os.name == "nt" and _win_any_window_visible(set(pids)))
+            if not visible and os.name != "nt":
+                visible = bool(self._load_persisted_state(profile_dir).get("visible"))
             if visible:
                 self._visible = True
                 return {"released": False, "reason": "window_visible"}
@@ -1294,30 +3100,71 @@ class ManagedBrowserManager:
 
     def get_effective_binding(self, db_path: Path = DEFAULT_DB) -> str:
         """Return the instanceId to pass as TB_BROWSER when dedicated browser mode is enabled."""
-        cfg = get_browser_config(db_path)
+        cfg = self._config(db_path)
         if not cfg.get("enabled"):
             return ""
-        if cfg.get("bind_instance"):
-            return str(cfg["bind_instance"])
-        profile_dir = get_profile_dir(db_path)
-        return detect_profile_instance_id(profile_dir)
+        try:
+            profile_dir = self._profile_dir(db_path)
+        except ValueError as exc:
+            self._last_error = str(exc)
+            return ""
+        detected = detect_profile_instance_id(profile_dir)
+        conflict_error = self._buyer_conflict_for_candidates(
+            db_path, extra=(cfg.get("bind_instance"), detected)
+        )
+        if conflict_error:
+            self._last_error = conflict_error
+            return ""
+        return str(cfg.get("bind_instance") or "") or detected
 
     def session_generation(self, db_path: Path) -> tuple:
         """Current managed-browser process and DevTools endpoint, without rebinding."""
         with self._lock:
-            profile_dir = get_profile_dir(db_path)
+            profile_dir = self._profile_dir(db_path)
             return tuple(sorted(self._active_pids(profile_dir))), _read_devtools_active_port(profile_dir)
 
     def get_status(self, db_path: Path = DEFAULT_DB, *, include_memory: bool = False) -> dict[str, Any]:
         with self._lock:
-            cfg = get_browser_config(db_path)
-            profile_dir = get_profile_dir(db_path)
-            detected = detect_installed_browsers()
-            bid, binary = resolve_browser_binary(cfg, detected=detected)
+            try:
+                cfg = self._config(db_path)
+                profile_dir = self._profile_dir(db_path)
+            except ValueError as exc:
+                return {
+                    "role": self.role,
+                    "platform": _platform_name(),
+                    "supported": False,
+                    "conflict": False,
+                    "error": str(exc),
+                    "last_error": str(exc),
+                }
+            detected = detect_installed_browsers(db_path)
+            bid, binary = self._resolve_binary(cfg, detected=detected, db_path=db_path)
+            cft_info = _cft_find_installed(db_path)
+            cft_state = _cft_install_state()
+            extension_dir = _resolve_extension_unpacked_dir()
             ext = inspect_profile_extension(profile_dir)
             detected_inst = detect_profile_instance_id(profile_dir)
             pids = self._active_pids(profile_dir)
             running = bool(pids)
+            if running:
+                # 以实际运行进程为准：必须是 CfT 且带目标 unpacked 的 --load-extension 才算自动加载。
+                if extension_dir is not None and (bid == "cft" or (self.role == "buyer" and cft_info.get("installed"))):
+                    cft_needle = str(cft_info.get("binary_path") or "") or (binary if bid == "cft" else "")
+                    extension_auto_loaded = bool(
+                        _running_process_uses_cft(
+                            pids, cft_binary=cft_needle, extension_dir=extension_dir
+                        )
+                    )
+                else:
+                    extension_auto_loaded = False
+            else:
+                extension_auto_loaded = bool(bid == "cft" and extension_dir is not None)
+            extension_auto_load_error = ""
+            if bid == "cft" and extension_dir is None:
+                extension_auto_load_error = EXTENSION_DIR_MISSING_ERROR
+            conflict_error = self._buyer_conflict_for_candidates(
+                db_path, extra=(cfg.get("bind_instance"), detected_inst)
+            )
             if running and os.name == "nt":
                 self._visible = _win_any_window_visible(set(pids))
             elif not running:
@@ -1325,19 +3172,27 @@ class ManagedBrowserManager:
             idle_sec = int(max(0.0, time.monotonic() - self._last_activity)) if (running and self._last_activity > 0) else None
             mem_mb = _win_profile_memory_mb(profile_dir) if (include_memory and running and os.name == "nt") else None
             return {
+                "role": self.role,
                 "platform": _platform_name(),
-                "supported": os.name == "nt",
+                "supported": bool(binary) if self.role == "buyer" else is_supported(self.role, db_path=db_path),
                 "config": cfg,
                 "detected_browsers": detected,
                 "resolved_browser": bid,
                 "resolved_binary": binary,
                 "profile_dir": str(profile_dir),
                 "extension_path": str(ALIMAMA_ROOT / "extension" / "unpacked"),
-                "extension_installed": bool(ext.get("installed")),
-                "extension_enabled": bool(ext.get("enabled")),
+                "extension_dir": str(extension_dir or ""),
+                "extension_installed": bool(ext.get("installed")) or extension_auto_loaded,
+                "extension_enabled": bool(ext.get("enabled")) or extension_auto_loaded,
+                "extension_auto_loaded": extension_auto_loaded,
+                "extension_auto_load_error": extension_auto_load_error,
+                "extension_manual_setup_required": bool(bid == "cft" and extension_dir is None),
                 "extension_version": str(ext.get("version") or ""),
+                "cft": {**cft_info, **cft_state},
                 "detected_instance_id": detected_inst,
-                "effective_binding": cfg.get("bind_instance") or detected_inst,
+                "effective_binding": "" if conflict_error else (cfg.get("bind_instance") or detected_inst),
+                "vault_account": str(cfg.get("vault_account") or ""),
+                "conflict": bool(conflict_error),
                 "running": running,
                 "visible": bool(self._visible) if running else False,
                 "pid": pids[0] if pids else None,
@@ -1348,11 +3203,16 @@ class ManagedBrowserManager:
             }
 
 
-_MANAGER = ManagedBrowserManager()
+_MANAGER = ManagedBrowserManager(role="shop")
+_BUYER_MANAGER = ManagedBrowserManager(role="buyer")
 
 
-def get_manager() -> ManagedBrowserManager:
-    return _MANAGER
+def get_manager(role: str = "shop") -> ManagedBrowserManager:
+    return _BUYER_MANAGER if _normalize_role(role) == "buyer" else _MANAGER
+
+
+def get_buyer_manager() -> ManagedBrowserManager:
+    return _BUYER_MANAGER
 
 
 def on_server_startup(db_path: Path = DEFAULT_DB) -> None:

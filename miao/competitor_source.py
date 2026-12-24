@@ -14,7 +14,7 @@ Public contract:
     probe_buyer_identity(buyer_instance) -> {"uid": uid, "nick": nick}  # in memory only
     buyer_fingerprint(uid) -> sha256 hex        # for backend-pinned buyer identity
     fetch_competitor(canonical_url, *, buyer_instance,
-                     expected_buyer_fingerprint) -> dict
+                     expected_buyer_fingerprint, rendered=False, had_five_portraits=False) -> dict
     CompetitorSourceError(RuntimeError) with .code
 """
 from __future__ import annotations
@@ -26,7 +26,9 @@ import hashlib
 import html as html_lib
 from html.parser import HTMLParser
 import http.client
+import logging
 import json
+import os
 import re
 import secrets
 import ssl
@@ -45,6 +47,13 @@ COMPETITOR_PAGE_MIN_VERSION = (0, 10, 4)
 COMPETITOR_PAGE_SESSION_MIN_VERSION = (0, 10, 5)
 COMPETITOR_PAGE_HTML_MIN_VERSION = (0, 10, 5)
 COMPETITOR_DESCRIPTION_MIN_VERSION = (0, 10, 9)
+COMPETITOR_MI_ID_MIN_VERSION = (0, 10, 10)
+COMPETITOR_MI_ID_REFRESH_MIN_VERSION = (0, 10, 11)
+DEFAULT_COMPETITOR_MI_ID = "00007bElPdjOOaWLc88ekGF5KhhMNwNqEPo2gJpr0kLtBVo"
+_MI_ID_RE = re.compile(r"^[0-9A-Za-z_-]{16,128}$")
+_MI_ID_CACHE_TTL_SECONDS = 6 * 3600
+_MI_ID_CACHE_LOCK = threading.Lock()
+_MI_ID_CACHE: dict[str, object] = {"value": None, "updated_at": 0.0}
 COMPETITOR_PAGE_MAX_REQUESTS = 16
 COMPETITOR_PAGE_MAX_FOLLOWUPS = 14
 COMPETITOR_PAGE_MAX_SECONDS = 45.0
@@ -92,9 +101,21 @@ _RISK_HOST_RE = re.compile(r"(punish|captcha|verify|security|safecenter)", re.I)
 class CompetitorSourceError(RuntimeError):
     """Fixed safe error code; provider text, HTML, cookies and tokens stay out."""
 
-    def __init__(self, code: str):
+    def __init__(self, code: str, *, risk_stage=None):
         self.code = code if code in _FAILURE_CODES else "fetch_failed"
+        self.risk_stage = risk_stage
         super().__init__(self.code)
+
+
+@contextmanager
+def _stage(name: str):
+    """Only fixed stage names may cross the source boundary."""
+    try:
+        yield
+    except CompetitorSourceError as exc:
+        if exc.code == "risk" and not exc.risk_stage:
+            exc.risk_stage = name
+        raise
 
 
 # ---- URL normalisation -------------------------------------------------
@@ -704,6 +725,12 @@ def _fetch_image_bytes(url: str) -> bytes | None:
     return None
 
 
+_IMAGE_RATIO_CACHE_LOCK = threading.Lock()
+_IMAGE_RATIO_CACHE: dict[str, str] = {}
+_IMAGE_RATIO_CACHE_MAX = 2048
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
 def _probe_image_ratio(url: str) -> str | None:
     """Verify an image's ratio from its bounded leading bytes, or return None."""
     clean = _media_url(url, "image")
@@ -718,6 +745,13 @@ def _probe_image_ratio(url: str) -> str | None:
 def _cached_image_ratio(url: str, image_probe, probe_cache: dict) -> str | None:
     if url in probe_cache:
         return probe_cache[url]
+    use_global = image_probe is _probe_image_ratio
+    if use_global:
+        with _IMAGE_RATIO_CACHE_LOCK:
+            cached = _IMAGE_RATIO_CACHE.get(url)
+        if cached in {"1x1", "3x4"}:
+            probe_cache[url] = cached
+            return cached
     used = probe_cache.get("\x00probes", 0)
     if used >= _MAX_IMAGE_PROBES_PER_PARSE:
         return None
@@ -727,6 +761,12 @@ def _cached_image_ratio(url: str, image_probe, probe_cache: dict) -> str | None:
     except Exception:  # noqa: BLE001 - unverified fail closed
         ratio = None
     probe_cache[url] = ratio
+    if use_global and ratio in {"1x1", "3x4"}:
+        with _IMAGE_RATIO_CACHE_LOCK:
+            if len(_IMAGE_RATIO_CACHE) >= _IMAGE_RATIO_CACHE_MAX:
+                for drop_key in list(_IMAGE_RATIO_CACHE)[: _IMAGE_RATIO_CACHE_MAX // 2]:
+                    _IMAGE_RATIO_CACHE.pop(drop_key, None)
+            _IMAGE_RATIO_CACHE[url] = ratio
     return ratio
 
 
@@ -781,7 +821,7 @@ def _extract_main_images(source: dict, *, image_probe=None,
     return one, three
 
 
-def _video_item_matches(value: dict, item_id: str | None) -> bool:
+def _media_item_matches(value: dict, item_id: str | None) -> bool:
     if item_id is None:
         return True
     valid, invalid = _item_id_aliases(value)
@@ -806,7 +846,7 @@ def _video_from_value(value, item_id: str | None = None, depth: int = 0) -> str 
                 return url
         return None
     if isinstance(value, dict):
-        if not _video_item_matches(value, item_id):
+        if not _media_item_matches(value, item_id):
             return None
         for key in ("videoUrl", "videoURL", "playUrl", "mp4Url", "cloudVideoUrl",
                     "videoSrc", "url", "src", "mainUrl", "fileUrl"):
@@ -843,30 +883,40 @@ def _extract_main_video(source: dict, item_id: str | None = None) -> str | None:
     return None
 
 
-def _extract_head_video(detail: dict | None, item_id: str | None) -> str | None:
+def _head_media(detail: dict | None, item_id: str | None) -> dict:
     if not isinstance(detail, dict):
-        return None
+        return {}
     components = detail.get("componentsVO") or detail.get("components")
     if not isinstance(components, dict):
-        return None
+        return {}
     head = components.get("headImageVO") or components.get("headImage")
-    if not isinstance(head, dict):
-        return None
-    return _video_from_value(head.get("videos") or head.get("video"), item_id)
+    if not isinstance(head, dict) or not _media_item_matches(head, item_id):
+        return {}
+    images = head.get("images")
+    return {**head, "images": [
+        entry for entry in images
+        if not isinstance(entry, dict) or _media_item_matches(entry, item_id)
+    ] if isinstance(images, list) else None}
 
 
-def _extract_head_images(detail: dict | None, *, image_probe=None,
-                         probe_cache: dict | None = None) -> tuple[list[str], list[str]]:
-    if not isinstance(detail, dict):
-        return [], []
-    components = detail.get("componentsVO") or detail.get("components")
-    if not isinstance(components, dict):
-        return [], []
-    head = components.get("headImageVO") or components.get("headImage")
-    if not isinstance(head, dict) or not isinstance(head.get("images"), list):
-        return [], []
-    return _extract_main_images(
-        {"images": head.get("images")}, image_probe=image_probe, probe_cache=probe_cache)
+def _head_dimensions(head: dict) -> dict:
+    """Reuse explicit dimensions only for identical CDN paths in this response."""
+    dimensions = {}
+    if not isinstance(head.get("images"), list):
+        return dimensions
+    for entry in head["images"]:
+        if not isinstance(entry, dict):
+            continue
+        meta = _media_meta(entry)
+        url = _media_url(_first_url_from_dict(entry), "image")
+        if not url or meta["skip"] or not meta["width"] or not meta["height"]:
+            continue
+        ratio = _ratio_from_dims(meta["width"], meta["height"])
+        if ((meta["ratio_present"] and meta["ratio"] != ratio)
+                or (url in dimensions and dimensions[url] != ratio)):
+            ratio = None
+        dimensions[url] = ratio
+    return {url: ratio for url, ratio in dimensions.items() if ratio}
 
 
 def _fallback_square_image(detail: dict | None, *, image_probe=None,
@@ -1732,6 +1782,15 @@ def _sku_image(tokens: list[str], props_info: dict, sku: dict) -> str | None:
     return None
 
 
+def _sku_price_metadata_allowed(info: dict) -> bool:
+    # In skuCore.sku2info[id], an integer limit alongside stock is a
+    # purchase cap. Keep all bounds inside price/subPrice strict.
+    if (re.fullmatch(r"[0-9]+", str(info.get("quantity")))
+            and re.fullmatch(r"[0-9]+", str(info.get("limit")))):
+        info = {k: v for k, v in info.items() if k != "limit"}
+    return _price_metadata_allowed(info, scope=True)
+
+
 def _parse_skus(detail: dict) -> tuple[list[dict], set[str]]:
     skus: list[dict] = []
     missing: set[str] = set()
@@ -1763,7 +1822,7 @@ def _parse_skus(detail: dict) -> tuple[list[dict], set[str]]:
             if info is None:
                 info = sku2info.get(int(sku_id)) if sku_id.isdigit() else None
         if isinstance(info, dict):
-            if detail_metadata_ok and _price_metadata_allowed(info, scope=True):
+            if detail_metadata_ok and _sku_price_metadata_allowed(info):
                 price, price_label = _price_pair(info.get("price"))
                 sale_price, sale_price_label = _price_pair(
                     info.get("subPrice") if info.get("subPrice") is not None else info.get("sub_price"))
@@ -1948,9 +2007,17 @@ def _validate_item_id(item: dict | None, detail: dict | None, item_id: str) -> N
 
 
 def _build_result(item: dict | None, detail: dict | None, item_id: str, *,
-                  image_probe=None) -> dict:
+                  image_probe=None, coverage=None,
+                  known_image_ratios: dict[str, str] | None = None) -> dict:
     _validate_item_id(item, detail, item_id)
-    probe_cache: dict = {}
+    head = _head_media(detail, item_id)
+    probe_cache = _head_dimensions(head)
+    if isinstance(known_image_ratios, dict):
+        for raw_u, ratio in known_image_ratios.items():
+            if ratio in {"1x1", "3x4"} and isinstance(raw_u, str):
+                clean_u = _media_url(raw_u, "image")
+                if clean_u and clean_u not in probe_cache:
+                    probe_cache[clean_u] = ratio
     title = None
     if isinstance(item, dict):
         title = _label_text(item.get("title") or item.get("itemTitle"), limit=500)
@@ -1963,8 +2030,9 @@ def _build_result(item: dict | None, detail: dict | None, item_id: str, *,
         one, three = _extract_main_images(
             detail, image_probe=image_probe, probe_cache=probe_cache)
     if isinstance(detail, dict) and detail is not item and (not one or not three):
-        head_one, head_three = _extract_head_images(
-            detail, image_probe=image_probe, probe_cache=probe_cache)
+        head_one, head_three = _extract_main_images(
+            {"images": head.get("images")},
+            image_probe=image_probe, probe_cache=probe_cache)
         if not one:
             one = head_one
         if not three:
@@ -1979,8 +2047,27 @@ def _build_result(item: dict | None, detail: dict | None, item_id: str, *,
     if video is None and isinstance(detail, dict) and detail is not item:
         video = _extract_main_video(detail, item_id)
     if video is None and isinstance(detail, dict):
-        video = _extract_head_video(detail, item_id)
+        video = _video_from_value(head.get("videos") or head.get("video"), item_id)
     skus, sku_missing = _parse_skus(detail if isinstance(detail, dict) else {})
+    if coverage is not None:
+        # Count the selected detail only. Never log page content, URLs or identity.
+        raw = item or {}
+        source = detail or {}
+        core = _container(source.get("skuCore"), dict) or {}
+        prices = _container(core.get("sku2info") or source.get("sku2info"), dict) or {}
+        coverage.update(
+            item_images=len(raw["images"]) if isinstance(raw.get("images"), list) else None,
+            head_images=len(head["images"]) if isinstance(head.get("images"), list) else None,
+            video_field=any(bool(node.get(key)) for node in (raw, source, head)
+                            for key in ("videos", "video", "mainVideo", "videoUrl")),
+            sub_prices=sum(isinstance(v, dict) and bool(v.get("subPrice"))
+                           for k, v in prices.items() if k != "0"),
+            image_probes=probe_cache.get("\x00probes", 0),
+            unresolved_probes=sum(value is None for value in probe_cache.values()),
+            portraits=len(three), squares=len(one), video=bool(video), skus=len(skus),
+            prices=sum(bool(s.get("price")) for s in skus),
+            sale_prices=sum(bool(s.get("sale_price")) for s in skus),
+            sku_images=sum(bool(s.get("image_url")) for s in skus))
     missing = []
     if not title:
         missing.append("title")
@@ -2521,6 +2608,13 @@ def _classify_failure_page(html: str, *, whole_page: bool = False) -> str | None
             r"(fm-login|login-form|login\.jhtml|name=[\"']?login)", visible)
     ):
         return "login"
+    # Inline formatting can split the access notice across several text nodes.
+    # Match its full wording, never the short heading alone in product copy.
+    compact = re.sub(r"\s+", "", body_text)
+    if ("系统检测到当前访问存在异常" in compact
+            or ("访问异常提示" in compact and "恢复正常访问方式后" in compact
+                and "商品详情页将在一段时间后自动恢复" in compact)):
+        return "risk"
     # Explicit structured challenge/risk nodes always win, including beside
     # residual product detail scripts.
     if _EXPLICIT_RISK_RE.search(visible_markup):
@@ -2545,7 +2639,37 @@ def _classify_failure_page(html: str, *, whole_page: bool = False) -> str | None
     return None
 
 
-def _parse_page_parts(html: str, item_id: str, *, image_probe=None) -> tuple[dict, dict | None, dict | None]:
+_SOFT_DEGRADE_RE = re.compile(
+    r"(?:系统检测到当前访问存在异常|恢复正常访问方式后.{0,20}自动恢复|访问异常提示)",
+    re.S,
+)
+
+
+def _has_soft_degrade_banner(detail: dict | None) -> bool:
+    """Detect Tmall/Taobao soft-degradation banner embedded in SSR JSON payloads.
+
+    When Tmall serves a soft-degraded 200 page, it strips video, sale_price, and
+    truncates gallery images from 5 to 3 while embedding the '访问异常提示' banner
+    inside the SSR JSON (outside item title/SKU text).
+    """
+    if not isinstance(detail, dict):
+        return False
+    # Inspect top-level SSR sections excluding product title/skuBase copy so a
+    # seller's own title text can never trigger a false positive.
+    for key, val in detail.items():
+        if key in ("item", "skuBase", "props", "rate"):
+            continue
+        try:
+            blob = json.dumps(val, ensure_ascii=False)
+        except Exception:
+            continue
+        if _SOFT_DEGRADE_RE.search(blob):
+            return True
+    return False
+
+
+def _parse_page_parts(html: str, item_id: str, *, image_probe=None, coverage=None,
+                      known_image_ratios: dict[str, str] | None = None) -> tuple[dict, dict | None, dict | None]:
     # Explicit visible login/verification/rejection markers win over any
     # residual product script payload; ordinary product copy is checked only
     # if no valid product evidence is found.
@@ -2554,6 +2678,8 @@ def _parse_page_parts(html: str, item_id: str, *, image_probe=None) -> tuple[dic
         raise CompetitorSourceError(page_failure)
     payloads = _extract_payloads(html)
     detail = _find_detail(payloads, item_id)
+    if _has_soft_degrade_banner(detail):
+        raise CompetitorSourceError("risk", risk_stage="degraded")
     item = _find_item(detail, item_id)
     has_evidence = bool(item is not None or detail is not None)
     if not has_evidence:
@@ -2561,7 +2687,10 @@ def _parse_page_parts(html: str, item_id: str, *, image_probe=None) -> tuple[dic
         if code:
             raise CompetitorSourceError(code)
         raise CompetitorSourceError("parse_failed")
-    result = _build_result(item, detail, item_id, image_probe=image_probe)
+    result = _build_result(
+        item, detail, item_id, image_probe=image_probe, coverage=coverage,
+        known_image_ratios=known_image_ratios,
+    )
     return result, detail, item
 
 
@@ -2625,18 +2754,29 @@ def _description_image_url(raw) -> str | None:
     return None
 
 
-def _download_description_images(urls, *, clock=time.monotonic) -> list[dict] | None:
+def _download_description_images(urls, *, clock=time.monotonic,
+                                 known_hashes: dict[str, str] | None = None) -> list[dict] | None:
     if not isinstance(urls, list) or not 1 <= len(urls) <= 80:
         return None
     clean_urls = [_description_image_url(url) for url in urls]
     if any(url is None for url in clean_urls):
         return None
+    reusable: dict[str, str] = {}
+    if isinstance(known_hashes, dict):
+        for raw_u, h in known_hashes.items():
+            if isinstance(h, str) and _SHA256_RE.fullmatch(h):
+                cu = _description_image_url(raw_u)
+                if cu:
+                    reusable[cu] = h
     deadline = clock() + 30
     remaining = 64 * 1024 * 1024
     context = ssl.create_default_context()
     hashes = {}
     for url in dict.fromkeys(clean_urls):
         check_cancel()
+        if url in reusable:
+            hashes[url] = reusable[url]
+            continue
         parts = urlsplit(url)
         timeout = min(5.0, deadline - clock())
         if timeout <= 0:
@@ -2692,6 +2832,94 @@ def _bridge_supports_competitor_page_html(bridge) -> bool:
     return parts is not None and parts >= COMPETITOR_PAGE_HTML_MIN_VERSION
 
 
+def _bridge_supports_competitor_page_mi_id(bridge) -> bool:
+    """True only when this bridge handshake explicitly reported >= 0.10.10."""
+    parts = _bridge_version_parts(bridge)
+    return parts is not None and parts >= COMPETITOR_MI_ID_MIN_VERSION
+
+
+def _bridge_supports_mi_id_refresh(bridge) -> bool:
+    """True only when this bridge handshake explicitly reported >= 0.10.11."""
+    parts = _bridge_version_parts(bridge)
+    return parts is not None and parts >= COMPETITOR_MI_ID_REFRESH_MIN_VERSION
+
+
+def extract_mi_id(raw_url: str) -> str | None:
+    """Return a valid ``mi_id`` query parameter from a Taobao/Tmall URL, if any."""
+    if not isinstance(raw_url, str) or not raw_url or len(raw_url) > _MAX_URL_LENGTH:
+        return None
+    try:
+        values = parse_qs(urlsplit(raw_url).query, keep_blank_values=False).get("mi_id", [])
+    except ValueError:
+        return None
+    for val in values:
+        if isinstance(val, str) and _MI_ID_RE.fullmatch(val):
+            return val
+    return None
+
+
+def _get_cached_mi_id(now: float | None = None) -> str | None:
+    ts = time.monotonic() if now is None else now
+    with _MI_ID_CACHE_LOCK:
+        val = _MI_ID_CACHE.get("value")
+        updated = float(_MI_ID_CACHE.get("updated_at") or 0.0)
+        if (isinstance(val, str) and _MI_ID_RE.fullmatch(val)
+                and (ts - updated) < _MI_ID_CACHE_TTL_SECONDS):
+            return val
+    return None
+
+
+def _set_cached_mi_id(val: str | None, now: float | None = None) -> None:
+    ts = time.monotonic() if now is None else now
+    with _MI_ID_CACHE_LOCK:
+        if isinstance(val, str) and _MI_ID_RE.fullmatch(val):
+            _MI_ID_CACHE["value"] = val
+            _MI_ID_CACHE["updated_at"] = ts
+        else:
+            _MI_ID_CACHE["value"] = None
+            _MI_ID_CACHE["updated_at"] = 0.0
+
+
+def _refresh_mi_id_via_bridge(bridge, *, timeout: float = 12.0) -> str | None:
+    """Fetch a fresh ``mi_id`` from ``https://www.taobao.com/`` via bridge >= 0.10.11."""
+    if not _bridge_supports_mi_id_refresh(bridge):
+        return None
+    try:
+        reply = _submit_bridge_job(
+            bridge,
+            {"launch": LAUNCH, "competitorPage": {"kind": "mi_id"}},
+            timeout=timeout,
+        )
+    except Exception:
+        return None
+    candidate = reply.get("miId") if isinstance(reply, dict) else None
+    if isinstance(candidate, str) and _MI_ID_RE.fullmatch(candidate):
+        _set_cached_mi_id(candidate)
+        return candidate
+    return None
+
+
+def _resolve_mi_id(canonical_url: str, mi_id: str | None = None, *,
+                   bridge=None, force_refresh: bool = False) -> str | None:
+    if isinstance(mi_id, str) and _MI_ID_RE.fullmatch(mi_id):
+        return mi_id
+    from_url = extract_mi_id(canonical_url)
+    if from_url:
+        return from_url
+    env_val = os.environ.get("MIAO_COMPETITOR_MI_ID", "").strip()
+    if env_val and _MI_ID_RE.fullmatch(env_val):
+        return env_val
+    if not force_refresh:
+        cached = _get_cached_mi_id()
+        if cached:
+            return cached
+    if bridge is not None and _bridge_supports_mi_id_refresh(bridge):
+        refreshed = _refresh_mi_id_via_bridge(bridge)
+        if refreshed:
+            return refreshed
+    return DEFAULT_COMPETITOR_MI_ID
+
+
 def _new_competitor_page_session_id() -> str:
     """Return an unguessable 128-bit lowercase-hex page-session identifier."""
     return secrets.token_hex(16)
@@ -2729,14 +2957,18 @@ def _competitor_page_close_job(item_id: str, session_id: str) -> dict:
 
 
 def _competitor_page_html_job(item_id: str, sku_id: str, host: str,
-                              expect_uid: str | None) -> dict:
+                              expect_uid: str | None,
+                              mi_id: str | None = None) -> dict:
     """One background product-HTML probe; never part of a rendered session."""
-    return _competitor_page_job({
+    page = {
         "kind": "html",
         "itemId": item_id,
         "skuId": sku_id,
         "host": host,
-    }, expect_uid)
+    }
+    if mi_id:
+        page["miId"] = mi_id
+    return _competitor_page_job(page, expect_uid)
 
 
 _HTML_PROBE_HARD_CODES = frozenset(
@@ -3751,7 +3983,8 @@ def _response_text(reply: dict) -> str:
 def _enrich_competitor_page(
         bridge, result: dict, detail: dict | None, item: dict | None,
         item_id: str, host: str, buyer_instance: str, preflight_uid: str,
-        *, image_probe=None, preferred_sku_id: str | None = None) -> dict:
+        *, image_probe=None, preferred_sku_id: str | None = None,
+        rendered: bool = False, mi_id: str | None = None) -> dict:
     """Enrich the 0.10.3 media snapshot through the 0.10.4 page protocol.
 
     The same verified bridge/account is used.  Only a bridge whose handshake
@@ -3793,6 +4026,15 @@ def _enrich_competitor_page(
         return session_id
 
     def submit_page(page: dict) -> tuple[dict | None, str | None]:
+        with _stage(page["kind"] + "_page"):
+            reply, soft = request_page(page)
+            if soft is not None:
+                return None, soft
+            return _accept_page_reply(
+                reply, buyer_instance=buyer_instance, preflight_uid=preflight_uid,
+                item_id=None if page["kind"] == "desc" else item_id)
+
+    def request_page(page: dict) -> tuple[dict | None, str | None]:
         nonlocal page_attempted
         check_cancel()
         session = get_session_id()
@@ -3844,7 +4086,7 @@ def _enrich_competitor_page(
         try:
             reply = _submit_bridge_job(
                 bridge,
-                _competitor_page_html_job(item_id, sku_id, host, expect_uid),
+                _competitor_page_html_job(item_id, sku_id, host, expect_uid, mi_id=mi_id),
                 timeout=timeout)
         except CompetitorSourceError as exc:
             if exc.code in _HTML_PROBE_HARD_CODES:
@@ -3866,11 +4108,7 @@ def _enrich_competitor_page(
             return
         if not can_start_next():
             return
-        reply, soft = submit_page(page)
-        if soft is None:
-            shop_page, soft = _accept_page_reply(
-                reply, buyer_instance=buyer_instance,
-                preflight_uid=preflight_uid, item_id=item_id)
+        shop_page, soft = submit_page(page)
         if soft is not None or not _valid_shop_page(shop_page, item_id, shop_target):
             return
         image_url = _verified_shop_image(shop_page, image_probe)
@@ -3909,12 +4147,13 @@ def _enrich_competitor_page(
                     and _ITEM_ID_RE.fullmatch(first_sku)):
                 if not can_start_next():
                     return result
-                reply, soft = submit_html_probe(first_sku)
-                if soft is None:
-                    html_result, soft = _accept_html_probe_reply(
-                        reply, buyer_instance=buyer_instance,
-                        preflight_uid=preflight_uid, item_id=item_id,
-                        requested_sku=first_sku)
+                with _stage("sku_html"):
+                    reply, soft = submit_html_probe(first_sku)
+                    if soft is None:
+                        html_result, soft = _accept_html_probe_reply(
+                            reply, buyer_instance=buyer_instance,
+                            preflight_uid=preflight_uid, item_id=item_id,
+                            requested_sku=first_sku)
                 if soft is None and html_result is not None:
                     _merge_html_probe_prices(result, html_result)
                 if _snapshot_complete(result):
@@ -3922,8 +4161,12 @@ def _enrich_competitor_page(
                     # price types and all required media are present (the
                     # detail-page square is sufficient): no rendered tab.
                     return result
-                if html_attempted and not can_start_next():
+                if rendered and html_attempted and not can_start_next():
                     return result
+        # The ordinary path ends here even if optional media or prices are
+        # absent. Never turn a partial response into a sequence of navigations.
+        if not rendered:
+            return result
         if skus:
             # The first call uses one known real SKU link to read the page's
             # structured all_prices.  A top-level value is considered only as
@@ -3934,13 +4177,12 @@ def _enrich_competitor_page(
             attempted_skus = {first_sku}
             if state["jobs"] >= int(COMPETITOR_PAGE_MAX_REQUESTS):
                 return result
-            reply, soft = submit_page({
+            first_item_page = {
                 "kind": "item", "itemId": item_id, "skuId": first_sku, "host": host,
-            })
-            if soft is None:
-                first_page, soft = _accept_page_reply(
-                    reply, buyer_instance=buyer_instance,
-                    preflight_uid=preflight_uid, item_id=item_id)
+            }
+            if mi_id:
+                first_item_page["miId"] = mi_id
+            first_page, soft = submit_page(first_item_page)
             if soft is None and _valid_item_page(
                     first_page, item_id, host, first_sku):
                 candidates = _parse_all_prices(first_page, known_ids)
@@ -3979,16 +4221,15 @@ def _enrich_competitor_page(
                         break
                     if not can_start_next():
                         break
-                    reply, soft = submit_page({
+                    followup_page = {
                         "kind": "item", "itemId": item_id,
                         "skuId": sku["sku_id"], "host": host,
-                    })
+                    }
+                    if mi_id:
+                        followup_page["miId"] = mi_id
+                    page, soft = submit_page(followup_page)
                     followups += 1
                     attempted_skus.add(sku["sku_id"])
-                    if soft is None:
-                        page, soft = _accept_page_reply(
-                            reply, buyer_instance=buyer_instance,
-                            preflight_uid=preflight_uid, item_id=item_id)
                     if soft is not None:
                         if soft == "not_found":
                             # This single SKU is not present on the rendered page;
@@ -4018,23 +4259,27 @@ def _enrich_competitor_page(
 
     try:
         enrich_product()
-        if desc_url and expect_uid:
+        if rendered and desc_url and expect_uid:
             deadline = time.monotonic() + COMPETITOR_PAGE_REQUEST_SECONDS
-            reply, soft = submit_page({"kind": "desc", "itemId": item_id, "descUrl": desc_url})
-            if soft is None:
-                page, soft = _accept_page_reply(reply, buyer_instance=buyer_instance, preflight_uid=preflight_uid)
-                if (soft is None and page.get("kind") == "desc" and page.get("item_id") == item_id
-                        and isinstance(page.get("images"), list)):
-                    result["_description_urls"] = page["images"]
+            page, soft = submit_page({"kind": "desc", "itemId": item_id, "descUrl": desc_url})
+            if (soft is None and page.get("kind") == "desc" and page.get("item_id") == item_id
+                    and isinstance(page.get("images"), list)):
+                result["_description_urls"] = page["images"]
         return result
     finally:
         close_page_session()
 
 
 def fetch_competitor(canonical_url: str, *, buyer_instance: str,
-                     expected_buyer_fingerprint: str) -> dict:
+                     expected_buyer_fingerprint: str, rendered: bool = False,
+                     had_five_portraits: bool = False,
+                     mi_id: str | None = None,
+                     known_detail_hashes: dict[str, str] | None = None,
+                     known_image_ratios: dict[str, str] | None = None) -> dict:
     """Read and parse one product page through the explicitly pinned buyer bridge.
 
+    By default only read the item HTML and, if prices are missing, at most
+    one verified SKU HTML. Only explicit rendered mode can open page sessions.
     Before the product GET, the same bridge probes the buyer UID through the
     narrow ``tracknick`` read and compares its SHA-256 fingerprint with
     ``expected_buyer_fingerprint``.  A failed/mismatched probe exits without
@@ -4052,42 +4297,85 @@ def fetch_competitor(canonical_url: str, *, buyer_instance: str,
         raise CompetitorSourceError("identity_unverified")
     check_cancel()
     with _open_bridge(buyer_instance) as bridge:
-        try:
-            preflight_uid = _probe_buyer_on_bridge(bridge, buyer_instance)
-        except CompetitorSourceError as exc:
-            if exc.code != "login":
-                raise
+        with _stage("identity"):
             try:
-                restored = account_cache.restore(
-                    bridge, "buyer", buyer_instance, expected_buyer_fingerprint)
-            except ReviewFailure as failure:
-                raise CompetitorSourceError(
-                    "identity_unverified" if failure.code == "identity_unverified"
-                    else "bridge_unavailable") from None
-            if not restored:
-                raise
-            preflight_uid = _probe_buyer_on_bridge(bridge, buyer_instance)
+                preflight_uid = _probe_buyer_on_bridge(bridge, buyer_instance)
+            except CompetitorSourceError as exc:
+                if exc.code != "login":
+                    raise
+                try:
+                    restored = account_cache.restore(
+                        bridge, "buyer", buyer_instance, expected_buyer_fingerprint)
+                except ReviewFailure as failure:
+                    raise CompetitorSourceError(
+                        "identity_unverified" if failure.code == "identity_unverified"
+                        else "bridge_unavailable") from None
+                if not restored:
+                    raise
+                preflight_uid = _probe_buyer_on_bridge(bridge, buyer_instance)
         if buyer_fingerprint(preflight_uid) != expected_buyer_fingerprint:
             raise CompetitorSourceError("identity_unverified")
         check_cancel()
         # Always enter through the verified item.taobao.com page; the browser
         # may follow the official redirect to the same item's Tmall detail page.
-        entry = f"https://item.taobao.com/item.htm?id={item_id}"
-        job = {"launch": LAUNCH, "url": entry, "method": "GET"}
-        reply = _submit_bridge_job(bridge, job)
-        _verify_platform(reply, item_id)
-        uid = _verify_identity(reply, buyer_instance)
-        if uid != preflight_uid:
-            raise CompetitorSourceError("identity_unverified")
-        text = _response_text(reply)
-        result, detail, item = _parse_page_parts(text, item_id)
+        pinned_mi_id = (
+            mi_id if (isinstance(mi_id, str) and _MI_ID_RE.fullmatch(mi_id)) else
+            extract_mi_id(canonical_url) or (
+                os.environ.get("MIAO_COMPETITOR_MI_ID", "").strip()
+                if _MI_ID_RE.fullmatch(os.environ.get("MIAO_COMPETITOR_MI_ID", "").strip())
+                else None
+            )
+        )
+        effective_mi_id = (
+            _resolve_mi_id(canonical_url, mi_id, bridge=bridge)
+            if _bridge_supports_competitor_page_mi_id(bridge) else None
+        )
         host = (urlsplit(canonical).hostname or "detail.tmall.com").lower()
-        known_ids = {sku["sku_id"] for sku in _result_skus(result)}
-        result = _enrich_competitor_page(
-            bridge, result, detail, item, item_id, host, buyer_instance,
-            preflight_uid,
-            preferred_sku_id=_url_known_sku(canonical_url, known_ids))
+        for attempt in range(2):
+            entry = f"https://item.taobao.com/item.htm?id={item_id}"
+            if effective_mi_id:
+                entry += f"&mi_id={effective_mi_id}"
+            job = {"launch": LAUNCH, "url": entry, "method": "GET"}
+            try:
+                with _stage("item_html"):
+                    reply = _submit_bridge_job(bridge, job)
+                    _verify_platform(reply, item_id)
+                    uid = _verify_identity(reply, buyer_instance)
+                    if uid != preflight_uid:
+                        raise CompetitorSourceError("identity_unverified")
+                    text = _response_text(reply)
+                    coverage = {}
+                    result, detail, item = _parse_page_parts(
+                        text, item_id, coverage=coverage,
+                        known_image_ratios=known_image_ratios,
+                    )
+                    if had_five_portraits and len(result["main_images_3x4"]) < 5:
+                        logging.getLogger(__name__).warning("竞品首屏字段计数 %s", json.dumps(coverage))
+                    # A 5 → 3 portrait response can lack an explicit challenge banner.
+                    # Stop before any extra price, shop or description request.
+                    if had_five_portraits and len(result["main_images_3x4"]) == 3:
+                        raise CompetitorSourceError("risk", risk_stage="gallery_truncated")
+                known_ids = {sku["sku_id"] for sku in _result_skus(result)}
+                result = _enrich_competitor_page(
+                    bridge, result, detail, item, item_id, host, buyer_instance,
+                    preflight_uid,
+                    preferred_sku_id=_url_known_sku(canonical_url, known_ids),
+                    rendered=rendered, mi_id=effective_mi_id)
+                break
+            except CompetitorSourceError as exc:
+                if (attempt == 0 and exc.code == "risk"
+                        and pinned_mi_id is None
+                        and _bridge_supports_mi_id_refresh(bridge)):
+                    refreshed = _refresh_mi_id_via_bridge(bridge)
+                    if refreshed and refreshed != effective_mi_id:
+                        logging.getLogger(__name__).info("竞品入口凭证已自动刷新，重试一次")
+                        effective_mi_id = refreshed
+                        continue
+                raise
     urls = result.pop("_description_urls", None)
     if urls is not None:
-        result["detail_images"] = _download_description_images(urls)
+        result["detail_images"] = (
+            _download_description_images(urls, known_hashes=known_detail_hashes)
+            if known_detail_hashes else _download_description_images(urls)
+        )
     return result

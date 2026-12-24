@@ -894,14 +894,35 @@ def _call_json_cli(
                     platform, argv_tail, dict(env), timeout=timeout, out_file=out_file,
                     max_retries=max_retries, retry_delay=retry_delay, on_retry=on_retry,
                 )
+            autofill_recovered = False
             if session is not None and session.source is not None and not session.use_shared_login:
                 payload = request()
             else:
-                payload = login_recovery.run(effective_db, session.shop if session else None, platform,
-                                             request, CollectionError, check_cancel)
+                try:
+                    payload = login_recovery.run(effective_db, session.shop if session else None, platform,
+                                                 request, CollectionError, check_cancel)
+                except CollectionError as exc:
+                    can_autofill = (
+                        exc.category == "login"
+                        and (session is None or session.source is None or session.uses_managed_browser)
+                        and hasattr(mgr, "attempt_autofill_relogin")
+                    )
+                    if not can_autofill:
+                        raise
+                    # Defer vault snapshot save until after session.verify confirms shop identity.
+                    relogin = mgr.attempt_autofill_relogin(effective_db, save_vault=(session is None))
+                    if not isinstance(relogin, dict) or not relogin.get("ok"):
+                        raise
+                    autofill_recovered = True
+                    payload = request()
             check_cancel()
             if session is not None:
                 session.verify(payload, after_request=True)
+                if autofill_recovered and hasattr(mgr, "save_vault_snapshot"):
+                    try:
+                        mgr.save_vault_snapshot(effective_db)
+                    except Exception:
+                        pass
     except CollectionError as exc:
         if _should_record_auth():
             record_collection_auth(db_path, platform, exc.category, checked_at)

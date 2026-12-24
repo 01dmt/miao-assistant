@@ -81,6 +81,23 @@ def _sku_index(snapshot):
     return index
 
 
+def _possibly_truncated_portraits(left, right) -> bool:
+    """A shorter prefix with simultaneous video and sale-price loss is ambiguous.
+
+    Check both directions so a later full response is not a false addition.
+    """
+    short, long = sorted((left, right), key=lambda row: len(row["main_images_3x4"]))
+    images, full = short["main_images_3x4"], long["main_images_3x4"]
+    if not (0 < len(images) < len(full) and images == full[:len(images)]):
+        return False
+    if short["main_video_url"] or not long["main_video_url"]:
+        return False
+    old, new = _sku_index(long), _sku_index(short)
+    return (bool(old) and old.keys() == new.keys()
+            and any(_amount(sku.get("sale_price")) is not None for sku in old.values())
+            and all(_amount(sku.get("sale_price")) is None for sku in new.values()))
+
+
 def compare_snapshots(previous, current) -> dict:
     events = []
     unavailable = set()
@@ -97,6 +114,8 @@ def compare_snapshots(previous, current) -> dict:
         elif before != after:
             events.append({"field": field, "kind": "updated", "before": before, "after": after})
 
+    if _possibly_truncated_portraits(previous, current):
+        missing.add("main_images_3x4")
     for field in IMAGE_FIELDS:
         before, after = previous[field], current[field]
         if field in missing or not before or not after or not all(map(_text, before + after)):

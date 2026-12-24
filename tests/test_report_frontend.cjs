@@ -5561,7 +5561,8 @@ test("account center competitor buyer: explicit discovery, save/verify, coverage
   assert.ok(initial.lastIndexOf('id="accountCapabilityTable"') > initial.lastIndexOf('id="authView"'));
   assert.ok(initial.lastIndexOf('id="accountCapabilityTable"') > initial.lastIndexOf("auth-check-record"));
   assert.ok(ui.requests.every((request) =>
-    ["/api/auth/config", "/api/system/status", "/api/auth/competitor-buyer", "/api/auth/sources"].includes(request.endpoint)));
+    ["/api/auth/config", "/api/system/status", "/api/browser/status",
+      "/api/auth/competitor-buyer", "/api/auth/sources"].includes(request.endpoint)));
   assert.match(initial, /data-capability-live>暂无实测记录</);
 
   // Discovery is explicit, read-only and never auto-selects or auto-binds an account.

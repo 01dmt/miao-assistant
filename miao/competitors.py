@@ -16,7 +16,9 @@ Public HTTP helpers:
 from __future__ import annotations
 
 from collections.abc import Mapping
+from contextlib import contextmanager
 from datetime import datetime, timedelta
+import inspect
 import json
 import logging
 import os
@@ -25,9 +27,11 @@ import re
 import sqlite3
 import sys
 import threading
+import time
 import uuid
 from typing import Any, Callable
 
+from . import browser
 from .collection_lock import CollectionBusy, collection_lock
 from .competitor_changes import add_description_changes, compare_snapshots, snapshot_values
 from .config import CN
@@ -46,6 +50,7 @@ MAX_INSTANCE_LENGTH = 128
 MAX_ITEM_ID_LENGTH = 128
 TASK_JOB_ID = "competitor_fetch"
 TASK_NAME = "竞品采集"
+_RISK_STAGES = ("identity", "item_html", "sku_html", "item_page", "shop_page", "desc_page", "degraded", "gallery_truncated")
 _PAUSE_CODES = frozenset({
     "login", "identity_unverified", "risk", "buyer_identity_conflict",
 })
@@ -102,6 +107,192 @@ def _load_competitor_source():
         return competitor_source
     except (ImportError, AttributeError):
         raise CompetitorError("source_unavailable", status=503) from None
+
+
+def _buyer_browser_manager():
+    """Return the dedicated buyer browser manager (never the shop manager)."""
+    try:
+        return browser.get_buyer_manager()
+    except Exception:
+        LOG.warning("读取托管买家浏览器管理器失败", exc_info=True)
+        return None
+
+
+def _buyer_browser_config(db_path: Path) -> Mapping:
+    """Read the buyer-role managed browser config (never the shop role)."""
+    try:
+        cfg = browser.get_browser_config(db_path, role="buyer")
+    except Exception:
+        LOG.warning("读取托管买家浏览器配置失败", exc_info=True)
+        return {}
+    return cfg if isinstance(cfg, Mapping) else {}
+
+
+def _buyer_browser_status(db_path: Path) -> dict:
+    """Read-only managed buyer browser status; never raises into competitor reads."""
+    mgr = _buyer_browser_manager()
+    if mgr is None:
+        return {}
+    getter = getattr(mgr, "get_status", None)
+    if not callable(getter):
+        return {}
+    try:
+        status = getter(db_path)
+    except Exception:
+        LOG.warning("读取托管买家浏览器状态失败", exc_info=True)
+        return {}
+    return dict(status) if isinstance(status, Mapping) else {}
+
+
+def _normalize_instance_id(value: object) -> str:
+    return value.strip().lower() if isinstance(value, str) else ""
+
+
+def _iter_instance_ids(value: object):
+    """Yield candidate instance ids from sets/lists/mappings/dicts."""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, Mapping):
+        for key, child in value.items():
+            if isinstance(key, str):
+                yield key
+            if isinstance(child, str):
+                yield child
+            elif isinstance(child, (Mapping, list, tuple, set, frozenset)):
+                yield from _iter_instance_ids(child)
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        for item in value:
+            yield from _iter_instance_ids(item)
+
+
+def _local_merchant_instances(db_path: Path) -> set[str]:
+    """Collect shop Profile/config/authorized shop browser instance ids."""
+    instances: set[str] = set()
+
+    def add(value: object) -> None:
+        text = _normalize_instance_id(value)
+        if text:
+            instances.add(text)
+
+    try:
+        profile_dir = browser.get_profile_dir(db_path, role="shop")
+        detector = getattr(browser, "detect_profile_instance_id", None)
+        if callable(detector):
+            add(detector(profile_dir))
+    except Exception:
+        LOG.debug("读取店铺专用 Profile 实例失败", exc_info=True)
+    try:
+        shop_cfg = browser.get_browser_config(db_path, role="shop")
+        if isinstance(shop_cfg, Mapping):
+            add(shop_cfg.get("bind_instance"))
+    except Exception:
+        LOG.debug("读取店铺浏览器配置失败", exc_info=True)
+    try:
+        known_instances, _ = CompetitorService(db_path)._known_merchant_identities()
+        for instance in known_instances:
+            add(instance)
+    except Exception:
+        LOG.debug("读取店铺授权绑定实例失败", exc_info=True)
+    return instances
+
+
+def _buyer_instance_conflict(db_path: Path, target_instance: str = "") -> bool:
+    """Whether ``target_instance`` belongs to any shop Profile/config/authorization."""
+    target = _normalize_instance_id(target_instance)
+    if not target:
+        return False
+    checker = getattr(browser, "is_buyer_instance_conflict", None)
+    if callable(checker):
+        try:
+            if checker(db_path, target_instance):
+                return True
+        except Exception:
+            LOG.warning("检查买家浏览器实例冲突失败，使用本地判定", exc_info=True)
+    collector = getattr(browser, "collect_merchant_instances", None)
+    if callable(collector):
+        try:
+            collected = collector(db_path)
+        except Exception:
+            LOG.warning("读取店铺浏览器实例集合失败，使用本地判定", exc_info=True)
+        else:
+            if any(_normalize_instance_id(item) == target
+                   for item in _iter_instance_ids(collected)):
+                return True
+    return target in _local_merchant_instances(db_path)
+
+
+def _buyer_managed_state(db_path: Path, target_instance: str = "") -> tuple[object, bool]:
+    """Whether ``target_instance`` is the enabled managed buyer browser profile."""
+    mgr = _buyer_browser_manager()
+    if mgr is None:
+        return None, False
+    cfg = _buyer_browser_config(db_path)
+    if not cfg.get("enabled"):
+        return mgr, False
+    if target_instance:
+        getter = getattr(mgr, "get_effective_binding", None)
+        bound = ""
+        if callable(getter):
+            try:
+                bound = _normalize_instance_id(getter(db_path))
+            except Exception:
+                LOG.warning("读取托管买家浏览器绑定失败", exc_info=True)
+                bound = ""
+        if bound != _normalize_instance_id(target_instance):
+            return mgr, False
+    return mgr, True
+
+
+def _ensure_buyer_browser_ready(db_path: Path, target_instance: str = "") -> bool:
+    """Silently wake the managed buyer browser when it owns ``target_instance``.
+
+    Returns ``True`` when the managed buyer profile was engaged, ``False`` when
+    the browser is disabled or ``target_instance`` belongs to an external
+    browser (external Chrome is never disturbed).  A ``target_instance`` that
+    belongs to the shop Profile/config/authorization is rejected as
+    ``buyer_identity_conflict`` instead of being treated as external.  A
+    managed profile that cannot become ready fails with the existing
+    ``bridge_unavailable`` code.
+    """
+    if target_instance and _buyer_instance_conflict(db_path, target_instance):
+        raise CompetitorError("buyer_identity_conflict", status=409)
+    mgr, active = _buyer_managed_state(db_path, target_instance)
+    if not active or mgr is None:
+        return False
+    try:
+        wake = mgr.ensure_ready_for_collection(db_path)
+    except CompetitorError:
+        raise
+    except Exception:
+        LOG.warning("托管买家浏览器唤醒失败", exc_info=True)
+        raise CompetitorError("bridge_unavailable", status=409) from None
+    if isinstance(wake, Mapping) and wake.get("managed") and not wake.get("ready"):
+        LOG.warning("托管买家浏览器未就绪：%s", wake.get("error") or "unknown")
+        raise CompetitorError("bridge_unavailable", status=409)
+    return True
+
+
+def _mark_buyer_activity(mgr: object) -> None:
+    marker = getattr(mgr, "mark_activity", None)
+    if not callable(marker):
+        return
+    try:
+        marker()
+    except Exception:
+        LOG.debug("标记托管买家浏览器活动失败", exc_info=True)
+
+
+@contextmanager
+def _buyer_browser_guard(db_path: Path, target_instance: str = ""):
+    """Wake the managed buyer browser before probing and refresh activity after."""
+    mgr = _buyer_browser_manager()
+    active = False
+    try:
+        active = _ensure_buyer_browser_ready(db_path, target_instance)
+        yield active
+    finally:
+        if active and mgr is not None:
+            _mark_buyer_activity(mgr)
 
 
 def _default_clock() -> datetime:
@@ -397,11 +588,33 @@ def _snapshot_view(row: sqlite3.Row) -> dict:
     return values
 
 
-def _latest_snapshot_row(conn, item_id, fingerprint):
+def _latest_snapshot_row(conn, item_id, fingerprint=None):
+    # 商品监控历史按 item_id 独立存储，切换买家账号不隐藏或清空已有商品快照。
     return conn.execute(
-        "SELECT * FROM competitor_snapshots WHERE item_id=? AND buyer_fingerprint=? "
-        "ORDER BY snapshot_id DESC LIMIT 1", (item_id, fingerprint),
+        "SELECT * FROM competitor_snapshots WHERE item_id=? "
+        "ORDER BY snapshot_id DESC LIMIT 1", (item_id,),
     ).fetchone()
+
+
+@contextmanager
+def _capture_transaction(db_path):
+    """Retry a transient macOS SQLite open/BEGIN failure once on a fresh connection.
+
+    The fetch has already finished. Never replay the body, a commit or a platform read.
+    """
+    for attempt in range(2):
+        entered = False
+        try:
+            with write_connection(db_path, row_factory=sqlite3.Row) as conn, immediate_transaction(conn):
+                entered = True
+                yield conn
+            return
+        except sqlite3.OperationalError as exc:
+            if (entered or attempt or sys.platform != "darwin"
+                    or str(exc) != "disk I/O error"):
+                raise
+            LOG.warning("竞品采集结果写入前 SQLite 打开事务失败，重新连接一次")
+            time.sleep(0.05)
 
 
 def _state_value(state: sqlite3.Row | None, key: str):
@@ -412,8 +625,17 @@ def _state_item_paused(state: sqlite3.Row | None) -> bool:
     return state is not None and state["last_error"] in _ITEM_PAUSE_CODES
 
 
-def _item_view(row: sqlite3.Row, latest: sqlite3.Row | None,
+def _item_view(conn: sqlite3.Connection, row: sqlite3.Row, latest: sqlite3.Row | None,
                state: sqlite3.Row | None, last_change: sqlite3.Row | None) -> dict:
+    last_success = _state_value(state, "last_success_at")
+    # A removed capture may leave the state timestamp ahead of all retained
+    # snapshots. Never attribute another buyer's capture to this account.
+    if last_success and latest is not None and last_success > latest["captured_at"]:
+        retained = conn.execute(
+            "SELECT captured_at FROM competitor_snapshots WHERE item_id=? "
+            "AND buyer_fingerprint=? ORDER BY snapshot_id DESC LIMIT 1",
+            (row["item_id"], state["buyer_fingerprint"])).fetchone()
+        last_success = retained["captured_at"] if retained else None
     return {
         "item_id": row["item_id"],
         "url": row["url"],
@@ -422,9 +644,11 @@ def _item_view(row: sqlite3.Row, latest: sqlite3.Row | None,
         "enabled": bool(row["enabled"]),
         "interval_minutes": int(row["interval_minutes"]),
         "last_checked_at": _state_value(state, "last_checked_at"),
-        "last_success_at": _state_value(state, "last_success_at"),
+        "last_success_at": last_success,
         "next_run_at": _state_value(state, "next_run_at"),
         "last_error": _state_value(state, "last_error"),
+        **({"risk_stage": state["risk_stage"]} if state is not None
+           and state["last_error"] == "risk" and state["risk_stage"] in _RISK_STAGES else {}),
         "latest": _snapshot_view(latest) if latest is not None else None,
         "last_change": ({"snapshot_id": last_change["snapshot_id"], "captured_at": last_change["captured_at"],
                          "events": json.loads(last_change["changes_json"])["events"]}
@@ -432,11 +656,11 @@ def _item_view(row: sqlite3.Row, latest: sqlite3.Row | None,
     }
 
 
-def _last_change_row(conn, item_id, fingerprint):
+def _last_change_row(conn, item_id, fingerprint=None):
     return conn.execute(
         "SELECT snapshot_id, captured_at, changes_json FROM competitor_snapshots "
-        "WHERE item_id=? AND buyer_fingerprint=? AND json_array_length(changes_json, '$.events') > 0 "
-        "ORDER BY snapshot_id DESC LIMIT 1", (item_id, fingerprint),
+        "WHERE item_id=? AND json_array_length(changes_json, '$.events') > 0 "
+        "ORDER BY snapshot_id DESC LIMIT 1", (item_id,),
     ).fetchone()
 
 
@@ -596,6 +820,9 @@ class CompetitorService:
         self._scheduler_enabled_override = scheduler_enabled
         self._inflight: dict[str, object] = {}
         self._inflight_lock = threading.Lock()
+        # Keep UI polling out of the short SQLite capture transaction.
+        # Browser work and platform reads never hold this lock.
+        self._snapshot_lock = threading.Lock()
         self._buyer_id = None  # Full ID stays in memory and is never included in polling responses.
 
     # --- time / source / config -------------------------------------------
@@ -883,7 +1110,7 @@ class CompetitorService:
     def list_competitors(self, item_id: str | None = None) -> dict:
         if item_id is not None:
             item_id = _clean_item_id(item_id, code="invalid_request")
-        with read_connection(self.db_path, row_factory=sqlite3.Row) as conn:
+        with self._snapshot_lock, read_connection(self.db_path, row_factory=sqlite3.Row) as conn:
             conn.execute("BEGIN")
             config = _config_view(conn, scheduler_enabled=self.scheduler_enabled())
             _, fingerprint, _, _ = _read_config(conn)
@@ -895,7 +1122,7 @@ class CompetitorService:
             for row in rows:
                 latest = _latest_snapshot_row(conn, row["item_id"], fingerprint)
                 state = _read_state(conn, row["item_id"], fingerprint)
-                view = _item_view(row, latest, state, _last_change_row(conn, row["item_id"], fingerprint))
+                view = _item_view(conn, row, latest, state, _last_change_row(conn, row["item_id"], fingerprint))
                 items.append(view)
                 if item_id is not None and row["item_id"] == item_id:
                     found = view
@@ -905,9 +1132,9 @@ class CompetitorService:
                     raise CompetitorError("competitor_not_found", status=404)
                 history_rows = conn.execute(
                     "SELECT * FROM competitor_snapshots "
-                    "WHERE item_id=? AND buyer_fingerprint=? "
+                    "WHERE item_id=? "
                     "ORDER BY snapshot_id DESC LIMIT ?",
-                    (item_id, fingerprint, MAX_HISTORY),
+                    (item_id, MAX_HISTORY),
                 ).fetchall()
                 history = [_snapshot_view(row) for row in history_rows]
                 found["history"] = history
@@ -923,7 +1150,7 @@ class CompetitorService:
         _, fingerprint, _, _ = _read_config(conn)
         latest = _latest_snapshot_row(conn, item_id, fingerprint)
         state = _read_state(conn, item_id, fingerprint)
-        view = _item_view(row, latest, state, _last_change_row(conn, item_id, fingerprint))
+        view = _item_view(conn, row, latest, state, _last_change_row(conn, item_id, fingerprint))
         return {**view, "item": view}
 
     # --- writes -----------------------------------------------------------
@@ -1050,7 +1277,11 @@ class CompetitorService:
             binding, fingerprint = _buyer_binding_view(conn)
             coverage = (_coverage_view(conn, fingerprint)
                         if binding["status"] != "unconfigured" else None)
-            return {"binding": binding, "coverage": coverage}
+        return {
+            "binding": binding,
+            "coverage": coverage,
+            "buyer_browser": _buyer_browser_status(self.db_path),
+        }
 
     def buyer_status(self) -> dict:
         """Local, lightweight status for the connection indicator. No browser I/O."""
@@ -1090,14 +1321,15 @@ class CompetitorService:
                 raise CompetitorError("buyer_identity_required", status=409)
             failure = None
             try:
-                if self._runtime_identity_conflict(instance, expected):
-                    raise CompetitorError("buyer_identity_conflict", status=409)
-                uid, actual, nick = self._probe_identity_details(instance)
-                instances, uids = self._known_merchant_identities()
-                if instance in instances or uid in uids or (nick and nick in self._known_merchant_names()):
-                    raise CompetitorError("buyer_identity_conflict", status=409)
-                if actual != expected:
-                    raise CompetitorError("buyer_changed", status=409)
+                with _buyer_browser_guard(self.db_path, instance):
+                    if self._runtime_identity_conflict(instance, expected):
+                        raise CompetitorError("buyer_identity_conflict", status=409)
+                    uid, actual, nick = self._probe_identity_details(instance)
+                    instances, uids = self._known_merchant_identities()
+                    if instance in instances or uid in uids or (nick and nick in self._known_merchant_names()):
+                        raise CompetitorError("buyer_identity_conflict", status=409)
+                    if actual != expected:
+                        raise CompetitorError("buyer_changed", status=409)
             except CompetitorError as exc:
                 # Item errors cannot describe a failed identity-only request.
                 failure = ("fetch_failed" if exc.code in {
@@ -1169,14 +1401,15 @@ class CompetitorService:
                     # The existing binding for this exact browser instance
                     # already conflicts; reject before probing the platform.
                     raise CompetitorError("buyer_identity_conflict", status=409)
-            uid, fingerprint, nick = self._probe_identity_details(instance)
-            merchant_instances, merchant_uids = self._known_merchant_identities()
-            merchant_names = self._known_merchant_names()
-            if (instance in merchant_instances or uid in merchant_uids
-                    or (nick and nick in merchant_names)):
-                # Keep the raw UID, nickname and fingerprint out of the error
-                # and logs.
-                raise CompetitorError("buyer_identity_conflict", status=409)
+            with _buyer_browser_guard(self.db_path, instance):
+                uid, fingerprint, nick = self._probe_identity_details(instance)
+                merchant_instances, merchant_uids = self._known_merchant_identities()
+                merchant_names = self._known_merchant_names()
+                if (instance in merchant_instances or uid in merchant_uids
+                        or (nick and nick in merchant_names)):
+                    # Keep the raw UID, nickname and fingerprint out of the error
+                    # and logs.
+                    raise CompetitorError("buyer_identity_conflict", status=409)
             profile = _prepare_buyer_profile(self.db_path, instance, uid, fingerprint)
         now = self.current_time()
         now_text = stamp(now)
@@ -1257,103 +1490,112 @@ class CompetitorService:
         Never binds a candidate, never switches accounts and never returns raw
         UIDs, fingerprints, cookies or raw bridge diagnostics.
         """
+        with collection_lock(self.db_path):
+            try:
+                with _buyer_browser_guard(self.db_path):
+                    return self._discover_buyers_locked(env=env)
+            except CompetitorError as exc:
+                if exc.code == "bridge_unavailable":
+                    return _discovery_failure_payload()
+                raise
+
+    def _discover_buyers_locked(self, *, env: Mapping[str, str] | None = None) -> dict:
         from . import auth
 
-        with collection_lock(self.db_path):
-            if env is None:
-                try:
-                    env = auth.bridge_discovery_env(self.db_path)
-                except TaskCancelled:
-                    raise
-                except CollectionBusy:
-                    raise
-                except Exception:
-                    return _discovery_failure_payload()
+        if env is None:
             try:
-                listed = auth._run_bridge_account_op("list", "", dict(env), timeout=25)
+                env = auth.bridge_discovery_env(self.db_path)
             except TaskCancelled:
                 raise
             except CollectionBusy:
                 raise
             except Exception:
                 return _discovery_failure_payload()
-            if not isinstance(listed, Mapping) or listed.get("ok") is False:
-                return _discovery_failure_payload(listed)
-            raw_instances = listed.get("instances")
-            if not isinstance(raw_instances, list):
-                raw_instances = []
-                current = listed.get("current")
-                if isinstance(current, Mapping):
-                    entry = dict(current)
-                    raw_id = (listed.get("browser_binding")
-                              or listed.get("instance") or entry.get("id"))
-                    if raw_id is not None:
-                        entry.setdefault("id", raw_id)
-                        raw_instances = [entry]
+        try:
+            listed = auth._run_bridge_account_op("list", "", dict(env), timeout=25)
+        except TaskCancelled:
+            raise
+        except CollectionBusy:
+            raise
+        except Exception:
+            return _discovery_failure_payload()
+        if not isinstance(listed, Mapping) or listed.get("ok") is False:
+            return _discovery_failure_payload(listed)
+        raw_instances = listed.get("instances")
+        if not isinstance(raw_instances, list):
+            raw_instances = []
+            current = listed.get("current")
+            if isinstance(current, Mapping):
+                entry = dict(current)
+                raw_id = (listed.get("browser_binding")
+                          or listed.get("instance") or entry.get("id"))
+                if raw_id is not None:
+                    entry.setdefault("id", raw_id)
+                    raw_instances = [entry]
 
-            merchant_instances, merchant_uids = self._known_merchant_identities()
-            merchant_names = self._known_merchant_names()
-            fingerprint_fn = None
-            merchant_fingerprints: set[str] = set()
-            if merchant_uids:
-                try:
-                    fingerprint_fn = getattr(self._source_module(), "buyer_fingerprint", None)
-                except Exception:
-                    fingerprint_fn = None
-                if callable(fingerprint_fn):
-                    for merchant_uid in merchant_uids:
-                        try:
-                            value = fingerprint_fn(merchant_uid)
-                        except Exception:
-                            continue
-                        if isinstance(value, str) and value:
-                            merchant_fingerprints.add(value)
-
-            instances: list[dict] = []
-            seen: set[str] = set()
-            for raw in raw_instances:
-                if not isinstance(raw, Mapping):
-                    continue
-                raw_id = raw.get("id") if raw.get("id") is not None else raw.get("instance_id")
-                if not isinstance(raw_id, str):
-                    continue
-                try:
-                    instance = _instance_value(raw_id)
-                except CompetitorError:
-                    continue
-                if instance in seen or instance in merchant_instances:
-                    continue
-                uid = _discovery_uid_value(raw.get("uid"))
-                if uid and uid in merchant_uids:
-                    continue
-                if uid and callable(fingerprint_fn):
+        merchant_instances, merchant_uids = self._known_merchant_identities()
+        merchant_names = self._known_merchant_names()
+        fingerprint_fn = None
+        merchant_fingerprints: set[str] = set()
+        if merchant_uids:
+            try:
+                fingerprint_fn = getattr(self._source_module(), "buyer_fingerprint", None)
+            except Exception:
+                fingerprint_fn = None
+            if callable(fingerprint_fn):
+                for merchant_uid in merchant_uids:
                     try:
-                        fp = fingerprint_fn(uid)
+                        value = fingerprint_fn(merchant_uid)
                     except Exception:
-                        fp = ""
-                    if isinstance(fp, str) and fp in merchant_fingerprints:
                         continue
-                if any(_is_subaccount_nick(raw.get(key))
-                       for key in ("nick", "label", "name")):
+                    if isinstance(value, str) and value:
+                        merchant_fingerprints.add(value)
+
+        instances: list[dict] = []
+        seen: set[str] = set()
+        for raw in raw_instances:
+            if not isinstance(raw, Mapping):
+                continue
+            raw_id = raw.get("id") if raw.get("id") is not None else raw.get("instance_id")
+            if not isinstance(raw_id, str):
+                continue
+            try:
+                instance = _instance_value(raw_id)
+            except CompetitorError:
+                continue
+            if instance in seen or instance in merchant_instances:
+                continue
+            uid = _discovery_uid_value(raw.get("uid"))
+            if uid and uid in merchant_uids:
+                continue
+            if uid and callable(fingerprint_fn):
+                try:
+                    fp = fingerprint_fn(uid)
+                except Exception:
+                    fp = ""
+                if isinstance(fp, str) and fp in merchant_fingerprints:
                     continue
-                if any(isinstance(raw.get(key), str)
-                       and raw.get(key).strip() in merchant_names
-                       for key in ("nick", "label", "name")):
-                    continue
-                logged_raw = (raw.get("loggedIn") if "loggedIn" in raw
-                              else raw.get("logged_in"))
-                logged_in = logged_raw is True or logged_raw == 1
-                if logged_in and not uid:
-                    continue
-                if not logged_in and raw.get("uid") not in (None, "") and not uid:
-                    continue
-                instances.append({
-                    "instance_id": instance,
-                    "label": _discovery_label_value(raw, instance, uid),
-                    "logged_in": bool(logged_in),
-                })
-                seen.add(instance)
-            return {"instances": instances}
+            if any(_is_subaccount_nick(raw.get(key))
+                   for key in ("nick", "label", "name")):
+                continue
+            if any(isinstance(raw.get(key), str)
+                   and raw.get(key).strip() in merchant_names
+                   for key in ("nick", "label", "name")):
+                continue
+            logged_raw = (raw.get("loggedIn") if "loggedIn" in raw
+                          else raw.get("logged_in"))
+            logged_in = logged_raw is True or logged_raw == 1
+            if logged_in and not uid:
+                continue
+            if not logged_in and raw.get("uid") not in (None, "") and not uid:
+                continue
+            instances.append({
+                "instance_id": instance,
+                "label": _discovery_label_value(raw, instance, uid),
+                "logged_in": bool(logged_in),
+            })
+            seen.add(instance)
+        return {"instances": instances}
 
     # --- fetch execution --------------------------------------------------
     def fetch_token(self, item_id: object, *, trigger: str = "manual",
@@ -1500,32 +1742,85 @@ class CompetitorService:
                 return "identity_paused"
         return None
 
-    def _precheck(self, token: Mapping, trigger: str, now: datetime) -> str | None:
+    @staticmethod
+    def _had_five_portraits(conn, item_id: str) -> bool:
+        # The gallery belongs to the product. Use retained successful captures
+        # even if the most recent one was missing all media.
+        return conn.execute(
+            "SELECT 1 FROM competitor_snapshots WHERE item_id=? "
+            "AND json_array_length(main_images_3x4_json)=5 LIMIT 1", (item_id,)
+        ).fetchone() is not None
+
+    @staticmethod
+    def _known_media_hints(conn, item_id: str) -> tuple[dict[str, str], dict[str, str]]:
+        """Load known detail image sha256 hashes and main image ratios from DB."""
+        def _load_list(raw) -> list:
+            if not isinstance(raw, str) or not raw:
+                return []
+            try:
+                parsed = json.loads(raw)
+                return parsed if isinstance(parsed, list) else []
+            except (TypeError, ValueError):
+                return []
+
+        detail_hashes: dict[str, str] = {}
+        image_ratios: dict[str, str] = {}
+        latest = conn.execute(
+            "SELECT main_images_1x1_json, main_images_3x4_json FROM competitor_snapshots "
+            "WHERE item_id=? ORDER BY snapshot_id DESC LIMIT 1",
+            (item_id,),
+        ).fetchone()
+        if latest is not None:
+            for url in _load_list(latest["main_images_1x1_json"]):
+                if isinstance(url, str) and url:
+                    image_ratios[url] = "1x1"
+            for url in _load_list(latest["main_images_3x4_json"]):
+                if isinstance(url, str) and url:
+                    image_ratios[url] = "3x4"
+        detail_row = conn.execute(
+            "SELECT detail_images_json FROM competitor_snapshots "
+            "WHERE item_id=? AND detail_images_json IS NOT NULL "
+            "ORDER BY snapshot_id DESC LIMIT 1",
+            (item_id,),
+        ).fetchone()
+        if detail_row is not None:
+            for entry in _load_list(detail_row["detail_images_json"]):
+                if (isinstance(entry, dict)
+                        and isinstance(entry.get("url"), str)
+                        and isinstance(entry.get("sha256"), str)
+                        and entry["url"] and entry["sha256"]):
+                    detail_hashes[entry["url"]] = entry["sha256"]
+        return detail_hashes, image_ratios
+
+    def _precheck(self, token: Mapping, trigger: str, now: datetime) -> tuple[str | None, bool]:
         with read_connection(self.db_path, row_factory=sqlite3.Row) as conn:
             conn.execute("BEGIN")
-            return self._token_mismatch(conn, token, trigger, now)
+            mismatch = self._token_mismatch(conn, token, trigger, now)
+            if mismatch is not None:
+                return mismatch, False
+            return None, self._had_five_portraits(conn, token["item_id"])
 
     def _prune(self, conn: sqlite3.Connection, item_id: str,
-               fingerprint: str) -> None:
+               fingerprint: str = "") -> None:
         conn.execute(
             """
             DELETE FROM competitor_snapshots
-            WHERE item_id=? AND buyer_fingerprint=? AND snapshot_id NOT IN (
+            WHERE item_id=? AND snapshot_id NOT IN (
                 SELECT snapshot_id FROM competitor_snapshots
-                WHERE item_id=? AND buyer_fingerprint=? ORDER BY snapshot_id DESC LIMIT ?
+                WHERE item_id=? ORDER BY snapshot_id DESC LIMIT ?
             )
             AND snapshot_id != COALESCE((
                 SELECT snapshot_id FROM competitor_snapshots
-                WHERE item_id=? AND buyer_fingerprint=? AND detail_images_json IS NOT NULL
+                WHERE item_id=? AND detail_images_json IS NOT NULL
                 ORDER BY snapshot_id DESC LIMIT 1
             ), -1)
             """,
-            (item_id, fingerprint, item_id, fingerprint, MAX_HISTORY, item_id, fingerprint),
+            (item_id, item_id, MAX_HISTORY, item_id),
         )
 
     def _record_failure_txn(self, conn: sqlite3.Connection, token: Mapping,
                             failure_code: str, checked_at: str,
-                            now: datetime) -> dict:
+                            now: datetime, *, risk_stage=None) -> dict:
         row = conn.execute(
             "SELECT * FROM competitor_monitors WHERE item_id=?", (token["item_id"],)
         ).fetchone()
@@ -1536,6 +1831,8 @@ class CompetitorService:
         was_item_paused = _state_item_paused(state)
         keep_item_pause = item_pause or (was_item_paused and not global_pause)
         recorded_code = failure_code
+        if failure_code != "risk" or risk_stage not in _RISK_STAGES:
+            risk_stage = None
         if was_item_paused and not global_pause and not item_pause:
             # A failed manual verification must not accidentally lift an
             # existing per-item permission pause.
@@ -1545,14 +1842,15 @@ class CompetitorService:
         conn.execute(
             """
             INSERT INTO competitor_states(
-                item_id, buyer_fingerprint, last_checked_at, last_error, next_run_at
-            ) VALUES(?, ?, ?, ?, ?)
+                item_id, buyer_fingerprint, last_checked_at, last_error, next_run_at, risk_stage
+            ) VALUES(?, ?, ?, ?, ?, ?)
             ON CONFLICT(item_id, buyer_fingerprint) DO UPDATE SET
                 last_checked_at=excluded.last_checked_at,
                 last_error=excluded.last_error,
+                risk_stage=excluded.risk_stage,
                 next_run_at=excluded.next_run_at
             """,
-            (token["item_id"], fingerprint, checked_at, recorded_code, next_run),
+            (token["item_id"], fingerprint, checked_at, recorded_code, next_run, risk_stage),
         )
         if global_pause:
             conn.execute(
@@ -1572,7 +1870,7 @@ class CompetitorService:
         if cancel_check is not None:
             cancel_check()
         captured_at = stamp(now)
-        with write_connection(self.db_path, row_factory=sqlite3.Row) as conn, immediate_transaction(conn):
+        with self._snapshot_lock, _capture_transaction(self.db_path) as conn:
             mismatch = self._token_mismatch(conn, token, trigger, now)
             if mismatch is not None:
                 return {"status": "skipped", "reason": mismatch, "item_id": token["item_id"],
@@ -1588,18 +1886,26 @@ class CompetitorService:
             row = conn.execute(
                 "SELECT * FROM competitor_monitors WHERE item_id=?", (token["item_id"],)
             ).fetchone()
+            # Recheck inside the transaction for alternate sources and concurrent updates.
+            if (len(snapshot["main_images_3x4"]) == 3
+                    and self._had_five_portraits(conn, token["item_id"])):
+                return self._record_failure_txn(
+                    conn, token, "risk", captured_at, now, risk_stage="gallery_truncated")
             previous = _latest_snapshot_row(conn, token["item_id"], fingerprint)
             changes = compare_snapshots(snapshot_values(previous) if previous else None, snapshot)
             if snapshot["detail_images"]:
                 baseline = conn.execute(
-                    "SELECT * FROM competitor_snapshots WHERE item_id=? AND buyer_fingerprint=? "
+                    "SELECT * FROM competitor_snapshots WHERE item_id=? "
                     "AND detail_images_json IS NOT NULL ORDER BY snapshot_id DESC LIMIT 1",
-                    (token["item_id"], fingerprint),
+                    (token["item_id"],),
                 ).fetchone()
             else:
                 baseline = None
-            add_description_changes(changes, snapshot_values(baseline) if baseline else None,
-                                    snapshot["detail_images"])
+            if not token.get("rendered") and not snapshot["detail_images"]:
+                changes["detail_status"] = "not_requested"
+            else:
+                add_description_changes(changes, snapshot_values(baseline) if baseline else None,
+                                        snapshot["detail_images"])
             conn.execute(
                 """
                 INSERT INTO competitor_snapshots(
@@ -1634,7 +1940,7 @@ class CompetitorService:
                     last_checked_at=excluded.last_checked_at,
                     last_success_at=excluded.last_success_at,
                     next_run_at=excluded.next_run_at,
-                    last_error=NULL
+                    last_error=NULL, risk_stage=NULL
                 """,
                 (token["item_id"], fingerprint, captured_at, captured_at, next_run),
             )
@@ -1646,10 +1952,10 @@ class CompetitorService:
                 "captured_at": captured_at, "snapshot": {**snapshot, "changes": changes}}
 
     def _commit_failure(self, token: Mapping, code: str, trigger: str,
-                        now: datetime) -> dict:
+                        now: datetime, *, risk_stage=None) -> dict:
         failure_code = _safe_error_code(code)
         checked_at = stamp(now)
-        with write_connection(self.db_path, row_factory=sqlite3.Row) as conn, immediate_transaction(conn):
+        with self._snapshot_lock, _capture_transaction(self.db_path) as conn:
             mismatch = self._token_mismatch(conn, token, trigger, now)
             if mismatch is not None:
                 return {"status": "skipped", "reason": mismatch, "item_id": token["item_id"],
@@ -1659,7 +1965,7 @@ class CompetitorService:
                     token.get("buyer_fingerprint") or "", conn):
                 failure_code = "buyer_identity_conflict"
             return self._record_failure_txn(
-                conn, token, failure_code, checked_at, now)
+                conn, token, failure_code, checked_at, now, risk_stage=risk_stage)
 
     def execute_fetch(self, token: Mapping, *, trigger: str | None = None,
                       cancel_check=None) -> dict:
@@ -1667,7 +1973,7 @@ class CompetitorService:
         if cancel_check is not None:
             cancel_check()
         now = self.current_time()
-        mismatch = self._precheck(token, trigger, now)
+        mismatch, had_five = self._precheck(token, trigger, now)
         if mismatch is not None:
             return {"status": "skipped", "reason": mismatch, "item_id": token["item_id"],
                     "ok": True}
@@ -1679,22 +1985,47 @@ class CompetitorService:
             return self._commit_failure(
                 token, "buyer_identity_conflict", trigger, self.current_time())
         try:
-            module = self._source_module()
-            fetcher = getattr(module, "fetch_competitor", None)
-            if not callable(fetcher):
-                raise CompetitorError("source_unavailable", status=503)
-            payload = fetcher(
-                token["url"],
-                buyer_instance=token["buyer_instance"],
-                expected_buyer_fingerprint=token.get("buyer_fingerprint") or "",
-            )
+            with _buyer_browser_guard(self.db_path, token["buyer_instance"]):
+                module = self._source_module()
+                fetcher = getattr(module, "fetch_competitor", None)
+                if not callable(fetcher):
+                    raise CompetitorError("source_unavailable", status=503)
+                options = {}
+                if token.get("rendered") and trigger == "manual":
+                    options["rendered"] = True
+                if had_five:
+                    options["had_five_portraits"] = True
+                try:
+                    sig_params = inspect.signature(fetcher).parameters
+                    accepts_kw = any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD
+                        for p in sig_params.values()
+                    )
+                except (TypeError, ValueError):
+                    sig_params = {}
+                    accepts_kw = False
+                if accepts_kw or "known_detail_hashes" in sig_params or "known_image_ratios" in sig_params:
+                    with read_connection(self.db_path, row_factory=sqlite3.Row) as conn:
+                        known_detail_hashes, known_image_ratios = self._known_media_hints(
+                            conn, token["item_id"]
+                        )
+                    if known_detail_hashes and (accepts_kw or "known_detail_hashes" in sig_params):
+                        options["known_detail_hashes"] = known_detail_hashes
+                    if known_image_ratios and (accepts_kw or "known_image_ratios" in sig_params):
+                        options["known_image_ratios"] = known_image_ratios
+                payload = fetcher(
+                    token["url"],
+                    buyer_instance=token["buyer_instance"],
+                    expected_buyer_fingerprint=token.get("buyer_fingerprint") or "",
+                    **options,
+                )
         except TaskCancelled:
             raise
         except CompetitorError as exc:
             return self._commit_failure(token, exc.code, trigger, self.current_time())
         except Exception as exc:
             return self._commit_failure(token, _source_error_code(exc), trigger,
-                                        self.current_time())
+                                        self.current_time(), risk_stage=getattr(exc, "risk_stage", None))
         if cancel_check is not None:
             cancel_check()
         if not isinstance(payload, Mapping):
@@ -1801,7 +2132,8 @@ def _buyer_binding(db_path: Path | str):
 
 
 def submit_fetch(queue, service: CompetitorService, item_id: object, *,
-                 trigger: str = "manual", now: datetime | None = None) -> dict | None:
+                 trigger: str = "manual", now: datetime | None = None,
+                 rendered: bool = False) -> dict | None:
     """Submit one competitor fetch through the global task queue (async)."""
     from .task_queue import CollectionBinding, QueueError, Task, TaskSpec
 
@@ -1820,9 +2152,12 @@ def submit_fetch(queue, service: CompetitorService, item_id: object, *,
         return binding
 
     item_id = _clean_item_id(item_id)
+    if not isinstance(rendered, bool) or (rendered and trigger != "manual"):
+        raise CompetitorError("invalid_request")
     token = service.fetch_token(item_id, trigger=trigger, now=now)
     if token is None:
         return None
+    token["rendered"] = rendered
     try:
         binding = read_binding()
     except (ValueError, ImportError):
@@ -1865,6 +2200,7 @@ def submit_fetch(queue, service: CompetitorService, item_id: object, *,
                             "item_id": item_id, "ok": True}
                 return {"status": "skipped", "reason": "identity_paused",
                         "item_id": item_id, "ok": True}
+            retry_token["rendered"] = rendered
             return service.execute_fetch(
                 retry_token, trigger=original_trigger, cancel_check=task.check)
         return service.execute_fetch(token, trigger=trigger, cancel_check=task.check)

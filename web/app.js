@@ -847,8 +847,14 @@
   document.addEventListener("click", () => { if (_closeActiveCal) _closeActiveCal(); });
   document.addEventListener("keydown", (e) => { if (e.key === "Escape" && _closeActiveCal) _closeActiveCal(); });
   const stopSupplementTasksOnPageLeave = () => stopSupplementLookupTasks();
+  const stopBuyerCftPollOnPageLeave = () => {
+    stopCompetitorBuyerCftPolling();
+    stopShopBrowserCftPolling();
+  };
   globalThis.window?.addEventListener?.("pagehide", stopSupplementTasksOnPageLeave);
   globalThis.window?.addEventListener?.("beforeunload", stopSupplementTasksOnPageLeave);
+  globalThis.window?.addEventListener?.("pagehide", stopBuyerCftPollOnPageLeave);
+  globalThis.window?.addEventListener?.("beforeunload", stopBuyerCftPollOnPageLeave);
 
   function switchToTab(tabName, scrollToId = "") {
     state.tab = tabName;
@@ -7829,6 +7835,7 @@
     const view = $("viewRoot");
     return state.tab === "auth" && Boolean(view?.querySelector("#authView"))
       && !competitorBuyerState.saving && !competitorBuyerState.reading && !competitorBuyerState.clearing
+      && !competitorBuyerState.browserBusy
       && !competitorBuyerState.discover.loading && !shopSourcesState.saving && !shopSourcesState.disablingShop
       && !view.querySelector(".cb-settings input:focus")
       && !view.querySelector("dialog[open]") && !view.querySelector("[data-auth-busy]");
@@ -7841,10 +7848,17 @@
       if (renderId !== authRenderId) return;
       const connections = info.connections || {};
       updateAuthConnections(connections, info.buyer, info.login_recovery);
+      const browserBefore = JSON.stringify(competitorBuyerState.buyerBrowser);
+      const buyerBrowser = info.buyer_browser || info.buyer?.buyer_browser;
+      if (buyerBrowser && typeof buyerBrowser === "object" && Object.keys(buyerBrowser).length) {
+        applyCompetitorBuyerBrowserData(buyerBrowser);
+      }
+      const browserChanged = JSON.stringify(competitorBuyerState.buyerBrowser) !== browserBefore;
       const changed = JSON.stringify(connections) !== renderedAuthConnections
         || (info.login_recovery && JSON.stringify(info.login_recovery) !== renderedRecovery)
         || (info.buyer && competitorBuyerState.isLocal && (competitorBuyerState.error ||
-          JSON.stringify(normalizeCompetitorBuyerData({ binding: info.buyer }).binding) !== JSON.stringify(competitorBuyerState.binding)));
+          JSON.stringify(normalizeCompetitorBuyerData({ binding: info.buyer }).binding) !== JSON.stringify(competitorBuyerState.binding)))
+        || browserChanged;
       if (changed && canRefreshAuthView()) await renderAuth(true);
     } catch {
       // Retain the last known connection state until the next refresh.
@@ -8303,12 +8317,85 @@
     saving: false,
     checking: false,
     clearing: false,
+    buyerBrowser: {
+      loaded: false,
+      supported: false,
+      config: { enabled: false, idle_release: true, idle_minutes: 10, bind_instance: "" },
+      extension_installed: false,
+      extension_enabled: false,
+      extension_auto_loaded: false,
+      cft: null,
+      detected_instance_id: "",
+      effective_binding: "",
+      running: false,
+      visible: false,
+      last_error: "",
+    },
+    browserBusy: false,
+    cftAutoLoginPending: false,
     feedback: "",
     feedbackTone: "",
   };
+  const COMPETITOR_BUYER_BRIDGE_CODES = new Set([
+    "bridge_unavailable", "bridge_not_installed", "bridge_missing", "extension_missing", "not_installed",
+  ]);
+  const BUYER_SILENT_BRIDGE_HINT = "后台买家浏览器尚未唤醒或未完成登录，请点击「重新核验」自动唤醒，或打开买家登录窗确认买家号";
+  const BUYER_SILENT_PLUGIN_HINT = "隔离买家 Profile 尚未加载取数桥插件，请点击「打开买家登录/配置窗」加载后再切回后台";
+  const BUYER_CFT_POLL_MS = 1500;
+  let competitorBuyerCftPollTimer = null;
+  let competitorBuyerCftPollSeq = 0;
+
+  function competitorBuyerCft(browser = competitorBuyerState.buyerBrowser) {
+    const cft = browser && typeof browser === "object" ? browser.cft : null;
+    return cft && typeof cft === "object" && !Array.isArray(cft) ? cft : null;
+  }
+
+  function competitorBuyerCftReady(browser = competitorBuyerState.buyerBrowser) {
+    const cft = competitorBuyerCft(browser);
+    return Boolean(cft && cft.installed === true && browser?.extension_auto_loaded === true);
+  }
+
+  function competitorBuyerBrowserSupported(browser = competitorBuyerState.buyerBrowser) {
+    const b = browser && typeof browser === "object" ? browser : {};
+    return b.supported === true || Boolean(competitorBuyerCft(b));
+  }
+
+  function competitorBuyerCftPercent(cft) {
+    const n = Number(cft?.percent);
+    return Number.isFinite(n) ? Math.max(0, Math.min(100, Math.round(n))) : 0;
+  }
+
+  function competitorBuyerCftMb(value) {
+    const n = Number(value);
+    return Number.isFinite(n) && n > 0 ? n.toFixed(1) : "0.0";
+  }
+
+  function competitorBuyerCftDownloadText(cft) {
+    const downloaded = competitorBuyerCftMb(cft?.downloaded_mb);
+    const totalNumber = Number(cft?.total_mb);
+    if (Number.isFinite(totalNumber) && totalNumber > 0) {
+      return `正在自动下载内置浏览器（${downloaded} / ${competitorBuyerCftMb(totalNumber)} MB），完成后将自动打开买家登录窗`;
+    }
+    return `正在自动下载内置浏览器（已下载 ${downloaded} MB），完成后将自动打开买家登录窗`;
+  }
+
+  function competitorBuyerBrowserReady(browser = competitorBuyerState.buyerBrowser) {
+    const b = browser && typeof browser === "object" ? browser : {};
+    if (competitorBuyerCftReady(b)) return true;
+    return b.extension_installed === true && b.extension_enabled !== false;
+  }
+
+  function competitorBuyerSilentBridgeText() {
+    const browser = competitorBuyerState.buyerBrowser;
+    if (!browser?.config?.enabled) return COMPETITOR_BUYER_ERRORS.bridge_unavailable;
+    return competitorBuyerBrowserReady(browser) ? BUYER_SILENT_BRIDGE_HINT : BUYER_SILENT_PLUGIN_HINT;
+  }
 
   function competitorBuyerErrorText(err, fallback = "操作失败") {
     const code = String(err?.code || "").trim();
+    if (code && COMPETITOR_BUYER_BRIDGE_CODES.has(code) && competitorBuyerState.buyerBrowser?.config?.enabled) {
+      return competitorBuyerSilentBridgeText();
+    }
     if (code && COMPETITOR_BUYER_ERRORS[code]) return COMPETITOR_BUYER_ERRORS[code];
     if (isCollectionBusyError(err)) return COLLECTION_BUSY_MSG;
     const msg = String(err?.message || "").trim();
@@ -8319,6 +8406,9 @@
   function competitorBuyerLastErrorText(value) {
     const raw = String(value || "").trim();
     if (!raw) return "";
+    if (COMPETITOR_BUYER_BRIDGE_CODES.has(raw) && competitorBuyerState.buyerBrowser?.config?.enabled) {
+      return competitorBuyerSilentBridgeText();
+    }
     if (Object.hasOwn(COMPETITOR_BUYER_ERRORS, raw)) return COMPETITOR_BUYER_ERRORS[raw];
     if (/[\u4e00-\u9fff]/.test(raw)) return raw.length > 160 ? raw.slice(0, 160) + "…" : raw;
     return "上次核验未通过，请重新保存并核验";
@@ -8408,6 +8498,149 @@
     };
   }
 
+  function normalizeCompetitorBuyerCft(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    if (raw.enabled === false) return null;
+    const keys = ["installed", "version", "installing", "stage", "percent", "downloaded_mb", "total_mb", "error"];
+    if (!keys.some((key) => Object.hasOwn(raw, key))) return null;
+    const numberOrZero = (value) => {
+      const n = Number(value);
+      return Number.isFinite(n) && n >= 0 ? n : 0;
+    };
+    return {
+      installed: raw.installed === true,
+      version: String(raw.version || "").trim(),
+      installing: raw.installing === true,
+      stage: String(raw.stage || "").trim(),
+      percent: competitorBuyerCftPercent(raw),
+      downloaded_mb: numberOrZero(raw.downloaded_mb),
+      total_mb: numberOrZero(raw.total_mb),
+      error: String(raw.error || "").trim(),
+    };
+  }
+
+  function normalizeCompetitorBuyerBrowserData(raw) {
+    const data = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+    const config = data.config && typeof data.config === "object" && !Array.isArray(data.config) ? data.config : {};
+    const idle = Number(config.idle_minutes);
+    return {
+      loaded: Boolean(raw && typeof raw === "object" && !Array.isArray(raw)),
+      supported: data.supported === true,
+      config: {
+        enabled: config.enabled === true,
+        idle_release: config.idle_release !== false,
+        idle_minutes: Number.isFinite(idle) && idle >= 0 ? idle : 10,
+        bind_instance: String(config.bind_instance || "").trim(),
+      },
+      extension_installed: data.extension_installed === true,
+      extension_enabled: data.extension_enabled === undefined
+        ? data.extension_installed === true
+        : data.extension_enabled === true,
+      extension_auto_loaded: data.extension_auto_loaded === true,
+      cft: normalizeCompetitorBuyerCft(data.cft),
+      detected_instance_id: String(data.detected_instance_id || "").trim(),
+      effective_binding: String(data.effective_binding || "").trim(),
+      running: data.running === true,
+      visible: data.visible === true,
+      last_error: String(data.last_error || "").trim(),
+    };
+  }
+
+  function applyCompetitorBuyerBrowserData(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const parsed = normalizeCompetitorBuyerBrowserData(raw);
+    competitorBuyerState.buyerBrowser = parsed;
+    return parsed;
+  }
+
+  function applyCompetitorBuyerCftData(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const current = competitorBuyerState.buyerBrowser || {};
+    competitorBuyerState.buyerBrowser = normalizeCompetitorBuyerBrowserData({ ...current, cft: raw });
+    return competitorBuyerState.buyerBrowser.cft;
+  }
+
+  function applyCompetitorBuyerBrowserActionResult(res) {
+    if (res?.status && typeof res.status === "object" && !Array.isArray(res.status)) {
+      applyCompetitorBuyerBrowserData(res.status);
+    }
+    if (res?.cft && typeof res.cft === "object" && !Array.isArray(res.cft)) {
+      applyCompetitorBuyerCftData(res.cft);
+    }
+  }
+
+  function stopCompetitorBuyerCftPolling() {
+    competitorBuyerCftPollSeq += 1;
+    if (competitorBuyerCftPollTimer !== null) {
+      clearTimeout(competitorBuyerCftPollTimer);
+      competitorBuyerCftPollTimer = null;
+    }
+  }
+
+  function startCompetitorBuyerCftPolling() {
+    if (competitorBuyerCftPollTimer !== null) return;
+    if (state.tab !== "auth" || !competitorBuyerState.isLocal) return;
+    const seq = ++competitorBuyerCftPollSeq;
+    const pollOnce = async () => {
+      competitorBuyerCftPollTimer = null;
+      if (seq !== competitorBuyerCftPollSeq) return;
+      if (state.tab !== "auth" || !competitorBuyerState.isLocal) return;
+      let status = null;
+      try {
+        status = await api("/api/browser/status", { role: "buyer" });
+      } catch {
+        status = null;
+      }
+      if (seq !== competitorBuyerCftPollSeq) return;
+      if (state.tab !== "auth" || !competitorBuyerState.isLocal) return;
+      if (status && typeof status === "object" && !Array.isArray(status) && Object.keys(status).length) {
+        applyCompetitorBuyerBrowserData(status);
+      }
+      const cft = competitorBuyerCft(competitorBuyerState.buyerBrowser);
+      if (!cft) {
+        stopCompetitorBuyerCftPolling();
+        competitorBuyerState.cftAutoLoginPending = false;
+        paintCompetitorBuyerCard();
+        return;
+      }
+      if (cft.installed === true && cft.installing !== true) {
+        stopCompetitorBuyerCftPolling();
+        competitorBuyerState.cftAutoLoginPending = false;
+        await runCompetitorBuyerBrowserAction("login", { forceLogin: true });
+        return;
+      }
+      if (cft.installing !== true) {
+        stopCompetitorBuyerCftPolling();
+        competitorBuyerState.cftAutoLoginPending = false;
+        if (cft.error) {
+          competitorBuyerState.feedback = `内置浏览器自动准备失败：${cft.error}`;
+          competitorBuyerState.feedbackTone = "error";
+        }
+        paintCompetitorBuyerCard();
+        return;
+      }
+      paintCompetitorBuyerCard();
+      competitorBuyerCftPollTimer = setTimeout(pollOnce, BUYER_CFT_POLL_MS);
+    };
+    competitorBuyerCftPollTimer = setTimeout(pollOnce, BUYER_CFT_POLL_MS);
+  }
+
+  function syncCompetitorBuyerCftPolling() {
+    const st = competitorBuyerState;
+    if (state.tab !== "auth" || !st.isLocal || !competitorBuyerBrowserSupported(st.buyerBrowser)) {
+      stopCompetitorBuyerCftPolling();
+      return;
+    }
+    const cft = competitorBuyerCft(st.buyerBrowser);
+    if (cft?.installing) {
+      st.cftAutoLoginPending = true;
+      startCompetitorBuyerCftPolling();
+      return;
+    }
+    stopCompetitorBuyerCftPolling();
+    if (!cft || cft.installed !== true) st.cftAutoLoginPending = false;
+  }
+
   function competitorBuyerAuthoritative(raw, expectedInstance = null) {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
     const binding = raw.binding;
@@ -8423,8 +8656,47 @@
     return true;
   }
 
+  function competitorBuyerPayloadValid(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+    const binding = raw.binding;
+    return Boolean(binding && typeof binding === "object" && !Array.isArray(binding));
+  }
+
+  function competitorBuyerBindingSyncErrorText(error) {
+    const raw = error && typeof error === "object"
+      ? String(error.code || error.message || "").trim()
+      : String(error || "").trim();
+    const key = raw.toLowerCase();
+    if (["not_logged_in", "login_required", "login", "unauthenticated", "no_login"].includes(key)) {
+      return "已切回后台，但买家账号尚未登录，请打开买家登录窗扫码登录";
+    }
+    if (["identity_unverified", "buyer_identity_required", "unverified"].includes(key)) {
+      return "已切回后台，但买家身份尚未核验通过，请打开买家登录窗确认买家账号后重试";
+    }
+    if (key && Object.hasOwn(COMPETITOR_BUYER_ERRORS, key)) {
+      return `已切回后台，但自动切换绑定未完成：${COMPETITOR_BUYER_ERRORS[key]}`;
+    }
+    if (raw && /[\u4e00-\u9fff]/.test(raw)) {
+      return raw.startsWith("已切回后台") ? raw : `已切回后台，但自动切换绑定未完成：${raw}`;
+    }
+    return "已切回后台，但自动切换绑定未完成，请打开买家登录窗确认登录后重试";
+  }
+
   function applyCompetitorBuyerData(raw, { syncDraft = false } = {}) {
     const parsed = normalizeCompetitorBuyerData(raw);
+    if (raw && typeof raw === "object" && raw.buyer_browser && typeof raw.buyer_browser === "object"
+        && Object.keys(raw.buyer_browser).length) {
+      const current = competitorBuyerState.buyerBrowser;
+      const embedded = raw.buyer_browser;
+      const merged = current?.cft && !Object.hasOwn(embedded, "cft")
+        ? {
+          ...embedded,
+          cft: current.cft,
+          extension_auto_loaded: embedded.extension_auto_loaded ?? current.extension_auto_loaded,
+        }
+        : embedded;
+      applyCompetitorBuyerBrowserData(merged);
+    }
     if (parsed.binding.instance_id !== competitorBuyerState.binding.instance_id) syncDraft = true;
     if (parsed.binding.last_error || syncDraft) {
       competitorBuyerState.feedback = "";
@@ -8580,6 +8852,88 @@
     </section>`;
   }
 
+  function competitorBuyerBrowserStatusInfo(browser = competitorBuyerState.buyerBrowser) {
+    const b = browser && typeof browser === "object" ? browser : {};
+    const cfg = b.config || {};
+    const cft = competitorBuyerCft(b);
+    if (cft?.installing) return { label: `正在准备内置浏览器 ${competitorBuyerCftPercent(cft)}%`, tone: "blue" };
+    if (cft && !cft.installing && cft.error && cft.installed !== true) {
+      return { label: "内置浏览器准备失败", tone: "red" };
+    }
+    if (!cfg.enabled) {
+      return {
+        label: competitorBuyerCftReady(b) ? "未启用无感后台" : "未启用无感后台（需手动保持独立 Chrome 开启）",
+        tone: "",
+      };
+    }
+    if (!competitorBuyerBrowserReady(b)) return { label: "待加载取数桥插件", tone: "amber" };
+    if (b.running) return { label: "无感后台运行中", tone: "green" };
+    return { label: "无感待命（采集时自动后台唤醒）", tone: "blue" };
+  }
+
+  function buyerBrowserSectionHtml(st) {
+    if (!st.isLocal || !competitorBuyerBrowserSupported(st.buyerBrowser)) return "";
+    const browser = st.buyerBrowser;
+    const info = competitorBuyerBrowserStatusInfo(browser);
+    const cfg = browser.config || {};
+    const ready = competitorBuyerBrowserReady(browser);
+    const cft = competitorBuyerCft(browser);
+    const cftReady = competitorBuyerCftReady(browser);
+    const cftInstalling = Boolean(cft?.installing);
+    const cftError = cft && !cft.installing && cft.error ? cft.error : "";
+    const cftPercent = competitorBuyerCftPercent(cft);
+    const busy = st.browserBusy || st.saving || st.clearing || st.reading || st.discover.loading;
+    const idle = cfg.idle_release ? `空闲 ${cfg.idle_minutes} 分钟自动休眠` : "保持后台常驻";
+    let note;
+    if (cftInstalling) note = competitorBuyerCftDownloadText(cft);
+    else if (cftError && cft?.installed !== true) {
+      note = `内置浏览器自动准备失败：${cftError}。可点击重试，或仍用系统 Chrome 打开。`;
+    } else if (cftReady) {
+      note = `已内置自动加载取数桥，打开登录窗后只需扫码登录买家号，无需手动添加插件${browser.running ? `；隔离 Profile 正在后台运行，${idle}` : ""}。`;
+    } else if (!cfg.enabled) note = "启用后采集时自动后台唤醒隔离买家 Profile，无需手动保持独立 Chrome 开启。";
+    else if (!ready) note = "隔离 Profile 尚未加载取数桥插件，打开登录/配置窗加载后再切回后台即可启用无感。";
+    else if (browser.running) note = `隔离 Profile 正在后台运行，${idle}；采集时直接复用买家登录态。`;
+    else note = `采集时自动后台唤醒，${idle}；需要登录或加载插件时再打开登录窗。`;
+    const effective = browser.effective_binding || browser.detected_instance_id;
+    const meta = [`<span>${esc(note)}</span>`];
+    if (effective) meta.push(`<span style="white-space:nowrap">已识别实例 ${esc(effective)}</span>`);
+    else if (cfg.bind_instance) meta.push(`<span style="white-space:nowrap">固定绑定 ${esc(cfg.bind_instance)}</span>`);
+    if (browser.last_error) {
+      meta.push(`<span>${esc(competitorBuyerErrorText({ code: browser.last_error }, browser.last_error))}</span>`);
+    }
+    let loginLabel;
+    if (cftInstalling) loginLabel = `正在准备内置浏览器 ${cftPercent}%...`;
+    else if (st.browserBusy) loginLabel = "处理中...";
+    else if (cftReady) loginLabel = "打开买家登录窗";
+    else if (cft && !cft.installed && cftError) loginLabel = "重试准备内置浏览器";
+    else loginLabel = "打开买家登录/配置窗";
+    const loginDisabled = busy || cftInstalling;
+    const cftBadge = cftReady
+      ? `<span class="badge green" data-cb-cft-ready>已内置自动加载取数桥</span>` : "";
+    const systemChromeButton = cft && !cft.installed && cftError
+      ? `<button type="button" class="btn" data-buyer-browser-action="system_chrome" ${busy ? "disabled" : ""}>仍用系统 Chrome 打开</button>`
+      : "";
+    return `<section class="cb-current" data-cb-browser aria-label="无感后台浏览器（隔离 Profile）">
+        <div class="cb-current-main">
+          <div class="cb-current-head">
+            <strong>无感后台浏览器（隔离 Profile）</strong>
+            <span class="badge ${info.tone}" data-cb-browser-status>${esc(info.label)}</span>
+            ${cftBadge}
+          </div>
+          <div class="cb-current-meta" data-cb-browser-note style="display:flex;flex-wrap:wrap;gap:2px 8px">${meta.join("")}</div>
+        </div>
+        <div class="cb-current-actions">
+          <button type="button" class="btn btn-primary" data-buyer-browser-action="login" ${loginDisabled ? "disabled" : ""}>${esc(loginLabel)}</button>
+          ${systemChromeButton}
+          <button type="button" class="btn" data-buyer-browser-action="hide" ${busy || cftInstalling ? "disabled" : ""}>切回后台并启用无感</button>
+        </div>
+        ${cfg.enabled ? `<details class="cb-browser-advanced" style="flex:0 0 100%;margin-top:4px"><summary style="cursor:pointer;font-size:12px;color:var(--muted)">高级选项（实例识别 / 停用无感）</summary><div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:6px">
+          <button type="button" class="btn" data-buyer-browser-config="disable" style="padding:4px 10px;font-size:12px;line-height:1.3" ${busy ? "disabled" : ""}>停用无感后台</button>
+          <button type="button" class="btn" data-buyer-browser-action="refresh_binding" style="padding:4px 10px;font-size:12px;line-height:1.3" ${busy ? "disabled" : ""}>识别实例</button>
+        </div></details>` : ""}
+      </section>`;
+  }
+
   function buyerCardContent(isLocal, editing = false) {
     if (!isLocal) {
       return `<header class="card-header">
@@ -8610,9 +8964,12 @@
     const itemErrors = { permission_denied: "商品访问受限", not_found: "商品不存在或已下架",
       parse_failed: "商品页面解析失败", source_conflict: "商品页面发生跳转" };
     const itemError = Object.hasOwn(itemErrors, binding.last_error) && itemErrors[binding.last_error];
+    const silentBridge = st.buyerBrowser?.config?.enabled === true && binding.status === "bridge_unavailable";
     const statusHint = Object.hasOwn(COMPETITOR_BUYER_ERRORS, binding.status)
-      ? COMPETITOR_BUYER_ERRORS[binding.status] : "";
-    const lastError = st.error || (bound && !itemError ? competitorBuyerLastErrorText(binding.last_error) || statusHint : "");
+      ? (silentBridge ? competitorBuyerSilentBridgeText() : COMPETITOR_BUYER_ERRORS[binding.status]) : "";
+    const lastError = st.error
+      || (silentBridge && bound ? competitorBuyerSilentBridgeText()
+        : (bound && !itemError ? competitorBuyerLastErrorText(binding.last_error) || statusHint : ""));
     const busy = st.saving || st.clearing || st.reading;
     const verifiedText = st.pendingRead
       ? (bound ? "核验时间待读取" : "")
@@ -8631,7 +8988,7 @@
               const loggedIn = inst.logged_in === true;
               return `<label class="cb-instance${loggedIn ? "" : " is-offline"}">
                 <input type="radio" name="cbBuyerInstance" value="${esc(inst.instance_id)}"
-                  data-cb-instance="${esc(inst.instance_id)}" ${loggedIn ? "" : "disabled"} ${busy ? "disabled" : ""} />
+                  data-cb-instance="${esc(inst.instance_id)}" ${loggedIn ? "" : "disabled"} ${busy ? "disabled" : ""}${competitorBuyerState.selected === inst.instance_id ? " checked" : ""} />
                 <span class="cb-instance-main">
                   <strong>${esc(inst.label || "未命名 Chrome")}</strong>
                   <span class="cb-mono">实例 ${esc(inst.instance_id)}</span>
@@ -8673,6 +9030,7 @@
         </div>` : ""}
       </div>
 
+      ${buyerBrowserSectionHtml(st)}
       <div class="cb-feedback ${st.feedbackTone ? "is-" + st.feedbackTone : ""}" data-cb-feedback
         role="${st.feedbackTone === "error" ? "alert" : "status"}" ${st.feedback ? "" : "hidden"}>${esc(st.feedback)}</div>
       <details class="cb-settings" ${!bound || editing ? "open" : ""}>
@@ -8757,6 +9115,11 @@
     if (readRetry) readRetry.onclick = () => retryReadCompetitorBuyer();
     const clear = card.querySelector("[data-cb-clear]");
     if (clear) clear.onclick = () => clearCompetitorBuyer();
+    card.querySelectorAll("[data-buyer-browser-action]").forEach((btn) => {
+      btn.onclick = () => runCompetitorBuyerBrowserAction(btn.dataset.buyerBrowserAction);
+    });
+    const disableBrowser = card.querySelector("[data-buyer-browser-config]");
+    if (disableBrowser) disableBrowser.onclick = () => disableCompetitorBuyerBrowser();
     const retry = card.querySelector("[data-cb-retry]");
     if (retry) retry.onclick = () => { competitorBuyerState.loaded = false; return renderAuth(); };
   }
@@ -8968,6 +9331,611 @@
     }
   }
 
+  function fillCompetitorBuyerInstance(instance, message) {
+    const id = String(instance || "").trim();
+    if (!id) return false;
+    const st = competitorBuyerState;
+    if (id === String(st.binding?.instance_id || "").trim()) return false;
+    if (st.discover.instances.some((item) => item.instance_id === id)) {
+      st.selected = id;
+      st.manual = "";
+    } else {
+      st.selected = "";
+      st.manual = id;
+    }
+    st.feedback = message || `已识别买家实例 ${id}，请点击「保存并核验」完成绑定`;
+    st.feedbackTone = "info";
+    return true;
+  }
+
+  function competitorBuyerCftUnsupportedError(err) {
+    const status = Number(err?.status || 0);
+    if ([400, 404, 405, 501].includes(status)) return true;
+    const code = String(err?.code || "").trim().toLowerCase();
+    if (["invalid_request", "unsupported", "not_supported", "unknown_action"].includes(code)) return true;
+    return /不支持|unsupported|unknown action|not supported/i.test(String(err?.message || ""));
+  }
+
+  async function startCompetitorBuyerCftInstall() {
+    const st = competitorBuyerState;
+    st.browserBusy = true;
+    st.feedback = "";
+    st.feedbackTone = "";
+    st.cftAutoLoginPending = true;
+    paintCompetitorBuyerCard('[data-buyer-browser-action="login"]');
+    let fallbackLegacy = false;
+    let continueLogin = false;
+    const failCft = (message) => {
+      const text = String(message || "未知错误");
+      st.cftAutoLoginPending = false;
+      stopCompetitorBuyerCftPolling();
+      const cft = competitorBuyerCft(st.buyerBrowser);
+      if (cft && cft.installed !== true) {
+        st.buyerBrowser = normalizeCompetitorBuyerBrowserData({
+          ...st.buyerBrowser,
+          cft: { ...cft, installing: false, error: text },
+        });
+      }
+      st.feedback = `内置浏览器自动准备失败：${text}`;
+      st.feedbackTone = "error";
+    };
+    try {
+      const res = await postJson("/api/browser/action", { role: "buyer", action: "install_cft" });
+      if (res && res.ok === false) {
+        const resCft = normalizeCompetitorBuyerCft(res.cft)
+          || normalizeCompetitorBuyerCft(res.status && typeof res.status === "object" ? res.status.cft : null);
+        if (resCft) {
+          applyCompetitorBuyerBrowserActionResult(res);
+          const fresh = competitorBuyerCft(st.buyerBrowser) || resCft;
+          if (fresh.installed === true && fresh.installing !== true) {
+            st.cftAutoLoginPending = false;
+            continueLogin = true;
+          } else {
+            failCft(fresh.error || res.message || res.error);
+          }
+        } else {
+          const err = new Error(String(res.message || res.error || ""));
+          err.code = String(res.code || "");
+          throw err;
+        }
+      } else {
+        applyCompetitorBuyerBrowserActionResult(res);
+        const fresh = competitorBuyerCft(st.buyerBrowser);
+        if (!fresh) {
+          fallbackLegacy = true;
+        } else if (fresh.installed === true && fresh.installing !== true) {
+          st.cftAutoLoginPending = false;
+          continueLogin = true;
+        } else if (fresh.installing) {
+          st.feedback = competitorBuyerCftDownloadText(fresh);
+          st.feedbackTone = "info";
+          startCompetitorBuyerCftPolling();
+        } else if (fresh.error) {
+          failCft(fresh.error);
+        } else {
+          fallbackLegacy = true;
+        }
+      }
+    } catch (err) {
+      const data = err?.data && typeof err.data === "object" ? err.data : null;
+      const dataCft = data
+        ? (normalizeCompetitorBuyerCft(data.cft)
+          || normalizeCompetitorBuyerCft(data.status && typeof data.status === "object" ? data.status.cft : null))
+        : null;
+      if (dataCft) {
+        applyCompetitorBuyerBrowserActionResult(data);
+        failCft(dataCft.error || err?.message);
+      } else if (competitorBuyerCftUnsupportedError(err)) {
+        fallbackLegacy = true;
+      } else {
+        failCft(err?.message || "请稍后重试");
+      }
+    } finally {
+      st.browserBusy = false;
+    }
+    if (fallbackLegacy) {
+      st.cftAutoLoginPending = false;
+      await runCompetitorBuyerBrowserAction("login", { skipCft: true });
+      return;
+    }
+    if (continueLogin) {
+      await runCompetitorBuyerBrowserAction("login", { skipCft: true, forceLogin: true });
+      return;
+    }
+    syncCompetitorBuyerCftPolling();
+    paintCompetitorBuyerCard('[data-buyer-browser-action="login"]');
+  }
+
+  async function runCompetitorBuyerBrowserAction(action, options = {}) {
+    const st = competitorBuyerState;
+    if (!st.isLocal || !competitorBuyerBrowserSupported(st.buyerBrowser) || st.browserBusy) return;
+    const key = String(action || "").trim();
+    if (!["login", "hide", "refresh_binding", "system_chrome"].includes(key)) return;
+    const skipCft = options.skipCft === true;
+    const forceLogin = options.forceLogin === true;
+    if (key === "login" && !skipCft) {
+      const cft = competitorBuyerCft(st.buyerBrowser);
+      if (cft?.installing) {
+        st.cftAutoLoginPending = true;
+        startCompetitorBuyerCftPolling();
+        paintCompetitorBuyerCard('[data-buyer-browser-action="login"]');
+        return;
+      }
+      if (cft && cft.installed !== true) {
+        await startCompetitorBuyerCftInstall();
+        return;
+      }
+    }
+    st.browserBusy = true;
+    st.feedback = "";
+    st.feedbackTone = "";
+    paintCompetitorBuyerCard('[data-buyer-browser-action="login"]');
+    try {
+      const payload = { role: "buyer", action: key };
+      if (key === "login") {
+        if (!forceLogin && !competitorBuyerBrowserReady(st.buyerBrowser)) payload.action = "setup";
+      } else if (key === "system_chrome") {
+        payload.action = competitorBuyerBrowserReady(st.buyerBrowser) ? "login" : "setup";
+      } else if (key === "hide") {
+        payload.enable = true;
+        payload.sync_binding = true;
+      }
+      const res = await postJson("/api/browser/action", payload);
+      if (res && res.ok === false) {
+        const err = new Error(String(res.message || res.error || ""));
+        err.code = String(res.code || "");
+        err.status = 400;
+        err.data = res;
+        throw err;
+      }
+      applyCompetitorBuyerBrowserActionResult(res);
+      if (key === "hide") {
+        if (!res?.status) st.buyerBrowser.config.enabled = true;
+        if (res?.binding_synced === true && competitorBuyerPayloadValid(res.buyer)) {
+          applyCompetitorBuyerData(res.buyer, { syncDraft: true });
+          st.feedback = "已切回后台启用无感，并自动切换绑定且核验通过";
+          st.feedbackTone = "success";
+        } else if (res?.binding_synced === false && res.binding_error) {
+          const effective = String(res?.status?.effective_binding || res?.instance_id
+            || res?.buyer?.binding?.instance_id || st.buyerBrowser.effective_binding || "").trim();
+          const message = competitorBuyerBindingSyncErrorText(res.binding_error);
+          fillCompetitorBuyerInstance(effective, message);
+          st.feedback = message;
+          st.feedbackTone = "error";
+        } else {
+          const effective = String(res?.status?.effective_binding || res?.instance_id
+            || st.buyerBrowser.effective_binding || "").trim();
+          const filled = fillCompetitorBuyerInstance(effective,
+            `已切回后台并启用无感；识别到买家实例 ${effective}，请点击「保存并核验」完成绑定`);
+          if (!filled) {
+            st.feedback = res?.message || "已切回后台并启用无感后台";
+            st.feedbackTone = "success";
+          }
+        }
+      } else if (key === "refresh_binding") {
+        const instance = String(res?.instance_id || res?.status?.effective_binding || "").trim();
+        const filled = fillCompetitorBuyerInstance(instance,
+          `已识别买家实例 ${instance}，请点击「保存并核验」完成绑定`);
+        if (!filled) {
+          st.feedback = res?.message
+            || (instance ? `已识别实例 ${instance}` : "暂未识别到买家浏览器实例，请先打开登录/配置窗并加载取数桥插件");
+          st.feedbackTone = instance ? "success" : "info";
+        }
+      } else {
+        st.feedback = res?.message
+          || (payload.action === "setup" ? "已打开买家浏览器配置窗，请加载取数桥插件" : "已打开买家登录窗，请在该窗口完成淘宝买家登录");
+        st.feedbackTone = "success";
+      }
+    } catch (err) {
+      st.feedback = competitorBuyerErrorText(err, "无感后台浏览器操作失败，请稍后重试");
+      st.feedbackTone = "error";
+    } finally {
+      st.browserBusy = false;
+      syncCompetitorBuyerCftPolling();
+      paintCompetitorBuyerCard(key === "refresh_binding"
+        ? '[data-buyer-browser-action="refresh_binding"]'
+        : key === "system_chrome" ? '[data-buyer-browser-action="system_chrome"]' : '[data-buyer-browser-action="login"]');
+    }
+  }
+
+  async function disableCompetitorBuyerBrowser() {
+    const st = competitorBuyerState;
+    if (!st.isLocal || !competitorBuyerBrowserSupported(st.buyerBrowser) || st.browserBusy) return;
+    st.browserBusy = true;
+    st.feedback = "";
+    st.feedbackTone = "";
+    paintCompetitorBuyerCard('[data-buyer-browser-config="disable"]');
+    try {
+      const res = await postJson("/api/browser/config", { role: "buyer", enabled: false });
+      if (res?.status && typeof res.status === "object") {
+        applyCompetitorBuyerBrowserData(res.status);
+      } else {
+        if (res?.config && typeof res.config === "object") {
+          st.buyerBrowser.config = normalizeCompetitorBuyerBrowserData({ config: res.config, supported: true }).config;
+        }
+        st.buyerBrowser.config.enabled = false;
+      }
+      st.feedback = res?.message || "已停用无感后台，将不再自动唤醒后台买家浏览器";
+      st.feedbackTone = "success";
+    } catch (err) {
+      st.feedback = competitorBuyerErrorText(err, "停用无感后台失败，请稍后重试");
+      st.feedbackTone = "error";
+    } finally {
+      st.browserBusy = false;
+      paintCompetitorBuyerCard('[data-buyer-browser-action="login"]');
+    }
+  }
+
+  const SHOP_CFT_POLL_MS = 1500;
+  let shopBrowserCftPollTimer = null;
+  let shopBrowserCftPollSeq = 0;
+  const shopBrowserState = {
+    loaded: false,
+    isLocal: false,
+    supported: false,
+    config: { enabled: false, idle_release: true, idle_minutes: 10, bind_instance: "" },
+    extension_installed: false,
+    extension_enabled: false,
+    extension_auto_loaded: false,
+    cft: null,
+    detected_instance_id: "",
+    effective_binding: "",
+    running: false,
+    visible: false,
+    last_error: "",
+    vault_account: null,
+    busy: false,
+    feedback: "",
+    feedbackTone: "",
+    cftAutoLoginPending: false,
+  };
+
+  function normalizeShopBrowserVaultAccount(raw) {
+    if (raw === true) return { ready: true };
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    if (raw.ready === false || raw.ok === false) return null;
+    return raw;
+  }
+
+  function applyShopBrowserData(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const parsed = normalizeCompetitorBuyerBrowserData(raw);
+    shopBrowserState.loaded = true;
+    shopBrowserState.supported = parsed.supported;
+    shopBrowserState.config = parsed.config;
+    shopBrowserState.extension_installed = parsed.extension_installed;
+    shopBrowserState.extension_enabled = parsed.extension_enabled;
+    shopBrowserState.extension_auto_loaded = parsed.extension_auto_loaded;
+    shopBrowserState.cft = parsed.cft;
+    shopBrowserState.detected_instance_id = parsed.detected_instance_id;
+    shopBrowserState.effective_binding = parsed.effective_binding;
+    shopBrowserState.running = parsed.running;
+    shopBrowserState.visible = parsed.visible;
+    shopBrowserState.last_error = parsed.last_error;
+    if (Object.hasOwn(raw, "vault_account")) {
+      shopBrowserState.vault_account = normalizeShopBrowserVaultAccount(raw.vault_account);
+    }
+    return shopBrowserState;
+  }
+
+  function applyShopBrowserActionResult(res) {
+    if (!res || typeof res !== "object" || Array.isArray(res)) return;
+    if (res.status && typeof res.status === "object" && !Array.isArray(res.status)) {
+      applyShopBrowserData(res.status);
+    }
+    if (res.cft && typeof res.cft === "object" && !Array.isArray(res.cft)) {
+      shopBrowserState.cft = normalizeCompetitorBuyerCft(res.cft);
+    }
+    if (Object.hasOwn(res, "vault_account")) {
+      shopBrowserState.vault_account = normalizeShopBrowserVaultAccount(res.vault_account);
+    }
+  }
+
+  function stopShopBrowserCftPolling() {
+    shopBrowserCftPollSeq += 1;
+    if (shopBrowserCftPollTimer !== null) {
+      clearTimeout(shopBrowserCftPollTimer);
+      shopBrowserCftPollTimer = null;
+    }
+  }
+
+  function shopBrowserCft() {
+    return competitorBuyerCft(shopBrowserState);
+  }
+
+  function shopBrowserVaultHint() {
+    const vault = shopBrowserState.vault_account;
+    if (!vault) return "";
+    const obj = vault && typeof vault === "object" ? vault : {};
+    const parts = ["vault_account 快照已就绪"];
+    const at = String(obj.saved_at || obj.captured_at || obj.updated_at || "").trim();
+    if (at) parts.push(shortTs(at));
+    const label = String(obj.label || obj.account || obj.nick || obj.uid_masked || "").trim();
+    if (label) parts.push(label);
+    return parts.join(" · ");
+  }
+
+  function shopBrowserSectionHtml() {
+    const st = shopBrowserState;
+    if (!st.isLocal || !st.loaded || !st.supported) return "";
+    const cft = shopBrowserCft();
+    if (!cft) return "";
+    const cfg = st.config || {};
+    const installing = Boolean(cft.installing);
+    const installed = cft.installed === true;
+    const error = !installing && cft.error ? cft.error : "";
+    const percent = competitorBuyerCftPercent(cft);
+    const busy = st.busy;
+    let statusLabel;
+    let statusTone = "";
+    if (installing) {
+      statusLabel = `正在准备内置浏览器 ${percent}%`;
+      statusTone = "blue";
+    } else if (error && !installed) {
+      statusLabel = "内置浏览器准备失败";
+      statusTone = "red";
+    } else if (!installed) {
+      statusLabel = "未准备内置浏览器";
+    } else if (!cfg.enabled) {
+      statusLabel = "未启用无感后台";
+    } else if (st.running) {
+      statusLabel = "无感后台运行中";
+      statusTone = "green";
+    } else {
+      statusLabel = "无感待命（采集时自动后台唤醒）";
+      statusTone = "blue";
+    }
+    const badge = installing
+      ? `<span class="badge blue" data-shop-cft-progress>正在准备内置浏览器 ${percent}%</span>`
+      : installed
+        ? `<span class="badge green" data-shop-cft-ready>已内置自动加载取数桥</span>`
+        : "";
+    const notes = [];
+    if (installing) {
+      const downloaded = competitorBuyerCftMb(cft.downloaded_mb);
+      const totalNumber = Number(cft.total_mb);
+      const progress = Number.isFinite(totalNumber) && totalNumber > 0
+        ? `${downloaded} / ${competitorBuyerCftMb(totalNumber)} MB`
+        : `已下载 ${downloaded} MB`;
+      notes.push(`正在自动下载内置浏览器（${progress}），完成后将自动打开店铺登录窗`);
+    } else if (error && !installed) {
+      notes.push(`内置浏览器自动准备失败：${error}`);
+    } else if (installed) {
+      notes.push("已内置自动加载取数桥，打开店铺登录窗扫码登录后切回后台即可无感待命。");
+    } else {
+      notes.push("尚未准备内置浏览器，点击「打开店铺登录窗」会自动下载并加载取数桥。");
+    }
+    const vaultText = shopBrowserVaultHint();
+    if (vaultText) notes.push(vaultText);
+    if (st.effective_binding) notes.push(`已识别实例 ${st.effective_binding}`);
+    if (st.last_error) notes.push(st.last_error);
+    const loginLabel = installing ? `正在准备内置浏览器 ${percent}%...` : "打开店铺登录窗";
+    const loginDisabled = busy || installing;
+    const hideDisabled = busy || installing;
+    return `<section class="cb-current" data-shop-browser aria-label="店铺无感后台浏览器">
+        <div class="cb-current-main">
+          <div class="cb-current-head">
+            <strong>店铺无感后台浏览器</strong>
+            <span class="badge ${statusTone}" data-shop-browser-status>${esc(statusLabel)}</span>
+            ${badge}
+          </div>
+          <div class="cb-current-meta" data-shop-browser-note style="display:flex;flex-wrap:wrap;gap:2px 8px">${notes.map((note) => `<span>${esc(note)}</span>`).join("")}</div>
+        </div>
+        <div class="cb-current-actions">
+          <button type="button" class="btn btn-primary" data-shop-browser-action="login" ${loginDisabled ? "disabled" : ""}>${esc(loginLabel)}</button>
+          <button type="button" class="btn" data-shop-browser-action="hide" ${hideDisabled ? "disabled" : ""}>切回后台并启用无感</button>
+        </div>
+      </section>
+      <div class="cb-feedback ${st.feedbackTone ? "is-" + st.feedbackTone : ""}" data-shop-browser-feedback
+        role="${st.feedbackTone === "error" ? "alert" : "status"}" ${st.feedback ? "" : "hidden"}>${esc(st.feedback)}</div>`;
+  }
+
+  function bindShopBrowserSection(root = $("viewRoot")) {
+    if (!root) return;
+    root.querySelectorAll("[data-shop-browser-action]").forEach((btn) => {
+      btn.onclick = () => runShopBrowserAction(btn.dataset.shopBrowserAction);
+    });
+  }
+
+  function paintShopBrowserSection() {
+    const mount = $("viewRoot")?.querySelector("#shopBrowserMount");
+    if (!mount) return;
+    mount.innerHTML = shopBrowserSectionHtml();
+    bindShopBrowserSection(mount);
+  }
+
+  function shopBrowserErrorText(err, fallback = "店铺无感后台浏览器操作失败，请稍后重试") {
+    const code = String(err?.code || "").trim().toLowerCase();
+    if (code && Object.hasOwn(COMPETITOR_BUYER_ERRORS, code)) return COMPETITOR_BUYER_ERRORS[code];
+    const msg = String(err?.message || "").trim();
+    if (msg && /[\u4e00-\u9fff]/.test(msg)) return msg.length > 160 ? msg.slice(0, 160) + "…" : msg;
+    return fallback;
+  }
+
+  function startShopBrowserCftPolling() {
+    if (shopBrowserCftPollTimer !== null) return;
+    if (state.tab !== "auth" || !shopBrowserState.isLocal) return;
+    const seq = ++shopBrowserCftPollSeq;
+    const pollOnce = async () => {
+      shopBrowserCftPollTimer = null;
+      if (seq !== shopBrowserCftPollSeq) return;
+      if (state.tab !== "auth" || !shopBrowserState.isLocal) return;
+      let status = null;
+      try {
+        status = await api("/api/browser/status", { role: "shop" });
+      } catch {
+        status = null;
+      }
+      if (seq !== shopBrowserCftPollSeq) return;
+      if (state.tab !== "auth" || !shopBrowserState.isLocal) return;
+      if (status && typeof status === "object" && !Array.isArray(status) && Object.keys(status).length) {
+        applyShopBrowserData(status);
+      }
+      const cft = shopBrowserCft();
+      if (!cft) {
+        stopShopBrowserCftPolling();
+        shopBrowserState.cftAutoLoginPending = false;
+        paintShopBrowserSection();
+        return;
+      }
+      if (cft.installed === true && cft.installing !== true) {
+        stopShopBrowserCftPolling();
+        const autoLogin = shopBrowserState.cftAutoLoginPending;
+        shopBrowserState.cftAutoLoginPending = false;
+        paintShopBrowserSection();
+        if (autoLogin) await runShopBrowserAction("login");
+        return;
+      }
+      if (cft.installing !== true) {
+        stopShopBrowserCftPolling();
+        shopBrowserState.cftAutoLoginPending = false;
+        if (cft.error) {
+          shopBrowserState.feedback = `内置浏览器自动准备失败：${cft.error}`;
+          shopBrowserState.feedbackTone = "error";
+        }
+        paintShopBrowserSection();
+        return;
+      }
+      paintShopBrowserSection();
+      shopBrowserCftPollTimer = setTimeout(pollOnce, SHOP_CFT_POLL_MS);
+    };
+    shopBrowserCftPollTimer = setTimeout(pollOnce, SHOP_CFT_POLL_MS);
+  }
+
+  async function startShopBrowserCftInstall() {
+    const st = shopBrowserState;
+    if (st.busy) return;
+    st.busy = true;
+    st.feedback = "";
+    st.feedbackTone = "";
+    st.cftAutoLoginPending = true;
+    paintShopBrowserSection();
+    let continueLogin = false;
+    const failCft = (message) => {
+      const text = String(message || "未知错误");
+      st.cftAutoLoginPending = false;
+      stopShopBrowserCftPolling();
+      const cft = shopBrowserCft();
+      if (cft && cft.installed !== true) {
+        st.cft = { ...cft, installing: false, error: text };
+      }
+      st.feedback = `内置浏览器自动准备失败：${text}`;
+      st.feedbackTone = "error";
+    };
+    try {
+      const res = await postJson("/api/browser/action", { role: "shop", action: "install_cft" });
+      if (res && res.ok === false) {
+        const resCft = normalizeCompetitorBuyerCft(res.cft)
+          || normalizeCompetitorBuyerCft(res.status && typeof res.status === "object" ? res.status.cft : null);
+        if (resCft) {
+          applyShopBrowserActionResult(res);
+          const fresh = shopBrowserCft() || resCft;
+          if (fresh.installed === true && fresh.installing !== true) {
+            st.cftAutoLoginPending = false;
+            continueLogin = true;
+          } else {
+            failCft(fresh.error || res.message || res.error);
+          }
+        } else {
+          const err = new Error(String(res.message || res.error || ""));
+          err.code = String(res.code || "");
+          err.status = 400;
+          err.data = res;
+          throw err;
+        }
+      } else {
+        applyShopBrowserActionResult(res);
+        const fresh = shopBrowserCft();
+        if (fresh?.installed === true && fresh.installing !== true) {
+          st.cftAutoLoginPending = false;
+          continueLogin = true;
+        } else if (fresh?.installing) {
+          st.feedback = "正在准备内置浏览器，完成后将自动打开店铺登录窗";
+          st.feedbackTone = "info";
+          startShopBrowserCftPolling();
+        } else if (fresh?.error) {
+          failCft(fresh.error);
+        } else {
+          st.feedback = res?.message || "正在准备内置浏览器，完成后将自动打开店铺登录窗";
+          st.feedbackTone = "info";
+          startShopBrowserCftPolling();
+        }
+      }
+    } catch (err) {
+      const data = err?.data && typeof err.data === "object" ? err.data : null;
+      const dataCft = data
+        ? (normalizeCompetitorBuyerCft(data.cft)
+          || normalizeCompetitorBuyerCft(data.status && typeof data.status === "object" ? data.status.cft : null))
+        : null;
+      if (dataCft) {
+        applyShopBrowserActionResult(data);
+        failCft(dataCft.error || err?.message);
+      } else {
+        failCft(err?.message || "请稍后重试");
+      }
+    } finally {
+      st.busy = false;
+    }
+    if (continueLogin) {
+      st.cftAutoLoginPending = false;
+      await runShopBrowserAction("login");
+      return;
+    }
+    paintShopBrowserSection();
+  }
+
+  async function runShopBrowserAction(action) {
+    const st = shopBrowserState;
+    if (!st.isLocal || !st.supported || st.busy) return;
+    const key = String(action || "").trim();
+    if (key === "login") {
+      const cft = shopBrowserCft();
+      if (cft?.installing) {
+        st.cftAutoLoginPending = true;
+        startShopBrowserCftPolling();
+        paintShopBrowserSection();
+        return;
+      }
+      if (!cft || cft.installed !== true) {
+        await startShopBrowserCftInstall();
+        return;
+      }
+    }
+    if (!["login", "hide"].includes(key)) return;
+    st.busy = true;
+    st.feedback = "";
+    st.feedbackTone = "";
+    paintShopBrowserSection();
+    try {
+      const payload = key === "hide"
+        ? { role: "shop", action: "hide", enable: true, idle_release: true }
+        : { role: "shop", action: "login" };
+      const res = await postJson("/api/browser/action", payload);
+      if (res && res.ok === false) {
+        const err = new Error(String(res.message || res.error || ""));
+        err.code = String(res.code || "");
+        err.status = 400;
+        err.data = res;
+        throw err;
+      }
+      applyShopBrowserActionResult(res);
+      if (key === "hide") {
+        if (!res?.status) st.config.enabled = true;
+        st.feedback = res?.message || "已切回后台并启用无感，已自动存档会话 Cookie 快照并待命";
+        st.feedbackTone = "success";
+      } else {
+        st.feedback = res?.message || "已打开店铺登录窗，请扫码登录店铺账号";
+        st.feedbackTone = "success";
+      }
+    } catch (err) {
+      st.feedback = shopBrowserErrorText(err);
+      st.feedbackTone = "error";
+    } finally {
+      st.busy = false;
+      paintShopBrowserSection();
+    }
+  }
+
   async function renderAuth(background = false) {
     const renderId = ++authRenderId;
     const [info, sys] = await Promise.all([
@@ -8980,12 +9948,47 @@
     const platform = authPlatform;
     const isLocal = local === platform;
     competitorBuyerState.isLocal = isLocal;
+    shopBrowserState.isLocal = isLocal;
+    if (!isLocal) {
+      stopCompetitorBuyerCftPolling();
+      stopShopBrowserCftPolling();
+    }
     if (isLocal) {
-      const [buyerResult] = await Promise.all([
+      const [buyerResult, browserStatus, shopBrowserStatus] = await Promise.all([
         api("/api/auth/competitor-buyer").catch((error) => ({ __error: error })),
+        api("/api/browser/status", { role: "buyer" }).catch(() => null),
+        api("/api/browser/status", { role: "shop" }).catch(() => null),
         fetchShopSources(),
       ]);
       if (state.tab !== "auth" || renderId !== authRenderId || (background && !canRefreshAuthView())) return;
+      const embeddedBrowser = buyerResult && !buyerResult.__error && buyerResult.buyer_browser
+        && typeof buyerResult.buyer_browser === "object" && Object.keys(buyerResult.buyer_browser).length
+        ? buyerResult.buyer_browser : null;
+      if (embeddedBrowser) {
+        const mergedBrowser = browserStatus && typeof browserStatus === "object"
+          && browserStatus.cft && !Object.hasOwn(embeddedBrowser, "cft")
+          ? {
+            ...embeddedBrowser,
+            cft: browserStatus.cft,
+            extension_auto_loaded: embeddedBrowser.extension_auto_loaded ?? browserStatus.extension_auto_loaded,
+          }
+          : embeddedBrowser;
+        applyCompetitorBuyerBrowserData(mergedBrowser);
+      } else if (browserStatus && typeof browserStatus === "object" && Object.keys(browserStatus).length) {
+        applyCompetitorBuyerBrowserData(browserStatus);
+      }
+      if (shopBrowserStatus && typeof shopBrowserStatus === "object"
+          && !Array.isArray(shopBrowserStatus) && Object.keys(shopBrowserStatus).length) {
+        applyShopBrowserData(shopBrowserStatus);
+      }
+      syncCompetitorBuyerCftPolling();
+      const cftNow = competitorBuyerCft(competitorBuyerState.buyerBrowser);
+      if (cftNow?.installed === true && cftNow.installing !== true
+          && competitorBuyerState.cftAutoLoginPending && !competitorBuyerState.browserBusy) {
+        competitorBuyerState.cftAutoLoginPending = false;
+        await runCompetitorBuyerBrowserAction("login", { forceLogin: true });
+        if (state.tab !== "auth" || renderId !== authRenderId || (background && !canRefreshAuthView())) return;
+      }
       if (buyerResult && !buyerResult.__error && competitorBuyerAuthoritative(buyerResult)) {
         const wasPendingRead = competitorBuyerState.pendingRead;
         applyCompetitorBuyerData(buyerResult, { syncDraft: !competitorBuyerState.loaded });
@@ -9311,6 +10314,8 @@
       ${buyerCardContent(isLocal, editing)}</section>`;
     const shopSourcesCard = `<section class="card auth-section ss-card" id="shopSourcesCard" aria-labelledby="shopSourcesTitle">
       ${shopSourcesCardContent(isLocal, meta[platform]?.name || platform, rows)}</section>`;
+    const shopBrowserHtml = shopBrowserSectionHtml();
+    const shopBrowserMount = shopBrowserHtml ? `<div id="shopBrowserMount">${shopBrowserHtml}</div>` : "";
     const capabilityTable = accountCapabilityTableHtml(isLocal);
     const sourceRows = isLocal ? shopSourcesState.shops : [];
     const enabledCount = sourceRows.filter(row => row.enabled).length;
@@ -9351,6 +10356,7 @@
                 : ""}</div>
             <span class="card-sub">店铺经营与评价</span>
           </header>
+        ${shopBrowserMount}
         ${currentCard || showChecks ? `<div class="auth-account-grid">${currentCard || `<article class="notify-ch-card auth-account">
             <div class="notify-ch-top"><strong>${esc(snapshot.shop || "当前店铺")}</strong></div>
             ${platformCheckPanel(snapshot, checkShop, isLocal ? links : null)}
@@ -9442,6 +10448,7 @@
 
     const view = $("viewRoot");
     bindCompetitorBuyerCard(view.querySelector("#competitorBuyerCard"));
+    bindShopBrowserSection(view);
     if (canConfigureQianniu) wireQianniuBinding(checkShop);
 
     const knownShopNames = [...new Set([
@@ -18403,6 +19410,10 @@
       resetReviewProductContextOnLeave();
     }
     if (state.tab !== "watched_supplements") stopSupplementLookupTasks();
+    if (state.tab !== "auth") {
+      stopCompetitorBuyerCftPolling();
+      stopShopBrowserCftPolling();
+    }
     if (state.tab !== "competitors") globalThis.MiaoCompetitors?.leave?.();
     $("pageTitle").textContent = TAB_TITLES[state.tab] || "喵助理";
     $("historyDateControls").classList.toggle("hidden", !["overview", "analysis", "explorer"].includes(state.tab));

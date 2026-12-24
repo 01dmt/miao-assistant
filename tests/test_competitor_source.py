@@ -4,7 +4,7 @@ No test opens Chrome, reads real cookies/tokens, or touches the network.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import copy
 import hashlib
 import json
@@ -329,7 +329,7 @@ def page_bridge(pages, *, html=None, version="0.10.4", probe_uid=UID):
         version=version)
 
 
-def fetch_against(fake, *, url=TMALL_URL, sleep=None, uid=UID):
+def fetch_against(fake, *, url=TMALL_URL, sleep=None, uid=UID, rendered=True):
     @contextmanager
     def open_bridge(instance_id):
         assert instance_id == INSTANCE
@@ -341,7 +341,7 @@ def fetch_against(fake, *, url=TMALL_URL, sleep=None, uid=UID):
             patch.object(cs.time, "sleep", side_effect=sleeper):
         return cs.fetch_competitor(
             url, buyer_instance=INSTANCE,
-            expected_buyer_fingerprint=cs.buyer_fingerprint(uid))
+            expected_buyer_fingerprint=cs.buyer_fingerprint(uid), rendered=rendered)
 
 
 class UrlNormalizationTests(unittest.TestCase):
@@ -2153,6 +2153,87 @@ class FetchBridgeTests(unittest.TestCase):
         self.assertTrue(lease2.closed)
 
 
+class BasicFetchTests(unittest.TestCase):
+    def test_tmall_visible_notice_stops_even_without_prior_gallery(self):
+        html = html_with(ice_payload())
+        for message in ("系统检测到当前访问存在异常", "系统检<b>测到</b>当前访问存在异&nbsp;常",
+                        "恢复正常访问方式后，商品详情页将在一段时间后自动恢复。"):
+            with self.subTest(message=message):
+                notice = "<div>访问异常提示</div><span>查看帮助</span><p>" + message + "</p>"
+                blocked = html.replace("<body>", "<body>" + notice)
+                fake = page_bridge([], html=blocked, version="0.10.9")
+                with patch.object(cs, "_open_bridge", return_value=nullcontext(fake)), \
+                        patch.object(cs, "_probe_image_ratio") as probe, \
+                        self.assertRaises(cs.CompetitorSourceError) as error:
+                    cs.fetch_competitor(TMALL_URL, buyer_instance=INSTANCE, rendered=True,
+                                        expected_buyer_fingerprint=cs.buyer_fingerprint(UID))
+                self.assertEqual(error.exception.code, "risk")
+                self.assertEqual(len(fake.calls), 2)
+                probe.assert_not_called()
+                hidden = html.replace("<body>", "<body><aside hidden>" + notice + "</aside>")
+                result = cs._parse_page(hidden, ITEM_ID, image_probe=fake_probe)
+                self.assertEqual(len(result["main_images_3x4"]), 5)
+
+    def test_five_to_three_stops_before_sku_or_rendered_fallback(self):
+        data = ice_payload()
+        res = data["loaderData"]["home"]["data"]["res"]
+        res["item"]["images"] = res["item"]["images"][:3]
+        res["item"].pop("videos")
+        res["skuCore"]["sku2info"] = {}
+        for rendered in (True, False):
+            fake = page_bridge([], html=html_with(data), version="0.10.9")
+            with patch.object(cs, "_open_bridge", return_value=nullcontext(fake)), \
+                    patch.object(cs, "_probe_image_ratio", side_effect=fake_probe), \
+                    self.assertRaises(cs.CompetitorSourceError) as caught:
+                cs.fetch_competitor(TMALL_URL, buyer_instance=INSTANCE, rendered=rendered,
+                                    expected_buyer_fingerprint=cs.buyer_fingerprint(UID),
+                                    had_five_portraits=True)
+            self.assertEqual((caught.exception.code, caught.exception.risk_stage),
+                             ("risk", "gallery_truncated"))
+            self.assertEqual(len(fake.calls), 2)
+
+    def test_default_never_opens_tabs_even_for_incomplete_product(self):
+        data = payload()
+        data["item"]["pcADescUrl"] = (
+            f"https://market.m.taobao.com/app/detail-project/desc/index.html?id={ITEM_ID}"
+            "&descVersion=7.0&type=1&f=desc%2Ftest&sellerType=B")
+        for version in ("0.10.4", "0.10.9"):
+            fake = page_bridge([reply(text=html_with(data))], html=html_with(data), version=version)
+            with patch.object(cs, "_open_bridge", return_value=nullcontext(fake)), \
+                    patch.object(cs, "_probe_image_ratio", side_effect=fake_probe):
+                result = cs.fetch_competitor(TMALL_URL, buyer_instance=INSTANCE,
+                                            expected_buyer_fingerprint=cs.buyer_fingerprint(UID))
+            self.assertEqual([j["competitorPage"]["kind"] for j in fake.calls[2:]],
+                             [] if version == "0.10.4" else ["html"])
+            self.assertIn("sku_sale_price", result["missing"])
+            self.assertNotIn("detail_images", result)
+
+    def test_optional_media_does_not_trigger_navigation(self):
+        fake = page_bridge([], html=html_with(complete_payload()), version="0.10.9")
+        result = fetch_against(fake, rendered=False)
+        self.assertEqual(len(fake.calls), 2)
+        self.assertIn("main_images_1x1", result["missing"])
+
+    def test_risk_at_each_stage_aborts_without_further_requests(self):
+        for stage, fake, count in (
+            ("identity", FakeBridge(reply(status=429)), 1),
+            ("item_html", FakeBridge(page_probe(), reply(status=429)), 2),
+            ("degraded", FakeBridge(page_probe(), page_get(html_with(
+                payload(banner={"message": "系统检测到当前访问存在异常"})))), 2),
+            ("sku_html", page_bridge([reply(status=429)], version="0.10.9"), 3),
+            ("item_page", page_bridge([page_reply(errorCode="risk"), page_reply()],
+                                      html=html_with(complete_payload()), version="0.10.9"), 4),
+        ):
+            with self.subTest(stage=stage):
+                with self.assertRaises(cs.CompetitorSourceError) as caught:
+                    fetch_against(fake, rendered=stage == "item_page")
+                self.assertEqual(caught.exception.code, "risk")
+                self.assertEqual(caught.exception.risk_stage, stage)
+                self.assertEqual(len(fake.calls), count)
+                if stage == "item_page":
+                    self.assertEqual(fake.calls[-1]["competitorPage"]["kind"], "close")
+
+
 class CompetitorPageProtocolTests(unittest.TestCase):
     def test_description_uses_pinned_render_session_and_excludes_raw_endpoint(self):
         data = ice_payload()
@@ -3882,7 +3963,7 @@ class CompetitorPageProtocolTests(unittest.TestCase):
                     patch.object(cs, "_probe_image_ratio", fake_probe), \
                     patch.object(cs, "COMPETITOR_PAGE_MAX_SECONDS", 0.25):
                 result = cs.fetch_competitor(
-                    TMALL_URL, buyer_instance=INSTANCE,
+                    TMALL_URL, buyer_instance=INSTANCE, rendered=True,
                     expected_buyer_fingerprint=cs.buyer_fingerprint(UID))
             elapsed = time.monotonic() - started
         self.assertTrue(page_taken.wait(1.0))
@@ -3936,7 +4017,7 @@ class CompetitorPageProtocolTests(unittest.TestCase):
                     patch.object(cs, "_probe_image_ratio", fake_probe), \
                     patch.object(cs, "COMPETITOR_PAGE_MAX_SECONDS", 0.25):
                 result = cs.fetch_competitor(
-                    TMALL_URL, buyer_instance=INSTANCE,
+                    TMALL_URL, buyer_instance=INSTANCE, rendered=True,
                     expected_buyer_fingerprint=cs.buyer_fingerprint(UID))
             elapsed = time.monotonic() - started
         self.assertTrue(html_taken.wait(1.0))
@@ -4346,6 +4427,76 @@ class CompetitorPageProtocolTests(unittest.TestCase):
         self.assertNotIn("888", json.dumps(result))
         self.assertNotIn("99", json.dumps(result))
         self.assertNotIn("88", json.dumps(result))
+
+
+class CompetitorMiIdTests(unittest.TestCase):
+    def test_extract_and_resolve_mi_id(self):
+        valid = "00007bElPdjOOaWLc88ekGF5KhhMNwNqEPo2gJpr0kLtBVo"
+        self.assertEqual(
+            cs.extract_mi_id(f"https://detail.tmall.com/item.htm?id=1099368879156&mi_id={valid}"),
+            valid,
+        )
+        self.assertIsNone(cs.extract_mi_id("https://detail.tmall.com/item.htm?id=1099368879156"))
+        self.assertIsNone(cs.extract_mi_id("https://detail.tmall.com/item.htm?id=1099368879156&mi_id=short"))
+        self.assertEqual(cs._resolve_mi_id("https://detail.tmall.com/item.htm?id=1"), cs.DEFAULT_COMPETITOR_MI_ID)
+        self.assertEqual(
+            cs._resolve_mi_id(f"https://detail.tmall.com/item.htm?id=1&mi_id={valid}"),
+            valid,
+        )
+
+    def test_version_gate_for_mi_id(self):
+        class _B:
+            def __init__(self, v):
+                self.version = v
+        self.assertFalse(cs._bridge_supports_competitor_page_mi_id(_B("0.10.9")))
+        self.assertTrue(cs._bridge_supports_competitor_page_mi_id(_B("0.10.10")))
+        job_with = cs._competitor_page_html_job("123", "456", "detail.tmall.com", "u1", mi_id="00007bElPdjOOaWLc88ekGF5KhhMNwNqEPo2gJpr0kLtBVo")
+        self.assertEqual(job_with["competitorPage"]["miId"], "00007bElPdjOOaWLc88ekGF5KhhMNwNqEPo2gJpr0kLtBVo")
+        job_without = cs._competitor_page_html_job("123", "456", "detail.tmall.com", "u1")
+        self.assertNotIn("miId", job_without["competitorPage"])
+
+    def test_mi_id_cache_and_refresh_version_gate(self):
+        class _B:
+            def __init__(self, v):
+                self.version = v
+        self.assertFalse(cs._bridge_supports_mi_id_refresh(_B("0.10.10")))
+        self.assertTrue(cs._bridge_supports_mi_id_refresh(_B("0.10.11")))
+        fresh = "0000QFtJpRv4E-_0RJRdUol9SY2AppOpgsEpX1qWQGL1xOs"
+        cs._set_cached_mi_id(None)
+        self.assertIsNone(cs._get_cached_mi_id())
+        cs._set_cached_mi_id(fresh, now=100.0)
+        self.assertEqual(cs._get_cached_mi_id(now=150.0), fresh)
+        self.assertIsNone(cs._get_cached_mi_id(now=100.0 + cs._MI_ID_CACHE_TTL_SECONDS + 1))
+        cs._set_cached_mi_id(None)
+
+    def test_description_images_reuse_known_hashes_without_http(self):
+        u1 = "https://img.alicdn.com/imgextra/i1/12345/O1CN01abc_!!12345.jpg"
+        u2 = "https://img.alicdn.com/imgextra/i2/12345/O1CN01def_!!12345.png"
+        h1 = "a" * 64
+        h2 = "b" * 64
+        called = []
+
+        class _NoNetConn:
+            def __init__(self, *args, **kwargs):
+                called.append(args)
+                raise AssertionError("should not open HTTP connection for known URLs")
+
+        with unittest.mock.patch.object(cs.http.client, "HTTPSConnection", _NoNetConn):
+            out = cs._download_description_images([u1, u2], known_hashes={u1: h1, u2: h2})
+        self.assertEqual(called, [])
+        self.assertEqual(out, [{"url": u1, "sha256": h1}, {"url": u2, "sha256": h2}])
+
+    def test_cached_image_ratio_reuses_known_and_avoids_probe(self):
+        u1 = "https://img.alicdn.com/imgextra/i1/12345/O1CN01main1_!!12345.jpg"
+        probes = []
+
+        def _fail_probe(url):
+            probes.append(url)
+            return "3x4"
+
+        cache = {u1: "3x4"}
+        self.assertEqual(cs._cached_image_ratio(u1, _fail_probe, cache), "3x4")
+        self.assertEqual(probes, [])
 
 
 if __name__ == "__main__":
