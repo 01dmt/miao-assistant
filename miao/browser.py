@@ -400,17 +400,15 @@ def save_browser_config(db_path: Path, payload: dict[str, Any], *, role: str = "
         _mgr = globals().get(_mgr_name)
         if _mgr is not None:
             try:
-                patch_snapshot = getattr(_mgr, "patch_stable_snapshot_config", None)
-                if callable(patch_snapshot) and getattr(_mgr, "role", None) == role:
+                apply_update = getattr(_mgr, "apply_config_update", None)
+                if callable(apply_update) and getattr(_mgr, "role", None) == role:
                     try:
                         _saved_cfg = get_browser_config(db_path, role=role)
                     except Exception:
                         _saved_cfg = merged
-                    patch_snapshot(db_path, _saved_cfg)
-            except Exception:
-                pass
-            try:
-                _mgr.invalidate_status_cache(db_path)
+                    apply_update(db_path, _saved_cfg)
+                else:
+                    _mgr.invalidate_status_cache(db_path)
             except Exception:
                 pass
     return merged
@@ -3465,14 +3463,20 @@ class ManagedBrowserManager:
             for key in [k for k in self._status_cache if k[0] == path_key]:
                 self._status_cache.pop(key, None)
 
-    def patch_stable_snapshot_config(self, db_path: Path, config: dict[str, Any]) -> None:
-        """Keep the last stable snapshot's config coherent after a settings save."""
+    def apply_config_update(
+        self, db_path: Path, config: dict[str, Any] | None = None,
+    ) -> None:
+        """Atomically invalidate cached status and apply a saved config snapshot."""
         path_key = self._status_cache_key(db_path, False)[0]
         with self._status_cache_lock:
-            if isinstance(config, dict):
-                self._last_known_config[path_key] = copy.deepcopy(config)
+            self._cache_gen += 1
+            for key in [k for k in self._status_cache if k[0] == path_key]:
+                self._status_cache.pop(key, None)
+            if not isinstance(config, dict):
+                return
+            self._last_known_config[path_key] = copy.deepcopy(config)
             snapshot = self._last_stable_snapshot.get(path_key)
-            if snapshot is None or not isinstance(config, dict):
+            if snapshot is None:
                 return
             snapshot["config"] = copy.deepcopy(config)
             snapshot["vault_account"] = str(config.get("vault_account") or "")
@@ -3480,6 +3484,10 @@ class ManagedBrowserManager:
                 snapshot["effective_binding"] = str(
                     config.get("bind_instance") or snapshot.get("detected_instance_id") or ""
                 )
+
+    def patch_stable_snapshot_config(self, db_path: Path, config: dict[str, Any]) -> None:
+        """Backward-compatible wrapper for atomic config cache updates."""
+        self.apply_config_update(db_path, config)
 
     @staticmethod
     def _status_cache_key(db_path: Path, include_memory: bool) -> tuple[str, bool]:
@@ -3595,19 +3603,14 @@ class ManagedBrowserManager:
     def _cold_pending_status(
         self, db_path: Path, cache_key: tuple[str, bool]
     ) -> dict[str, Any]:
-        """Pending status for a cold non-blocking GET; reads only the cheap config row."""
+        """Pending status for a cold non-blocking GET; never reads SQLite."""
         config: dict[str, Any] | None = None
         with self._status_cache_lock:
             known = self._last_known_config.get(cache_key[0])
             if known is not None:
                 config = copy.deepcopy(known)
         if config is None:
-            try:
-                config = self._config(db_path)
-            except Exception:
-                config = _default_browser_config(self.role)
-            with self._status_cache_lock:
-                self._last_known_config[cache_key[0]] = copy.deepcopy(config)
+            config = _default_browser_config(self.role)
         return self._pending_status(
             cache_key, config=config, busy_op=self._busy_op or "refresh"
         )
@@ -3705,12 +3708,18 @@ class ManagedBrowserManager:
                 "last_error": str(exc),
             }
         # 单次状态计算内复用昂贵的检测结果，避免重复探测 CfT / 读取 Profile 偏好。
+        cft_state_before = _cft_install_state()
         cft_info = _cft_find_installed(db_path)
         detected = detect_installed_browsers(db_path, cft_info=cft_info)
+        cft_state = _cft_install_state()
+        if cft_state != cft_state_before:
+            # Installation state changed while probing disk; re-read once so the
+            # snapshot cannot combine pre-install disk info with terminal state.
+            cft_info = _cft_find_installed(db_path)
+            detected = detect_installed_browsers(db_path, cft_info=cft_info)
         bid, binary = self._resolve_binary(
             cfg, detected=detected, db_path=db_path, cft_info=cft_info
         )
-        cft_state = _cft_install_state()
         extension_dir = _resolve_extension_unpacked_dir()
         ext = inspect_profile_extension(profile_dir)
         detected_inst = detect_profile_instance_id(profile_dir, ext_info=ext)
@@ -3786,18 +3795,25 @@ class ManagedBrowserManager:
         include_memory: bool = False,
         max_age: float = 0.0,
         nonblocking: bool = False,
+        force_refresh: bool = False,
     ) -> dict[str, Any]:
         cache_key = self._status_cache_key(db_path, include_memory)
-        if nonblocking and max_age > 0:
-            # Never let a lifecycle op or cache hit pretend the browser is idle.
+        if nonblocking:
+            # Request threads never run foreground process/profile probes.
             if self._busy_op:
                 return self._busy_fallback_status(cache_key)
             if not self._lock.acquire(blocking=False):
                 return self._busy_fallback_status(cache_key)
             try:
-                fresh = self._fresh_cache_entry(cache_key, max_age)
-                if fresh is not None:
-                    return fresh
+                if max_age > 0 and not force_refresh:
+                    fresh = self._fresh_cache_entry(cache_key, max_age)
+                    if fresh is not None:
+                        return fresh
+                if force_refresh and max_age > 0:
+                    cached = self._fresh_cache_entry(cache_key, max_age)
+                    if cached is not None:
+                        self._schedule_background_refresh(db_path, cache_key, include_memory)
+                        return cached
                 stable = self._stable_snapshot_copy(cache_key)
                 if stable is not None:
                     self._schedule_background_refresh(db_path, cache_key, include_memory)
@@ -3807,22 +3823,16 @@ class ManagedBrowserManager:
                 return pending
             finally:
                 self._lock.release()
-        if nonblocking:
+        if max_age > 0 and not force_refresh:
             if self._busy_op:
                 return self._busy_fallback_status(cache_key)
-            if not self._lock.acquire(blocking=False):
-                return self._busy_fallback_status(cache_key)
-        else:
-            if max_age > 0:
-                if self._busy_op:
+            fresh = self._fresh_cache_entry(cache_key, max_age)
+            if fresh is not None:
+                if not self._lock.acquire(blocking=False):
                     return self._busy_fallback_status(cache_key)
-                fresh = self._fresh_cache_entry(cache_key, max_age)
-                if fresh is not None:
-                    if not self._lock.acquire(blocking=False):
-                        return self._busy_fallback_status(cache_key)
-                    self._lock.release()
-                    return fresh
-            self._lock.acquire()
+                self._lock.release()
+                return fresh
+        self._lock.acquire()
         try:
             with self._status_cache_lock:
                 start_gen = self._cache_gen
