@@ -376,6 +376,51 @@ def _accepts_kwarg(fn, name: str) -> bool:
     return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
+def _split_etag_list(value: str) -> list[str]:
+    """Split an If-None-Match value on commas outside quoted ETags."""
+    parts: list[str] = []
+    buf: list[str] = []
+    in_quotes = False
+    escaped = False
+    for ch in value:
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            continue
+        if in_quotes and ch == "\\":
+            buf.append(ch)
+            escaped = True
+            continue
+        if ch == '"':
+            in_quotes = not in_quotes
+            buf.append(ch)
+            continue
+        if ch == "," and not in_quotes:
+            parts.append("".join(buf))
+            buf = []
+            continue
+        buf.append(ch)
+    if buf or value:
+        parts.append("".join(buf))
+    return parts
+
+
+def _if_none_match_matches(header_values: list[str], etag: str) -> bool:
+    """Weak comparison for repeated/comma-separated If-None-Match headers."""
+    for raw in header_values:
+        for token in _split_etag_list(str(raw)):
+            candidate = token.strip()
+            if not candidate:
+                continue
+            if candidate == "*":
+                return True
+            if candidate[:2].lower() == "w/":
+                candidate = candidate[2:].strip()
+            if candidate == etag:
+                return True
+    return False
+
+
 def _call_browser_get_status(
     mgr,
     db_path: Path,
@@ -1292,25 +1337,30 @@ def make_handler(
 
         def _serve_static(self, rel_path: str) -> None:
             target = (web_dir / (rel_path or "index.html")).resolve()
-            if not str(target).startswith(str(web_dir.resolve())) or not target.is_file():
+            if not str(target).startswith(str(web_dir.resolve())):
                 self.send_error(HTTPStatus.NOT_FOUND, "Not Found")
                 return
-            stat_result = target.stat()
-            etag = f'"{stat_result.st_mtime_ns:x}-{stat_result.st_size:x}"'
-            if_none_match = self.headers.get("If-None-Match") or ""
-            if if_none_match:
-                candidates = [tag.strip() for tag in if_none_match.split(",")]
-                if any(tag in (etag, f"W/{etag}", "*") for tag in candidates):
+            try:
+                fh = target.open("rb")
+            except OSError:
+                self.send_error(HTTPStatus.NOT_FOUND, "Not Found")
+                return
+            with fh:
+                stat_result = os.fstat(fh.fileno())
+                etag = f'"{stat_result.st_mtime_ns:x}-{stat_result.st_size:x}"'
+                if _if_none_match_matches(
+                    self.headers.get_all("If-None-Match", []) or [], etag
+                ):
                     self.send_response(HTTPStatus.NOT_MODIFIED)
                     self.send_header("ETag", etag)
                     self.send_header("Cache-Control", "no-cache")
                     self.end_headers()
                     return
-            ctype, _ = mimetypes.guess_type(str(target))
-            ctype = ctype or "application/octet-stream"
-            if ctype.startswith("text/") or ctype in ("application/javascript", "application/json", "image/svg+xml"):
-                ctype = f"{ctype}; charset=utf-8"
-            body = target.read_bytes()
+                ctype, _ = mimetypes.guess_type(str(target))
+                ctype = ctype or "application/octet-stream"
+                if ctype.startswith("text/") or ctype in ("application/javascript", "application/json", "image/svg+xml"):
+                    ctype = f"{ctype}; charset=utf-8"
+                body = fh.read()
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", ctype)
             self.send_header("Cache-Control", "no-cache")
@@ -1422,15 +1472,9 @@ def make_handler(
                         if parsed.query:
                             raise competitors.CompetitorError("invalid_request")
                         payload = competitors.get_buyer(
-                            db_path, service=competitor_service)
-                        # Keep the legacy binding/coverage response shape on this
-                        # endpoint; browser runtime status is exposed separately
-                        # through /api/auth/status and /api/browser/status unless
-                        # the managed buyer browser is actually enabled.
-                        status = payload.get("buyer_browser")
-                        config = status.get("config") if isinstance(status, dict) else None
-                        if not (isinstance(config, dict) and config.get("enabled")):
-                            payload.pop("buyer_browser", None)
+                            db_path, service=competitor_service,
+                            skip_disabled_browser=True,
+                        )
                         self._send_json(payload)
                     except competitors.CompetitorError as exc:
                         self._send_json(exc.payload(), exc.status)

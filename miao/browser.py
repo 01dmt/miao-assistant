@@ -400,6 +400,16 @@ def save_browser_config(db_path: Path, payload: dict[str, Any], *, role: str = "
         _mgr = globals().get(_mgr_name)
         if _mgr is not None:
             try:
+                patch_snapshot = getattr(_mgr, "patch_stable_snapshot_config", None)
+                if callable(patch_snapshot) and getattr(_mgr, "role", None) == role:
+                    try:
+                        _saved_cfg = get_browser_config(db_path, role=role)
+                    except Exception:
+                        _saved_cfg = merged
+                    patch_snapshot(db_path, _saved_cfg)
+            except Exception:
+                pass
+            try:
                 _mgr.invalidate_status_cache(db_path)
             except Exception:
                 pass
@@ -1782,7 +1792,10 @@ class ManagedBrowserManager:
         self._lock = threading.RLock()
         self._status_cache_lock = threading.Lock()
         self._status_cache: dict[tuple[str, bool], tuple[float, dict[str, Any]]] = {}
-        self._last_status_snapshot: dict[str, dict[str, Any]] = {}
+        self._last_stable_snapshot: dict[str, dict[str, Any]] = {}
+        self._last_known_config: dict[str, dict[str, Any]] = {}
+        self._cache_gen: int = 0
+        self._refresh_inflight: set[tuple[str, bool]] = set()
         self._busy_op: str = ""
         self._proc: subprocess.Popen | None = None
         self._tracked_pid: int | None = None
@@ -3439,11 +3452,11 @@ class ManagedBrowserManager:
             self.invalidate_status_cache()
 
     def invalidate_status_cache(self, db_path: Path | None = None) -> None:
-        """Drop cached status snapshots (all DBs, or only ``db_path``)."""
+        """Drop cached status snapshots while keeping the last stable fallback snapshot."""
         with self._status_cache_lock:
+            self._cache_gen += 1
             if db_path is None:
                 self._status_cache.clear()
-                self._last_status_snapshot.clear()
                 return
             try:
                 path_key = str(Path(db_path).expanduser().resolve())
@@ -3451,7 +3464,22 @@ class ManagedBrowserManager:
                 path_key = str(db_path)
             for key in [k for k in self._status_cache if k[0] == path_key]:
                 self._status_cache.pop(key, None)
-            self._last_status_snapshot.pop(path_key, None)
+
+    def patch_stable_snapshot_config(self, db_path: Path, config: dict[str, Any]) -> None:
+        """Keep the last stable snapshot's config coherent after a settings save."""
+        path_key = self._status_cache_key(db_path, False)[0]
+        with self._status_cache_lock:
+            if isinstance(config, dict):
+                self._last_known_config[path_key] = copy.deepcopy(config)
+            snapshot = self._last_stable_snapshot.get(path_key)
+            if snapshot is None or not isinstance(config, dict):
+                return
+            snapshot["config"] = copy.deepcopy(config)
+            snapshot["vault_account"] = str(config.get("vault_account") or "")
+            if not snapshot.get("conflict"):
+                snapshot["effective_binding"] = str(
+                    config.get("bind_instance") or snapshot.get("detected_instance_id") or ""
+                )
 
     @staticmethod
     def _status_cache_key(db_path: Path, include_memory: bool) -> tuple[str, bool]:
@@ -3461,87 +3489,206 @@ class ManagedBrowserManager:
             resolved = str(db_path)
         return (resolved, bool(include_memory))
 
-    def _lock_free_status(self, db_path: Path) -> dict[str, Any]:
-        """Fast best-effort status that never acquires ``self._lock`` or runs subprocesses."""
+    @staticmethod
+    def _virtual_display_running_fast() -> bool:
+        """Read virtual-display state without blocking on its lifecycle lock."""
         try:
-            cfg = self._config(db_path)
+            return bool(virtual_display.is_running(nonblocking=True))
+        except TypeError:
+            try:
+                return bool(virtual_display.is_running())
+            except Exception:
+                return False
         except Exception:
-            cfg = dict(DEFAULT_MANAGED_BROWSER_CONFIG)
-        try:
-            profile_str = str(self._profile_dir(db_path))
-        except Exception:
-            profile_str = ""
-        try:
-            extension_dir = _resolve_extension_unpacked_dir()
-        except Exception:
-            extension_dir = None
-        has_display = _has_linux_display()
-        cft_state = _cft_install_state()
-        tracked_pid = self._tracked_pid
+            return False
+
+    @staticmethod
+    def _cft_cache_matches(snapshot: dict[str, Any], live_cft: dict[str, Any]) -> bool:
+        cached_cft = snapshot.get("cft")
+        if not isinstance(cached_cft, dict):
+            return False
+        for key in ("installing", "status", "stage", "version", "error", "installed"):
+            if key in live_cft and cached_cft.get(key) != live_cft.get(key):
+                return False
+        return True
+
+    def _fresh_cache_entry(
+        self, cache_key: tuple[str, bool], max_age: float
+    ) -> dict[str, Any] | None:
+        if max_age <= 0:
+            return None
+        live_cft = _cft_install_state()
+        now = time.monotonic()
+        with self._status_cache_lock:
+            entry = self._status_cache.get(cache_key)
+            if entry is None or (now - entry[0]) > max_age:
+                return None
+            if not self._cft_cache_matches(entry[1], live_cft):
+                self._status_cache.pop(cache_key, None)
+                return None
+            return copy.deepcopy(entry[1])
+
+    def _stable_snapshot_copy(self, cache_key: tuple[str, bool]) -> dict[str, Any] | None:
+        with self._status_cache_lock:
+            snapshot = self._last_stable_snapshot.get(cache_key[0])
+            if snapshot is None:
+                return None
+            result = copy.deepcopy(snapshot)
+        live_cft = _cft_install_state()
+        cft = result.get("cft")
+        if isinstance(cft, dict):
+            cft.update(live_cft)
+        return result
+
+    def _pending_status(
+        self,
+        cache_key: tuple[str, bool],
+        *,
+        config: dict[str, Any] | None = None,
+        busy_op: str | None = None,
+    ) -> dict[str, Any]:
+        """Lock-free, I/O-free placeholder used while a probe is unavailable."""
+        if config is None:
+            with self._status_cache_lock:
+                known = self._last_known_config.get(cache_key[0])
+                if known is not None:
+                    config = copy.deepcopy(known)
+        if config is None:
+            config = _default_browser_config(self.role)
         return {
             "role": self.role,
             "platform": _platform_name(),
-            "has_display": has_display,
-            "virtual_display_available": bool(
-                sys.platform.startswith("linux")
-                and not has_display
-                and virtual_display.is_available()
-            ),
-            "virtual_display_running": bool(virtual_display.is_running()),
-            "supported": False,
-            "config": cfg,
+            "has_display": _has_linux_display(),
+            "virtual_display_available": False,
+            "virtual_display_running": False,
+            "supported": None,
+            "config": config,
             "detected_browsers": [],
             "resolved_browser": "",
             "resolved_binary": "",
-            "profile_dir": profile_str,
+            "profile_dir": "",
             "extension_path": str(ALIMAMA_ROOT / "extension" / "unpacked"),
-            "extension_dir": str(extension_dir or ""),
-            "extension_installed": False,
-            "extension_enabled": False,
+            "extension_dir": "",
+            "extension_installed": None,
+            "extension_enabled": None,
             "extension_auto_loaded": False,
             "extension_auto_load_error": "",
             "extension_manual_setup_required": False,
             "extension_version": "",
-            "cft": {**_CFT_INFO_DEFAULTS, **cft_state},
+            "cft": {**_CFT_INFO_DEFAULTS, **_CFT_INSTALL_STATE_DEFAULTS},
             "detected_instance_id": "",
-            "effective_binding": str(cfg.get("bind_instance") or ""),
-            "vault_account": str(cfg.get("vault_account") or ""),
-            "conflict": False,
-            "running": bool(tracked_pid),
-            "visible": bool(self._visible),
-            "pid": tracked_pid,
+            "effective_binding": str((config or {}).get("bind_instance") or ""),
+            "vault_account": str((config or {}).get("vault_account") or ""),
+            "conflict": None,
+            "running": False,
+            "visible": False,
+            "pid": None,
             "memory_mb": None,
             "idle_seconds": None,
-            "started_at": self._started_at if tracked_pid else "",
-            "last_error": self._last_error,
+            "started_at": "",
+            "last_error": "",
             "busy": True,
-            "busy_op": self._busy_op,
+            "busy_op": busy_op if busy_op is not None else (self._busy_op or "refresh"),
+            "pending": True,
         }
 
-    def _busy_status_fallback(
+    def _cold_pending_status(
         self, db_path: Path, cache_key: tuple[str, bool]
     ) -> dict[str, Any]:
-        """Return the latest known snapshot with ``busy=True`` without blocking on ``self._lock``."""
-        path_key = cache_key[0]
-        snapshot: dict[str, Any] | None = None
+        """Pending status for a cold non-blocking GET; reads only the cheap config row."""
+        config: dict[str, Any] | None = None
         with self._status_cache_lock:
-            entry = self._status_cache.get(cache_key)
-            if entry is not None:
-                snapshot = copy.deepcopy(entry[1])
-            else:
-                for (key_path, _inc), (_ts, cached) in self._status_cache.items():
-                    if key_path == path_key:
-                        snapshot = copy.deepcopy(cached)
-                        break
-                if snapshot is None:
-                    last = self._last_status_snapshot.get(path_key)
-                    if last is not None:
-                        snapshot = copy.deepcopy(last)
+            known = self._last_known_config.get(cache_key[0])
+            if known is not None:
+                config = copy.deepcopy(known)
+        if config is None:
+            try:
+                config = self._config(db_path)
+            except Exception:
+                config = _default_browser_config(self.role)
+            with self._status_cache_lock:
+                self._last_known_config[cache_key[0]] = copy.deepcopy(config)
+        return self._pending_status(
+            cache_key, config=config, busy_op=self._busy_op or "refresh"
+        )
+
+    def _busy_fallback_status(self, cache_key: tuple[str, bool]) -> dict[str, Any]:
+        """Return a strictly lock-free/I/O-free busy snapshot immediately."""
+        snapshot = self._stable_snapshot_copy(cache_key)
         if snapshot is not None:
             snapshot["busy"] = True
             snapshot["busy_op"] = self._busy_op
             return snapshot
-        return self._lock_free_status(db_path)
+        return self._pending_status(cache_key, busy_op=self._busy_op)
+
+    def _publish_status(
+        self,
+        cache_key: tuple[str, bool],
+        start_gen: int,
+        snapshot: dict[str, Any],
+    ) -> bool:
+        now = time.monotonic()
+        full = isinstance(snapshot, dict) and "config" in snapshot and "error" not in snapshot
+        with self._status_cache_lock:
+            if self._cache_gen != start_gen:
+                return False
+            self._status_cache[cache_key] = (now, copy.deepcopy(snapshot))
+            if full:
+                self._last_stable_snapshot[cache_key[0]] = copy.deepcopy(snapshot)
+                cfg = snapshot.get("config")
+                if isinstance(cfg, dict):
+                    self._last_known_config[cache_key[0]] = copy.deepcopy(cfg)
+            return True
+
+    def _schedule_background_refresh(
+        self, db_path: Path, cache_key: tuple[str, bool], include_memory: bool
+    ) -> bool:
+        with self._status_cache_lock:
+            if cache_key in self._refresh_inflight:
+                return False
+            self._refresh_inflight.add(cache_key)
+        try:
+            thread = threading.Thread(
+                target=self._background_refresh_worker,
+                args=(db_path, include_memory, cache_key),
+                name=f"miao-status-refresh-{self.role}",
+                daemon=True,
+            )
+            thread.start()
+        except Exception:
+            with self._status_cache_lock:
+                self._refresh_inflight.discard(cache_key)
+            _LOGGER.warning("启动托管浏览器状态后台刷新失败", exc_info=True)
+            return False
+        return True
+
+    def _background_refresh_worker(
+        self, db_path: Path, include_memory: bool, cache_key: tuple[str, bool]
+    ) -> None:
+        published = False
+        generation_changed = False
+        try:
+            with self._lock:
+                prev_busy = self._busy_op
+                self._busy_op = prev_busy or "refresh"
+                try:
+                    with self._status_cache_lock:
+                        start_gen = self._cache_gen
+                    snapshot = self._compute_status_locked(
+                        db_path, include_memory=include_memory
+                    )
+                    published = self._publish_status(cache_key, start_gen, snapshot)
+                    generation_changed = not published
+                finally:
+                    self._busy_op = prev_busy
+        except Exception:
+            _LOGGER.warning("后台刷新托管浏览器状态失败", exc_info=True)
+        finally:
+            with self._status_cache_lock:
+                self._refresh_inflight.discard(cache_key)
+        if generation_changed:
+            # The cache was invalidated mid-probe; schedule one fresh refresh.
+            self._schedule_background_refresh(db_path, cache_key, include_memory)
 
     def _compute_status_locked(self, db_path: Path, *, include_memory: bool) -> dict[str, Any]:
         """Compute a live status snapshot; caller must hold ``self._lock``."""
@@ -3603,7 +3750,7 @@ class ManagedBrowserManager:
                 and not _has_linux_display()
                 and virtual_display.is_available()
             ),
-            "virtual_display_running": bool(virtual_display.is_running()),
+            "virtual_display_running": self._virtual_display_running_fast(),
             "supported": bool(binary) if self.role == "buyer" else is_supported(self.role, db_path=db_path, cft_info=cft_info),
             "config": cfg,
             "detected_browsers": detected,
@@ -3641,23 +3788,46 @@ class ManagedBrowserManager:
         nonblocking: bool = False,
     ) -> dict[str, Any]:
         cache_key = self._status_cache_key(db_path, include_memory)
-        if max_age > 0:
-            now = time.monotonic()
-            with self._status_cache_lock:
-                entry = self._status_cache.get(cache_key)
-                if entry is not None and (now - entry[0]) <= max_age:
-                    return copy.deepcopy(entry[1])
-        if nonblocking:
+        if nonblocking and max_age > 0:
+            # Never let a lifecycle op or cache hit pretend the browser is idle.
+            if self._busy_op:
+                return self._busy_fallback_status(cache_key)
             if not self._lock.acquire(blocking=False):
-                return self._busy_status_fallback(db_path, cache_key)
+                return self._busy_fallback_status(cache_key)
+            try:
+                fresh = self._fresh_cache_entry(cache_key, max_age)
+                if fresh is not None:
+                    return fresh
+                stable = self._stable_snapshot_copy(cache_key)
+                if stable is not None:
+                    self._schedule_background_refresh(db_path, cache_key, include_memory)
+                    return stable
+                pending = self._cold_pending_status(db_path, cache_key)
+                self._schedule_background_refresh(db_path, cache_key, include_memory)
+                return pending
+            finally:
+                self._lock.release()
+        if nonblocking:
+            if self._busy_op:
+                return self._busy_fallback_status(cache_key)
+            if not self._lock.acquire(blocking=False):
+                return self._busy_fallback_status(cache_key)
         else:
+            if max_age > 0:
+                if self._busy_op:
+                    return self._busy_fallback_status(cache_key)
+                fresh = self._fresh_cache_entry(cache_key, max_age)
+                if fresh is not None:
+                    if not self._lock.acquire(blocking=False):
+                        return self._busy_fallback_status(cache_key)
+                    self._lock.release()
+                    return fresh
             self._lock.acquire()
         try:
-            snapshot = self._compute_status_locked(db_path, include_memory=include_memory)
-            now = time.monotonic()
             with self._status_cache_lock:
-                self._status_cache[cache_key] = (now, copy.deepcopy(snapshot))
-                self._last_status_snapshot[cache_key[0]] = copy.deepcopy(snapshot)
+                start_gen = self._cache_gen
+            snapshot = self._compute_status_locked(db_path, include_memory=include_memory)
+            self._publish_status(cache_key, start_gen, snapshot)
             return snapshot
         finally:
             self._lock.release()

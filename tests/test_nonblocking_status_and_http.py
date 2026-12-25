@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from miao import browser, query as mq, schema, server, sysops
+from miao import browser, competitors, query as mq, schema, server, sysops, virtual_display
 from miao.db import write_connection
 
 
@@ -61,6 +61,14 @@ class NonBlockingStatusAndHttpTests(unittest.TestCase):
             self.addCleanup(patcher.stop)
         for mgr in (browser.get_manager("shop"), browser.get_buyer_manager()):
             mgr.invalidate_status_cache()
+
+    def _wait_until(self, predicate, timeout: float = 2.0) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return True
+            time.sleep(0.01)
+        return bool(predicate())
 
     @contextlib.contextmanager
     def _serve(self, **handler_kwargs):
@@ -378,6 +386,444 @@ class NonBlockingStatusAndHttpTests(unittest.TestCase):
         output = buffer.getvalue()
         self.assertIn("[SLOW API] GET /api/meta", output)
         self.assertNotIn("?", output)
+
+    # ---- 6. Review regressions: SWR, generation guards, lock-free fallbacks ----
+
+    def test_browser_inflight_probe_cannot_publish_after_invalidation(self) -> None:
+        mgr = browser.ManagedBrowserManager(role="shop")
+        started = threading.Event()
+        release = threading.Event()
+        original = browser._cft_find_installed
+
+        def blocking_probe(db_path):
+            started.set()
+            release.wait(2.0)
+            return original(db_path)
+
+        result: dict = {}
+
+        def run_probe() -> None:
+            result["status"] = mgr.get_status(self.db, max_age=5.0)
+
+        with mock.patch.object(browser, "_cft_find_installed", side_effect=blocking_probe):
+            thread = threading.Thread(target=run_probe, daemon=True)
+            thread.start()
+            try:
+                self.assertTrue(started.wait(1.0))
+                mgr.invalidate_status_cache()
+            finally:
+                release.set()
+                thread.join(timeout=3.0)
+        self.assertFalse(thread.is_alive())
+        self.assertIn("status", result)
+        self.assertEqual(mgr._status_cache, {})
+        self.assertNotIn(str(self.db.resolve()), mgr._last_stable_snapshot)
+        # A later probe starts from the new generation and caches normally.
+        mgr.get_status(self.db, max_age=5.0)
+        self.assertIn(str(self.db.resolve()), mgr._last_stable_snapshot)
+
+    def test_sleep_policy_inflight_probe_cannot_publish_after_invalidation(self) -> None:
+        started = threading.Event()
+        release = threading.Event()
+        calls = {"n": 0}
+
+        def fake_probe() -> dict:
+            calls["n"] += 1
+            started.set()
+            release.wait(2.0)
+            return {"platform": "macos", "standby_ac_minutes": 1}
+
+        sysops.invalidate_sleep_policy_cache()
+        with mock.patch.object(
+            sysops, "_inspect_sleep_policy_uncached", side_effect=fake_probe,
+        ):
+            thread = threading.Thread(
+                target=lambda: sysops.inspect_sleep_policy(max_age=10.0), daemon=True,
+            )
+            thread.start()
+            try:
+                self.assertTrue(started.wait(1.0))
+                sysops.invalidate_sleep_policy_cache()
+            finally:
+                release.set()
+                thread.join(timeout=3.0)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(calls["n"], 1)
+        self.assertIsNone(sysops._sleep_policy_cache)
+
+    def test_sleep_policy_cached_callers_share_one_probe(self) -> None:
+        policy = {
+            "platform": "macos",
+            "standby_ac_minutes": 1,
+            "hibernate_ac_minutes": None,
+            "display_sleep_minutes": 10,
+            "sleep_prevented_by": [],
+            "will_auto_sleep": True,
+            "error": None,
+        }
+        started = threading.Event()
+        release = threading.Event()
+        calls = {"n": 0}
+
+        def fake_probe() -> dict:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                started.set()
+                release.wait(2.0)
+            return dict(policy)
+
+        results: list[dict] = []
+        errors: list[BaseException] = []
+
+        def caller() -> None:
+            try:
+                results.append(sysops.inspect_sleep_policy(max_age=10.0))
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        wait_calls: list[int] = []
+        original_wait = sysops._SLEEP_POLICY_COND.wait
+
+        def tracked_wait(timeout=None):
+            wait_calls.append(1)
+            return original_wait(timeout)
+
+        sysops.invalidate_sleep_policy_cache()
+        with mock.patch.object(
+            sysops, "_inspect_sleep_policy_uncached", side_effect=fake_probe,
+        ), mock.patch.object(
+            sysops._SLEEP_POLICY_COND, "wait", side_effect=tracked_wait,
+        ):
+            threads = [threading.Thread(target=caller, daemon=True) for _ in range(4)]
+            for thread in threads:
+                thread.start()
+            try:
+                self.assertTrue(started.wait(1.0))
+                self.assertTrue(self._wait_until(lambda: len(wait_calls) >= 3, timeout=2.0))
+            finally:
+                release.set()
+                for thread in threads:
+                    thread.join(timeout=3.0)
+        sysops.invalidate_sleep_policy_cache()
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), 4)
+        self.assertEqual(calls["n"], 1)
+        self.assertTrue(all(item == policy for item in results))
+
+    def test_partial_windows_power_plan_failure_invalidates_cache(self) -> None:
+        with mock.patch.object(
+            sysops, "_inspect_sleep_policy_uncached", return_value={"platform": "windows"},
+        ):
+            sysops.invalidate_sleep_policy_cache()
+            sysops.inspect_sleep_policy(max_age=10.0)
+        self.assertIsNotNone(sysops._sleep_policy_cache)
+        runs = {"n": 0}
+
+        def fake_run(*args, **kwargs):
+            runs["n"] += 1
+            if runs["n"] == 2:
+                raise RuntimeError("second powercfg failed")
+            return mock.Mock()
+
+        with mock.patch.object(sysops.subprocess, "run", side_effect=fake_run):
+            ok, err = sysops._apply_windows_power_plan(0, 0)
+        self.assertFalse(ok)
+        self.assertIn("second powercfg failed", err or "")
+        self.assertEqual(runs["n"], 2)
+        self.assertIsNone(sysops._sleep_policy_cache)
+
+    def test_virtual_display_is_running_nonblocking_does_not_wait_for_lock(self) -> None:
+        held = threading.Event()
+        release = threading.Event()
+
+        def hold_lock() -> None:
+            with virtual_display._LOCK:
+                held.set()
+                release.wait(2.0)
+
+        holder = threading.Thread(target=hold_lock, daemon=True)
+        holder.start()
+        try:
+            self.assertTrue(held.wait(1.0))
+            started = time.monotonic()
+            running = virtual_display.is_running(nonblocking=True)
+            elapsed = time.monotonic() - started
+        finally:
+            release.set()
+            holder.join(timeout=2.0)
+        self.assertLess(elapsed, 0.1)
+        self.assertIsInstance(running, bool)
+
+    def test_busy_fallback_is_io_free_when_locks_are_held(self) -> None:
+        mgr = browser.ManagedBrowserManager(role="shop")
+        mgr_held = threading.Event()
+        mgr_release = threading.Event()
+
+        def hold_mgr() -> None:
+            with mgr._lock:
+                mgr._busy_op = "start"
+                mgr_held.set()
+                mgr_release.wait(2.0)
+
+        vd_held = threading.Event()
+        vd_release = threading.Event()
+
+        def hold_vd() -> None:
+            with virtual_display._LOCK:
+                vd_held.set()
+                vd_release.wait(2.0)
+
+        mgr_thread = threading.Thread(target=hold_mgr, daemon=True)
+        vd_thread = threading.Thread(target=hold_vd, daemon=True)
+        mgr_thread.start()
+        vd_thread.start()
+        try:
+            self.assertTrue(mgr_held.wait(1.0))
+            self.assertTrue(vd_held.wait(1.0))
+            with mock.patch.object(
+                mgr, "_config", side_effect=AssertionError("sqlite must not be touched"),
+            ), mock.patch.object(
+                virtual_display, "is_running",
+                side_effect=AssertionError("virtual display lock must not be touched"),
+            ):
+                started = time.monotonic()
+                status = mgr.get_status(self.db, nonblocking=True, max_age=2.0)
+                elapsed = time.monotonic() - started
+        finally:
+            mgr_release.set()
+            vd_release.set()
+            mgr_thread.join(timeout=2.0)
+            vd_thread.join(timeout=2.0)
+        self.assertLess(elapsed, 0.1)
+        self.assertTrue(status["busy"])
+        self.assertEqual(status["busy_op"], "start")
+        self.assertTrue(status.get("pending"))
+
+    def test_get_status_nonblocking_compute_ignores_virtual_display_lock(self) -> None:
+        mgr = browser.ManagedBrowserManager(role="shop")
+        held = threading.Event()
+        release = threading.Event()
+
+        def hold_vd() -> None:
+            with virtual_display._LOCK:
+                held.set()
+                release.wait(2.0)
+
+        holder = threading.Thread(target=hold_vd, daemon=True)
+        holder.start()
+        try:
+            self.assertTrue(held.wait(1.0))
+            started = time.monotonic()
+            status = mgr.get_status(self.db, nonblocking=True)
+            elapsed = time.monotonic() - started
+        finally:
+            release.set()
+            holder.join(timeout=2.0)
+        self.assertLess(elapsed, 1.0)
+        self.assertIn("config", status)
+        self.assertFalse(status.get("busy", False))
+
+    def test_expired_cache_uses_stale_while_revalidate_and_dedups_refresh(self) -> None:
+        mgr = browser.ManagedBrowserManager(role="shop")
+        live = mgr.get_status(self.db)
+        key = mgr._status_cache_key(self.db, False)
+        with mgr._status_cache_lock:
+            ts, snapshot = mgr._status_cache[key]
+            old_ts = ts - 100.0
+            mgr._status_cache[key] = (old_ts, snapshot)
+        started = threading.Event()
+        release = threading.Event()
+        calls = {"n": 0}
+        original_compute = mgr._compute_status_locked
+
+        def slow_compute(db_path, *, include_memory):
+            calls["n"] += 1
+            started.set()
+            release.wait(2.0)
+            return original_compute(db_path, include_memory=include_memory)
+
+        with mock.patch.object(mgr, "_compute_status_locked", side_effect=slow_compute):
+            try:
+                call_started = time.monotonic()
+                stale = mgr.get_status(self.db, max_age=2.0, nonblocking=True)
+                elapsed = time.monotonic() - call_started
+                self.assertLess(elapsed, 0.1)
+                self.assertEqual(stale["profile_dir"], live["profile_dir"])
+                self.assertNotIn("pending", stale)
+                self.assertTrue(started.wait(1.0))
+                self.assertIn(key, mgr._refresh_inflight)
+                self.assertFalse(mgr._schedule_background_refresh(self.db, key, False))
+            finally:
+                release.set()
+
+            def refreshed() -> bool:
+                with mgr._status_cache_lock:
+                    entry = mgr._status_cache.get(key)
+                    return (
+                        entry is not None
+                        and entry[0] > old_ts
+                        and key not in mgr._refresh_inflight
+                    )
+
+            self.assertTrue(self._wait_until(refreshed, timeout=3.0))
+        self.assertEqual(calls["n"], 1)
+
+    def test_cold_nonblocking_get_status_returns_pending_and_refreshes(self) -> None:
+        mgr = browser.ManagedBrowserManager(role="shop")
+        started = threading.Event()
+        release = threading.Event()
+        calls = {"n": 0}
+        original_compute = mgr._compute_status_locked
+
+        def slow_compute(db_path, *, include_memory):
+            calls["n"] += 1
+            started.set()
+            release.wait(2.0)
+            return original_compute(db_path, include_memory=include_memory)
+
+        with mock.patch.object(mgr, "_compute_status_locked", side_effect=slow_compute):
+            call_started = time.monotonic()
+            status = mgr.get_status(self.db, max_age=2.0, nonblocking=True)
+            elapsed = time.monotonic() - call_started
+            try:
+                self.assertLess(elapsed, 0.1)
+                self.assertTrue(status["pending"])
+                self.assertTrue(status["busy"])
+                self.assertTrue(started.wait(1.0))
+            finally:
+                release.set()
+            self.assertTrue(self._wait_until(lambda: bool(mgr._status_cache), timeout=3.0))
+        self.assertEqual(calls["n"], 1)
+
+    def test_cft_install_state_transition_invalidates_fresh_cache(self) -> None:
+        mgr = browser.ManagedBrowserManager(role="shop")
+        state = {
+            "installing": True,
+            "stage": "downloading",
+            "percent": 1,
+            "downloaded_mb": 1.0,
+            "total_mb": 10.0,
+            "error": "",
+        }
+        scan = mock.Mock(return_value=[])
+        with mock.patch.object(browser, "_posix_find_profile_pids", scan), \
+                mock.patch.object(browser, "_win_find_profile_pids", scan), \
+                mock.patch.object(browser, "_cft_install_state", side_effect=lambda: dict(state)):
+            first = mgr.get_status(self.db, max_age=10.0)
+            self.assertTrue(first["cft"]["installing"])
+            self.assertEqual(scan.call_count, 1)
+            state.update(installing=False, stage="done", percent=100)
+            second = mgr.get_status(self.db, max_age=10.0)
+        self.assertEqual(scan.call_count, 2)
+        self.assertFalse(second["cft"]["installing"])
+        self.assertEqual(second["cft"]["stage"], "done")
+
+    def test_competitor_buyer_skips_probe_when_browser_disabled(self) -> None:
+        browser.save_browser_config(self.db, {"enabled": False}, role="buyer")
+
+        class FailingManager:
+            def get_status(self, *args, **kwargs):
+                raise AssertionError("disabled buyer browser must not be probed")
+
+        with mock.patch.object(browser, "get_buyer_manager", return_value=FailingManager()):
+            with self._serve() as port:
+                with urlopen(
+                    f"http://127.0.0.1:{port}/api/auth/competitor-buyer", timeout=3,
+                ) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(resp.status, 200)
+        self.assertIn("binding", payload)
+        self.assertNotIn("buyer_browser", payload)
+
+    def test_competitor_buyer_status_does_not_block_on_buyer_lock(self) -> None:
+        browser.save_browser_config(self.db, {"enabled": True}, role="buyer")
+        mgr = browser.ManagedBrowserManager(role="buyer")
+        held = threading.Event()
+        release = threading.Event()
+
+        def hold_lock() -> None:
+            with mgr._lock:
+                mgr._busy_op = "hide"
+                held.set()
+                release.wait(2.0)
+
+        holder = threading.Thread(target=hold_lock, daemon=True)
+        with mock.patch.object(browser, "get_buyer_manager", return_value=mgr):
+            with self._serve() as port:
+                holder.start()
+                try:
+                    self.assertTrue(held.wait(1.0))
+                    started = time.monotonic()
+                    with urlopen(
+                        f"http://127.0.0.1:{port}/api/auth/competitor-buyer", timeout=3,
+                    ) as resp:
+                        payload = json.loads(resp.read().decode("utf-8"))
+                    elapsed = time.monotonic() - started
+                finally:
+                    release.set()
+                    holder.join(timeout=2.0)
+        self.assertLess(elapsed, 0.5)
+        buyer = payload["buyer_browser"]
+        self.assertTrue(buyer["busy"])
+        self.assertEqual(buyer["busy_op"], "hide")
+        self.assertTrue(buyer["config"]["enabled"])
+
+    def test_static_etag_if_none_match_variants_and_single_handle(self) -> None:
+        web_dir = Path(self.tmp.name) / "web_etag"
+        web_dir.mkdir()
+        asset = web_dir / "app.js"
+        asset.write_text("console.log('etag variants');\n", encoding="utf-8")
+        with self._serve(web_dir=web_dir) as port:
+            conn = HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn.request("GET", "/app.js")
+                resp = conn.getresponse()
+                body = resp.read()
+                etag = resp.getheader("ETag")
+            finally:
+                conn.close()
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(body, asset.read_bytes())
+            self.assertTrue(etag)
+
+            conn2 = HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn2.putrequest("GET", "/app.js")
+                conn2.putheader("If-None-Match", f'"a,b", W/{etag}, "other"')
+                conn2.putheader("If-None-Match", 'W/"missing"')
+                conn2.endheaders()
+                resp2 = conn2.getresponse()
+                body2 = resp2.read()
+            finally:
+                conn2.close()
+            self.assertEqual(resp2.status, 304)
+            self.assertEqual(body2, b"")
+
+            conn3 = HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn3.request("GET", "/app.js", headers={"If-None-Match": "*"})
+                resp3 = conn3.getresponse()
+                body3 = resp3.read()
+            finally:
+                conn3.close()
+            self.assertEqual(resp3.status, 304)
+            self.assertEqual(body3, b"")
+
+            with mock.patch.object(
+                Path, "read_bytes", side_effect=AssertionError("must read same file handle"),
+            ):
+                conn4 = HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    conn4.request(
+                        "GET", "/app.js",
+                        headers={"If-None-Match": '"a,b", W/"nope"'},
+                    )
+                    resp4 = conn4.getresponse()
+                    body4 = resp4.read()
+                finally:
+                    conn4.close()
+            self.assertEqual(resp4.status, 200)
+            self.assertEqual(body4, asset.read_bytes())
 
 
 if __name__ == "__main__":
