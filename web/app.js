@@ -8247,6 +8247,25 @@
           || (info.buyer && competitorBuyerState.isLocal && (competitorBuyerState.error ||
             JSON.stringify(normalizeCompetitorBuyerData({ binding: info.buyer }).binding) !== JSON.stringify(competitorBuyerState.binding)))
           || browserChanged;
+        // Windows 冷启动探测可能超过 3s 的快速重试窗口。心跳期间若浏览器状态仍 pending，
+        // 主动绕过缓存补查一次；探测结束后只重绘对应浏览器区块，不整页刷新。
+        const pendingRoles = browserPendingRoles();
+        if (pendingRoles.length && canRefreshAuthView()) {
+          const results = await fetchPendingBrowserStatuses(pendingRoles);
+          if (renderId !== authRenderId) return;
+          if (state.tab !== "auth") return;
+          let buyerSettled = false;
+          let shopSettled = false;
+          pendingRoles.forEach((role, index) => {
+            if (!applyBrowserStatusRole(role, results[index])) return;
+            if (role === "buyer") buyerSettled = true;
+            else shopSettled = true;
+          });
+          if (buyerSettled || shopSettled) {
+            if (!browserPendingRoles().length) stopBrowserStatusPendingPolling();
+            repaintSettledBrowserSections(buyerSettled, shopSettled);
+          }
+        }
         if (changed && canRefreshAuthView()) {
           invalidateApiCache("/api/auth/config");
           invalidateApiCache("/api/system/status");
@@ -10056,6 +10075,37 @@
     }
   }
 
+  async function fetchPendingBrowserStatuses(roles) {
+    return Promise.all(roles.map((role) =>
+      api("/api/browser/status", { role }, { cache: false }).catch(() => null)));
+  }
+
+  function applyBrowserStatusRole(role, status) {
+    if (!status || typeof status !== "object" || Array.isArray(status) || !Object.keys(status).length) return false;
+    if (role === "buyer") {
+      const wasPending = competitorBuyerState.buyerBrowser?.pending === true;
+      applyCompetitorBuyerBrowserData(status);
+      return wasPending && competitorBuyerState.buyerBrowser?.pending !== true;
+    }
+    if (role === "shop") {
+      const wasPending = shopBrowserState.pending === true;
+      applyShopBrowserData(status);
+      return wasPending && shopBrowserState.pending !== true;
+    }
+    return false;
+  }
+
+  function repaintSettledBrowserSections(buyerSettled, shopSettled) {
+    if (buyerSettled) {
+      syncCompetitorBuyerCftPolling();
+      paintCompetitorBuyerCard();
+    }
+    if (shopSettled) {
+      if (shopBrowserCft()?.installing) startShopBrowserCftPolling();
+      paintShopBrowserSection();
+    }
+  }
+
   function restartBrowserStatusPendingPolling() {
     stopBrowserStatusPendingPolling();
     if (state.tab !== "auth" || !browserPendingRoles().length) return;
@@ -10073,8 +10123,7 @@
         return;
       }
       browserStatusPollAttempts += 1;
-      const results = await Promise.all(roles.map((role) =>
-        api("/api/browser/status", { role }, { cache: false }).catch(() => null)));
+      const results = await fetchPendingBrowserStatuses(roles);
       if (seq !== browserStatusPollSeq) return;
       if (state.tab !== "auth") {
         stopBrowserStatusPendingPolling();
@@ -10083,26 +10132,11 @@
       let buyerSettled = false;
       let shopSettled = false;
       roles.forEach((role, index) => {
-        const status = results[index];
-        if (!status || typeof status !== "object" || Array.isArray(status) || !Object.keys(status).length) return;
-        if (role === "buyer") {
-          const wasPending = competitorBuyerState.buyerBrowser?.pending === true;
-          applyCompetitorBuyerBrowserData(status);
-          if (wasPending && competitorBuyerState.buyerBrowser?.pending !== true) buyerSettled = true;
-        } else if (role === "shop") {
-          const wasPending = shopBrowserState.pending === true;
-          applyShopBrowserData(status);
-          if (wasPending && shopBrowserState.pending !== true) shopSettled = true;
-        }
+        if (!applyBrowserStatusRole(role, results[index])) return;
+        if (role === "buyer") buyerSettled = true;
+        else shopSettled = true;
       });
-      if (buyerSettled) {
-        syncCompetitorBuyerCftPolling();
-        paintCompetitorBuyerCard();
-      }
-      if (shopSettled) {
-        if (shopBrowserCft()?.installing) startShopBrowserCftPolling();
-        paintShopBrowserSection();
-      }
+      repaintSettledBrowserSections(buyerSettled, shopSettled);
       if (!browserPendingRoles().length) {
         stopBrowserStatusPendingPolling();
         return;
