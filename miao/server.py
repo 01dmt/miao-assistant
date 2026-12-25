@@ -19,6 +19,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import subprocess
 import sys
 import threading
@@ -381,16 +382,7 @@ def _split_etag_list(value: str) -> list[str]:
     parts: list[str] = []
     buf: list[str] = []
     in_quotes = False
-    escaped = False
     for ch in value:
-        if escaped:
-            buf.append(ch)
-            escaped = False
-            continue
-        if in_quotes and ch == "\\":
-            buf.append(ch)
-            escaped = True
-            continue
         if ch == '"':
             in_quotes = not in_quotes
             buf.append(ch)
@@ -428,6 +420,7 @@ def _call_browser_get_status(
     include_memory: bool = False,
     max_age: float = 0.0,
     nonblocking: bool = False,
+    force_refresh: bool = False,
 ):
     """Call ``mgr.get_status`` while tolerating older/fake signatures in tests."""
     getter = mgr.get_status
@@ -442,6 +435,7 @@ def _call_browser_get_status(
             "include_memory": include_memory,
             "max_age": max_age,
             "nonblocking": nonblocking,
+            "force_refresh": bool(force_refresh),
         }
     else:
         call_kwargs = {}
@@ -451,10 +445,12 @@ def _call_browser_get_status(
             call_kwargs["max_age"] = max_age
         if var_kw or "nonblocking" in params:
             call_kwargs["nonblocking"] = nonblocking
+        if var_kw or "force_refresh" in params:
+            call_kwargs["force_refresh"] = bool(force_refresh)
     try:
         return getter(db_path, **call_kwargs)
     except TypeError as exc:
-        if not any(k in call_kwargs for k in ("max_age", "nonblocking")):
+        if not any(k in call_kwargs for k in ("max_age", "nonblocking", "force_refresh")):
             raise
         text = str(exc)
         if "unexpected keyword" not in text and "got an unexpected" not in text:
@@ -1341,12 +1337,23 @@ def make_handler(
                 self.send_error(HTTPStatus.NOT_FOUND, "Not Found")
                 return
             try:
+                pre_st = os.stat(target)
+            except OSError:
+                self.send_error(HTTPStatus.NOT_FOUND, "Not Found")
+                return
+            if not stat.S_ISREG(pre_st.st_mode):
+                self.send_error(HTTPStatus.NOT_FOUND, "Not Found")
+                return
+            try:
                 fh = target.open("rb")
             except OSError:
                 self.send_error(HTTPStatus.NOT_FOUND, "Not Found")
                 return
             with fh:
                 stat_result = os.fstat(fh.fileno())
+                if not stat.S_ISREG(stat_result.st_mode):
+                    self.send_error(HTTPStatus.NOT_FOUND, "Not Found")
+                    return
                 etag = f'"{stat_result.st_mtime_ns:x}-{stat_result.st_size:x}"'
                 if _if_none_match_matches(
                     self.headers.get_all("If-None-Match", []) or [], etag
@@ -1601,7 +1608,8 @@ def make_handler(
                             db_path,
                             include_memory=True,
                             nonblocking=True,
-                            max_age=0.0 if fresh else 2.0,
+                            max_age=2.0,
+                            force_refresh=fresh,
                         ),
                     })
                     return
@@ -1648,7 +1656,8 @@ def make_handler(
                             db_path,
                             include_memory=inc_mem,
                             nonblocking=True,
-                            max_age=0.0 if fresh else 2.0,
+                            max_age=2.0,
+                            force_refresh=fresh,
                         )
                     )
                     return

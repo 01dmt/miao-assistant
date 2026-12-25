@@ -176,13 +176,6 @@ def _buyer_browser_status(
     mgr = _buyer_browser_manager()
     if mgr is None:
         return {}
-    if isinstance(cfg, Mapping):
-        remember = getattr(mgr, "patch_stable_snapshot_config", None)
-        if callable(remember):
-            try:
-                remember(db_path, dict(cfg))
-            except Exception:
-                pass
     getter = getattr(mgr, "get_status", None)
     if not callable(getter):
         return {}

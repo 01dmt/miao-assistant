@@ -5,7 +5,9 @@ import contextlib
 import io
 import json
 from http.client import HTTPConnection
+import os
 from pathlib import Path
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -44,6 +46,23 @@ class ModernStatusManager:
             "nonblocking": nonblocking,
         })
         return {"modern": True}
+
+
+class ForceRefreshStatusManager:
+    def __init__(self) -> None:
+        self.kwargs: list[dict] = []
+
+    def get_status(
+        self, db_path, *, include_memory=False, max_age=0.0,
+        nonblocking=False, force_refresh=False,
+    ):
+        self.kwargs.append({
+            "include_memory": include_memory,
+            "max_age": max_age,
+            "nonblocking": nonblocking,
+            "force_refresh": force_refresh,
+        })
+        return {"modern": True, "force_refresh": force_refresh}
 
 
 class NonBlockingStatusAndHttpTests(unittest.TestCase):
@@ -351,6 +370,48 @@ class NonBlockingStatusAndHttpTests(unittest.TestCase):
             "include_memory": True, "max_age": 2.0, "nonblocking": True,
         }])
 
+    def test_call_browser_get_status_passes_force_refresh_when_supported(self) -> None:
+        mgr = ForceRefreshStatusManager()
+        status = server._call_browser_get_status(
+            mgr, self.db, include_memory=True, max_age=2.0,
+            nonblocking=True, force_refresh=True,
+        )
+        self.assertEqual(status, {"modern": True, "force_refresh": True})
+        self.assertEqual(mgr.kwargs, [{
+            "include_memory": True,
+            "max_age": 2.0,
+            "nonblocking": True,
+            "force_refresh": True,
+        }])
+
+    def test_status_routes_pass_force_refresh_on_fresh_query(self) -> None:
+        shop_mgr = ForceRefreshStatusManager()
+        buyer_mgr = LegacyStatusManager()
+        with mock.patch.object(browser, "get_manager", return_value=shop_mgr), \
+                mock.patch.object(browser, "get_buyer_manager", return_value=buyer_mgr):
+            with self._serve() as port:
+                with urlopen(
+                    f"http://127.0.0.1:{port}/api/browser/status", timeout=3,
+                ) as r:
+                    normal = json.loads(r.read().decode("utf-8"))
+                with urlopen(
+                    f"http://127.0.0.1:{port}/api/browser/status?fresh=1", timeout=3,
+                ) as r:
+                    fresh = json.loads(r.read().decode("utf-8"))
+                with urlopen(
+                    f"http://127.0.0.1:{port}/api/auth/config?fresh=1", timeout=3,
+                ) as r:
+                    auth_fresh = json.loads(r.read().decode("utf-8"))
+        self.assertFalse(normal["force_refresh"])
+        self.assertTrue(fresh["force_refresh"])
+        self.assertTrue(auth_fresh["managed_browser"]["force_refresh"])
+        self.assertEqual(
+            [item["force_refresh"] for item in shop_mgr.kwargs],
+            [False, True, True],
+        )
+        self.assertTrue(all(item["max_age"] == 2.0 for item in shop_mgr.kwargs))
+        self.assertTrue(all(item["nonblocking"] for item in shop_mgr.kwargs))
+
     # ---- 5. /api/watched lite mode + slow API logging ----
 
     def test_watched_include_candidates_lite_mode(self) -> None:
@@ -599,7 +660,7 @@ class NonBlockingStatusAndHttpTests(unittest.TestCase):
         self.assertEqual(status["busy_op"], "start")
         self.assertTrue(status.get("pending"))
 
-    def test_get_status_nonblocking_compute_ignores_virtual_display_lock(self) -> None:
+    def test_get_status_sync_compute_ignores_virtual_display_lock(self) -> None:
         mgr = browser.ManagedBrowserManager(role="shop")
         held = threading.Event()
         release = threading.Event()
@@ -614,7 +675,7 @@ class NonBlockingStatusAndHttpTests(unittest.TestCase):
         try:
             self.assertTrue(held.wait(1.0))
             started = time.monotonic()
-            status = mgr.get_status(self.db, nonblocking=True)
+            status = mgr.get_status(self.db, nonblocking=False)
             elapsed = time.monotonic() - started
         finally:
             release.set()
@@ -695,6 +756,185 @@ class NonBlockingStatusAndHttpTests(unittest.TestCase):
             self.assertTrue(self._wait_until(lambda: bool(mgr._status_cache), timeout=3.0))
         self.assertEqual(calls["n"], 1)
 
+    def test_cold_nonblocking_status_ignores_sqlite_exclusive_lock(self) -> None:
+        mgr = browser.ManagedBrowserManager(role="shop")
+        key = mgr._status_cache_key(self.db, False)
+        request_thread = threading.get_ident()
+        config_threads: list[int] = []
+        original_config = mgr._config
+
+        def tracked_config(db_path):
+            config_threads.append(threading.get_ident())
+            return original_config(db_path)
+
+        blocker = sqlite3.connect(str(self.db), timeout=5.0, isolation_level=None)
+        try:
+            blocker.execute("BEGIN EXCLUSIVE")
+            with mock.patch.object(mgr, "_config", side_effect=tracked_config):
+                started = time.monotonic()
+                status = mgr.get_status(self.db, nonblocking=True, max_age=2.0)
+                elapsed = time.monotonic() - started
+        finally:
+            blocker.execute("ROLLBACK")
+            blocker.close()
+        self.assertLess(elapsed, 0.05)
+        self.assertTrue(status["pending"])
+        self.assertTrue(status["busy"])
+        self.assertIn("config", status)
+        self.assertNotIn(request_thread, config_threads)
+        self.assertTrue(self._wait_until(
+            lambda: key not in mgr._refresh_inflight, timeout=3.0,
+        ))
+
+    def test_nonblocking_force_refresh_returns_cache_and_refreshes_in_background(self) -> None:
+        mgr = browser.ManagedBrowserManager(role="shop")
+        live = mgr.get_status(self.db, max_age=5.0)
+        key = mgr._status_cache_key(self.db, False)
+        started = threading.Event()
+        release = threading.Event()
+        calls = {"n": 0}
+        original_compute = mgr._compute_status_locked
+
+        def slow_compute(db_path, *, include_memory):
+            calls["n"] += 1
+            started.set()
+            release.wait(2.0)
+            return original_compute(db_path, include_memory=include_memory)
+
+        with mock.patch.object(mgr, "_compute_status_locked", side_effect=slow_compute):
+            call_started = time.monotonic()
+            status = mgr.get_status(
+                self.db, max_age=5.0, nonblocking=True, force_refresh=True,
+            )
+            elapsed = time.monotonic() - call_started
+            try:
+                self.assertLess(elapsed, 0.1)
+                self.assertEqual(status["profile_dir"], live["profile_dir"])
+                self.assertTrue(started.wait(1.0))
+                self.assertIn(key, mgr._refresh_inflight)
+            finally:
+                release.set()
+            self.assertTrue(self._wait_until(
+                lambda: (
+                    key in mgr._status_cache
+                    and key not in mgr._refresh_inflight
+                ),
+                timeout=3.0,
+            ))
+        self.assertEqual(calls["n"], 1)
+
+    def test_save_browser_config_blocks_stale_probe_publish(self) -> None:
+        mgr = browser.ManagedBrowserManager(role="shop")
+        buyer_mgr = browser.ManagedBrowserManager(role="buyer")
+        key = mgr._status_cache_key(self.db, False)
+        with mock.patch.object(browser, "_MANAGER", mgr), \
+                mock.patch.object(browser, "_BUYER_MANAGER", buyer_mgr):
+            live = mgr.get_status(self.db, max_age=5.0)
+            self.assertFalse(live["config"]["enabled"])
+            self.assertFalse(
+                mgr._last_stable_snapshot[key[0]]["config"]["enabled"]
+            )
+            mgr.invalidate_status_cache(self.db)
+            started = threading.Event()
+            release = threading.Event()
+            original_find = browser._cft_find_installed
+            calls = {"n": 0}
+
+            def blocking_find(db_path):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    started.set()
+                    release.wait(2.0)
+                return original_find(db_path)
+
+            result: dict = {}
+
+            def run_probe() -> None:
+                result["status"] = mgr.get_status(self.db, max_age=5.0)
+
+            with mock.patch.object(
+                browser, "_cft_find_installed", side_effect=blocking_find,
+            ):
+                thread = threading.Thread(target=run_probe, daemon=True)
+                thread.start()
+                try:
+                    self.assertTrue(started.wait(1.0))
+                    browser.save_browser_config(
+                        self.db, {"enabled": True}, role="shop",
+                    )
+                finally:
+                    release.set()
+                    thread.join(timeout=3.0)
+            self.assertFalse(thread.is_alive())
+            self.assertIn("status", result)
+            self.assertFalse(result["status"]["config"]["enabled"])
+            self.assertEqual(mgr._status_cache, {})
+            self.assertTrue(
+                mgr._last_stable_snapshot[key[0]]["config"]["enabled"]
+            )
+            self.assertTrue(mgr._last_known_config[key[0]]["enabled"])
+            refreshed = mgr.get_status(self.db, max_age=5.0)
+            self.assertTrue(refreshed["config"]["enabled"])
+
+    def test_cft_transition_during_compute_reprobes_disk_before_publish(self) -> None:
+        mgr = browser.ManagedBrowserManager(role="shop")
+        pre_state = {
+            "installing": True,
+            "stage": "downloading",
+            "percent": 10,
+            "downloaded_mb": 1.0,
+            "total_mb": 10.0,
+            "error": "",
+        }
+        post_state = {
+            "installing": False,
+            "stage": "done",
+            "percent": 100,
+            "downloaded_mb": 10.0,
+            "total_mb": 10.0,
+            "error": "",
+        }
+        pre_info = {
+            "installed": False,
+            "version": "",
+            "platform": "",
+            "binary_path": "",
+            "root_dir": "",
+        }
+        post_info = {
+            "installed": True,
+            "version": "1.2.3",
+            "platform": "mac-x64",
+            "binary_path": "/tmp/fake-cft",
+            "root_dir": "/tmp/cft",
+        }
+        post_detected = [{
+            "id": "cft",
+            "name": "Chrome for Testing",
+            "path": "/tmp/fake-cft",
+        }]
+        find = mock.Mock(side_effect=[dict(pre_info), dict(post_info)])
+        detect = mock.Mock(side_effect=[[], list(post_detected)])
+        with mock.patch.object(
+            browser, "_cft_install_state",
+            side_effect=[dict(pre_state), dict(post_state)],
+        ), mock.patch.object(
+            browser, "_cft_find_installed", find,
+        ), mock.patch.object(
+            browser, "detect_installed_browsers", detect,
+        ):
+            status = mgr.get_status(self.db)
+        self.assertEqual(find.call_count, 2)
+        self.assertEqual(detect.call_count, 2)
+        self.assertTrue(status["cft"]["installed"])
+        self.assertFalse(status["cft"]["installing"])
+        self.assertEqual(status["cft"]["stage"], "done")
+        self.assertEqual(status["detected_browsers"], post_detected)
+        key = mgr._status_cache_key(self.db, False)
+        cached = mgr._status_cache[key][1]
+        self.assertTrue(cached["cft"]["installed"])
+        self.assertFalse(cached["cft"]["installing"])
+
     def test_cft_install_state_transition_invalidates_fresh_cache(self) -> None:
         mgr = browser.ManagedBrowserManager(role="shop")
         state = {
@@ -738,6 +978,9 @@ class NonBlockingStatusAndHttpTests(unittest.TestCase):
     def test_competitor_buyer_status_does_not_block_on_buyer_lock(self) -> None:
         browser.save_browser_config(self.db, {"enabled": True}, role="buyer")
         mgr = browser.ManagedBrowserManager(role="buyer")
+        mgr.apply_config_update(
+            self.db, browser.get_browser_config(self.db, role="buyer"),
+        )
         held = threading.Event()
         release = threading.Event()
 
@@ -769,6 +1012,9 @@ class NonBlockingStatusAndHttpTests(unittest.TestCase):
         self.assertTrue(buyer["config"]["enabled"])
 
     def test_static_etag_if_none_match_variants_and_single_handle(self) -> None:
+        self.assertTrue(
+            server._if_none_match_matches(['"abc\\", "match"'], '"match"')
+        )
         web_dir = Path(self.tmp.name) / "web_etag"
         web_dir.mkdir()
         asset = web_dir / "app.js"
@@ -824,6 +1070,39 @@ class NonBlockingStatusAndHttpTests(unittest.TestCase):
                     conn4.close()
             self.assertEqual(resp4.status, 200)
             self.assertEqual(body4, asset.read_bytes())
+
+            conn5 = HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                conn5.request(
+                    "GET", "/app.js",
+                    headers={"If-None-Match": f'"abc\\", {etag}'},
+                )
+                resp5 = conn5.getresponse()
+                body5 = resp5.read()
+            finally:
+                conn5.close()
+            self.assertEqual(resp5.status, 304)
+            self.assertEqual(body5, b"")
+
+    def test_static_handler_rejects_fifo_without_hanging(self) -> None:
+        if not hasattr(os, "mkfifo"):
+            self.skipTest("os.mkfifo unavailable")
+        web_dir = Path(self.tmp.name) / "web_fifo"
+        web_dir.mkdir()
+        os.mkfifo(web_dir / "pipe.txt")
+        with self._serve(web_dir=web_dir) as port:
+            conn = HTTPConnection("127.0.0.1", port, timeout=2)
+            try:
+                started = time.monotonic()
+                conn.request("GET", "/pipe.txt")
+                resp = conn.getresponse()
+                body = resp.read()
+                elapsed = time.monotonic() - started
+            finally:
+                conn.close()
+        self.assertEqual(resp.status, 404)
+        self.assertIsInstance(body, bytes)
+        self.assertLess(elapsed, 1.0)
 
 
 if __name__ == "__main__":
