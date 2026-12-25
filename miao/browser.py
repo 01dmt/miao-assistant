@@ -14,6 +14,8 @@
 """
 from __future__ import annotations
 
+import contextlib
+import copy
 import ctypes
 from ctypes import wintypes
 from datetime import datetime
@@ -394,6 +396,13 @@ def save_browser_config(db_path: Path, payload: dict[str, Any], *, role: str = "
                 """,
                 (settings_key, json.dumps({**merged, "platform": _platform_name()}, ensure_ascii=False), now),
             )
+    for _mgr_name in ("_MANAGER", "_BUYER_MANAGER"):
+        _mgr = globals().get(_mgr_name)
+        if _mgr is not None:
+            try:
+                _mgr.invalidate_status_cache(db_path)
+            except Exception:
+                pass
     return merged
 
 
@@ -442,10 +451,14 @@ def _cft_install_state() -> dict[str, Any]:
     return result
 
 
-def _installed_cft_info(db_path: Path = DEFAULT_DB) -> dict[str, Any]:
+def _installed_cft_info(
+    db_path: Path = DEFAULT_DB,
+    *,
+    cft_info: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Return the CfT info dict only when an installed binary is available."""
-    info = _cft_find_installed(db_path)
-    if not info.get("installed"):
+    info = _cft_find_installed(db_path) if cft_info is None else cft_info
+    if not isinstance(info, dict) or not info.get("installed"):
         return {}
     if not str(info.get("binary_path") or "").strip():
         return {}
@@ -455,8 +468,10 @@ def _installed_cft_info(db_path: Path = DEFAULT_DB) -> dict[str, Any]:
 def _resolve_cft_info(
     db_path: Path = DEFAULT_DB,
     detected: list[dict[str, str]] | None = None,
+    *,
+    cft_info: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    info = _installed_cft_info(db_path)
+    info = _installed_cft_info(db_path, cft_info=cft_info)
     if info:
         return info
     for item in detected or []:
@@ -528,7 +543,12 @@ def _cft_platform_supported() -> bool | None:
     return platform_id in _CFT_SUPPORTED_PLATFORMS
 
 
-def is_supported(role: str = "shop", *, db_path: Path = DEFAULT_DB) -> bool:
+def is_supported(
+    role: str = "shop",
+    *,
+    db_path: Path = DEFAULT_DB,
+    cft_info: dict[str, Any] | None = None,
+) -> bool:
     """Whether the managed browser is supported for this role on the current platform.
 
     - Windows: always supported (Edge / Chrome / CfT).
@@ -554,7 +574,7 @@ def is_supported(role: str = "shop", *, db_path: Path = DEFAULT_DB) -> bool:
     if platform_ok is not None:
         # 明确检测到当前 OS/架构不受 CfT 支持（或运行时缺失）时直接判定不支持。
         return bool(platform_ok)
-    return cft_runtime is not None or bool(_installed_cft_info(db_path))
+    return cft_runtime is not None or bool(_installed_cft_info(db_path, cft_info=cft_info))
 
 
 def detect_installed_browsers(
@@ -562,6 +582,7 @@ def detect_installed_browsers(
     *,
     is_windows: bool | None = None,
     env: dict[str, str] | None = None,
+    cft_info: dict[str, Any] | None = None,
 ) -> list[dict[str, str]]:
     """Detect installed Chromium browsers (Edge / Chrome / Chrome for Testing) on this machine."""
     win = (os.name == "nt") if is_windows is None else is_windows
@@ -617,13 +638,13 @@ def detect_installed_browsers(
             _add("chrome", "Google Chrome / Chromium", shutil.which(name))
             if any(x["id"] == "chrome" for x in found):
                 break
-    cft_info = _installed_cft_info(db_path)
-    if cft_info:
+    installed_cft = _installed_cft_info(db_path, cft_info=cft_info)
+    if installed_cft:
         found.append({
             "id": "cft",
             "name": "Chrome for Testing（内置自动加载插件）",
-            "path": str(cft_info.get("binary_path") or ""),
-            "version": str(cft_info.get("version") or ""),
+            "path": str(installed_cft.get("binary_path") or ""),
+            "version": str(installed_cft.get("version") or ""),
         })
     return found
 
@@ -634,6 +655,7 @@ def resolve_browser_binary(
     detected: list[dict[str, str]] | None = None,
     db_path: Path = DEFAULT_DB,
     role: str = "shop",
+    cft_info: dict[str, Any] | None = None,
 ) -> tuple[str, str]:
     """Return (browser_id, executable_path) or ('', '') if unavailable."""
     role = _normalize_role(role)
@@ -650,7 +672,7 @@ def resolve_browser_binary(
         bid = "edge" if "edge" in p.name.lower() else ("chrome" if "chrome" in p.name.lower() else "custom")
         return bid, str(p)
 
-    cft_info = _resolve_cft_info(db_path, detected)
+    cft_info = _resolve_cft_info(db_path, detected, cft_info=cft_info)
     if pref == "cft":
         if cft_info:
             return "cft", str(cft_info["binary_path"])
@@ -665,7 +687,7 @@ def resolve_browser_binary(
         # 每次启动自动 --load-extension，零手动装插件；Windows 店铺保持原有 Edge/Chrome 行为。
         return "cft", str(cft_info["binary_path"])
 
-    browsers = detect_installed_browsers(db_path) if detected is None else detected
+    browsers = detect_installed_browsers(db_path, cft_info=cft_info) if detected is None else detected
     if pref in ("edge", "chrome"):
         for item in browsers:
             if item["id"] == pref:
@@ -783,9 +805,15 @@ def _read_bytes_shared(fpath: Path, max_bytes: int = 8 * 1024 * 1024) -> bytes:
         kernel32.CloseHandle(handle)
 
 
-def detect_profile_instance_id(profile_dir: Path, extension_ids: tuple[str, ...] = _KNOWN_EXT_IDS) -> str:
+def detect_profile_instance_id(
+    profile_dir: Path,
+    extension_ids: tuple[str, ...] = _KNOWN_EXT_IDS,
+    *,
+    ext_info: dict[str, Any] | None = None,
+) -> str:
     """Read the extension's chrome.storage.local `instanceId` from the dedicated profile (read-only)."""
-    ext_info = inspect_profile_extension(profile_dir, extension_ids)
+    if ext_info is None:
+        ext_info = inspect_profile_extension(profile_dir, extension_ids)
     candidate_ids: list[str] = []
     if ext_info.get("extension_id"):
         candidate_ids.append(ext_info["extension_id"])
@@ -1752,6 +1780,10 @@ class ManagedBrowserManager:
     def __init__(self, role: str = "shop") -> None:
         self.role = _normalize_role(role)
         self._lock = threading.RLock()
+        self._status_cache_lock = threading.Lock()
+        self._status_cache: dict[tuple[str, bool], tuple[float, dict[str, Any]]] = {}
+        self._last_status_snapshot: dict[str, dict[str, Any]] = {}
+        self._busy_op: str = ""
         self._proc: subprocess.Popen | None = None
         self._tracked_pid: int | None = None
         self._tracked_profile: Path | None = None
@@ -1774,9 +1806,10 @@ class ManagedBrowserManager:
         *,
         detected: list[dict[str, str]] | None = None,
         db_path: Path = DEFAULT_DB,
+        cft_info: dict[str, Any] | None = None,
     ) -> tuple[str, str]:
         bid, binary = resolve_browser_binary(
-            cfg, detected=detected, db_path=db_path, role=self.role
+            cfg, detected=detected, db_path=db_path, role=self.role, cft_info=cft_info
         )
         if (
             not binary
@@ -1785,7 +1818,11 @@ class ManagedBrowserManager:
         ):
             # 买家优先使用配置的 Chrome/Edge；该浏览器未安装时回退到其它已安装 Chromium。
             bid, binary = resolve_browser_binary(
-                {**cfg, "browser": "auto"}, detected=detected, db_path=db_path, role=self.role
+                {**cfg, "browser": "auto"},
+                detected=detected,
+                db_path=db_path,
+                role=self.role,
+                cft_info=cft_info,
             )
         return bid, binary
 
@@ -2378,7 +2415,7 @@ class ManagedBrowserManager:
         restore_session: bool = True,
         extra_env: dict[str, str] | None = None,
     ) -> dict[str, Any]:
-        with self._lock:
+        with self._lock, self._track_busy("start"):
             try:
                 cfg = self._config(db_path)
                 profile_dir = self._profile_dir(db_path)
@@ -2621,7 +2658,7 @@ class ManagedBrowserManager:
         idle_release: bool | None = None,
     ) -> dict[str, Any]:
         """Sync login state from an online external bridge browser (e.g. NAS port 4321 Chrome) into built-in headless CfT."""
-        with self._lock:
+        with self._lock, self._track_busy("sync_from_bridge"):
             _validate_profile_isolation(db_path)
             other_role = "buyer" if self.role == "shop" else "shop"
             other_profile = _profile_dir_for(db_path, other_role)
@@ -2757,7 +2794,7 @@ class ManagedBrowserManager:
         cleanup_tabs: bool = True,
         require_binding: bool = False,
     ) -> dict[str, Any]:
-        with self._lock:
+        with self._lock, self._track_busy("hide"):
             try:
                 profile_dir = self._profile_dir(db_path)
             except ValueError as exc:
@@ -2975,7 +3012,7 @@ class ManagedBrowserManager:
 
     @session_operation(method=True)
     def stop(self, db_path: Path = DEFAULT_DB, *, reason: str = "manual") -> dict[str, Any]:
-        with self._lock:
+        with self._lock, self._track_busy("stop"):
             try:
                 profile_dir = self._profile_dir(db_path)
             except ValueError as exc:
@@ -3150,7 +3187,7 @@ class ManagedBrowserManager:
         if not cfg.get("enabled"):
             return {"managed": False, "ready": True}
 
-        with self._lock:
+        with self._lock, self._track_busy("ensure_ready_for_collection"):
             try:
                 profile_dir = self._profile_dir(db_path)
             except ValueError as exc:
@@ -3339,7 +3376,7 @@ class ManagedBrowserManager:
             self.mark_activity()
             return {"released": False, "reason": "busy"}
 
-        with self._lock:
+        with self._lock, self._track_busy("maybe_idle_release"):
             try:
                 profile_dir = self._profile_dir(db_path)
             except ValueError as exc:
@@ -3390,91 +3427,240 @@ class ManagedBrowserManager:
             profile_dir = self._profile_dir(db_path)
             return tuple(sorted(self._active_pids(profile_dir))), _read_devtools_active_port(profile_dir)
 
-    def get_status(self, db_path: Path = DEFAULT_DB, *, include_memory: bool = False) -> dict[str, Any]:
-        with self._lock:
+    @contextlib.contextmanager
+    def _track_busy(self, op_name: str):
+        """Mark a long lifecycle operation as running and invalidate cached status on exit."""
+        prev = self._busy_op
+        self._busy_op = op_name
+        try:
+            yield
+        finally:
+            self._busy_op = prev
+            self.invalidate_status_cache()
+
+    def invalidate_status_cache(self, db_path: Path | None = None) -> None:
+        """Drop cached status snapshots (all DBs, or only ``db_path``)."""
+        with self._status_cache_lock:
+            if db_path is None:
+                self._status_cache.clear()
+                self._last_status_snapshot.clear()
+                return
             try:
-                cfg = self._config(db_path)
-                profile_dir = self._profile_dir(db_path)
-            except ValueError as exc:
-                return {
-                    "role": self.role,
-                    "platform": _platform_name(),
-                    "supported": False,
-                    "conflict": False,
-                    "error": str(exc),
-                    "last_error": str(exc),
-                }
-            detected = detect_installed_browsers(db_path)
-            bid, binary = self._resolve_binary(cfg, detected=detected, db_path=db_path)
-            cft_info = _cft_find_installed(db_path)
-            cft_state = _cft_install_state()
+                path_key = str(Path(db_path).expanduser().resolve())
+            except Exception:
+                path_key = str(db_path)
+            for key in [k for k in self._status_cache if k[0] == path_key]:
+                self._status_cache.pop(key, None)
+            self._last_status_snapshot.pop(path_key, None)
+
+    @staticmethod
+    def _status_cache_key(db_path: Path, include_memory: bool) -> tuple[str, bool]:
+        try:
+            resolved = str(Path(db_path).expanduser().resolve())
+        except Exception:
+            resolved = str(db_path)
+        return (resolved, bool(include_memory))
+
+    def _lock_free_status(self, db_path: Path) -> dict[str, Any]:
+        """Fast best-effort status that never acquires ``self._lock`` or runs subprocesses."""
+        try:
+            cfg = self._config(db_path)
+        except Exception:
+            cfg = dict(DEFAULT_MANAGED_BROWSER_CONFIG)
+        try:
+            profile_str = str(self._profile_dir(db_path))
+        except Exception:
+            profile_str = ""
+        try:
             extension_dir = _resolve_extension_unpacked_dir()
-            ext = inspect_profile_extension(profile_dir)
-            detected_inst = detect_profile_instance_id(profile_dir)
-            pids = self._active_pids(profile_dir)
-            running = bool(pids)
-            if running:
-                # 以实际运行进程为准：必须是 CfT 且带目标 unpacked 的 --load-extension 才算自动加载。
-                if extension_dir is not None and (bid == "cft" or (self.role == "buyer" and cft_info.get("installed"))):
-                    cft_needle = str(cft_info.get("binary_path") or "") or (binary if bid == "cft" else "")
-                    extension_auto_loaded = bool(
-                        _running_process_uses_cft(
-                            pids, cft_binary=cft_needle, extension_dir=extension_dir
-                        )
-                    )
-                else:
-                    extension_auto_loaded = False
+        except Exception:
+            extension_dir = None
+        has_display = _has_linux_display()
+        cft_state = _cft_install_state()
+        tracked_pid = self._tracked_pid
+        return {
+            "role": self.role,
+            "platform": _platform_name(),
+            "has_display": has_display,
+            "virtual_display_available": bool(
+                sys.platform.startswith("linux")
+                and not has_display
+                and virtual_display.is_available()
+            ),
+            "virtual_display_running": bool(virtual_display.is_running()),
+            "supported": False,
+            "config": cfg,
+            "detected_browsers": [],
+            "resolved_browser": "",
+            "resolved_binary": "",
+            "profile_dir": profile_str,
+            "extension_path": str(ALIMAMA_ROOT / "extension" / "unpacked"),
+            "extension_dir": str(extension_dir or ""),
+            "extension_installed": False,
+            "extension_enabled": False,
+            "extension_auto_loaded": False,
+            "extension_auto_load_error": "",
+            "extension_manual_setup_required": False,
+            "extension_version": "",
+            "cft": {**_CFT_INFO_DEFAULTS, **cft_state},
+            "detected_instance_id": "",
+            "effective_binding": str(cfg.get("bind_instance") or ""),
+            "vault_account": str(cfg.get("vault_account") or ""),
+            "conflict": False,
+            "running": bool(tracked_pid),
+            "visible": bool(self._visible),
+            "pid": tracked_pid,
+            "memory_mb": None,
+            "idle_seconds": None,
+            "started_at": self._started_at if tracked_pid else "",
+            "last_error": self._last_error,
+            "busy": True,
+            "busy_op": self._busy_op,
+        }
+
+    def _busy_status_fallback(
+        self, db_path: Path, cache_key: tuple[str, bool]
+    ) -> dict[str, Any]:
+        """Return the latest known snapshot with ``busy=True`` without blocking on ``self._lock``."""
+        path_key = cache_key[0]
+        snapshot: dict[str, Any] | None = None
+        with self._status_cache_lock:
+            entry = self._status_cache.get(cache_key)
+            if entry is not None:
+                snapshot = copy.deepcopy(entry[1])
             else:
-                extension_auto_loaded = bool(bid == "cft" and extension_dir is not None)
-            extension_auto_load_error = ""
-            if bid == "cft" and extension_dir is None:
-                extension_auto_load_error = EXTENSION_DIR_MISSING_ERROR
-            conflict_error = self._buyer_conflict_for_candidates(
-                db_path, extra=(cfg.get("bind_instance"), detected_inst)
-            )
-            if running and os.name == "nt":
-                self._visible = _win_any_window_visible(set(pids))
-            elif not running:
-                self._visible = False
-            idle_sec = int(max(0.0, time.monotonic() - self._last_activity)) if (running and self._last_activity > 0) else None
-            mem_mb = _win_profile_memory_mb(profile_dir) if (include_memory and running and os.name == "nt") else None
+                for (key_path, _inc), (_ts, cached) in self._status_cache.items():
+                    if key_path == path_key:
+                        snapshot = copy.deepcopy(cached)
+                        break
+                if snapshot is None:
+                    last = self._last_status_snapshot.get(path_key)
+                    if last is not None:
+                        snapshot = copy.deepcopy(last)
+        if snapshot is not None:
+            snapshot["busy"] = True
+            snapshot["busy_op"] = self._busy_op
+            return snapshot
+        return self._lock_free_status(db_path)
+
+    def _compute_status_locked(self, db_path: Path, *, include_memory: bool) -> dict[str, Any]:
+        """Compute a live status snapshot; caller must hold ``self._lock``."""
+        try:
+            cfg = self._config(db_path)
+            profile_dir = self._profile_dir(db_path)
+        except ValueError as exc:
             return {
                 "role": self.role,
                 "platform": _platform_name(),
-                "has_display": _has_linux_display(),
-                "virtual_display_available": bool(
-                    sys.platform.startswith("linux")
-                    and not _has_linux_display()
-                    and virtual_display.is_available()
-                ),
-                "virtual_display_running": bool(virtual_display.is_running()),
-                "supported": bool(binary) if self.role == "buyer" else is_supported(self.role, db_path=db_path),
-                "config": cfg,
-                "detected_browsers": detected,
-                "resolved_browser": bid,
-                "resolved_binary": binary,
-                "profile_dir": str(profile_dir),
-                "extension_path": str(ALIMAMA_ROOT / "extension" / "unpacked"),
-                "extension_dir": str(extension_dir or ""),
-                "extension_installed": bool(ext.get("installed")) or extension_auto_loaded,
-                "extension_enabled": bool(ext.get("enabled")) or extension_auto_loaded,
-                "extension_auto_loaded": extension_auto_loaded,
-                "extension_auto_load_error": extension_auto_load_error,
-                "extension_manual_setup_required": bool(bid == "cft" and extension_dir is None),
-                "extension_version": str(ext.get("version") or ""),
-                "cft": {**cft_info, **cft_state},
-                "detected_instance_id": detected_inst,
-                "effective_binding": "" if conflict_error else (cfg.get("bind_instance") or detected_inst),
-                "vault_account": str(cfg.get("vault_account") or ""),
-                "conflict": bool(conflict_error),
-                "running": running,
-                "visible": bool(self._visible) if running else False,
-                "pid": pids[0] if pids else None,
-                "memory_mb": mem_mb,
-                "idle_seconds": idle_sec,
-                "started_at": self._started_at if running else "",
-                "last_error": self._last_error,
+                "supported": False,
+                "conflict": False,
+                "error": str(exc),
+                "last_error": str(exc),
             }
+        # 单次状态计算内复用昂贵的检测结果，避免重复探测 CfT / 读取 Profile 偏好。
+        cft_info = _cft_find_installed(db_path)
+        detected = detect_installed_browsers(db_path, cft_info=cft_info)
+        bid, binary = self._resolve_binary(
+            cfg, detected=detected, db_path=db_path, cft_info=cft_info
+        )
+        cft_state = _cft_install_state()
+        extension_dir = _resolve_extension_unpacked_dir()
+        ext = inspect_profile_extension(profile_dir)
+        detected_inst = detect_profile_instance_id(profile_dir, ext_info=ext)
+        pids = self._active_pids(profile_dir)
+        running = bool(pids)
+        if running:
+            # 以实际运行进程为准：必须是 CfT 且带目标 unpacked 的 --load-extension 才算自动加载。
+            if extension_dir is not None and (bid == "cft" or (self.role == "buyer" and cft_info.get("installed"))):
+                cft_needle = str(cft_info.get("binary_path") or "") or (binary if bid == "cft" else "")
+                extension_auto_loaded = bool(
+                    _running_process_uses_cft(
+                        pids, cft_binary=cft_needle, extension_dir=extension_dir
+                    )
+                )
+            else:
+                extension_auto_loaded = False
+        else:
+            extension_auto_loaded = bool(bid == "cft" and extension_dir is not None)
+        extension_auto_load_error = ""
+        if bid == "cft" and extension_dir is None:
+            extension_auto_load_error = EXTENSION_DIR_MISSING_ERROR
+        conflict_error = self._buyer_conflict_for_candidates(
+            db_path, extra=(cfg.get("bind_instance"), detected_inst)
+        )
+        if running and os.name == "nt":
+            self._visible = _win_any_window_visible(set(pids))
+        elif not running:
+            self._visible = False
+        idle_sec = int(max(0.0, time.monotonic() - self._last_activity)) if (running and self._last_activity > 0) else None
+        mem_mb = _win_profile_memory_mb(profile_dir) if (include_memory and running and os.name == "nt") else None
+        return {
+            "role": self.role,
+            "platform": _platform_name(),
+            "has_display": _has_linux_display(),
+            "virtual_display_available": bool(
+                sys.platform.startswith("linux")
+                and not _has_linux_display()
+                and virtual_display.is_available()
+            ),
+            "virtual_display_running": bool(virtual_display.is_running()),
+            "supported": bool(binary) if self.role == "buyer" else is_supported(self.role, db_path=db_path, cft_info=cft_info),
+            "config": cfg,
+            "detected_browsers": detected,
+            "resolved_browser": bid,
+            "resolved_binary": binary,
+            "profile_dir": str(profile_dir),
+            "extension_path": str(ALIMAMA_ROOT / "extension" / "unpacked"),
+            "extension_dir": str(extension_dir or ""),
+            "extension_installed": bool(ext.get("installed")) or extension_auto_loaded,
+            "extension_enabled": bool(ext.get("enabled")) or extension_auto_loaded,
+            "extension_auto_loaded": extension_auto_loaded,
+            "extension_auto_load_error": extension_auto_load_error,
+            "extension_manual_setup_required": bool(bid == "cft" and extension_dir is None),
+            "extension_version": str(ext.get("version") or ""),
+            "cft": {**cft_info, **cft_state},
+            "detected_instance_id": detected_inst,
+            "effective_binding": "" if conflict_error else (cfg.get("bind_instance") or detected_inst),
+            "vault_account": str(cfg.get("vault_account") or ""),
+            "conflict": bool(conflict_error),
+            "running": running,
+            "visible": bool(self._visible) if running else False,
+            "pid": pids[0] if pids else None,
+            "memory_mb": mem_mb,
+            "idle_seconds": idle_sec,
+            "started_at": self._started_at if running else "",
+            "last_error": self._last_error,
+        }
+
+    def get_status(
+        self,
+        db_path: Path = DEFAULT_DB,
+        *,
+        include_memory: bool = False,
+        max_age: float = 0.0,
+        nonblocking: bool = False,
+    ) -> dict[str, Any]:
+        cache_key = self._status_cache_key(db_path, include_memory)
+        if max_age > 0:
+            now = time.monotonic()
+            with self._status_cache_lock:
+                entry = self._status_cache.get(cache_key)
+                if entry is not None and (now - entry[0]) <= max_age:
+                    return copy.deepcopy(entry[1])
+        if nonblocking:
+            if not self._lock.acquire(blocking=False):
+                return self._busy_status_fallback(db_path, cache_key)
+        else:
+            self._lock.acquire()
+        try:
+            snapshot = self._compute_status_locked(db_path, include_memory=include_memory)
+            now = time.monotonic()
+            with self._status_cache_lock:
+                self._status_cache[cache_key] = (now, copy.deepcopy(snapshot))
+                self._last_status_snapshot[cache_key[0]] = copy.deepcopy(snapshot)
+            return snapshot
+        finally:
+            self._lock.release()
 
 
 _MANAGER = ManagedBrowserManager(role="shop")

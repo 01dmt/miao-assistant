@@ -10,6 +10,7 @@ import hmac
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
+import inspect
 import io
 import json
 import logging
@@ -73,6 +74,17 @@ class _PayloadTooLargeError(ValueError):
     def __init__(self, length: int):
         self.length = int(length)
         super().__init__(f"请求体不能超过 {JSON_BODY_LIMIT // 1024}KB")
+
+
+class MiaoHTTPServer(ThreadingHTTPServer):
+    """HTTP server tuned for many short-lived browser connections."""
+
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 64
+
+
+_BASE_THREADING_HTTP_SERVER = ThreadingHTTPServer
 
 
 def _is_loopback_ip(value: object) -> bool:
@@ -353,6 +365,71 @@ def _browser_manager(role: str = "shop"):
     return browser.get_manager(role="shop")
 
 
+def _accepts_kwarg(fn, name: str) -> bool:
+    """Whether ``fn`` can be called with keyword ``name`` (tolerates test doubles)."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if name in params:
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _call_browser_get_status(
+    mgr,
+    db_path: Path,
+    *,
+    include_memory: bool = False,
+    max_age: float = 0.0,
+    nonblocking: bool = False,
+):
+    """Call ``mgr.get_status`` while tolerating older/fake signatures in tests."""
+    getter = mgr.get_status
+    try:
+        params = inspect.signature(getter).parameters
+        var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    except (TypeError, ValueError):
+        params = None
+        var_kw = True
+    if params is None:
+        call_kwargs: dict[str, Any] = {
+            "include_memory": include_memory,
+            "max_age": max_age,
+            "nonblocking": nonblocking,
+        }
+    else:
+        call_kwargs = {}
+        if var_kw or "include_memory" in params:
+            call_kwargs["include_memory"] = include_memory
+        if var_kw or "max_age" in params:
+            call_kwargs["max_age"] = max_age
+        if var_kw or "nonblocking" in params:
+            call_kwargs["nonblocking"] = nonblocking
+    try:
+        return getter(db_path, **call_kwargs)
+    except TypeError as exc:
+        if not any(k in call_kwargs for k in ("max_age", "nonblocking")):
+            raise
+        text = str(exc)
+        if "unexpected keyword" not in text and "got an unexpected" not in text:
+            raise
+        retry_kwargs: dict[str, Any] = {}
+        if "include_memory" in call_kwargs:
+            retry_kwargs["include_memory"] = include_memory
+        return getter(db_path, **retry_kwargs)
+
+
+def _call_list_watched_items(
+    conn, shop, *, include_candidates: bool = True,
+):
+    """Call ``mq.list_watched_items`` with the lite-mode flag when supported."""
+    lister = mq.list_watched_items
+    if _accepts_kwarg(lister, "include_candidates"):
+        return lister(conn, shop, include_candidates=include_candidates)
+    return lister(conn, shop)
+
+
 def _save_browser_config_for_role(
     db_path: Path, payload: dict[str, Any], role: str,
 ) -> dict[str, Any]:
@@ -392,9 +469,16 @@ def _cft_install_failure_message(payload: object) -> str:
     return ""
 
 
-def _buyer_browser_status(db_path: Path) -> dict[str, Any]:
+def _buyer_browser_status(
+    db_path: Path, *, nonblocking: bool = True, max_age: float = 3.0,
+) -> dict[str, Any]:
     try:
-        status = _browser_manager("buyer").get_status(db_path)
+        status = _call_browser_get_status(
+            _browser_manager("buyer"),
+            db_path,
+            nonblocking=nonblocking,
+            max_age=max_age,
+        )
     except Exception:
         logging.getLogger(__name__).warning("读取托管买家浏览器状态失败", exc_info=True)
         return {}
@@ -967,6 +1051,25 @@ def make_handler(
             if len(args) > 1 and str(args[1]).startswith(("4", "5")):
                 super().log_message(fmt, *args)
 
+        def _log_slow_api(self, method: str, started: float) -> None:
+            try:
+                elapsed_ms = (time.monotonic() - started) * 1000.0
+                path = urlparse(getattr(self, "path", "")).path
+                if not path.startswith("/api/"):
+                    return
+                try:
+                    threshold = float(os.environ.get("MIAO_SLOW_API_MS", "300"))
+                except (TypeError, ValueError):
+                    threshold = 300.0
+                if elapsed_ms >= threshold:
+                    print(
+                        f"[SLOW API] {method} {path} {elapsed_ms:.1f}ms",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+            except Exception:
+                pass
+
         def _check_basic_auth(self) -> bool:
             if not password:
                 return True
@@ -1192,6 +1295,17 @@ def make_handler(
             if not str(target).startswith(str(web_dir.resolve())) or not target.is_file():
                 self.send_error(HTTPStatus.NOT_FOUND, "Not Found")
                 return
+            stat_result = target.stat()
+            etag = f'"{stat_result.st_mtime_ns:x}-{stat_result.st_size:x}"'
+            if_none_match = self.headers.get("If-None-Match") or ""
+            if if_none_match:
+                candidates = [tag.strip() for tag in if_none_match.split(",")]
+                if any(tag in (etag, f"W/{etag}", "*") for tag in candidates):
+                    self.send_response(HTTPStatus.NOT_MODIFIED)
+                    self.send_header("ETag", etag)
+                    self.send_header("Cache-Control", "no-cache")
+                    self.end_headers()
+                    return
             ctype, _ = mimetypes.guess_type(str(target))
             ctype = ctype or "application/octet-stream"
             if ctype.startswith("text/") or ctype in ("application/javascript", "application/json", "image/svg+xml"):
@@ -1200,6 +1314,7 @@ def make_handler(
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", ctype)
             self.send_header("Cache-Control", "no-cache")
+            self.send_header("ETag", etag)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -1229,6 +1344,13 @@ def make_handler(
                     self.wfile.write(chunk)
 
         def do_GET(self) -> None:
+            started = time.monotonic()
+            try:
+                self._handle_get()
+            finally:
+                self._log_slow_api("GET", started)
+
+        def _handle_get(self) -> None:
             if not self._check_basic_auth():
                 return
             parsed = urlparse(self.path)
@@ -1383,7 +1505,15 @@ def make_handler(
                     self._send_json(payload)
                     return
                 if path == "/api/system/status":
-                    self._send_json(sysops.get_system_status(root=repo_root, data_dir=data_dir, startup_dir=startup_dir))
+                    fresh = (_first(qs, "fresh") or "").lower() in ("1", "true", "yes")
+                    status_kwargs: dict[str, Any] = {
+                        "root": repo_root,
+                        "data_dir": data_dir,
+                        "startup_dir": startup_dir,
+                    }
+                    if _accepts_kwarg(sysops.get_system_status, "use_cache"):
+                        status_kwargs["use_cache"] = not fresh
+                    self._send_json(sysops.get_system_status(**status_kwargs))
                     return
                 if path == "/api/capabilities":
                     self._send_json({"capabilities": collector.list_capabilities()})
@@ -1406,6 +1536,7 @@ def make_handler(
                     return
                 if path == "/api/auth/config":
                     from . import account_cache
+                    fresh = (_first(qs, "fresh") or "").lower() in ("1", "true", "yes")
                     snapshot = auth.get_auth_snapshot(db_path)
                     instance = (snapshot.get("last_check") or {}).get("browser_binding")
                     self._send_json({
@@ -1421,7 +1552,13 @@ def make_handler(
                         "platform_history": auth.platform_history(db_path),
                         "extension_path": str(ALIMAMA_ROOT / "extension" / "unpacked"),
                         "builtin_browser": auth.get_builtin_browser_info(db_path),
-                        "managed_browser": browser.get_manager().get_status(db_path, include_memory=True),
+                        "managed_browser": _call_browser_get_status(
+                            browser.get_manager(),
+                            db_path,
+                            include_memory=True,
+                            nonblocking=True,
+                            max_age=0.0 if fresh else 2.0,
+                        ),
                     })
                     return
                 if path == "/api/auth/status":
@@ -1453,6 +1590,7 @@ def make_handler(
                     return
                 if path == "/api/browser/status":
                     inc_mem = (_first(qs, "memory") or "").lower() in ("1", "true", "yes")
+                    fresh = (_first(qs, "fresh") or "").lower() in ("1", "true", "yes")
                     try:
                         role = _query_browser_role(parsed)
                     except ValueError as exc:
@@ -1461,7 +1599,13 @@ def make_handler(
                                         HTTPStatus.BAD_REQUEST)
                         return
                     self._send_json(
-                        _browser_manager(role).get_status(db_path, include_memory=inc_mem)
+                        _call_browser_get_status(
+                            _browser_manager(role),
+                            db_path,
+                            include_memory=inc_mem,
+                            nonblocking=True,
+                            max_age=0.0 if fresh else 2.0,
+                        )
                     )
                     return
                 if path == "/api/notify/config":
@@ -1674,7 +1818,13 @@ def make_handler(
                         fname = f"title_{tdata['item_id']}_{tab}_{tdata['start_date']}_{tdata['end_date']}.csv"
                         self._send_csv(fname, cols, rows_csv)
                     elif path == "/api/watched":
-                        self._send_json(mq.list_watched_items(conn, shop))
+                        include_candidates = True
+                        raw_include = _first(qs, "include_candidates")
+                        if raw_include is not None and raw_include.strip().lower() in ("0", "false", "no"):
+                            include_candidates = False
+                        self._send_json(
+                            _call_list_watched_items(conn, shop, include_candidates=include_candidates)
+                        )
                     elif path == "/api/supplements":
                         self._send_json({"items": supplements.list_orders(conn, shop)})
                     elif path == "/api/jobs":
@@ -1765,6 +1915,13 @@ def make_handler(
                 self._send_json({"error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
 
         def do_POST(self) -> None:
+            started = time.monotonic()
+            try:
+                self._handle_post()
+            finally:
+                self._log_slow_api("POST", started)
+
+        def _handle_post(self) -> None:
             if not self._check_basic_auth():
                 return
             parsed = urlparse(self.path)
@@ -2529,6 +2686,12 @@ def make_handler(
                 elif path == "/api/system/keep_awake":
                     mode = str(body.get("mode") or "off").strip()
                     result = sysops.set_keep_awake_mode(mode, data_dir=data_dir)
+                    invalidate_sleep = getattr(sysops, "invalidate_sleep_policy_cache", None)
+                    if callable(invalidate_sleep):
+                        try:
+                            invalidate_sleep()
+                        except Exception:
+                            pass
                     self._send_json(result, HTTPStatus.OK if result.get("ok") else HTTPStatus.BAD_REQUEST)
                 elif path == "/api/system/shutdown":
                     if not body.get("confirm"):
@@ -2848,9 +3011,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     server = None
     last_bind_err: OSError | None = None
+    server_cls = MiaoHTTPServer
+    if ThreadingHTTPServer is not _BASE_THREADING_HTTP_SERVER:
+        # Tests may swap ThreadingHTTPServer for a fake; honor that override.
+        server_cls = ThreadingHTTPServer
     for attempt in range(12):
         try:
-            server = ThreadingHTTPServer((args.host, args.port), handler_cls)
+            server = server_cls((args.host, args.port), handler_cls)
             break
         except OSError as exc:
             last_bind_err = exc
