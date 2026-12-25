@@ -874,3 +874,51 @@ test("pending browser probe polling is bounded and clears on leaving auth", asyn
   await leaving;
   assert.doesNotMatch(ui.html(), /data-cb-browser-pending|data-shop-browser-pending/);
 });
+
+test("refreshAuthConnections finishes a slow pending shop probe after the fast retry window", async () => {
+  const statusCalls = { buyer: 0, shop: 0 };
+  const shopUrls = [];
+  const ui = createApp({
+    fixtures: baseFixtures(pendingBrowserAuthFixtures()),
+    fetchOverride: ({ endpoint, url }) => {
+      if (endpoint === "/api/auth/status") return jsonResponse({ connections: {} });
+      if (endpoint !== "/api/browser/status") return null;
+      const role = new URL(url, "http://localhost").searchParams.get("role");
+      statusCalls[role] += 1;
+      if (role === "shop") shopUrls.push(url);
+      if (role === "buyer") return jsonResponse(settledBuyerBrowserFixture());
+      if (statusCalls.shop >= 8) return jsonResponse(settledShopBrowserFixture());
+      return jsonResponse(pendingBrowserFixture("shop"));
+    },
+  });
+  ui.state.tab = "auth";
+  ui.state.shop = "测试店铺";
+  await ui.renderAuth();
+  assert.equal(statusCalls.buyer, 1);
+  assert.equal(statusCalls.shop, 1);
+  assert.equal(ui.shopBrowserState.pending, true);
+  assert.match(ui.html(), /data-shop-browser-pending/);
+
+  // The initial fast burst (6 x 500ms) does not see the slow Windows probe settle.
+  for (let i = 0; i < 6; i += 1) {
+    assert.equal(ui.pendingTimers.filter((timer) => timer.ms === 500).length, 1, `fast retry ${i + 1} scheduled`);
+    await ui.flushNextTimer(500);
+  }
+  assert.equal(statusCalls.shop, 7);
+  assert.equal(statusCalls.buyer, 1, "settled buyer browser is not re-fetched");
+  assert.equal(ui.pendingTimers.filter((timer) => timer.ms === 500).length, 0, "fast burst exhausted");
+  assert.equal(ui.shopBrowserState.pending, true);
+
+  // The auth heartbeat explicitly checks the still-pending shop probe and repaints once settled.
+  await ui.refreshAuthConnections();
+  assert.equal(statusCalls.shop, 8, "heartbeat probes pending shop browser again");
+  assert.equal(statusCalls.buyer, 1);
+  assert.match(shopUrls.at(-1), /^\/api\/browser\/status\?role=shop$/);
+  assert.equal(ui.shopBrowserState.pending, false);
+  assert.equal(ui.shopBrowserState.supported, true);
+  const shopHtml = ui.node("viewRoot").querySelector("#shopBrowserMount")?.innerHTML || "";
+  assert.doesNotMatch(shopHtml, /data-shop-browser-pending|正在检测浏览器状态/);
+  assert.match(shopHtml, /data-shop-cft-ready>已内置自动加载取数桥</);
+  assert.match(shopHtml, /data-shop-browser-action="login"[^>]*>打开店铺登录窗/);
+  assert.equal(ui.pendingTimers.filter((timer) => timer.ms === 500).length, 0);
+});
