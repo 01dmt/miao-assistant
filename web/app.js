@@ -8526,6 +8526,7 @@
     return {
       loaded: Boolean(raw && typeof raw === "object" && !Array.isArray(raw)),
       supported: data.supported === true,
+      has_display: data.has_display !== false,
       config: {
         enabled: config.enabled === true,
         idle_release: config.idle_release !== false,
@@ -8884,10 +8885,13 @@
     const cftPercent = competitorBuyerCftPercent(cft);
     const busy = st.browserBusy || st.saving || st.clearing || st.reading || st.discover.loading;
     const idle = cfg.idle_release ? `空闲 ${cfg.idle_minutes} 分钟自动休眠` : "保持后台常驻";
+    const headlessLinux = browser.has_display === false;
     let note;
     if (cftInstalling) note = competitorBuyerCftDownloadText(cft);
     else if (cftError && cft?.installed !== true) {
       note = `内置浏览器自动准备失败：${cftError}。可点击重试，或仍用系统 Chrome 打开。`;
+    } else if (headlessLinux) {
+      note = "当前为无桌面 Linux/NAS 环境，请先在 4321 端口网页版 Chrome 登录买家号，再点「同步登录态并启用无感」交由内置无头浏览器接管（同步后可停掉 4321 释放内存）。";
     } else if (cftReady) {
       note = `已内置自动加载取数桥，打开登录窗后只需扫码登录买家号，无需手动添加插件${browser.running ? `；隔离 Profile 正在后台运行，${idle}` : ""}。`;
     } else if (!cfg.enabled) note = "启用后采集时自动后台唤醒隔离买家 Profile，无需手动保持独立 Chrome 开启。";
@@ -8904,9 +8908,12 @@
     let loginLabel;
     if (cftInstalling) loginLabel = `正在准备内置浏览器 ${cftPercent}%...`;
     else if (st.browserBusy) loginLabel = "处理中...";
+    else if (headlessLinux && cftReady) loginLabel = "打开网页浏览器登录 ↗";
     else if (cftReady) loginLabel = "打开买家登录窗";
     else if (cft && !cft.installed && cftError) loginLabel = "重试准备内置浏览器";
     else loginLabel = "打开买家登录/配置窗";
+    const loginAction = headlessLinux && cftReady ? "open_web_chrome" : "login";
+    const hideLabel = headlessLinux ? "同步登录态并启用无感" : "切回后台并启用无感";
     const loginDisabled = busy || cftInstalling;
     const cftBadge = cftReady
       ? `<span class="badge green" data-cb-cft-ready>已内置自动加载取数桥</span>` : "";
@@ -8923,9 +8930,9 @@
           <div class="cb-current-meta" data-cb-browser-note style="display:flex;flex-wrap:wrap;gap:2px 8px">${meta.join("")}</div>
         </div>
         <div class="cb-current-actions">
-          <button type="button" class="btn btn-primary" data-buyer-browser-action="login" ${loginDisabled ? "disabled" : ""}>${esc(loginLabel)}</button>
+          <button type="button" class="btn btn-primary" data-buyer-browser-action="${loginAction}" ${loginDisabled ? "disabled" : ""}>${esc(loginLabel)}</button>
           ${systemChromeButton}
-          <button type="button" class="btn" data-buyer-browser-action="hide" ${busy || cftInstalling ? "disabled" : ""}>切回后台并启用无感</button>
+          <button type="button" class="btn" data-buyer-browser-action="hide" ${busy || cftInstalling ? "disabled" : ""}>${esc(hideLabel)}</button>
         </div>
         ${cfg.enabled ? `<details class="cb-browser-advanced" style="flex:0 0 100%;margin-top:4px"><summary style="cursor:pointer;font-size:12px;color:var(--muted)">高级选项（实例识别 / 停用无感）</summary><div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:6px">
           <button type="button" class="btn" data-buyer-browser-config="disable" style="padding:4px 10px;font-size:12px;line-height:1.3" ${busy ? "disabled" : ""}>停用无感后台</button>
@@ -9450,6 +9457,17 @@
     const st = competitorBuyerState;
     if (!st.isLocal || !competitorBuyerBrowserSupported(st.buyerBrowser) || st.browserBusy) return;
     const key = String(action || "").trim();
+    if (key === "open_web_chrome") {
+      const host = (typeof window !== "undefined" && window.location && window.location.hostname) || "127.0.0.1";
+      const webUrl = `https://${host}:4321/`;
+      if (typeof window !== "undefined" && typeof window.open === "function") {
+        window.open(webUrl, "_blank", "noopener");
+      }
+      st.feedback = `已打开网页版 Chrome（${webUrl}）。若打不开，请先在 NAS 运行 docker compose --profile vnc up -d miao-chromium；登录买家号后回到本页点击「同步登录态并启用无感」。`;
+      st.feedbackTone = "info";
+      paintCompetitorBuyerCard('[data-buyer-browser-action="open_web_chrome"]');
+      return;
+    }
     if (!["login", "hide", "refresh_binding", "system_chrome"].includes(key)) return;
     const skipCft = options.skipCft === true;
     const forceLogin = options.forceLogin === true;
@@ -9602,6 +9620,7 @@
     const parsed = normalizeCompetitorBuyerBrowserData(raw);
     shopBrowserState.loaded = true;
     shopBrowserState.supported = parsed.supported;
+    shopBrowserState.has_display = parsed.has_display;
     shopBrowserState.config = parsed.config;
     shopBrowserState.extension_installed = parsed.extension_installed;
     shopBrowserState.extension_enabled = parsed.extension_enabled;
@@ -9690,6 +9709,7 @@
       : installed
         ? `<span class="badge green" data-shop-cft-ready>已内置自动加载取数桥</span>`
         : "";
+    const headlessLinux = st.has_display === false;
     const notes = [];
     if (installing) {
       const downloaded = competitorBuyerCftMb(cft.downloaded_mb);
@@ -9700,6 +9720,8 @@
       notes.push(`正在自动下载内置浏览器（${progress}），完成后将自动打开店铺登录窗`);
     } else if (error && !installed) {
       notes.push(`内置浏览器自动准备失败：${error}`);
+    } else if (headlessLinux && installed) {
+      notes.push("当前为无桌面 Linux/NAS 环境，请先在 4321 端口网页版 Chrome 完成登录或过滑块，再点「同步登录态并启用无感」，同步后可停掉 4321 释放内存。");
     } else if (installed) {
       notes.push("已内置自动加载取数桥，打开店铺登录窗扫码登录后切回后台即可无感待命。");
     } else {
@@ -9709,7 +9731,11 @@
     if (vaultText) notes.push(vaultText);
     if (st.effective_binding) notes.push(`已识别实例 ${st.effective_binding}`);
     if (st.last_error) notes.push(st.last_error);
-    const loginLabel = installing ? `正在准备内置浏览器 ${percent}%...` : "打开店铺登录窗";
+    const loginLabel = installing
+      ? `正在准备内置浏览器 ${percent}%...`
+      : (headlessLinux && installed ? "打开网页浏览器登录 ↗" : "打开店铺登录窗");
+    const loginAction = headlessLinux && installed ? "open_web_chrome" : "login";
+    const hideLabel = headlessLinux ? "同步登录态并启用无感" : "切回后台并启用无感";
     const loginDisabled = busy || installing;
     const hideDisabled = busy || installing;
     return `<section class="cb-current" data-shop-browser aria-label="店铺无感后台浏览器">
@@ -9722,8 +9748,8 @@
           <div class="cb-current-meta" data-shop-browser-note style="display:flex;flex-wrap:wrap;gap:2px 8px">${notes.map((note) => `<span>${esc(note)}</span>`).join("")}</div>
         </div>
         <div class="cb-current-actions">
-          <button type="button" class="btn btn-primary" data-shop-browser-action="login" ${loginDisabled ? "disabled" : ""}>${esc(loginLabel)}</button>
-          <button type="button" class="btn" data-shop-browser-action="hide" ${hideDisabled ? "disabled" : ""}>切回后台并启用无感</button>
+          <button type="button" class="btn btn-primary" data-shop-browser-action="${loginAction}" ${loginDisabled ? "disabled" : ""}>${esc(loginLabel)}</button>
+          <button type="button" class="btn" data-shop-browser-action="hide" ${hideDisabled ? "disabled" : ""}>${esc(hideLabel)}</button>
         </div>
       </section>
       <div class="cb-feedback ${st.feedbackTone ? "is-" + st.feedbackTone : ""}" data-shop-browser-feedback
@@ -9888,6 +9914,17 @@
     const st = shopBrowserState;
     if (!st.isLocal || !st.supported || st.busy) return;
     const key = String(action || "").trim();
+    if (key === "open_web_chrome") {
+      const host = (typeof window !== "undefined" && window.location && window.location.hostname) || "127.0.0.1";
+      const webUrl = `https://${host}:4321/`;
+      if (typeof window !== "undefined" && typeof window.open === "function") {
+        window.open(webUrl, "_blank", "noopener");
+      }
+      st.feedback = `已打开网页版 Chrome（${webUrl}）。若打不开，请先在 NAS 运行 docker compose --profile vnc up -d miao-chromium；登录店铺号后回到本页点击「同步登录态并启用无感」。`;
+      st.feedbackTone = "info";
+      paintShopBrowserSection();
+      return;
+    }
     if (key === "login") {
       const cft = shopBrowserCft();
       if (cft?.installing) {

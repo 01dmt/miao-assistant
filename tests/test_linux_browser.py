@@ -79,6 +79,34 @@ class LinuxBrowserSupportTests(unittest.TestCase):
         ):
             self.assertTrue(browser._has_linux_display())
 
+    def test_sync_from_bridge_shop_saves_vault_and_enables_headless(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "miao.sqlite3"
+            mgr = browser.ManagedBrowserManager(role="shop")
+            with (
+                mock.patch.object(browser, "_discover_online_bridge_instances", return_value=["abcd1234"]),
+                mock.patch.object(browser, "_run_bridge_account_cmd", return_value=(0, "saved")) as cmd_mock,
+                mock.patch.object(mgr, "start", return_value={"ok": True}) as start_mock,
+                mock.patch.object(mgr, "_wait_for_instance_id", return_value="cafe9999"),
+                mock.patch.object(mgr, "restore_vault_snapshot", return_value={"ok": True}) as restore_mock,
+                mock.patch.object(mgr, "stop", return_value={"ok": True}) as stop_mock,
+                mock.patch.object(mgr, "get_status", return_value={"ok": True, "has_display": False}),
+            ):
+                res = mgr.sync_from_bridge(db, idle_release=True)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["synced_from"], "abcd1234")
+            self.assertEqual(res["vault_account"], "miao_shop_managed")
+            self.assertEqual(res["instance_id"], "cafe9999")
+            cmd_mock.assert_called_once_with("abcd1234", ["save", "miao_shop_managed"], timeout=20)
+            start_mock.assert_called_once()
+            restore_mock.assert_called_once_with(db, instance_id="cafe9999")
+            stop_mock.assert_called_once_with(db, reason="idle", save_vault=False)
+            cfg = browser.get_browser_config(db, role="shop")
+            self.assertTrue(cfg["enabled"])
+            self.assertTrue(cfg["idle_release"])
+            self.assertEqual(cfg["vault_account"], "miao_shop_managed")
+            self.assertEqual(cfg["bind_instance"], "cafe9999")
+
 
 if __name__ == "__main__":
     unittest.main()

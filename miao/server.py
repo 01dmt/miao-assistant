@@ -2359,28 +2359,62 @@ def make_handler(
                             res = mgr.open_setup_or_login(db_path, force_setup=False)
                         elif action == "start_hidden":
                             res = mgr.start(db_path, visible=False)
+                        elif action == "sync_from_bridge":
+                            res = mgr.sync_from_bridge(
+                                db_path,
+                                source_instance=str(body.get("source_instance") or "").strip(),
+                                idle_release=idle_release_value if role == "shop" else True,
+                            )
+                            if (role == "buyer" and res.get("ok")
+                                    and bool(body.get("sync_binding", True))):
+                                res = _sync_buyer_binding_after_hide(
+                                    db_path, mgr, res, competitor_service)
                         elif action == "hide":
                             enable = bool(body.get("enable"))
-                            previous_idle_release: bool | None = None
-                            idle_release_saved = False
-                            if role == "shop" and idle_release_value is not None:
+                            if (sys.platform.startswith("linux")
+                                    and not browser._has_linux_display()
+                                    and not mgr.is_running(db_path)):
+                                res = mgr.sync_from_bridge(
+                                    db_path,
+                                    source_instance=str(body.get("source_instance") or "").strip(),
+                                    idle_release=idle_release_value if role == "shop" else True,
+                                )
+                                if (role == "buyer" and enable and res.get("ok")
+                                        and bool(body.get("sync_binding"))):
+                                    res = _sync_buyer_binding_after_hide(
+                                        db_path, mgr, res, competitor_service)
+                            else:
+                                previous_idle_release: bool | None = None
+                                idle_release_saved = False
+                                if role == "shop" and idle_release_value is not None:
+                                    try:
+                                        previous_cfg = browser.get_browser_config(
+                                            db_path, role="shop")
+                                    except Exception:
+                                        previous_cfg = {}
+                                    previous_idle_release = bool(
+                                        previous_cfg.get("idle_release", False)
+                                    ) if isinstance(previous_cfg, dict) else False
+                                    # hide() 依据 idle_release 决定切回后台还是直接休眠，
+                                    # 必须先落盘再调用，失败或异常时回滚，避免留下脏配置。
+                                    _save_browser_config_for_role(
+                                        db_path, {"idle_release": idle_release_value}, role)
+                                    idle_release_saved = True
                                 try:
-                                    previous_cfg = browser.get_browser_config(
-                                        db_path, role="shop")
+                                    res = mgr.hide(db_path, auto_bind=True)
                                 except Exception:
-                                    previous_cfg = {}
-                                previous_idle_release = bool(
-                                    previous_cfg.get("idle_release", False)
-                                ) if isinstance(previous_cfg, dict) else False
-                                # hide() 依据 idle_release 决定切回后台还是直接休眠，
-                                # 必须先落盘再调用，失败或异常时回滚，避免留下脏配置。
-                                _save_browser_config_for_role(
-                                    db_path, {"idle_release": idle_release_value}, role)
-                                idle_release_saved = True
-                            try:
-                                res = mgr.hide(db_path, auto_bind=True)
-                            except Exception:
-                                if idle_release_saved:
+                                    if idle_release_saved:
+                                        try:
+                                            _save_browser_config_for_role(
+                                                db_path,
+                                                {"idle_release": bool(previous_idle_release)},
+                                                role,
+                                            )
+                                        except Exception:
+                                            logging.getLogger(__name__).warning(
+                                                "隐藏异常后回滚 idle_release 配置失败", exc_info=True)
+                                    raise
+                                if not res.get("ok") and idle_release_saved:
                                     try:
                                         _save_browser_config_for_role(
                                             db_path,
@@ -2389,31 +2423,20 @@ def make_handler(
                                         )
                                     except Exception:
                                         logging.getLogger(__name__).warning(
-                                            "隐藏异常后回滚 idle_release 配置失败", exc_info=True)
-                                raise
-                            if not res.get("ok") and idle_release_saved:
-                                try:
+                                            "隐藏失败后回滚 idle_release 配置失败", exc_info=True)
+                                if role == "buyer" and enable:
+                                    res = _verify_buyer_hide_binding(db_path, mgr, res)
+                                if res.get("ok") and enable:
+                                    config_payload: dict[str, Any] = {"enabled": True}
+                                    if role == "shop" and idle_release_value is not None:
+                                        config_payload["idle_release"] = idle_release_value
                                     _save_browser_config_for_role(
-                                        db_path,
-                                        {"idle_release": bool(previous_idle_release)},
-                                        role,
-                                    )
-                                except Exception:
-                                    logging.getLogger(__name__).warning(
-                                        "隐藏失败后回滚 idle_release 配置失败", exc_info=True)
-                            if role == "buyer" and enable:
-                                res = _verify_buyer_hide_binding(db_path, mgr, res)
-                            if res.get("ok") and enable:
-                                config_payload: dict[str, Any] = {"enabled": True}
-                                if role == "shop" and idle_release_value is not None:
-                                    config_payload["idle_release"] = idle_release_value
-                                _save_browser_config_for_role(
-                                    db_path, config_payload, role)
-                                res["status"] = mgr.get_status(db_path)
-                            if (role == "buyer" and enable and res.get("ok")
-                                    and bool(body.get("sync_binding"))):
-                                res = _sync_buyer_binding_after_hide(
-                                    db_path, mgr, res, competitor_service)
+                                        db_path, config_payload, role)
+                                    res["status"] = mgr.get_status(db_path)
+                                if (role == "buyer" and enable and res.get("ok")
+                                        and bool(body.get("sync_binding"))):
+                                    res = _sync_buyer_binding_after_hide(
+                                        db_path, mgr, res, competitor_service)
                         elif action == "stop":
                             res = mgr.stop(db_path, reason="manual")
                         elif action == "refresh_binding":

@@ -985,6 +985,33 @@ def build_launch_args(
     return args
 
 
+def _discover_online_bridge_instances(db_path: Path) -> list[str]:
+    """Return currently online bridge instance IDs (logged-in instances first)."""
+    try:
+        from . import auth
+        env = auth.bridge_discovery_env(db_path)
+        listed = auth._run_bridge_account_op("list", "", env, timeout=20)
+    except Exception:
+        return []
+    if not isinstance(listed, dict):
+        return []
+    rows = listed.get("instances")
+    if not isinstance(rows, list):
+        return []
+    valid: list[tuple[bool, str]] = []
+    seen: set[str] = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        inst = _normalize_instance_token(row.get("id"))
+        if not inst or not _BRIDGE_INSTANCE_RE.fullmatch(inst) or inst in seen:
+            continue
+        seen.add(inst)
+        valid.append((bool(row.get("loggedIn")), inst))
+    valid.sort(key=lambda pair: not pair[0])
+    return [inst for _, inst in valid]
+
+
 def _run_bridge_account_cmd(
     instance_id: str,
     args: list[str],
@@ -2524,6 +2551,153 @@ class ManagedBrowserManager:
                     if hint not in base_msg:
                         res["message"] = f"{base_msg}；{hint}" if base_msg else hint
             return res
+
+    def _wait_for_instance_id(self, db_path: Path, *, timeout: float = 8.0) -> str:
+        """Poll until the managed profile initializes its bridge instance ID."""
+        profile_dir = self._profile_dir(db_path)
+        deadline = time.monotonic() + max(1.0, float(timeout))
+        while time.monotonic() < deadline:
+            inst = detect_profile_instance_id(profile_dir)
+            if inst:
+                return inst
+            time.sleep(0.4)
+        return detect_profile_instance_id(profile_dir) or ""
+
+    @session_operation(method=True)
+    def sync_from_bridge(
+        self,
+        db_path: Path = DEFAULT_DB,
+        *,
+        source_instance: str = "",
+        idle_release: bool | None = None,
+    ) -> dict[str, Any]:
+        """Sync login state from an online external bridge browser (e.g. NAS port 4321 Chrome) into built-in headless CfT."""
+        with self._lock:
+            _validate_profile_isolation(db_path)
+            other_role = "buyer" if self.role == "shop" else "shop"
+            other_profile = _profile_dir_for(db_path, other_role)
+            other_cfg = get_browser_config(db_path, role=other_role)
+            excluded: set[str] = set()
+            for tok in (other_cfg.get("bind_instance"), detect_profile_instance_id(other_profile)):
+                norm = _normalize_instance_token(tok)
+                if norm:
+                    excluded.add(norm)
+            if self.role == "buyer":
+                excluded.update(collect_merchant_instances(db_path))
+
+            src_inst = _normalize_instance_token(source_instance)
+            if src_inst:
+                if not _BRIDGE_INSTANCE_RE.fullmatch(src_inst):
+                    return {"ok": False, "error": "指定的来源浏览器实例编号不合法", "status": self.get_status(db_path)}
+                if src_inst in excluded:
+                    return {"ok": False, "error": "来源浏览器实例与另一角色冲突，请使用独立浏览器登录", "status": self.get_status(db_path)}
+            else:
+                online = _discover_online_bridge_instances(db_path)
+                candidates = [i for i in online if i not in excluded]
+                if not candidates:
+                    return {
+                        "ok": False,
+                        "error": "未检测到在线的网页浏览器取数桥，请先启动并打开 4321 端口网页版 Chrome，确认已登录且启用取数桥后再试",
+                        "status": self.get_status(db_path),
+                    }
+                src_inst = candidates[0]
+
+            cfg = self._config(db_path)
+            effective_idle = True if idle_release is None else bool(idle_release)
+
+            if self.role == "shop":
+                slot = "miao_shop_managed"
+                rc, output = _run_bridge_account_cmd(src_inst, ["save", slot], timeout=20)
+                if rc != 0:
+                    detail = str(output or "").strip()
+                    return {
+                        "ok": False,
+                        "error": detail or f"从网页浏览器保存店铺快照失败（rc={rc}）",
+                        "status": self.get_status(db_path),
+                    }
+                save_browser_config(
+                    db_path,
+                    {"enabled": True, "idle_release": effective_idle, "vault_account": slot},
+                    role="shop",
+                )
+                # 冷唤醒一次内置无头 CfT 以初始化本地实例并验证快照可回灌，随后按 idle_release 释放。
+                start_res = self.start(db_path, visible=False, restore_session=False)
+                if not start_res.get("ok"):
+                    return {
+                        "ok": False,
+                        "error": start_res.get("error") or "内置无头浏览器启动失败",
+                        "status": self.get_status(db_path),
+                    }
+                local_inst = self._wait_for_instance_id(db_path, timeout=8.0)
+                if local_inst:
+                    save_browser_config(db_path, {"bind_instance": local_inst}, role="shop")
+                    self.restore_vault_snapshot(db_path, instance_id=local_inst)
+                if effective_idle:
+                    self.stop(db_path, reason="idle", save_vault=False)
+                return {
+                    "ok": True,
+                    "synced_from": src_inst,
+                    "vault_account": slot,
+                    "instance_id": local_inst or "",
+                    "message": "已从网页浏览器同步店铺登录态并启用无感后台，现在可以停掉 4321 网页浏览器释放内存",
+                    "status": self.get_status(db_path),
+                }
+
+            # role == "buyer": 通过临时槽位将外部网页浏览器的买家持久 Cookie 一次性落盘到隔离的 browser_profile_buyer
+            tmp_slot = "miao_buyer_sync_tmp"
+            rc, output = _run_bridge_account_cmd(src_inst, ["save", tmp_slot], timeout=20)
+            if rc != 0:
+                detail = str(output or "").strip()
+                return {
+                    "ok": False,
+                    "error": detail or f"从网页浏览器导出买家登录态失败（rc={rc}）",
+                    "status": self.get_status(db_path),
+                }
+            start_res = self.start(db_path, visible=False, restore_session=False)
+            if not start_res.get("ok"):
+                return {
+                    "ok": False,
+                    "error": start_res.get("error") or "内置无头买家浏览器启动失败",
+                    "status": self.get_status(db_path),
+                }
+            local_inst = self._wait_for_instance_id(db_path, timeout=8.0)
+            if not local_inst:
+                if effective_idle:
+                    self.stop(db_path, reason="idle", save_vault=False)
+                return {
+                    "ok": False,
+                    "error": "内置无头买家浏览器未识别到取数桥实例编号",
+                    "status": self.get_status(db_path),
+                }
+            rc_use, out_use = _run_bridge_account_cmd(local_inst, ["use", tmp_slot], timeout=20)
+            # 尽力清理临时槽位，避免残留固定买家槽位
+            try:
+                _run_bridge_account_cmd(local_inst, ["rm", tmp_slot], timeout=10)
+            except Exception:
+                pass
+            if rc_use != 0:
+                if effective_idle:
+                    self.stop(db_path, reason="idle", save_vault=False)
+                return {
+                    "ok": False,
+                    "error": str(out_use or "").strip() or f"导入买家登录态到内置浏览器失败（rc={rc_use}）",
+                    "status": self.get_status(db_path),
+                }
+            time.sleep(1.0)
+            save_browser_config(
+                db_path,
+                {"enabled": True, "idle_release": effective_idle, "bind_instance": local_inst},
+                role="buyer",
+            )
+            if effective_idle:
+                self.stop(db_path, reason="idle", save_vault=False)
+            return {
+                "ok": True,
+                "synced_from": src_inst,
+                "instance_id": local_inst,
+                "message": "已从网页浏览器同步买家登录态并启用无感后台，现在可以停掉 4321 网页浏览器释放内存",
+                "status": self.get_status(db_path),
+            }
 
     @session_operation(method=True)
     def hide(
