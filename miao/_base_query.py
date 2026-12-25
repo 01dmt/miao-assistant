@@ -11,7 +11,6 @@ from collections import Counter
 from datetime import date, datetime, timedelta
 import json
 from pathlib import Path
-import re
 import sqlite3
 from typing import Any
 
@@ -1811,7 +1810,57 @@ _CANONICAL_LATEST_QN_CATALOG_VIEW_SQL = (
 
 
 def _normalized_sql(sql: Any) -> str:
-    return re.sub(r"\s+", " ", str(sql or "")).strip().lower()
+    """Normalize SQL whitespace/keyword case while preserving quoted literals verbatim."""
+    text = str(sql or "")
+    out: list[str] = []
+    pending_space = False
+    index = 0
+    length = len(text)
+
+    def emit(piece: str) -> None:
+        nonlocal pending_space
+        if pending_space and out and piece:
+            out.append(" ")
+        pending_space = False
+        out.append(piece)
+
+    while index < length:
+        ch = text[index]
+        if ch in ("'", '"'):
+            quote = ch
+            start = index
+            index += 1
+            while index < length:
+                if text[index] == quote:
+                    if index + 1 < length and text[index + 1] == quote:
+                        index += 2
+                        continue
+                    index += 1
+                    break
+                index += 1
+            emit(text[start:index])
+            continue
+        if ch in ("[", "`"):
+            close = "]" if ch == "[" else "`"
+            start = index
+            index += 1
+            while index < length:
+                if text[index] == close:
+                    if close == "`" and index + 1 < length and text[index + 1] == close:
+                        index += 2
+                        continue
+                    index += 1
+                    break
+                index += 1
+            emit(text[start:index])
+            continue
+        if ch.isspace():
+            pending_space = True
+            index += 1
+            continue
+        emit(ch.lower())
+        index += 1
+    return "".join(out).strip()
 
 
 def _latest_qn_catalog_relation(conn: sqlite3.Connection) -> tuple[str | None, str | None]:
@@ -1888,7 +1937,11 @@ def _read_latest_qn_catalog_warehouse(
     if item_ids is not None:
         id_clause = f" AND r.entity_id IN ({','.join('?' for _ in item_ids)})"
         params.extend(item_ids)
-    order_clause = " " + _QN_CATALOG_CANDIDATE_ORDER if order_candidates else ""
+    order_clause = (
+        " " + _QN_CATALOG_CANDIDATE_ORDER
+        if order_candidates
+        else " ORDER BY b.report_date ASC, r.entity_id ASC"
+    )
     sql = f"""
         WITH max_scope AS MATERIALIZED (
           SELECT MAX(scope) AS scope
@@ -1948,6 +2001,12 @@ def _read_latest_qn_catalog_from_relation(
             order = " " + _QN_CATALOG_CANDIDATE_ORDER
         elif "item_id" in columns:
             order = " ORDER BY item_id"
+    elif {"report_date", "item_id"} <= columns:
+        order = " ORDER BY report_date ASC, item_id ASC"
+    elif {"observed_at", "item_id"} <= columns:
+        order = " ORDER BY observed_at ASC, item_id ASC"
+    elif "item_id" in columns:
+        order = " ORDER BY item_id"
     rows = conn.execute(
         f"SELECT {', '.join(selected)} FROM latest_qn_catalog WHERE {' AND '.join(where)}{order}",
         params,

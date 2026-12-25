@@ -608,6 +608,56 @@ class LatestQnCatalogTests(_TempDbCase):
         candidates = bq.list_watched_items(self.conn, SHOP)["candidates"]
         self.assertEqual([c["item_id"] for c in candidates], ["custom-1"])
 
+    def test_custom_view_with_uppercase_json_path_literal_is_not_bypassed(self):
+        with self.conn:
+            _insert_batch(
+                self.conn, "qn.item_catalog", self.DAY_NEW, self.NEW_AT, self.NEW_AT,
+                [("i1", "仓库标题", {"state": "出售中", "sales_30d": 10})],
+            )
+            self.conn.execute(
+                "INSERT INTO watched_items"
+                "(shop, item_id, alias, title, pict_url, enabled, added_at, sort_order)"
+                " VALUES (?, 'i1', '', '', '', 1, ?, 0)",
+                (SHOP, self.NEW_AT),
+            )
+            self.conn.execute("DROP VIEW latest_qn_catalog")
+            self.conn.execute(
+                """
+                CREATE VIEW latest_qn_catalog AS
+                    SELECT e.shop, e.observed_at, e.entity_id AS item_id, e.title,
+                           json_extract(e.attrs, '$.STATE') AS state,
+                           json_extract(e.attrs, '$.price') AS price,
+                           json_extract(e.attrs, '$.stock') AS stock,
+                           json_extract(e.attrs, '$.sales_30d') AS sales_30d,
+                           e.attrs
+                    FROM warehouse_entities e
+                    WHERE e.dataset = 'qn.item_catalog' AND e.scope = (
+                      SELECT MAX(b.scope) FROM warehouse_batch b
+                      WHERE b.shop = e.shop AND b.dataset = e.dataset
+                        AND instr(b.scope, '/') = 0 AND b.status IN ('matched_count', 'empty')
+                    )
+                """
+            )
+        direct = self.conn.execute(
+            "SELECT state FROM latest_qn_catalog WHERE shop = ? AND item_id = 'i1'",
+            (SHOP,),
+        ).fetchone()
+        self.assertIsNone(direct["state"])
+        trace: list[str] = []
+        self.conn.set_trace_callback(trace.append)
+        try:
+            data = bq.list_watched_items(self.conn, SHOP)
+        finally:
+            self.conn.set_trace_callback(None)
+        self.assertEqual(data["items"][0]["item_id"], "i1")
+        self.assertIsNone(data["items"][0]["qn_state"])
+        candidate = next(c for c in data["candidates"] if c["item_id"] == "i1")
+        self.assertIsNone(candidate["state"])
+        self.assertTrue(
+            any("FROM latest_qn_catalog" in statement for statement in trace), trace,
+        )
+        self.assertFalse(any("target_batches" in statement for statement in trace), trace)
+
     def test_candidate_ordering_matches_sqlite_integer_cast(self):
         rows = [
             ("a-20", "二十", {"state": "出售中", "sales_30d": "20"}),
