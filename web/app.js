@@ -1169,6 +1169,7 @@
   const stopBuyerCftPollOnPageLeave = () => {
     stopCompetitorBuyerCftPolling();
     stopShopBrowserCftPolling();
+    stopBrowserStatusPendingPolling();
   };
   globalThis.window?.addEventListener?.("pagehide", stopSupplementTasksOnPageLeave);
   globalThis.window?.addEventListener?.("beforeunload", stopSupplementTasksOnPageLeave);
@@ -8716,6 +8717,7 @@
     buyerBrowser: {
       loaded: false,
       supported: false,
+      pending: false,
       config: { enabled: false, idle_release: true, idle_minutes: 10, bind_instance: "" },
       extension_installed: false,
       extension_enabled: false,
@@ -8919,9 +8921,11 @@
     const data = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
     const config = data.config && typeof data.config === "object" && !Array.isArray(data.config) ? data.config : {};
     const idle = Number(config.idle_minutes);
+    const pending = data.pending === true || data.supported === null;
     return {
       loaded: Boolean(raw && typeof raw === "object" && !Array.isArray(raw)),
-      supported: data.supported === true,
+      supported: data.supported === true ? true : (pending ? null : false),
+      pending,
       has_display: data.has_display !== false,
       virtual_display_available: data.virtual_display_available === true,
       config: {
@@ -9269,8 +9273,22 @@
     return { label: "无感待命（采集时自动后台唤醒）", tone: "blue" };
   }
 
+  function buyerBrowserPendingSectionHtml() {
+    return `<section class="cb-current" data-cb-browser data-cb-browser-pending aria-label="无感后台浏览器（隔离 Profile）" aria-busy="true">
+        <div class="cb-current-main">
+          <div class="cb-current-head">
+            <strong>无感后台浏览器（隔离 Profile）</strong>
+            <span class="badge blue" data-cb-browser-status>正在检测浏览器状态...</span>
+          </div>
+          <div class="cb-current-meta" data-cb-browser-note style="display:flex;flex-wrap:wrap;gap:2px 8px"><span>正在确认本机无感后台浏览器能力，完成后会自动刷新。</span></div>
+        </div>
+      </section>`;
+  }
+
   function buyerBrowserSectionHtml(st) {
-    if (!st.isLocal || !competitorBuyerBrowserSupported(st.buyerBrowser)) return "";
+    if (!st.isLocal) return "";
+    if (st.buyerBrowser?.pending === true) return buyerBrowserPendingSectionHtml();
+    if (!competitorBuyerBrowserSupported(st.buyerBrowser)) return "";
     const browser = st.buyerBrowser;
     const info = competitorBuyerBrowserStatusInfo(browser);
     const cfg = browser.config || {};
@@ -9995,6 +10013,7 @@
     loaded: false,
     isLocal: false,
     supported: false,
+    pending: false,
     config: { enabled: false, idle_release: true, idle_minutes: 10, bind_instance: "" },
     extension_installed: false,
     extension_enabled: false,
@@ -10012,6 +10031,88 @@
     cftAutoLoginPending: false,
   };
 
+  // 后端 /api/browser/status 非阻塞探测在冷启动时会先返回 pending:true、supported:null。
+  // 这不是「不支持」，而是后台探测尚未完成；用短轮询等它收敛，不能把控件永久隐藏。
+  const BROWSER_STATUS_POLL_MS = 500;
+  const BROWSER_STATUS_POLL_MAX_ATTEMPTS = 6;
+  let browserStatusPollTimer = null;
+  let browserStatusPollSeq = 0;
+  let browserStatusPollAttempts = 0;
+
+  function browserPendingRoles() {
+    if (state.tab !== "auth") return [];
+    const roles = [];
+    if (competitorBuyerState.isLocal && competitorBuyerState.buyerBrowser?.pending === true) roles.push("buyer");
+    if (shopBrowserState.isLocal && shopBrowserState.loaded && shopBrowserState.pending === true) roles.push("shop");
+    return roles;
+  }
+
+  function stopBrowserStatusPendingPolling() {
+    browserStatusPollSeq += 1;
+    browserStatusPollAttempts = 0;
+    if (browserStatusPollTimer !== null) {
+      clearTimeout(browserStatusPollTimer);
+      browserStatusPollTimer = null;
+    }
+  }
+
+  function restartBrowserStatusPendingPolling() {
+    stopBrowserStatusPendingPolling();
+    if (state.tab !== "auth" || !browserPendingRoles().length) return;
+    const seq = browserStatusPollSeq;
+    const tick = async () => {
+      browserStatusPollTimer = null;
+      if (seq !== browserStatusPollSeq) return;
+      if (state.tab !== "auth") {
+        stopBrowserStatusPendingPolling();
+        return;
+      }
+      const roles = browserPendingRoles();
+      if (!roles.length) {
+        stopBrowserStatusPendingPolling();
+        return;
+      }
+      browserStatusPollAttempts += 1;
+      const results = await Promise.all(roles.map((role) =>
+        api("/api/browser/status", { role }, { cache: false }).catch(() => null)));
+      if (seq !== browserStatusPollSeq) return;
+      if (state.tab !== "auth") {
+        stopBrowserStatusPendingPolling();
+        return;
+      }
+      let buyerSettled = false;
+      let shopSettled = false;
+      roles.forEach((role, index) => {
+        const status = results[index];
+        if (!status || typeof status !== "object" || Array.isArray(status) || !Object.keys(status).length) return;
+        if (role === "buyer") {
+          const wasPending = competitorBuyerState.buyerBrowser?.pending === true;
+          applyCompetitorBuyerBrowserData(status);
+          if (wasPending && competitorBuyerState.buyerBrowser?.pending !== true) buyerSettled = true;
+        } else if (role === "shop") {
+          const wasPending = shopBrowserState.pending === true;
+          applyShopBrowserData(status);
+          if (wasPending && shopBrowserState.pending !== true) shopSettled = true;
+        }
+      });
+      if (buyerSettled) {
+        syncCompetitorBuyerCftPolling();
+        paintCompetitorBuyerCard();
+      }
+      if (shopSettled) {
+        if (shopBrowserCft()?.installing) startShopBrowserCftPolling();
+        paintShopBrowserSection();
+      }
+      if (!browserPendingRoles().length) {
+        stopBrowserStatusPendingPolling();
+        return;
+      }
+      if (browserStatusPollAttempts >= BROWSER_STATUS_POLL_MAX_ATTEMPTS) return;
+      browserStatusPollTimer = setTimeout(tick, BROWSER_STATUS_POLL_MS);
+    };
+    browserStatusPollTimer = setTimeout(tick, BROWSER_STATUS_POLL_MS);
+  }
+
   function normalizeShopBrowserVaultAccount(raw) {
     if (raw === true) return { ready: true };
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
@@ -10024,6 +10125,7 @@
     const parsed = normalizeCompetitorBuyerBrowserData(raw);
     shopBrowserState.loaded = true;
     shopBrowserState.supported = parsed.supported;
+    shopBrowserState.pending = parsed.pending;
     shopBrowserState.has_display = parsed.has_display;
     shopBrowserState.virtual_display_available = parsed.virtual_display_available;
     shopBrowserState.config = parsed.config;
@@ -10079,9 +10181,23 @@
     return parts.join(" · ");
   }
 
+  function shopBrowserPendingSectionHtml() {
+    return `<section class="cb-current" data-shop-browser data-shop-browser-pending aria-label="店铺无感后台浏览器" aria-busy="true">
+        <div class="cb-current-main">
+          <div class="cb-current-head">
+            <strong>店铺无感后台浏览器</strong>
+            <span class="badge blue" data-shop-browser-status>正在检测浏览器状态...</span>
+          </div>
+          <div class="cb-current-meta" data-shop-browser-note style="display:flex;flex-wrap:wrap;gap:2px 8px"><span>正在确认本机店铺无感后台浏览器能力，完成后会自动刷新。</span></div>
+        </div>
+      </section>`;
+  }
+
   function shopBrowserSectionHtml() {
     const st = shopBrowserState;
-    if (!st.isLocal || !st.loaded || !st.supported) return "";
+    if (!st.isLocal || !st.loaded) return "";
+    if (st.pending === true) return shopBrowserPendingSectionHtml();
+    if (!st.supported) return "";
     const cft = shopBrowserCft();
     if (!cft) return "";
     const cfg = st.config || {};
@@ -10403,6 +10519,7 @@
     if (!isLocal) {
       stopCompetitorBuyerCftPolling();
       stopShopBrowserCftPolling();
+      stopBrowserStatusPendingPolling();
     }
     if (isLocal) {
       const [buyerResult] = await Promise.all([
@@ -10449,6 +10566,7 @@
         applyShopBrowserData(shopBrowserStatus);
       }
       syncCompetitorBuyerCftPolling();
+      restartBrowserStatusPendingPolling();
       const cftNow = competitorBuyerCft(competitorBuyerState.buyerBrowser);
       if (cftNow?.installed === true && cftNow.installing !== true
           && competitorBuyerState.cftAutoLoginPending && !competitorBuyerState.browserBusy) {
@@ -20134,6 +20252,7 @@
     if (state.tab !== "auth") {
       stopCompetitorBuyerCftPolling();
       stopShopBrowserCftPolling();
+      stopBrowserStatusPendingPolling();
     }
     if (state.tab !== "competitors") globalThis.MiaoCompetitors?.leave?.();
 
