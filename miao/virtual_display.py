@@ -37,15 +37,11 @@ def _novnc_web_dir() -> Path | None:
 
 
 def is_available() -> bool:
-    """Return True on Linux when Xvfb, x11vnc, websockify, and noVNC web assets exist."""
+    """Return True on Linux when Xvnc (or Xvfb+x11vnc), websockify, and noVNC web assets exist."""
     if not sys.platform.startswith("linux"):
         return False
-    return bool(
-        shutil.which("Xvfb")
-        and shutil.which("x11vnc")
-        and shutil.which("websockify")
-        and _novnc_web_dir() is not None
-    )
+    has_vnc_server = bool(shutil.which("Xvnc") or (shutil.which("Xvfb") and shutil.which("x11vnc")))
+    return bool(has_vnc_server and shutil.which("websockify") and _novnc_web_dir() is not None)
 
 
 def public_web_port() -> int:
@@ -91,7 +87,7 @@ def ensure_started(
                 "display": display,
                 "web_port": web_port,
                 "public_port": public_web_port(),
-                "path": "/vnc.html?autoconnect=true&resize=scale",
+                "path": "/vnc.html?autoconnect=true&resize=remote",
             }
         stop()
         # Clean up stale Xvfb lock file if any
@@ -107,37 +103,68 @@ def ensure_started(
         env["DISPLAY"] = display
         started: list[subprocess.Popen] = []
         try:
-            xvfb = subprocess.Popen(
-                ["Xvfb", display, "-screen", "0", f"{width}x{height}x24", "+extension", "RANDR", "-nolisten", "tcp", "-ac"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            started.append(xvfb)
-            time.sleep(0.5)
-            if xvfb.poll() is not None:
-                raise RuntimeError("Xvfb 启动失败")
+            if shutil.which("Xvnc"):
+                # TigerVNC Xvnc 原生支持 ExtendedClipboard (UTF-8 中文剪贴板) 与动态分辨率 (resize=remote)
+                xvnc = subprocess.Popen(
+                    [
+                        "Xvnc", display,
+                        "-rfbport", str(vnc_port),
+                        "-localhost", "yes",
+                        "-SecurityTypes", "None",
+                        "-geometry", f"{width}x{height}",
+                        "-depth", "24",
+                        "-AlwaysShared",
+                        "-AcceptSetDesktopSize", "1",
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                started.append(xvnc)
+                time.sleep(0.5)
+                if xvnc.poll() is not None:
+                    raise RuntimeError("Xvnc 启动失败")
+                if shutil.which("openbox"):
+                    wm = subprocess.Popen(
+                        ["openbox"],
+                        env=env,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    started.append(wm)
+                    time.sleep(0.2)
+                vnc_proc = xvnc
+            else:
+                xvfb = subprocess.Popen(
+                    ["Xvfb", display, "-screen", "0", f"{width}x{height}x24", "+extension", "RANDR", "-nolisten", "tcp", "-ac"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                started.append(xvfb)
+                time.sleep(0.5)
+                if xvfb.poll() is not None:
+                    raise RuntimeError("Xvfb 启动失败")
 
-            if shutil.which("openbox"):
-                wm = subprocess.Popen(
-                    ["openbox"],
+                if shutil.which("openbox"):
+                    wm = subprocess.Popen(
+                        ["openbox"],
+                        env=env,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    started.append(wm)
+                    time.sleep(0.2)
+
+                vnc_proc = subprocess.Popen(
+                    [
+                        "x11vnc", "-display", display, "-rfbport", str(vnc_port),
+                        "-localhost", "-nopw", "-forever", "-shared", "-quiet",
+                        "-xkb", "-ncache", "0", "-repeat",
+                    ],
                     env=env,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )
-                started.append(wm)
-                time.sleep(0.2)
-
-            vnc = subprocess.Popen(
-                [
-                    "x11vnc", "-display", display, "-rfbport", str(vnc_port),
-                    "-localhost", "-nopw", "-forever", "-shared", "-quiet",
-                    "-xkb", "-ncache", "0", "-repeat",
-                ],
-                env=env,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            started.append(vnc)
+                started.append(vnc_proc)
 
             ws = subprocess.Popen(
                 [
@@ -153,8 +180,8 @@ def ensure_started(
             while time.monotonic() < deadline:
                 if _port_open("127.0.0.1", web_port):
                     break
-                if ws.poll() is not None or vnc.poll() is not None:
-                    raise RuntimeError("noVNC/x11vnc 启动失败")
+                if ws.poll() is not None or vnc_proc.poll() is not None:
+                    raise RuntimeError("noVNC/VNC 服务启动失败")
                 time.sleep(0.2)
             if not _port_open("127.0.0.1", web_port):
                 raise RuntimeError("noVNC 端口未就绪")
@@ -165,7 +192,7 @@ def ensure_started(
                 "display": display,
                 "web_port": web_port,
                 "public_port": public_web_port(),
-                "path": "/vnc.html?autoconnect=true&resize=scale",
+                "path": "/vnc.html?autoconnect=true&resize=remote",
             }
         except Exception as exc:
             _LOGGER.warning("按需虚拟桌面启动失败：%s", exc)
