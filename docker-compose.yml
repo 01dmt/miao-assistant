@@ -5,6 +5,7 @@ services:
       dockerfile: Dockerfile
     image: miao-assistant:local
     container_name: miao-assistant
+    init: true
     restart: unless-stopped
     shm_size: "1gb"
     ports:
