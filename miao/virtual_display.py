@@ -20,6 +20,7 @@ from typing import Any
 _LOGGER = logging.getLogger(__name__)
 _LOCK = threading.RLock()
 _PROCS: list[subprocess.Popen] = []
+_RUNNING_CACHE = False
 _DISPLAY = ":99"
 _VNC_PORT = 5999
 _WEB_PORT = 3000
@@ -63,10 +64,30 @@ def _port_open(host: str, port: int, timeout: float = 0.25) -> bool:
         return False
 
 
-def is_running() -> bool:
+def _probe_running_locked() -> bool:
+    """Refresh and return the running state; caller must hold ``_LOCK``."""
+    global _RUNNING_CACHE
+    alive = [p for p in _PROCS if p.poll() is None]
+    running = len(alive) >= 2 and _port_open("127.0.0.1", _WEB_PORT)
+    _RUNNING_CACHE = running
+    return running
+
+
+def is_running(*, nonblocking: bool = False) -> bool:
+    """Whether the on-demand virtual display is running.
+
+    With ``nonblocking=True`` a concurrent ``ensure_started``/``stop`` call
+    returns the last cached boolean instead of waiting for ``_LOCK``.
+    """
+    if nonblocking:
+        if not _LOCK.acquire(blocking=False):
+            return bool(_RUNNING_CACHE)
+        try:
+            return _probe_running_locked()
+        finally:
+            _LOCK.release()
     with _LOCK:
-        alive = [p for p in _PROCS if p.poll() is None]
-        return len(alive) >= 2 and _port_open("127.0.0.1", _WEB_PORT)
+        return _probe_running_locked()
 
 
 def ensure_started(
@@ -78,6 +99,7 @@ def ensure_started(
     web_port: int = _WEB_PORT,
 ) -> dict[str, Any]:
     """Ensure the on-demand virtual X11 display + noVNC server is running."""
+    global _RUNNING_CACHE
     with _LOCK:
         if not is_available():
             return {"ok": False, "error": "当前 Linux 环境未安装 Xvfb/x11vnc/noVNC 组件"}
@@ -187,6 +209,7 @@ def ensure_started(
                 raise RuntimeError("noVNC 端口未就绪")
 
             _PROCS.extend(started)
+            _RUNNING_CACHE = True
             return {
                 "ok": True,
                 "display": display,
@@ -195,6 +218,7 @@ def ensure_started(
                 "path": "/vnc.html?autoconnect=true&resize=remote",
             }
         except Exception as exc:
+            _RUNNING_CACHE = False
             _LOGGER.warning("按需虚拟桌面启动失败：%s", exc)
             for p in reversed(started):
                 try:
@@ -210,9 +234,11 @@ def ensure_started(
 
 def stop() -> None:
     """Stop all on-demand virtual display processes so idle footprint returns to 0."""
+    global _RUNNING_CACHE
     with _LOCK:
         procs = list(_PROCS)
         _PROCS.clear()
+        _RUNNING_CACHE = False
         for p in reversed(procs):
             try:
                 if p.poll() is None:

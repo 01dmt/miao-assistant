@@ -128,16 +128,68 @@ def _buyer_browser_config(db_path: Path) -> Mapping:
     return cfg if isinstance(cfg, Mapping) else {}
 
 
-def _buyer_browser_status(db_path: Path) -> dict:
+def _call_buyer_get_status(
+    mgr, db_path: Path, *, nonblocking: bool, max_age: float,
+) -> Mapping:
+    """Call ``mgr.get_status`` while tolerating older test doubles."""
+    getter = mgr.get_status
+    try:
+        params = inspect.signature(getter).parameters
+        var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    except (TypeError, ValueError):
+        params = None
+        var_kw = True
+    call_kwargs: dict[str, Any] = {}
+    if params is None or var_kw or "include_memory" in params:
+        call_kwargs["include_memory"] = False
+    if params is None or var_kw or "max_age" in params:
+        call_kwargs["max_age"] = max_age
+    if params is None or var_kw or "nonblocking" in params:
+        call_kwargs["nonblocking"] = nonblocking
+    try:
+        return getter(db_path, **call_kwargs)
+    except TypeError as exc:
+        if not any(k in call_kwargs for k in ("max_age", "nonblocking")):
+            raise
+        text = str(exc)
+        if "unexpected keyword" not in text and "got an unexpected" not in text:
+            raise
+        retry_kwargs: dict[str, Any] = {}
+        if "include_memory" in call_kwargs:
+            retry_kwargs["include_memory"] = False
+        return getter(db_path, **retry_kwargs)
+
+
+def _buyer_browser_status(
+    db_path: Path,
+    *,
+    nonblocking: bool = True,
+    max_age: float = 2.0,
+    skip_if_disabled: bool = False,
+) -> dict:
     """Read-only managed buyer browser status; never raises into competitor reads."""
+    cfg: Mapping | None = None
+    if skip_if_disabled:
+        cfg = _buyer_browser_config(db_path)
+        if not bool(cfg.get("enabled")):
+            return {}
     mgr = _buyer_browser_manager()
     if mgr is None:
         return {}
+    if isinstance(cfg, Mapping):
+        remember = getattr(mgr, "patch_stable_snapshot_config", None)
+        if callable(remember):
+            try:
+                remember(db_path, dict(cfg))
+            except Exception:
+                pass
     getter = getattr(mgr, "get_status", None)
     if not callable(getter):
         return {}
     try:
-        status = getter(db_path)
+        status = _call_buyer_get_status(
+            mgr, db_path, nonblocking=nonblocking, max_age=max_age,
+        )
     except Exception:
         LOG.warning("读取托管买家浏览器状态失败", exc_info=True)
         return {}
@@ -1270,18 +1322,24 @@ class CompetitorService:
                              (featured, item_id))
             return self._item_response(conn, item_id)
 
-    def get_buyer(self) -> dict:
+    def get_buyer(self, *, skip_disabled_browser: bool = False) -> dict:
         """Read the dedicated buyer binding and latest local coverage (no platform I/O)."""
         with read_connection(self.db_path, row_factory=sqlite3.Row) as conn:
             conn.execute("BEGIN")
             binding, fingerprint = _buyer_binding_view(conn)
             coverage = (_coverage_view(conn, fingerprint)
                         if binding["status"] != "unconfigured" else None)
-        return {
+        payload = {
             "binding": binding,
             "coverage": coverage,
-            "buyer_browser": _buyer_browser_status(self.db_path),
         }
+        if skip_disabled_browser:
+            status = _buyer_browser_status(self.db_path, skip_if_disabled=True)
+            if status:
+                payload["buyer_browser"] = status
+        else:
+            payload["buyer_browser"] = _buyer_browser_status(self.db_path)
+        return payload
 
     def buyer_status(self) -> dict:
         """Local, lightweight status for the connection indicator. No browser I/O."""
@@ -2276,8 +2334,11 @@ def save_config(db_path: Path | str, body: object, *,
 
 
 def get_buyer(db_path: Path | str, *,
-              service: CompetitorService | None = None) -> dict:
-    return (service or _default_service(db_path)).get_buyer()
+              service: CompetitorService | None = None,
+              skip_disabled_browser: bool = False) -> dict:
+    return (service or _default_service(db_path)).get_buyer(
+        skip_disabled_browser=skip_disabled_browser,
+    )
 
 
 def save_buyer(db_path: Path | str, body: object, *,

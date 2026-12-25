@@ -29,13 +29,17 @@ VBS_NAME = "MiaoAssistant.vbs"
 SLEEP_POLICY_CACHE_TTL = 10.0
 
 _SLEEP_POLICY_CACHE_LOCK = threading.Lock()
+_SLEEP_POLICY_COND = threading.Condition(_SLEEP_POLICY_CACHE_LOCK)
 _sleep_policy_cache: tuple[float, dict[str, Any]] | None = None
+_SLEEP_POLICY_GEN = 0
+_sleep_policy_inflight = False
 
 
 def invalidate_sleep_policy_cache() -> None:
     """Clear the cached sleep policy snapshot so the next probe reads live settings."""
-    global _sleep_policy_cache
-    with _SLEEP_POLICY_CACHE_LOCK:
+    global _sleep_policy_cache, _SLEEP_POLICY_GEN
+    with _SLEEP_POLICY_COND:
+        _SLEEP_POLICY_GEN += 1
         _sleep_policy_cache = None
 
 
@@ -458,17 +462,34 @@ def inspect_sleep_policy(*, max_age: float = 0.0) -> dict[str, Any]:
     ``max_age=0`` (the default) always probes live so callers that need exact
     values keep the previous behavior.
     """
-    global _sleep_policy_cache
-    if max_age > 0:
-        now = time.monotonic()
-        with _SLEEP_POLICY_CACHE_LOCK:
+    global _sleep_policy_cache, _sleep_policy_inflight
+    if max_age <= 0:
+        return _inspect_sleep_policy_uncached()
+    while True:
+        with _SLEEP_POLICY_COND:
             entry = _sleep_policy_cache
-            if entry is not None and (now - entry[0]) <= max_age:
+            if entry is not None and (time.monotonic() - entry[0]) <= max_age:
                 return copy.deepcopy(entry[1])
-    result = _inspect_sleep_policy_uncached()
-    if max_age > 0:
-        with _SLEEP_POLICY_CACHE_LOCK:
+            if _sleep_policy_inflight:
+                _SLEEP_POLICY_COND.wait()
+                continue
+            _sleep_policy_inflight = True
+            start_gen = _SLEEP_POLICY_GEN
+            break
+    result: dict[str, Any] | None = None
+    error: BaseException | None = None
+    try:
+        result = _inspect_sleep_policy_uncached()
+    except BaseException as exc:  # noqa: BLE001 - re-raised below after releasing waiters
+        error = exc
+    with _SLEEP_POLICY_COND:
+        if error is None and result is not None and _SLEEP_POLICY_GEN == start_gen:
             _sleep_policy_cache = (time.monotonic(), copy.deepcopy(result))
+        _sleep_policy_inflight = False
+        _SLEEP_POLICY_COND.notify_all()
+    if error is not None:
+        raise error
+    assert result is not None
     return result
 
 
@@ -479,10 +500,11 @@ def _apply_windows_power_plan(standby_min: int, hibernate_min: int) -> tuple[boo
             kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
         subprocess.run(["powercfg", "/change", "standby-timeout-ac", str(max(0, int(standby_min)))], **kwargs)
         subprocess.run(["powercfg", "/change", "hibernate-timeout-ac", str(max(0, int(hibernate_min)))], **kwargs)
-        invalidate_sleep_policy_cache()
         return True, None
     except Exception as exc:
         return False, f"修改 Windows 电源计划失败：{exc}"
+    finally:
+        invalidate_sleep_policy_cache()
 
 
 def set_keep_awake_mode(mode: str, data_dir: Path = DATA_DIR) -> dict[str, Any]:
@@ -494,62 +516,65 @@ def set_keep_awake_mode(mode: str, data_dir: Path = DATA_DIR) -> dict[str, Any]:
     if mode in ("power_plan", "both") and plat != "windows":
         return {"ok": False, "error": "方案 B / C 需要修改 Windows 电源计划，当前系统请选择方案 A（进程级保活）"}
 
-    settings = load_system_settings(data_dir)
-    prev_mode = settings.get("keep_awake_mode", "off")
-    saved_plan = settings.get("saved_power_plan")
-    warnings: list[str] = []
+    try:
+        settings = load_system_settings(data_dir)
+        prev_mode = settings.get("keep_awake_mode", "off")
+        saved_plan = settings.get("saved_power_plan")
+        warnings: list[str] = []
 
-    # 1. Handle process-level keep-awake (A or C)
-    if mode in ("process", "both"):
-        ok, err = _KEEP_AWAKE_MGR.start()
-        if not ok:
-            return {"ok": False, "error": f"启动进程级保活失败：{err}"}
-    else:
-        _KEEP_AWAKE_MGR.stop()
+        # 1. Handle process-level keep-awake (A or C)
+        if mode in ("process", "both"):
+            ok, err = _KEEP_AWAKE_MGR.start()
+            if not ok:
+                return {"ok": False, "error": f"启动进程级保活失败：{err}"}
+        else:
+            _KEEP_AWAKE_MGR.stop()
 
-    # 2. Handle Windows power-plan keep-awake (B or C)
-    if mode in ("power_plan", "both"):
-        if saved_plan is None:
-            policy = inspect_sleep_policy()
-            saved_plan = {
-                "standby_ac_minutes": policy["standby_ac_minutes"] if policy["standby_ac_minutes"] is not None else 30,
-                "hibernate_ac_minutes": policy["hibernate_ac_minutes"] if policy["hibernate_ac_minutes"] is not None else 0,
-            }
-        ok, err = _apply_windows_power_plan(0, 0)
-        if not ok:
-            if mode == "both":
-                # Keep process-level running? Better rollback to previous cleanly
-                if prev_mode not in ("process", "both"):
-                    _KEEP_AWAKE_MGR.stop()
-            return {"ok": False, "error": err}
-    else:
-        # Leaving B/C -> restore saved Windows power plan if we modified it
-        if saved_plan is not None and plat == "windows":
-            ok, err = _apply_windows_power_plan(
-                int(saved_plan.get("standby_ac_minutes", 30)),
-                int(saved_plan.get("hibernate_ac_minutes", 0)),
-            )
-            if not ok and err:
-                warnings.append(f"恢复原系统电源计划时出现提示：{err}")
-            saved_plan = None
+        # 2. Handle Windows power-plan keep-awake (B or C)
+        if mode in ("power_plan", "both"):
+            if saved_plan is None:
+                policy = inspect_sleep_policy()
+                saved_plan = {
+                    "standby_ac_minutes": policy["standby_ac_minutes"] if policy["standby_ac_minutes"] is not None else 30,
+                    "hibernate_ac_minutes": policy["hibernate_ac_minutes"] if policy["hibernate_ac_minutes"] is not None else 0,
+                }
+            ok, err = _apply_windows_power_plan(0, 0)
+            if not ok:
+                if mode == "both":
+                    # Keep process-level running? Better rollback to previous cleanly
+                    if prev_mode not in ("process", "both"):
+                        _KEEP_AWAKE_MGR.stop()
+                return {"ok": False, "error": err}
+        else:
+            # Leaving B/C -> restore saved Windows power plan if we modified it
+            if saved_plan is not None and plat == "windows":
+                ok, err = _apply_windows_power_plan(
+                    int(saved_plan.get("standby_ac_minutes", 30)),
+                    int(saved_plan.get("hibernate_ac_minutes", 0)),
+                )
+                if not ok and err:
+                    warnings.append(f"恢复原系统电源计划时出现提示：{err}")
+                saved_plan = None
 
-    settings["keep_awake_mode"] = mode
-    settings["saved_power_plan"] = saved_plan
-    save_system_settings(settings, data_dir)
-    invalidate_sleep_policy_cache()
+        settings["keep_awake_mode"] = mode
+        settings["saved_power_plan"] = saved_plan
+        save_system_settings(settings, data_dir)
+        invalidate_sleep_policy_cache()
 
-    mode_labels = {
-        "off": "已关闭系统保活并恢复原设置",
-        "process": "已启用【方案 A · 进程级保活】（允许熄屏省电，不改系统电源计划）",
-        "power_plan": "已启用【方案 B · 插电不休眠】（已记录原电源设置，关闭时可自动恢复）",
-        "both": "已启用【方案 C · 双保险保活】（进程级保活 + 插电不休眠同时生效）",
-    }
-    return {
-        "ok": True,
-        "message": mode_labels[mode],
-        "warnings": warnings,
-        "status": get_system_status(data_dir=data_dir),
-    }
+        mode_labels = {
+            "off": "已关闭系统保活并恢复原设置",
+            "process": "已启用【方案 A · 进程级保活】（允许熄屏省电，不改系统电源计划）",
+            "power_plan": "已启用【方案 B · 插电不休眠】（已记录原电源设置，关闭时可自动恢复）",
+            "both": "已启用【方案 C · 双保险保活】（进程级保活 + 插电不休眠同时生效）",
+        }
+        return {
+            "ok": True,
+            "message": mode_labels[mode],
+            "warnings": warnings,
+            "status": get_system_status(data_dir=data_dir),
+        }
+    finally:
+        invalidate_sleep_policy_cache()
 
 
 def restore_keep_awake_on_startup(data_dir: Path = DATA_DIR) -> None:
