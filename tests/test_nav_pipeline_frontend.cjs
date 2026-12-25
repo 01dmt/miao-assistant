@@ -288,6 +288,7 @@ function createApp({
     "renderWatchedAds", "renderAuth", "refreshAuthConnections", "postJson", "loadMeta",
     "invalidateApiCache", "renderWatchedReviews", "renderSyncCenter", "renderReviewAssets",
     "renderWatchedTitle", "renderWatchedSku", "renderWatchedSupplements",
+    "competitorBuyerState", "shopBrowserState",
   ].join(", ");
   vm.runInContext(source.replace(entry, `  globalThis.qa = { ${exportsList} };\n})();`), context);
   const drain = async () => {
@@ -715,4 +716,161 @@ test("nav pipeline sources keep abort, cache and timeout wiring", () => {
   assert.match(competitorsSource, /requestJson\(method, path, body, options = \{\}\)/);
   assert.match(competitorsSource, /请求超时，请稍后重试/);
   assert.match(taskStoreSource, /timerId = setTimeout\(\(\) => \{/);
+});
+
+function pendingBrowserFixture(role) {
+  return {
+    role,
+    pending: true,
+    supported: null,
+    config: { enabled: false, idle_release: true, idle_minutes: 10, bind_instance: "" },
+    extension_installed: false,
+    extension_enabled: false,
+    extension_auto_loaded: false,
+    cft: null,
+    detected_instance_id: "",
+    effective_binding: "",
+    running: false,
+    visible: false,
+    last_error: "",
+  };
+}
+
+function settledBuyerBrowserFixture() {
+  return {
+    ...pendingBrowserFixture("buyer"),
+    pending: false,
+    supported: true,
+    extension_installed: true,
+    extension_enabled: true,
+  };
+}
+
+function settledShopBrowserFixture() {
+  return {
+    ...pendingBrowserFixture("shop"),
+    pending: false,
+    supported: true,
+    config: { enabled: true, idle_release: true, idle_minutes: 10, bind_instance: "" },
+    extension_installed: true,
+    extension_enabled: true,
+    extension_auto_loaded: true,
+    cft: {
+      installed: true, version: "131.0.6778.85", installing: false,
+      stage: "done", percent: 100, downloaded_mb: 152, total_mb: 152, error: "",
+    },
+  };
+}
+
+function pendingBrowserAuthFixtures() {
+  return {
+    "/api/auth/config": {
+      current_platform: "macos",
+      profiles: { macos: { mode: "extension" }, windows: { mode: "extension" } },
+      platforms_meta: { macos: { name: "macOS" }, windows: { name: "Windows" } },
+      connections: {},
+      last_check: {},
+      managed_browser: {},
+      builtin_browser: {},
+    },
+    "/api/auth/competitor-buyer": {
+      binding: { instance_id: "", label: "", status: "unconfigured", verified_at: null, last_error: null },
+      coverage: null,
+    },
+  };
+}
+
+test("pending browser probe renders unknown state and retries until settled", async () => {
+  const statusCalls = { buyer: 0, shop: 0 };
+  const ui = createApp({
+    fixtures: baseFixtures(pendingBrowserAuthFixtures()),
+    fetchOverride: ({ endpoint, url }) => {
+      if (endpoint !== "/api/browser/status") return null;
+      const role = new URL(url, "http://localhost").searchParams.get("role");
+      statusCalls[role] += 1;
+      if (statusCalls[role] >= 3) {
+        return jsonResponse(role === "buyer" ? settledBuyerBrowserFixture() : settledShopBrowserFixture());
+      }
+      return jsonResponse(pendingBrowserFixture(role));
+    },
+  });
+  ui.state.tab = "auth";
+  ui.state.shop = "测试店铺";
+  await ui.renderAuth();
+
+  assert.equal(statusCalls.buyer, 1);
+  assert.equal(statusCalls.shop, 1);
+  assert.equal(ui.competitorBuyerState.buyerBrowser.pending, true);
+  assert.equal(ui.competitorBuyerState.buyerBrowser.supported, null);
+  assert.equal(ui.shopBrowserState.pending, true);
+  assert.equal(ui.shopBrowserState.supported, null);
+  let html = ui.html();
+  assert.match(html, /data-cb-browser-pending/);
+  assert.match(html, /data-shop-browser-pending/);
+  assert.match(html, /正在检测浏览器状态\.\.\./);
+  assert.doesNotMatch(html, /未启用无感后台|data-shop-cft-ready/);
+  assert.ok(ui.node("viewRoot").querySelector("#competitorBuyerCard"));
+  assert.equal(ui.pendingTimers.filter((timer) => timer.ms === 500).length, 1, "pending probe schedules a short retry");
+
+  await ui.flushNextTimer(500);
+  assert.equal(statusCalls.buyer, 2);
+  assert.equal(statusCalls.shop, 2);
+  assert.equal(ui.competitorBuyerState.buyerBrowser.pending, true);
+  assert.match(ui.html(), /data-cb-browser-pending/);
+  assert.equal(ui.pendingTimers.filter((timer) => timer.ms === 500).length, 1, "still pending schedules another retry");
+
+  await ui.flushNextTimer(500);
+  assert.equal(statusCalls.buyer, 3);
+  assert.equal(statusCalls.shop, 3);
+  assert.equal(ui.competitorBuyerState.buyerBrowser.pending, false);
+  assert.equal(ui.competitorBuyerState.buyerBrowser.supported, true);
+  assert.equal(ui.shopBrowserState.pending, false);
+  assert.equal(ui.shopBrowserState.supported, true);
+  const cardHtml = ui.node("viewRoot").querySelector("#competitorBuyerCard")?.innerHTML || "";
+  assert.doesNotMatch(cardHtml, /data-cb-browser-pending|正在检测浏览器状态/);
+  assert.match(cardHtml, /data-cb-browser-status>未启用无感后台（需手动保持独立 Chrome 开启）</);
+  assert.match(cardHtml, /data-buyer-browser-action="login"[^>]*>打开买家登录\/配置窗/);
+  const shopHtml = ui.node("viewRoot").querySelector("#shopBrowserMount")?.innerHTML || "";
+  assert.doesNotMatch(shopHtml, /data-shop-browser-pending|正在检测浏览器状态/);
+  assert.match(shopHtml, /data-shop-cft-ready>已内置自动加载取数桥</);
+  assert.match(shopHtml, /data-shop-browser-action="login"[^>]*>打开店铺登录窗/);
+  assert.equal(ui.pendingTimers.filter((timer) => timer.ms === 500).length, 0, "settled probe stops retrying");
+});
+
+test("pending browser probe polling is bounded and clears on leaving auth", async () => {
+  const statusCalls = [];
+  const ui = createApp({
+    fixtures: baseFixtures(pendingBrowserAuthFixtures()),
+    fetchOverride: ({ endpoint, url }) => {
+      if (endpoint !== "/api/browser/status") return null;
+      statusCalls.push(url);
+      const role = new URL(url, "http://localhost").searchParams.get("role");
+      return jsonResponse(pendingBrowserFixture(role));
+    },
+  });
+  ui.state.tab = "auth";
+  ui.state.shop = "测试店铺";
+  await ui.renderAuth();
+  assert.equal(statusCalls.length, 2);
+  assert.equal(ui.pendingTimers.filter((timer) => timer.ms === 500).length, 1);
+
+  for (let i = 0; i < 6; i += 1) {
+    assert.equal(ui.pendingTimers.filter((timer) => timer.ms === 500).length, 1, `retry ${i + 1} scheduled`);
+    await ui.flushNextTimer(500);
+  }
+  assert.equal(statusCalls.length, 2 + 6 * 2);
+  assert.equal(ui.pendingTimers.filter((timer) => timer.ms === 500).length, 0, "retries stop after the bound");
+  assert.match(ui.html(), /data-cb-browser-pending/);
+  assert.match(ui.html(), /data-shop-browser-pending/);
+  assert.equal(ui.competitorBuyerState.buyerBrowser.pending, true);
+  assert.equal(ui.shopBrowserState.pending, true);
+
+  // Re-render auth to arm the poll again, then leave the tab: the timer is cleared immediately.
+  await ui.renderAuth();
+  assert.equal(ui.pendingTimers.filter((timer) => timer.ms === 500).length, 1);
+  ui.state.tab = "watched";
+  const leaving = ui.renderActiveTab();
+  assert.equal(ui.pendingTimers.filter((timer) => timer.ms === 500).length, 0, "leaving auth clears pending polling");
+  await leaving;
+  assert.doesNotMatch(ui.html(), /data-cb-browser-pending|data-shop-browser-pending/);
 });
