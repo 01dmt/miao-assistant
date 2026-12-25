@@ -216,6 +216,12 @@
     settings: "系统设置 · 自启、更新与控制",
   };
 
+  // Tab render lifecycle: a single live render context drives request aborting,
+  // stale-write guards and SWR cache lookups for renderActiveTab().
+  let tabRenderSeq = 0;
+  let currentRenderContext = null;
+  let lastApiCacheShop = null;
+
   const $ = (id) => document.getElementById(id);
   const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   const isNum = (v) => v !== null && v !== undefined && v !== "" && Number.isFinite(Number(v));
@@ -573,20 +579,318 @@
     return data;
   }
 
-  async function api(path, params = {}) {
+  // -------------------------------------------------------------------------
+  // API read cache / in-flight dedup / timeout / abort support.
+  // Kept inside the parseApiResponse..submitTask slice so the standalone
+  // queue-fetch tests can still evaluate the helpers in a minimal vm context.
+  // -------------------------------------------------------------------------
+  const API_DEFAULT_TIMEOUT_MS = 15000;
+  const API_CACHE_LIMIT = 240;
+  const API_CACHE_TTL_20S = ["/api/watched", "/api/auth/sources", "/api/meta"];
+  const API_CACHE_TTL_30S = [
+    "/api/hourly", "/api/watched_daily", "/api/watched_campaigns", "/api/sku", "/api/title",
+    "/api/supplements", "/api/reviews", "/api/review_assets", "/api/ab_tests", "/api/jobs",
+    "/api/sync/status", "/api/auth/config", "/api/notify/config", "/api/ai/config",
+    "/api/system/status", "/api/overview", "/api/products", "/api/campaigns",
+  ];
+  let apiCacheEpoch = 0;
+  let apiCacheHitObserver = null;
+  let apiCacheRevalidateObserver = null;
+  let apiRenderContextProvider = null;
+  const apiCache = new Map();
+  const apiInFlight = new Map();
+
+  function apiCacheTtlFor(path) {
+    const p = String(path || "");
+    if (!p || p.startsWith("/api/tasks/") || p === "/api/auth/status" || p === "/api/update/status") return 0;
+    for (const base of API_CACHE_TTL_20S) {
+      if (p === base || p.startsWith(base + "/")) return 20000;
+    }
+    for (const base of API_CACHE_TTL_30S) {
+      if (p === base || p.startsWith(base + "/")) return 30000;
+    }
+    return 0;
+  }
+
+  function buildApiUrl(path, params = {}) {
     const usp = new URLSearchParams();
-    Object.entries(params).forEach(([k, v]) => { if (v !== undefined && v !== null && v !== "") usp.set(k, v); });
-    const res = await fetch(usp.toString() ? `${path}?${usp}` : path);
-    return parseApiResponse(res);
+    Object.entries(params || {})
+      .filter(([, v]) => v !== undefined && v !== null && v !== "")
+      .sort(([a], [b]) => String(a).localeCompare(String(b)))
+      .forEach(([k, v]) => usp.set(k, v));
+    const query = usp.toString();
+    return query ? `${path}?${query}` : path;
+  }
+
+  function invalidateApiCache(prefixOrAll) {
+    apiCacheEpoch += 1;
+    if (!prefixOrAll) {
+      apiCache.clear();
+      return;
+    }
+    const prefix = String(prefixOrAll);
+    for (const key of Array.from(apiCache.keys())) {
+      if (key === prefix || key.startsWith(prefix + "?") || key.startsWith(prefix + "/")) {
+        apiCache.delete(key);
+      }
+    }
+  }
+
+  function apiCacheSet(url, data) {
+    apiCache.set(url, { data, ts: Date.now() });
+    while (apiCache.size > API_CACHE_LIMIT) {
+      const oldest = apiCache.keys().next().value;
+      apiCache.delete(oldest);
+    }
+  }
+
+  function apiCacheGetFresh(url, path) {
+    const ttl = apiCacheTtlFor(path);
+    if (ttl <= 0) return null;
+    const entry = apiCache.get(url);
+    if (!entry) return null;
+    if (Date.now() - entry.ts > ttl) return null;
+    return entry;
+  }
+
+  function apiCacheHasFresh(path, params = {}) {
+    const ttl = apiCacheTtlFor(path);
+    if (ttl <= 0) return false;
+    const entry = apiCache.get(buildApiUrl(path, params));
+    return Boolean(entry && Date.now() - entry.ts <= ttl);
+  }
+
+  function apiTimeoutError(timeoutMs) {
+    const err = new Error(`请求超时（${Math.round(Number(timeoutMs || API_DEFAULT_TIMEOUT_MS) / 1000)} 秒）`);
+    err.name = "TimeoutError";
+    err.code = "timeout";
+    return err;
+  }
+
+  function apiAbortError() {
+    try {
+      if (typeof DOMException === "function") {
+        return new DOMException("The operation was aborted.", "AbortError");
+      }
+    } catch (_) {}
+    const err = new Error("The operation was aborted.");
+    err.name = "AbortError";
+    return err;
+  }
+
+  function apiJsonSame(a, b) {
+    try {
+      return JSON.stringify(a) === JSON.stringify(b);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function clearApiTimer(entry) {
+    if (entry && entry.timer !== null && entry.timer !== undefined && typeof clearTimeout === "function") {
+      try { clearTimeout(entry.timer); } catch (_) {}
+    }
+    if (entry) entry.timer = null;
+  }
+
+  function attachApiWaiter(entry, signal) {
+    if (signal?.aborted) return Promise.reject(apiAbortError());
+    return new Promise((resolve, reject) => {
+      const waiter = { signal: signal || null, onAbort: null };
+      const cleanup = () => {
+        entry.waiters.delete(waiter);
+        if (waiter.signal && waiter.onAbort) {
+          try { waiter.signal.removeEventListener("abort", waiter.onAbort); } catch (_) {}
+        }
+      };
+      waiter.resolve = (value) => { cleanup(); resolve(value); };
+      waiter.reject = (err) => { cleanup(); reject(err); };
+      if (signal && typeof signal.addEventListener === "function") {
+        waiter.onAbort = () => {
+          cleanup();
+          reject(apiAbortError());
+          if (entry.waiters.size === 0) {
+            entry.abandoned = true;
+            if (apiInFlight.get(entry.key) === entry) apiInFlight.delete(entry.key);
+            if (entry.controller) {
+              try { entry.controller.abort(); } catch (_) {}
+            }
+            clearApiTimer(entry);
+          }
+        };
+        try { signal.addEventListener("abort", waiter.onAbort, { once: true }); } catch (_) {}
+      }
+      entry.waiters.add(waiter);
+      entry.promise.then(
+        (value) => {
+          for (const w of Array.from(entry.waiters)) w.resolve(value);
+        },
+        (err) => {
+          for (const w of Array.from(entry.waiters)) w.reject(err);
+        },
+      );
+    });
+  }
+
+  async function api(path, params = {}, options = {}) {
+    const opts = options && typeof options === "object" ? options : {};
+    const renderCtx = typeof apiRenderContextProvider === "function" ? apiRenderContextProvider() : null;
+    const url = buildApiUrl(path, params);
+    const ttl = apiCacheTtlFor(path);
+    const revalidate = opts.revalidate === true;
+    const force = opts.force !== undefined ? Boolean(opts.force) : Boolean(renderCtx?.force);
+    const cacheAllowed = opts.cache !== false;
+    const signal = opts.signal || renderCtx?.signal || null;
+    const timeoutMs = Number.isFinite(Number(opts.timeoutMs)) && Number(opts.timeoutMs) > 0
+      ? Number(opts.timeoutMs) : API_DEFAULT_TIMEOUT_MS;
+
+    if (signal?.aborted) throw apiAbortError();
+
+    // Read cache is used by tab renders (renderActiveTab) only, so direct
+    // calls from handlers/polling always observe fresh server state.
+    if (!revalidate && cacheAllowed && !force && renderCtx && ttl > 0) {
+      const cached = apiCacheGetFresh(url, path);
+      if (cached) {
+        if (typeof apiCacheHitObserver === "function") {
+          try { apiCacheHitObserver(url, cached); } catch (_) {}
+        }
+        return cached.data;
+      }
+    }
+
+    const key = revalidate ? `revalidate:${url}` : url;
+    const existing = apiInFlight.get(key);
+    if (existing) return attachApiWaiter(existing, signal);
+
+    const previous = revalidate ? apiCache.get(url) || null : null;
+    const entry = {
+      key,
+      url,
+      path,
+      params: params || {},
+      ttl,
+      cacheAllowed,
+      revalidate,
+      previous,
+      epoch: apiCacheEpoch,
+      waiters: new Set(),
+      controller: null,
+      timer: null,
+      settled: false,
+      abandoned: false,
+      promise: null,
+    };
+    if (typeof AbortController === "function") {
+      try { entry.controller = new AbortController(); } catch (_) { entry.controller = null; }
+    }
+    apiInFlight.set(key, entry);
+
+    let fetchPromise;
+    try {
+      if (entry.controller) {
+        fetchPromise = fetch(url, { signal: entry.controller.signal }).then(parseApiResponse);
+      } else {
+        fetchPromise = fetch(url).then(parseApiResponse);
+      }
+    } catch (err) {
+      fetchPromise = Promise.reject(err);
+    }
+    fetchPromise.catch(() => {});
+
+    let timeoutPromise = null;
+    if (typeof setTimeout === "function" && entry.controller) {
+      timeoutPromise = new Promise((_, reject) => {
+        entry.timer = setTimeout(() => {
+          entry.timer = null;
+          if (entry.settled) return;
+          try { entry.controller?.abort(); } catch (_) {}
+          if (apiInFlight.get(key) === entry) apiInFlight.delete(key);
+          reject(apiTimeoutError(timeoutMs));
+        }, timeoutMs);
+      });
+    }
+    entry.promise = timeoutPromise ? Promise.race([fetchPromise, timeoutPromise]) : fetchPromise;
+    entry.promise.then(
+      (data) => {
+        entry.settled = true;
+        clearApiTimer(entry);
+        if (apiInFlight.get(key) === entry) apiInFlight.delete(key);
+        const epochOk = entry.epoch === apiCacheEpoch;
+        if (!entry.abandoned && epochOk) {
+          if (ttl > 0 && entry.cacheAllowed) {
+            apiCacheSet(url, data);
+            // The server fills in the effective date on first load; alias the
+            // response under the dated URL so the next tab switch hits cache.
+            if (!entry.revalidate && !entry.params.date && data && typeof data === "object") {
+              if (path === "/api/hourly" && data.report_date) {
+                apiCacheSet(buildApiUrl(path, { ...entry.params, date: data.report_date }), data);
+              } else if (path === "/api/watched_campaigns" && data.hourly_date) {
+                apiCacheSet(buildApiUrl(path, { ...entry.params, date: data.hourly_date }), data);
+              }
+            }
+          }
+          if (entry.revalidate && typeof apiCacheRevalidateObserver === "function") {
+            let changed = true;
+            try { changed = !entry.previous || !apiJsonSame(entry.previous.data, data); } catch (_) { changed = true; }
+            try { apiCacheRevalidateObserver(url, changed); } catch (_) {}
+          }
+        } else if (entry.revalidate && typeof apiCacheRevalidateObserver === "function") {
+          try { apiCacheRevalidateObserver(url, false); } catch (_) {}
+        }
+        for (const w of Array.from(entry.waiters)) w.resolve(data);
+      },
+      (err) => {
+        entry.settled = true;
+        clearApiTimer(entry);
+        if (apiInFlight.get(key) === entry) apiInFlight.delete(key);
+        for (const w of Array.from(entry.waiters)) w.reject(err);
+      },
+    );
+    return attachApiWaiter(entry, signal);
   }
 
   async function postJson(path, body, headers = {}) {
-    const res = await fetch(path, {
+    const timeoutMs = API_DEFAULT_TIMEOUT_MS;
+    const init = {
       method: "POST",
       headers: { "Content-Type": "application/json", ...headers },
       body: JSON.stringify(body),
-    });
-    return parseApiResponse(res);
+    };
+    let controller = null;
+    if (typeof AbortController === "function") {
+      try {
+        controller = new AbortController();
+        init.signal = controller.signal;
+      } catch (_) {
+        controller = null;
+      }
+    }
+    if (!controller) {
+      try {
+        return parseApiResponse(await fetch(path, init));
+      } finally {
+        invalidateApiCache();
+      }
+    }
+    let timerId = null;
+    try {
+      const run = async () => parseApiResponse(await fetch(path, init));
+      if (typeof setTimeout !== "function") return await run();
+      const timeoutPromise = new Promise((_, reject) => {
+        timerId = setTimeout(() => {
+          try { controller?.abort(); } catch (_) {}
+          reject(apiTimeoutError(timeoutMs));
+        }, timeoutMs);
+      });
+      const runPromise = run();
+      runPromise.catch(() => {});
+      return await Promise.race([runPromise, timeoutPromise]);
+    } finally {
+      if (timerId !== null && typeof clearTimeout === "function") {
+        try { clearTimeout(timerId); } catch (_) {}
+      }
+      invalidateApiCache();
+    }
   }
 
   const taskSubmissions = new Map();
@@ -629,6 +933,21 @@
     }
     return result;
   }
+
+  apiRenderContextProvider = () => {
+    const ctx = currentRenderContext;
+    if (!ctx || !ctx.live) return null;
+    if (ctx.seq !== tabRenderSeq) return null;
+    if (ctx.signal?.aborted) return null;
+    if (ctx.tab !== state.tab) return null;
+    return { signal: ctx.signal, force: Boolean(ctx.force) };
+  };
+  apiCacheHitObserver = (url) => {
+    const ctx = currentRenderContext;
+    if (!ctx || !ctx.live || ctx.seq !== tabRenderSeq) return;
+    if (ctx.signal?.aborted || ctx.tab !== state.tab) return;
+    if (ctx.cachedUrls) ctx.cachedUrls.add(url);
+  };
 
   function renderDonutChart(slices, total) {
     const showShares = total > 0 && !slices.some((slice) => slice.value < 0);
@@ -1188,22 +1507,37 @@
   }
 
   async function renderWatchedTitle() {
-    const [watchData] = await Promise.all([
-      api("/api/watched", { shop: state.shop }),
+    const guard = captureTabRenderGuard();
+    const win = _resolveTitleWindow();
+    const knownFocus = String(state.hourlyFocusItemId || "");
+    const preAiKey = knownFocus ? `${state.shop || ""}:${knownFocus}:${win.start}_${win.end}` : "";
+    const needPreAi = Boolean(knownFocus) && state.titleAiReportKey !== preAiKey;
+    const [watchData, preTitleData, preAiInfo] = await Promise.all([
+      api("/api/watched", { shop: state.shop, include_candidates: "0" }),
+      knownFocus ? api("/api/title", {
+        shop: state.shop, item_id: knownFocus, start: win.start, end: win.end,
+      }).catch(() => null) : Promise.resolve(null),
+      needPreAi ? api("/api/title/ai_report", {
+        shop: state.shop, item_id: knownFocus, start: win.start, end: win.end,
+      }).catch(() => null) : Promise.resolve(null),
       fetchShopSources(),
     ]);
+    if (!guard.isCurrent()) return;
     const watchedList = watchData.items || [];
     if (!state.hourlyFocusItemId || !watchedList.some((w) => w.item_id === state.hourlyFocusItemId)) {
       state.hourlyFocusItemId = watchedList.length ? watchedList[0].item_id : "";
     }
     const activeItem = watchedList.find((w) => w.item_id === state.hourlyFocusItemId) || null;
-    const win = _resolveTitleWindow();
-    let data = await api("/api/title", {
-      shop: state.shop,
-      item_id: state.hourlyFocusItemId,
-      start: win.start,
-      end: win.end,
-    });
+    let data = preTitleData;
+    if (!data || String(state.hourlyFocusItemId || "") !== knownFocus) {
+      data = await api("/api/title", {
+        shop: state.shop,
+        item_id: state.hourlyFocusItemId,
+        start: win.start,
+        end: win.end,
+      });
+      if (!guard.isCurrent()) return;
+    }
 
     if (activeItem && data.has_data) {
       const legacyRoots = readLegacyTitleExtraRoots();
@@ -1231,6 +1565,7 @@
               start: win.start,
               end: win.end,
             });
+            if (!guard.isCurrent()) return;
           }
           localStorage.removeItem(LEGACY_TITLE_EXTRA_ROOTS_KEY);
         } catch {
@@ -1248,12 +1583,16 @@
       state.titleAiShowPayload = false;
       state.titleAiPayloadPreview = null;
       try {
-        const aiInfo = await api("/api/title/ai_report", {
-          shop: data.shop || state.shop,
-          item_id: activeItem.item_id,
-          start: win.start,
-          end: win.end,
-        });
+        const aiInfo = (needPreAi && preAiKey === aiReportKey)
+          ? preAiInfo
+          : await api("/api/title/ai_report", {
+              shop: data.shop || state.shop,
+              item_id: activeItem.item_id,
+              start: win.start,
+              end: win.end,
+            });
+        if (!guard.isCurrent()) return;
+        if (!aiInfo) throw new Error("empty");
         state.titleAiReady = Boolean(aiInfo.ai_ready);
         state.titleAiModelHint = aiInfo.effective_model || "";
         state.titleAiReport = aiInfo.has_report ? aiInfo.report : null;
@@ -1261,6 +1600,7 @@
         // Ignore report cache lookup errors so main title view always renders
       }
     }
+    if (!guard.isCurrent()) return;
     const aiReport = state.titleAiReport;
     const historyRecords = data.history_records || [];
     const latestHistory = historyRecords[0] || null;
@@ -2166,23 +2506,33 @@
   }
 
   async function renderWatchedSku() {
-    const [watchData] = await Promise.all([
-      api("/api/watched", { shop: state.shop }),
+    const guard = captureTabRenderGuard();
+    const win = _resolveSkuWindow();
+    const knownFocus = String(state.hourlyFocusItemId || "");
+    const [watchData, preSkuData] = await Promise.all([
+      api("/api/watched", { shop: state.shop, include_candidates: "0" }),
+      knownFocus ? api("/api/sku", {
+        shop: state.shop, item_id: knownFocus, mode: win.mode, start: win.start, end: win.end,
+      }).catch(() => null) : Promise.resolve(null),
       fetchShopSources(),
     ]);
+    if (!guard.isCurrent()) return;
     const watchedList = watchData.items || [];
     if (!state.hourlyFocusItemId || !watchedList.some((w) => w.item_id === state.hourlyFocusItemId)) {
       state.hourlyFocusItemId = watchedList.length ? watchedList[0].item_id : "";
     }
     const activeItem = watchedList.find((w) => w.item_id === state.hourlyFocusItemId) || null;
-    const win = _resolveSkuWindow();
-    const data = await api("/api/sku", {
-      shop: state.shop,
-      item_id: state.hourlyFocusItemId,
-      mode: win.mode,
-      start: win.start,
-      end: win.end,
-    });
+    let data = preSkuData;
+    if (!data || String(state.hourlyFocusItemId || "") !== knownFocus) {
+      data = await api("/api/sku", {
+        shop: state.shop,
+        item_id: state.hourlyFocusItemId,
+        mode: win.mode,
+        start: win.start,
+        end: win.end,
+      });
+      if (!guard.isCurrent()) return;
+    }
 
     const isLive = win.mode === "live";
     const totals = data.totals || {};
@@ -2392,11 +2742,13 @@
   }
 
   async function renderWatchedDaily() {
+    const guard = captureTabRenderGuard();
     const [data, watchData] = await Promise.all([
       api("/api/watched_daily", { shop: state.shop }),
-      api("/api/watched", { shop: state.shop }),
+      api("/api/watched", { shop: state.shop, include_candidates: "0" }),
       fetchShopSources(),
     ]);
+    if (!guard.isCurrent()) return;
     const board = data.link_daily_board || [];
     const watchedList = watchData.items || [];
     const missingDates = data.missing_daily_dates || [];
@@ -5785,6 +6137,8 @@
   }
 
   function paintWatchedSupplements(items, watchedItems, shop = "", options = {}) {
+    if (options?.guard && !options.guard.isCurrent()) return;
+    if (activeRenderStale()) return;
     if (options?.captureLookup !== false) captureLookupDrafts();
     const list = Array.isArray(items) ? items : [];
     const watched = Array.isArray(watchedItems) ? watchedItems : [];
@@ -5922,6 +6276,7 @@
       </tr>`;
     }).join("");
 
+    if (options?.guard && !options.guard.isCurrent()) return;
     $("viewRoot").innerHTML = `
       <div id="supplementsView" class="supplement-page">
       <div class="supplement-page-head">
@@ -6211,6 +6566,7 @@
   }
 
   async function renderWatchedSupplements() {
+    const guard = captureTabRenderGuard();
     stopSupplementLookupTasks();
     state.supplementsLookupSeq = Number(state.supplementsLookupSeq || 0) + 1;
     state.supplementsLookupInput = "";
@@ -6221,25 +6577,42 @@
     const seq = state.supplementsLookupSeq;
     state.supplementsBatch = createSupplementBatch("", { seq });
     state.supplementsLookup = createSupplementLookupEntry("", "", { seq, status: "idle" });
-    const watchData = await api("/api/watched", { shop: state.shop }).catch(() => ({ items: [], candidates: [] }));
+    const knownShop = String(state.shop || "").trim();
+    let watchData;
+    let data;
+    let effectiveShop;
+    if (knownShop) {
+      [watchData, data] = await Promise.all([
+        api("/api/watched", { shop: state.shop }).catch(() => ({ items: [], candidates: [] })),
+        api("/api/supplements", { shop: knownShop }),
+      ]);
+      if (!guard.isCurrent()) return;
+      effectiveShop = knownShop;
+    } else {
+      watchData = await api("/api/watched", { shop: state.shop }).catch(() => ({ items: [], candidates: [] }));
+      if (!guard.isCurrent()) return;
+      effectiveShop = String(state.shop || watchData?.shop || "").trim();
+      data = await api("/api/supplements", { shop: effectiveShop });
+      if (!guard.isCurrent()) return;
+    }
     const watched = Array.isArray(watchData?.items) ? watchData.items : [];
     const candidates = Array.isArray(watchData?.candidates) ? watchData.candidates : [];
-    const effectiveShop = String(state.shop || watchData?.shop || "").trim();
-    const data = await api("/api/supplements", { shop: effectiveShop });
     const items = Array.isArray(data?.items) ? data.items : [];
     state.supplementsShop = effectiveShop;
     state.supplementsItems = items;
     state.supplementsWatched = watched;
     state.supplementsCandidates = candidates;
-    paintWatchedSupplements(items, watched, effectiveShop);
+    paintWatchedSupplements(items, watched, effectiveShop, { guard });
   }
 
   async function renderWatched() {
+    const guard = captureTabRenderGuard();
     const [data, watchData] = await Promise.all([
       api("/api/hourly", { shop: state.shop, date: state.hourlyDate, all_snapshots: state.hourlyAllSnapshots ? "1" : "0" }),
-      api("/api/watched", { shop: state.shop }),
+      api("/api/watched", { shop: state.shop, include_candidates: "0" }),
       fetchShopSources(),
     ]);
+    if (!guard.isCurrent()) return;
     state.hourlyDate = data.report_date || "";
     const board = data.link_hourly_board || [];
     const alerts = data.alerts || [];
@@ -6956,6 +7329,7 @@
   let syncRenderSeq = 0;
 
   async function renderSyncCenter() {
+    const guard = captureTabRenderGuard();
     const seq = ++syncRenderSeq;
     const shop = state.shop;
     const startTab = state.tab;
@@ -6965,7 +7339,7 @@
       api("/api/watched", { shop }),
       fetchShopSources(),
     ]);
-    if (seq !== syncRenderSeq || state.tab !== startTab || state.shop !== shop) return;
+    if (seq !== syncRenderSeq || state.tab !== startTab || state.shop !== shop || !guard.isCurrent()) return;
     const jobs = jobsData.jobs || [];
     const caps = jobsData.capabilities || [];
     const scheduler = jobsData.scheduler || {};
@@ -7105,6 +7479,7 @@
     const hourlyJobs = jobs.filter((j) => j.schedule_hourly);
     const manualJobs = jobs.filter((j) => !j.schedule_hourly);
 
+    if (!guard.isCurrent()) return;
     $("viewRoot").innerHTML = `
       <div class="card">
         <div class="card-header">
@@ -7371,7 +7746,9 @@
   }
 
   async function renderOverview() {
+    const guard = captureTabRenderGuard();
     const data = await api("/api/overview", { shop: state.shop, start: state.start, end: state.end });
+    if (!guard.isCurrent()) return;
     const s = data.summary || {}, p = data.previous_summary || {};
     const maxChan = Math.max(...(data.channels || []).map((c) => Number(c.spend) || 0), 1);
     $("viewRoot").innerHTML = `
@@ -7389,9 +7766,11 @@
   }
 
   async function renderAnalysis() {
+    const guard = captureTabRenderGuard();
     const isProd = state.analysisSub === "products";
     if (isProd) {
       const data = await api("/api/products", { shop: state.shop, start: state.start, end: state.end });
+      if (!guard.isCurrent()) return;
       $("viewRoot").innerHTML = `
         <div class="card">
           <div class="card-header">
@@ -7421,6 +7800,7 @@
       document.querySelectorAll("tr[data-item-id]").forEach((tr) => tr.addEventListener("click", () => openProductDrawer(tr.dataset.itemId, tr.dataset.itemTitle)));
     } else {
       const data = await api("/api/campaigns", { shop: state.shop, start: state.start, end: state.end });
+      if (!guard.isCurrent()) return;
       $("viewRoot").innerHTML = `
         <div class="card">
           <div class="card-header">
@@ -7452,6 +7832,7 @@
   }
 
   async function renderExplorer() {
+    const guard = captureTabRenderGuard();
     const datasets = state.meta?.datasets || [];
     if (!state.explorerDataset && datasets.length) {
       state.explorerDataset = (datasets.find((d) => d.row_count > 0) || datasets[0]).dataset;
@@ -7473,6 +7854,7 @@
     const ds = state.explorerDataset;
     const isHist = ds.includes("daily") || ds === "alimama.campaigns";
     const data = await api("/api/dataset", { dataset: ds, shop: state.shop, start: isHist ? state.start : "", end: isHist ? state.end : "", scope: state.explorerScope, q: state.explorerSearch, limit: state.explorerLimit, offset: state.explorerOffset });
+    if (!guard.isCurrent()) return;
     const cols = data.columns || [], rows = data.rows || [];
     const csvQs = new URLSearchParams({ dataset: ds, shop: state.shop, ...(state.explorerScope ? { scope: state.explorerScope } : {}), ...(state.explorerSearch ? { q: state.explorerSearch } : {}) });
     $("dsDetail").innerHTML = `
@@ -7841,28 +8223,42 @@
       && !view.querySelector("dialog[open]") && !view.querySelector("[data-auth-busy]");
   }
 
+  let authStatusInFlight = null;
+
   async function refreshAuthConnections() {
-    const renderId = authRenderId;
-    try {
-      const info = await api("/api/auth/status");
-      if (renderId !== authRenderId) return;
-      const connections = info.connections || {};
-      updateAuthConnections(connections, info.buyer, info.login_recovery);
-      const browserBefore = JSON.stringify(competitorBuyerState.buyerBrowser);
-      const buyerBrowser = info.buyer_browser || info.buyer?.buyer_browser;
-      if (buyerBrowser && typeof buyerBrowser === "object" && Object.keys(buyerBrowser).length) {
-        applyCompetitorBuyerBrowserData(buyerBrowser);
+    if (document.hidden === true) return;
+    if (authStatusInFlight) return authStatusInFlight;
+    const run = (async () => {
+      const renderId = authRenderId;
+      try {
+        const info = await api("/api/auth/status", {}, { timeoutMs: 8000, cache: false });
+        if (renderId !== authRenderId) return;
+        const connections = info.connections || {};
+        updateAuthConnections(connections, info.buyer, info.login_recovery);
+        const browserBefore = JSON.stringify(competitorBuyerState.buyerBrowser);
+        const buyerBrowser = info.buyer_browser || info.buyer?.buyer_browser;
+        if (buyerBrowser && typeof buyerBrowser === "object" && Object.keys(buyerBrowser).length) {
+          applyCompetitorBuyerBrowserData(buyerBrowser);
+        }
+        const browserChanged = JSON.stringify(competitorBuyerState.buyerBrowser) !== browserBefore;
+        const changed = JSON.stringify(connections) !== renderedAuthConnections
+          || (info.login_recovery && JSON.stringify(info.login_recovery) !== renderedRecovery)
+          || (info.buyer && competitorBuyerState.isLocal && (competitorBuyerState.error ||
+            JSON.stringify(normalizeCompetitorBuyerData({ binding: info.buyer }).binding) !== JSON.stringify(competitorBuyerState.binding)))
+          || browserChanged;
+        if (changed && canRefreshAuthView()) {
+          invalidateApiCache("/api/auth/config");
+          invalidateApiCache("/api/system/status");
+          await renderAuth(true);
+        }
+      } catch {
+        // Retain the last known connection state until the next refresh.
+      } finally {
+        if (authStatusInFlight === run) authStatusInFlight = null;
       }
-      const browserChanged = JSON.stringify(competitorBuyerState.buyerBrowser) !== browserBefore;
-      const changed = JSON.stringify(connections) !== renderedAuthConnections
-        || (info.login_recovery && JSON.stringify(info.login_recovery) !== renderedRecovery)
-        || (info.buyer && competitorBuyerState.isLocal && (competitorBuyerState.error ||
-          JSON.stringify(normalizeCompetitorBuyerData({ binding: info.buyer }).binding) !== JSON.stringify(competitorBuyerState.binding)))
-        || browserChanged;
-      if (changed && canRefreshAuthView()) await renderAuth(true);
-    } catch {
-      // Retain the last known connection state until the next refresh.
-    }
+    })();
+    authStatusInFlight = run;
+    return run;
   }
 
   function openAuthModal(title) {
@@ -9990,11 +10386,13 @@
   }
 
   async function renderAuth(background = false) {
+    const guard = captureTabRenderGuard();
     const renderId = ++authRenderId;
     const [info, sys] = await Promise.all([
       api("/api/auth/config"),
       api("/api/system/status").catch(() => null),
     ]);
+    if (!guard.isCurrent()) return;
     if (state.tab !== "auth" || renderId !== authRenderId || (background && !canRefreshAuthView())) return;
     const local = info.current_platform;
     authPlatform ||= local;
@@ -10007,16 +10405,32 @@
       stopShopBrowserCftPolling();
     }
     if (isLocal) {
-      const [buyerResult, browserStatus, shopBrowserStatus] = await Promise.all([
+      const [buyerResult] = await Promise.all([
         api("/api/auth/competitor-buyer").catch((error) => ({ __error: error })),
-        api("/api/browser/status", { role: "buyer" }).catch(() => null),
-        api("/api/browser/status", { role: "shop" }).catch(() => null),
         fetchShopSources(),
       ]);
+      if (!guard.isCurrent()) return;
       if (state.tab !== "auth" || renderId !== authRenderId || (background && !canRefreshAuthView())) return;
       const embeddedBrowser = buyerResult && !buyerResult.__error && buyerResult.buyer_browser
         && typeof buyerResult.buyer_browser === "object" && Object.keys(buyerResult.buyer_browser).length
         ? buyerResult.buyer_browser : null;
+      const managedShopBrowser = info.managed_browser && typeof info.managed_browser === "object"
+        && !Array.isArray(info.managed_browser) && Object.keys(info.managed_browser).length
+        ? info.managed_browser : null;
+      const needBuyerStatus = !embeddedBrowser || !Object.hasOwn(embeddedBrowser, "cft");
+      const needShopStatus = !managedShopBrowser;
+      let browserStatus = null;
+      let shopBrowserStatus = managedShopBrowser;
+      if (needBuyerStatus || needShopStatus) {
+        const [buyerStatusResult, shopStatusResult] = await Promise.all([
+          needBuyerStatus ? api("/api/browser/status", { role: "buyer" }).catch(() => null) : Promise.resolve(null),
+          needShopStatus ? api("/api/browser/status", { role: "shop" }).catch(() => null) : Promise.resolve(null),
+        ]);
+        if (!guard.isCurrent()) return;
+        if (state.tab !== "auth" || renderId !== authRenderId || (background && !canRefreshAuthView())) return;
+        browserStatus = buyerStatusResult;
+        if (needShopStatus) shopBrowserStatus = shopStatusResult;
+      }
       if (embeddedBrowser) {
         const mergedBrowser = browserStatus && typeof browserStatus === "object"
           && browserStatus.cft && !Object.hasOwn(embeddedBrowser, "cft")
@@ -10054,6 +10468,7 @@
         competitorBuyerState.error = competitorBuyerErrorText(buyerResult?.__error, "读取竞品买家账号配置失败");
       }
     }
+    if (!guard.isCurrent()) return;
     paintAuth(info, sys, platform, background);
   }
 
@@ -11107,7 +11522,9 @@
   }
 
   async function renderNotify() {
+    const guard = captureTabRenderGuard();
     const info = await api("/api/notify/config");
+    if (!guard.isCurrent()) return;
     const cfg = info.config || {};
     const hr = cfg.hourly_report || {};
     const instances = Array.isArray(cfg.channel_instances) ? [...cfg.channel_instances] : [];
@@ -11529,6 +11946,7 @@
       }
     };
 
+    if (!guard.isCurrent()) return;
     $("viewRoot").innerHTML = `
       <div class="card">
         <div class="card-header">
@@ -11722,9 +12140,10 @@
   let dismissAiModal = null;
 
   async function renderAiConfig() {
+    const guard = captureTabRenderGuard();
     dismissAiModal?.();
     const info = await api("/api/ai/config");
-    if (state.tab !== "ai") return;
+    if (state.tab !== "ai" || !guard.isCurrent()) return;
     const cfg = info.config || {};
     if (!Array.isArray(cfg.provider_instances) || !info.scenes_meta?.title_search || !info.providers_meta) {
       $("viewRoot").innerHTML = `
@@ -13097,10 +13516,12 @@
   }
 
   async function renderSettings() {
+    const guard = captureTabRenderGuard();
     const [sys, upd] = await Promise.all([
       api("/api/system/status"),
       api("/api/update/status"),
     ]);
+    if (!guard.isCurrent()) return;
     const auto = sys.autostart || {};
     const desk = sys.desktop_shortcut || {};
     const platLabel = sys.platform === "windows" ? "Windows" : sys.platform === "macos" ? "macOS" : (sys.platform || "未知");
@@ -13169,6 +13590,7 @@
         ${desk.path ? `<div class="settings-kv"><span>图标位置：<code>${esc(desk.path)}</code></span></div>` : ""}
       </div>` : "";
 
+    if (!guard.isCurrent()) return;
     $("viewRoot").innerHTML = `
       ${desktopCard}
       ${autostartCard}
@@ -13284,6 +13706,7 @@
   }
 
   async function renderWatchedAds() {
+    const guard = captureTabRenderGuard();
     const mode = state.watchedAdsMode || "live"; // "live" | "day" | "history"
     const isLive = mode === "live";
     const isDay = mode === "day";
@@ -13301,7 +13724,7 @@
       reqEnd = state.watchedAdsEnd;
     }
 
-    const [data] = await Promise.all([
+    let [data] = await Promise.all([
       api("/api/watched_campaigns", {
         shop: state.shop,
         start: reqStart,
@@ -13310,6 +13733,7 @@
       }),
       fetchShopSources(),
     ]);
+    if (!guard.isCurrent()) return;
 
     const dailyDates = data.available_daily_dates || [];
     const latestDaily = dailyDates[0] || "";
@@ -13324,6 +13748,7 @@
         end: latestDaily,
         date: state.watchedAdsHourlyDate,
       });
+      if (!guard.isCurrent()) return;
     } else if (isHist && (!state.watchedAdsStart || !state.watchedAdsEnd) && latestDaily) {
       const daysN = state.watchedAdsRangePreset === "all" ? dailyDates.length : Number(state.watchedAdsRangePreset || 7);
       const isoStart = state.watchedAdsRangePreset === "all"
@@ -13337,6 +13762,7 @@
         end: state.watchedAdsEnd,
         date: state.watchedAdsHourlyDate,
       });
+      if (!guard.isCurrent()) return;
     }
 
     const allItems = data.items || [];
@@ -13398,6 +13824,7 @@
       </div>`;
 
     if (!activeItem) {
+      if (!guard.isCurrent()) return;
       $("viewRoot").innerHTML = `
         <div class="notice">${(data.warnings || []).map((w) => `<div>• ${esc(w)}</div>`).join("")}</div>
         ${switcherHtml}`;
@@ -13792,6 +14219,7 @@
         ${hourlyTableHtml}
       </div>`;
 
+    if (!guard.isCurrent()) return;
     $("viewRoot").innerHTML = `
       ${switcherHtml}
       ${overviewHtml}
@@ -14471,7 +14899,9 @@
   }
 
   async function renderAbTest() {
+    const guard = captureTabRenderGuard();
     const listData = await api("/api/ab_tests", { shop: state.shop });
+    if (!guard.isCurrent()) return;
     const allTests = listData.tests || [];
     const watched = listData.watched_items || [];
     const changeTypes = listData.change_types || ["主图", "标题", "详情页", "价格/促销", "投流策略", "SKU/活动", "其他"];
@@ -14521,6 +14951,7 @@
       } catch (err) {
         curveData = { _error: err.message };
       }
+      if (!guard.isCurrent()) return;
     }
 
     let report = null;
@@ -14530,6 +14961,7 @@
       } catch (err) {
         report = { _error: err.message };
       }
+      if (!guard.isCurrent()) return;
     }
 
     const editingTest = state.abTestEditingId
@@ -14908,6 +15340,7 @@
       </div>
     `;
 
+    if (!guard.isCurrent()) return;
     $("viewRoot").innerHTML = `
       ${abSwitcherHtml}
       ${formHtml}
@@ -17017,7 +17450,7 @@
       if (myPollSeq !== reviewsPollSeq) return;
       attempts += 1;
       try {
-        const data = await api("/api/reviews", buildReviewQueryParams());
+        const data = await api("/api/reviews", buildReviewQueryParams(), { cache: false });
         if (myPollSeq !== reviewsPollSeq) return;
         consecutiveErrors = 0;
         state.reviewsSync = { ...(state.reviewsSync || {}), ...(data.sync || {}) };
@@ -17416,7 +17849,9 @@
     }
   }
 
-  function renderWatchedReviewsDom() {
+  function renderWatchedReviewsDom(renderGuard = null) {
+    if (activeRenderStale()) return;
+    if (renderGuard && !renderGuard.isCurrent()) return;
     if (state.reviewsProductContextOpen) {
       const contextItems = reviewProductContextItems();
       if (!contextItems.length
@@ -17825,6 +18260,8 @@
           ? `<div class="reviews-order-status-hint" id="reviewsOrderStatusHint">待补单号：排除名单非空，但评价及关联主评都没有有效订单号；补齐后自动重新判定。</div>`
           : "");
 
+    if (activeRenderStale()) return;
+    if (renderGuard && !renderGuard.isCurrent()) return;
     $("viewRoot").innerHTML = `
       ${switcherHtml}
 
@@ -18180,6 +18617,7 @@
   }
 
   async function renderWatchedReviews() {
+    const guard = captureTabRenderGuard();
     const seq = ++reviewsRenderSeq;
     const contextRevision = reviewsProductContextRevision;
     state.reviewsLoadingMore = false;
@@ -18193,16 +18631,16 @@
 
     if (effectiveShop) {
       [watchData, reviewsDataInitial, configData] = await Promise.all([
-        api("/api/watched", { shop: effectiveShop }),
+        api("/api/watched", { shop: effectiveShop, include_candidates: "0" }),
         api("/api/reviews", buildReviewQueryParams("", effectiveShop)),
         api("/api/reviews/config", { shop: effectiveShop }).catch(() => null),
         fetchShopSources(),
       ]);
-      if (seq !== reviewsRenderSeq) return;
+      if (seq !== reviewsRenderSeq || !guard.isCurrent()) return;
       effectiveShop = resolveReviewsShop(watchData) || effectiveShop;
     } else {
-      watchData = await api("/api/watched", { shop: state.shop });
-      if (seq !== reviewsRenderSeq) return;
+      watchData = await api("/api/watched", { shop: state.shop, include_candidates: "0" });
+      if (seq !== reviewsRenderSeq || !guard.isCurrent()) return;
       effectiveShop = resolveReviewsShop(watchData);
       state.reviewsShop = effectiveShop;
       [reviewsDataInitial, configData] = await Promise.all([
@@ -18210,7 +18648,7 @@
         api("/api/reviews/config", { shop: effectiveShop }).catch(() => null),
         fetchShopSources(),
       ]);
-      if (seq !== reviewsRenderSeq) return;
+      if (seq !== reviewsRenderSeq || !guard.isCurrent()) return;
     }
 
     state.reviewsShop = effectiveShop || reviewsDataInitial?.shop || "";
@@ -18224,7 +18662,7 @@
       && !watchedList.some((w) => String(w.item_id) === String(state.reviewsItemId))) {
       state.reviewsItemId = "all";
       reviewsData = await api("/api/reviews", buildReviewQueryParams("", state.reviewsShop));
-      if (seq !== reviewsRenderSeq) return;
+      if (seq !== reviewsRenderSeq || !guard.isCurrent()) return;
     }
 
     // 轮询开始后若弹窗已读到或保存了更新的值，保留新值。
@@ -18263,7 +18701,8 @@
     state.reviewsCounts = reviewsData.counts ?? null;
     if (!globalThis.window?.MiaoTasks) state.reviewsFetching = Boolean(state.reviewsSync.running);
 
-    renderWatchedReviewsDom();
+    if (!guard.isCurrent()) return;
+    renderWatchedReviewsDom(guard);
 
     if (state.reviewsSync.running && !globalThis.window?.MiaoTasks) {
       startReviewsPolling(false, state.reviewsSync.last_run_id || state.reviewsSync.run_id || "");
@@ -19438,23 +19877,252 @@
   }
 
   async function renderReviewAssets() {
+    const guard = captureTabRenderGuard();
     const startTab = state.tab;
     let data;
     try {
       data = await loadReviewAssetData();
     } catch (err) {
-      if (state.tab === startTab) {
+      if (err?.name === "AbortError") return;
+      if (state.tab === startTab && guard.isCurrent()) {
         $("viewRoot").innerHTML = `<div class="card"><div class="empty-state">加载失败：${esc(formatApiError(err, "加载素材失败"))}</div></div>`;
       }
       return;
     }
-    if (!data || state.tab !== startTab) return;
+    if (!data || state.tab !== startTab || !guard.isCurrent()) return;
     $("viewRoot").innerHTML = raPageMarkup(data);
     bindReviewAssetPage();
     paintReviewAssetBody();
   }
 
-  async function renderActiveTab() {
+  function syncShopCacheScope() {
+    const shop = String(state.shop || "");
+    if (lastApiCacheShop === null) {
+      lastApiCacheShop = shop;
+      return;
+    }
+    if (lastApiCacheShop !== shop) {
+      lastApiCacheShop = shop;
+      invalidateApiCache();
+    }
+  }
+
+  function captureTabRenderGuard() {
+    const ctx = currentRenderContext;
+    const seq = tabRenderSeq;
+    const live = Boolean(ctx && ctx.live && ctx.seq === seq && !ctx.signal?.aborted);
+    return {
+      seq,
+      tab: live ? ctx.tab : state.tab,
+      signal: live ? ctx.signal : null,
+      force: live ? Boolean(ctx.force) : false,
+      isCurrent() {
+        if (seq !== tabRenderSeq) return false;
+        if (live) {
+          if (!currentRenderContext || currentRenderContext.seq !== seq) return false;
+          if (currentRenderContext.signal?.aborted) return false;
+          if (state.tab !== currentRenderContext.tab) return false;
+        }
+        return true;
+      },
+    };
+  }
+
+  function activeRenderStale() {
+    const ctx = currentRenderContext;
+    if (!ctx || !ctx.live) return false;
+    if (ctx.seq !== tabRenderSeq) return true;
+    if (ctx.signal?.aborted) return true;
+    if (state.tab !== ctx.tab) return true;
+    return false;
+  }
+
+  function tabPrimaryQuery(tab) {
+    const shop = state.shop || "";
+    switch (tab) {
+      case "watched":
+        return { path: "/api/hourly", params: { shop, date: state.hourlyDate, all_snapshots: state.hourlyAllSnapshots ? "1" : "0" } };
+      case "watched_daily":
+        return { path: "/api/watched_daily", params: { shop } };
+      case "watched_supplements": {
+        const effective = String(shop || state.supplementsShop || "").trim();
+        if (!effective) return { path: "/api/watched", params: { shop } };
+        return { path: "/api/supplements", params: { shop: effective } };
+      }
+      case "watched_sku": {
+        const win = _resolveSkuWindow();
+        return { path: "/api/sku", params: { shop, item_id: state.hourlyFocusItemId, mode: win.mode, start: win.start, end: win.end } };
+      }
+      case "watched_title": {
+        const win = _resolveTitleWindow();
+        if (!state.hourlyFocusItemId) return { path: "/api/watched", params: { shop, include_candidates: "0" } };
+        return { path: "/api/title", params: { shop, item_id: state.hourlyFocusItemId, start: win.start, end: win.end } };
+      }
+      case "watched_ads": {
+        const mode = state.watchedAdsMode || "live";
+        let start = "";
+        let end = "";
+        if (mode === "day" && state.watchedAdsDay) {
+          start = state.watchedAdsDay;
+          end = state.watchedAdsDay;
+        } else if (mode === "history" && state.watchedAdsStart && state.watchedAdsEnd) {
+          start = state.watchedAdsStart;
+          end = state.watchedAdsEnd;
+        }
+        return { path: "/api/watched_campaigns", params: { shop, start, end, date: state.watchedAdsHourlyDate } };
+      }
+      case "watched_reviews": {
+        const effective = resolveReviewsShop();
+        if (!effective) return { path: "/api/watched", params: { shop, include_candidates: "0" } };
+        return { path: "/api/reviews", params: buildReviewQueryParams("", effective) };
+      }
+      case "review_assets": {
+        const params = state.reviewAssetMode === "assets" ? raQueryParams() : {};
+        return { path: "/api/review_assets", params };
+      }
+      case "ab_test":
+        return { path: "/api/ab_tests", params: { shop } };
+      case "sync":
+        return { path: "/api/jobs", params: {} };
+      case "auth":
+        return { path: "/api/auth/config", params: {} };
+      case "notify":
+        return { path: "/api/notify/config", params: {} };
+      case "ai":
+        return { path: "/api/ai/config", params: {} };
+      case "overview":
+        return { path: "/api/overview", params: { shop, start: state.start, end: state.end } };
+      case "analysis":
+        return state.analysisSub === "products"
+          ? { path: "/api/products", params: { shop, start: state.start, end: state.end } }
+          : { path: "/api/campaigns", params: { shop, start: state.start, end: state.end } };
+      case "explorer": {
+        if (!state.explorerDataset) return null;
+        const ds = state.explorerDataset;
+        const isHist = ds.includes("daily") || ds === "alimama.campaigns";
+        return {
+          path: "/api/dataset",
+          params: {
+            dataset: ds, shop, start: isHist ? state.start : "", end: isHist ? state.end : "",
+            scope: state.explorerScope, q: state.explorerSearch, limit: state.explorerLimit, offset: state.explorerOffset,
+          },
+        };
+      }
+      case "settings":
+        return { path: "/api/system/status", params: {} };
+      default:
+        return null;
+    }
+  }
+
+  function hasWarmTabCache(tab) {
+    if (tab === "competitors") return Boolean(globalThis.MiaoCompetitors?.hasFreshCache?.());
+    const query = tabPrimaryQuery(tab);
+    if (!query) return false;
+    return apiCacheHasFresh(query.path, query.params);
+  }
+
+  function canBackgroundRepaint() {
+    try {
+      const active = typeof document !== "undefined" ? document.activeElement : null;
+      if (active && /^(INPUT|TEXTAREA|SELECT)$/i.test(String(active.tagName || ""))) return false;
+      if (active && typeof active.closest === "function" && active.closest("dialog[open]")) return false;
+      if (typeof document !== "undefined" && typeof document.querySelector === "function" && document.querySelector("dialog[open]")) {
+        return false;
+      }
+      const root = $("viewRoot");
+      if (root && typeof root.querySelector === "function" && root.querySelector("dialog[open]")) return false;
+    } catch (_) {}
+    return true;
+  }
+
+  async function runActiveTabRenderer(tab) {
+    if (state.tab !== tab) return;
+    if (tab === "watched") await renderWatched();
+    else if (tab === "watched_daily") await renderWatchedDaily();
+    else if (tab === "watched_supplements") await renderWatchedSupplements();
+    else if (tab === "watched_sku") await renderWatchedSku();
+    else if (tab === "watched_title") await renderWatchedTitle();
+    else if (tab === "watched_ads") await renderWatchedAds();
+    else if (tab === "watched_reviews") await renderWatchedReviews();
+    else if (tab === "review_assets") await renderReviewAssets();
+    else if (tab === "ab_test") await renderAbTest();
+    else if (tab === "sync") await renderSyncCenter();
+    else if (tab === "auth") await renderAuth();
+    else if (tab === "notify") await renderNotify();
+    else if (tab === "ai") await renderAiConfig();
+    else if (tab === "overview") await renderOverview();
+    else if (tab === "analysis") await renderAnalysis();
+    else if (tab === "explorer") await renderExplorer();
+    else if (tab === "settings") await renderSettings();
+    else if (tab === "competitors") {
+      if (globalThis.MiaoCompetitors?.render) {
+        await globalThis.MiaoCompetitors.render({
+          root: $("viewRoot"),
+          isActive: () => state.tab === "competitors",
+          showToast,
+          goAuth: () => switchToTab("auth"),
+        });
+      } else {
+        $("viewRoot").innerHTML = `<div class="card"><div class="empty-state">竞品监控模块未加载，请刷新页面重试</div></div>`;
+      }
+    }
+  }
+
+  async function revalidateTabCache(ctx, urls) {
+    if (!ctx || !urls || !urls.length) return;
+    const startEpoch = apiCacheEpoch;
+    let changed = false;
+    const observer = (url, didChange) => {
+      if (didChange) changed = true;
+    };
+    apiCacheRevalidateObserver = observer;
+    try {
+      await Promise.all(urls.map((url) => {
+        const raw = String(url || "");
+        const qIndex = raw.indexOf("?");
+        const path = qIndex >= 0 ? raw.slice(0, qIndex) : raw;
+        const query = qIndex >= 0 ? raw.slice(qIndex + 1) : "";
+        const params = {};
+        if (query) {
+          try {
+            new URLSearchParams(query).forEach((value, key) => { params[key] = value; });
+          } catch (_) {}
+        }
+        return api(path, params, { revalidate: true, signal: ctx.signal || undefined, timeoutMs: 12000 });
+      }));
+    } catch (_) {
+      // Network blip / abort: keep the already-rendered cached view intact.
+      return;
+    } finally {
+      if (apiCacheRevalidateObserver === observer) apiCacheRevalidateObserver = null;
+    }
+    if (!changed) return;
+    if (startEpoch !== apiCacheEpoch) return;
+    if (currentRenderContext !== ctx || ctx.seq !== tabRenderSeq || state.tab !== ctx.tab) return;
+    if (ctx.signal?.aborted) return;
+    if (!canBackgroundRepaint()) return;
+    if (ctx.tab === "auth" && !canRefreshAuthView()) return;
+    ctx.force = false;
+    ctx.background = true;
+    ctx.live = true;
+    try {
+      await runActiveTabRenderer(ctx.tab);
+    } catch (_) {
+      // Keep the cached view on background repaint failures.
+    } finally {
+      if (currentRenderContext === ctx) ctx.live = false;
+    }
+  }
+
+  function scheduleTabRevalidation(ctx) {
+    if (!ctx || !ctx.cachedUrls || !ctx.cachedUrls.size) return;
+    const urls = Array.from(ctx.cachedUrls);
+    void revalidateTabCache(ctx, urls).catch(() => {});
+  }
+
+  async function renderActiveTab({ force = false, background = false } = {}) {
+    syncShopCacheScope();
     dismissAiModal?.();
     if (state.tab !== "watched_reviews") {
       reviewsRenderSeq++;
@@ -19468,42 +20136,49 @@
       stopShopBrowserCftPolling();
     }
     if (state.tab !== "competitors") globalThis.MiaoCompetitors?.leave?.();
-    $("pageTitle").textContent = TAB_TITLES[state.tab] || "喵助理";
-    $("historyDateControls").classList.toggle("hidden", !["overview", "analysis", "explorer"].includes(state.tab));
-    $("syncNowBtn").classList.toggle("hidden", state.tab === "competitors");
-    $("viewRoot").innerHTML = `<div class="empty-state">加载中...</div>`;
+
+    if (currentRenderContext) {
+      currentRenderContext.live = false;
+      try { currentRenderContext.controller?.abort(); } catch (_) {}
+    }
+    tabRenderSeq += 1;
+    const seq = tabRenderSeq;
+    const tab = state.tab;
+    let controller = null;
+    if (typeof AbortController === "function") {
+      try { controller = new AbortController(); } catch (_) { controller = null; }
+    }
+    const ctx = {
+      seq,
+      tab,
+      force: Boolean(force),
+      background: Boolean(background),
+      controller,
+      signal: controller ? controller.signal : null,
+      live: true,
+      cachedUrls: new Set(),
+    };
+    currentRenderContext = ctx;
+    $("pageTitle").textContent = TAB_TITLES[tab] || "喵助理";
+    $("historyDateControls").classList.toggle("hidden", !["overview", "analysis", "explorer"].includes(tab));
+    $("syncNowBtn").classList.toggle("hidden", tab === "competitors");
+    const warm = hasWarmTabCache(tab);
+    if (!warm && !background) {
+      $("viewRoot").innerHTML = `<div class="empty-state">加载中...</div>`;
+    }
     try {
-      if (state.tab === "watched") await renderWatched();
-      else if (state.tab === "watched_daily") await renderWatchedDaily();
-      else if (state.tab === "watched_supplements") await renderWatchedSupplements();
-      else if (state.tab === "watched_sku") await renderWatchedSku();
-      else if (state.tab === "watched_title") await renderWatchedTitle();
-      else if (state.tab === "watched_ads") await renderWatchedAds();
-      else if (state.tab === "watched_reviews") await renderWatchedReviews();
-      else if (state.tab === "review_assets") await renderReviewAssets();
-      else if (state.tab === "ab_test") await renderAbTest();
-      else if (state.tab === "sync") await renderSyncCenter();
-      else if (state.tab === "auth") await renderAuth();
-      else if (state.tab === "notify") await renderNotify();
-      else if (state.tab === "ai") await renderAiConfig();
-      else if (state.tab === "overview") await renderOverview();
-      else if (state.tab === "analysis") await renderAnalysis();
-      else if (state.tab === "explorer") await renderExplorer();
-      else if (state.tab === "settings") await renderSettings();
-      else if (state.tab === "competitors") {
-        if (globalThis.MiaoCompetitors?.render) {
-          await globalThis.MiaoCompetitors.render({
-            root: $("viewRoot"),
-            isActive: () => state.tab === "competitors",
-            showToast,
-            goAuth: () => switchToTab("auth"),
-          });
-        } else {
-          $("viewRoot").innerHTML = `<div class="card"><div class="empty-state">竞品监控模块未加载，请刷新页面重试</div></div>`;
-        }
+      await runActiveTabRenderer(tab);
+      if (tabRenderSeq !== seq || !ctx.live) return;
+      if (state.tab !== tab) return;
+      if (!force && warm && tab !== "competitors") {
+        scheduleTabRevalidation(ctx);
       }
     } catch (err) {
+      if (err?.name === "AbortError" || tabRenderSeq !== seq || !ctx.live) return;
+      if (state.tab !== tab) return;
       $("viewRoot").innerHTML = `<div class="card"><div class="empty-state">加载失败：${esc(err.message)}</div></div>`;
+    } finally {
+      if (currentRenderContext === ctx) ctx.live = false;
     }
   }
 
@@ -19520,8 +20195,14 @@
   }
 
   async function loadMeta(resetDates) {
+    syncShopCacheScope();
+    if (resetDates) invalidateApiCache();
     state.meta = await api("/api/meta", { shop: state.shop });
     state.shop = state.meta.active_shop || "";
+    if (lastApiCacheShop !== null && lastApiCacheShop !== String(state.shop || "")) {
+      lastApiCacheShop = String(state.shop || "");
+      invalidateApiCache();
+    }
     $("shopTitle").textContent = state.shop || "本地实时看板";
     $("shopBadge").textContent = state.shop || "喵助理";
     $("latestTs").textContent = shortTs(state.meta.latest_observed_at).slice(5);
@@ -19598,6 +20279,7 @@
     taskTerminalTimer = setTimeout(() => {
       const details = taskTerminalEvents;
       taskTerminalEvents = [];
+      invalidateApiCache();
       const kinds = collectReviewTerminalKinds(details);
       const handledCompetitor = state.tab === "competitors"
         && globalThis.MiaoCompetitors?.handleTasksTerminal?.(details) === true;
@@ -19623,8 +20305,12 @@
       });
     });
     $("mainNav").querySelectorAll(".nav-item").forEach((btn) => btn.addEventListener("click", () => {
-      $("mainNav").querySelectorAll(".nav-item").forEach((b) => b.classList.remove("active"));
-      btn.classList.add("active"); state.tab = btn.dataset.tab; renderActiveTab();
+      const nextTab = btn.dataset.tab;
+      if (state.tab === nextTab && btn.classList.contains("active")) {
+        renderActiveTab({ background: true });
+        return;
+      }
+      switchToTab(nextTab);
     }));
     $("datePresets").querySelectorAll(".pill").forEach((btn) => btn.addEventListener("click", () => {
       $("datePresets").querySelectorAll(".pill").forEach((b) => b.classList.remove("active"));
@@ -19637,7 +20323,9 @@
         await globalThis.MiaoCompetitors.refresh();
         return;
       }
-      await loadMeta(false); await renderActiveTab();
+      invalidateApiCache();
+      await loadMeta(false);
+      await renderActiveTab({ force: true });
     });
     $("syncNowBtn").addEventListener("click", () => triggerSync("watched_hourly"));
     const closeDrawer = () => { $("drawerBackdrop").classList.add("hidden"); $("detailDrawer").classList.add("hidden"); };
@@ -19649,6 +20337,9 @@
     refreshAuthConnections();
     setInterval(refreshAuthConnections, 15000);
     window.addEventListener("focus", refreshAuthConnections);
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden !== true) refreshAuthConnections();
+    });
 
     await loadMeta(true);
     refreshReviewsNavBadge();

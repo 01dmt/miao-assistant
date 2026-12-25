@@ -50,6 +50,8 @@
     renderSeq: 0,
     listSeq: 0,
     detailSeq: 0,
+    listLoadedAt: 0,
+    detailLoadedAt: 0,
     loading: false,
     refreshing: false,
     listError: "",
@@ -90,6 +92,8 @@
     lightboxTrigger: null,
     lightboxMedia: null,
   };
+  let listController = null;
+  let detailController = null;
 
   const $id = (id) => document.getElementById(id);
   const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({
@@ -194,19 +198,73 @@
     return "";
   }
 
-  async function requestJson(method, path, body) {
+  async function requestJson(method, path, body, options = {}) {
     const init = { method, cache: "no-store", headers: { Accept: "application/json" } };
     if (body !== undefined) {
       init.headers["Content-Type"] = "application/json";
       init.body = JSON.stringify(body);
     }
+    const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : 15000;
+    const externalSignal = options.signal || null;
+    let controller = null;
+    let timedOut = false;
+    let timer = null;
+    const onExternalAbort = () => {
+      try { controller?.abort(); } catch (_) {}
+    };
+    if (typeof AbortController === "function") {
+      try {
+        controller = new AbortController();
+        init.signal = controller.signal;
+        if (externalSignal) {
+          if (externalSignal.aborted) controller.abort();
+          else if (typeof externalSignal.addEventListener === "function") {
+            externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+          }
+        }
+      } catch (_) {
+        controller = null;
+      }
+    }
     let res;
     try {
-      res = await fetch(path, init);
-    } catch (_) {
-      const err = new Error("网络请求失败，请检查本机服务连接");
-      err.code = "network_error";
-      throw err;
+      const fetchPromise = fetch(path, init);
+      if (typeof setTimeout !== "function") {
+        res = await fetchPromise;
+      } else {
+        const timeoutPromise = new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            timedOut = true;
+            try { controller?.abort(); } catch (_) {}
+            const err = new Error("请求超时，请稍后重试");
+            err.code = "timeout";
+            reject(err);
+          }, timeoutMs);
+        });
+        fetchPromise.catch(() => {});
+        res = await Promise.race([fetchPromise, timeoutPromise]);
+      }
+    } catch (err) {
+      if (timedOut) {
+        const timeoutErr = new Error("请求超时，请稍后重试");
+        timeoutErr.code = "timeout";
+        throw timeoutErr;
+      }
+      if (err?.name === "AbortError" || externalSignal?.aborted || (controller && controller.signal.aborted)) {
+        const abortErr = new Error("请求已取消");
+        abortErr.name = "AbortError";
+        throw abortErr;
+      }
+      const netErr = new Error("网络请求失败，请检查本机服务连接");
+      netErr.code = "network_error";
+      throw netErr;
+    } finally {
+      if (timer !== null && typeof clearTimeout === "function") {
+        try { clearTimeout(timer); } catch (_) {}
+      }
+      if (externalSignal && typeof externalSignal.removeEventListener === "function") {
+        try { externalSignal.removeEventListener("abort", onExternalAbort); } catch (_) {}
+      }
     }
     let text = "";
     try { text = await res.text(); } catch (_) { text = ""; }
@@ -449,6 +507,12 @@
 
   async function loadList({ silent = false, quiet = false, ensureSelection = true } = {}) {
     const seq = ++state.listSeq;
+    if (listController) {
+      try { listController.abort(); } catch (_) {}
+    }
+    listController = typeof AbortController === "function" ? new AbortController() : null;
+    const controller = listController;
+    const signal = controller ? controller.signal : undefined;
     const initialEmpty = !state.items.length;
     if (!silent) {
       state.refreshing = true;
@@ -458,12 +522,12 @@
     }
     try {
       let buyerError = null;
-      const buyerPromise = requestJson("GET", "/api/auth/competitor-buyer").catch((err) => {
+      const buyerPromise = requestJson("GET", "/api/auth/competitor-buyer", undefined, { signal }).catch((err) => {
         buyerError = err;
         return null;
       });
       const [data, buyerData] = await Promise.all([
-        requestJson("GET", "/api/competitors"),
+        requestJson("GET", "/api/competitors", undefined, { signal }),
         buyerPromise,
       ]);
       if (seq !== state.listSeq || !isActive()) return false;
@@ -486,20 +550,24 @@
         state.history = [];
         state.detailLoadedFor = "";
         state.detailError = "";
+        state.detailLoadedAt = 0;
       }
       state.loading = false;
       state.refreshing = false;
       state.listError = "";
+      state.listLoadedAt = Date.now();
       paint();
       return true;
     } catch (err) {
-      if (seq !== state.listSeq || !isActive()) return false;
+      if (err?.name === "AbortError" || seq !== state.listSeq || !isActive()) return false;
       state.loading = false;
       state.refreshing = false;
       const msg = errorText(err, "加载监控列表失败");
       if (!quiet || !state.items.length) state.listError = msg;
       paint();
       return false;
+    } finally {
+      if (listController === controller) listController = null;
     }
   }
 
@@ -507,11 +575,17 @@
     const id = asText(itemId);
     if (!id) return false;
     const seq = ++state.detailSeq;
+    if (detailController) {
+      try { detailController.abort(); } catch (_) {}
+    }
+    detailController = typeof AbortController === "function" ? new AbortController() : null;
+    const controller = detailController;
+    const signal = controller ? controller.signal : undefined;
     state.detailLoading = true;
     state.detailError = "";
     paint();
     try {
-      const data = await requestJson("GET", `/api/competitors?item_id=${encodeURIComponent(id)}`);
+      const data = await requestJson("GET", `/api/competitors?item_id=${encodeURIComponent(id)}`, undefined, { signal });
       if (seq !== state.detailSeq || !isActive() || state.selectedId !== id) return false;
       const parsed = parseDetailResponse(data, id);
       if (parsed.items) {
@@ -525,6 +599,7 @@
             state.detail = null;
             state.history = [];
             state.detailLoadedFor = "";
+            state.detailLoadedAt = 0;
           }
           state.listError = msg;
           paint();
@@ -539,17 +614,20 @@
       state.detail = { item: parsed.item, history: parsed.history };
       state.history = parsed.history;
       state.detailLoadedFor = id;
+      state.detailLoadedAt = Date.now();
       state.detailLoading = false;
       state.detailError = "";
       paint();
       return true;
     } catch (err) {
-      if (seq !== state.detailSeq || !isActive() || state.selectedId !== id) return false;
+      if (err?.name === "AbortError" || seq !== state.detailSeq || !isActive() || state.selectedId !== id) return false;
       state.detailLoading = false;
       state.detailLoadedFor = "";
       state.detailError = errorText(err, "加载详情失败");
       paint();
       return false;
+    } finally {
+      if (detailController === controller) detailController = null;
     }
   }
 
@@ -1475,11 +1553,48 @@
     setRoot(host);
     state.active = true;
     state.renderSeq += 1;
-    state.loading = true;
+    const now = Date.now();
+    const hasFreshList = state.items.length > 0 && state.listLoadedAt > 0
+      && (now - state.listLoadedAt) < 30000;
     state.refreshing = false;
     state.listError = "";
     state.detailError = "";
     state.detailLoading = false;
+    state.addOpen = false;
+    state.add = { url: "", label: "", busy: false, error: "" };
+    state.intervalDrafts = {};
+    state.busy = {};
+    state.itemErrors = {};
+    if (hasFreshList) {
+      state.loading = false;
+      if (!findItem(state.selectedId)) {
+        state.selectedId = state.items.length ? state.items[0].item_id : "";
+      }
+      const detailFresh = state.detail && state.detailLoadedFor === state.selectedId
+        && state.detailLoadedAt > 0 && (now - state.detailLoadedAt) < 30000;
+      if (state.screen !== "list" && state.selectedId && detailFresh) {
+        state.history = state.detail.history || [];
+      } else {
+        state.screen = "list";
+        if (!detailFresh) {
+          state.detail = null;
+          state.history = [];
+          state.detailLoadedFor = "";
+          state.historyFilter = "all";
+          state.historyKey = "";
+          state.detailLoadedAt = 0;
+        }
+      }
+      ensureRootBound();
+      paint();
+      void loadList({ silent: true, quiet: true }).then((ok) => {
+        if (ok && state.active && state.screen !== "list" && state.selectedId) {
+          void loadDetail(state.selectedId, { silent: true });
+        }
+      }).catch(() => {});
+      return;
+    }
+    state.loading = true;
     state.detailLoadedFor = "";
     state.items = [];
     state.detail = null;
@@ -1487,7 +1602,8 @@
     state.screen = "list";
     state.historyFilter = "all";
     state.historyKey = "";
-    state.addOpen = false;
+    state.listLoadedAt = 0;
+    state.detailLoadedAt = 0;
     state.config = { buyer_instance: "", scheduler_enabled: null };
     state.buyer = {
       loading: true,
@@ -1496,10 +1612,6 @@
       binding: { instance_id: "", label: "", status: "", verified_at: "", last_error: "" },
       coverage: null,
     };
-    state.add = { url: "", label: "", busy: false, error: "" };
-    state.intervalDrafts = {};
-    state.busy = {};
-    state.itemErrors = {};
     ensureRootBound();
     paint();
     await loadList({ silent: true });
@@ -1508,6 +1620,8 @@
   async function refresh() {
     if (!isActive()) return;
     state.itemErrors = {};
+    state.listLoadedAt = 0;
+    state.detailLoadedAt = 0;
     const ok = await loadList({ silent: false });
     if (!ok || !isActive()) return;
     if (state.screen !== "list" && state.selectedId) await loadDetail(state.selectedId, { silent: true });
@@ -1518,6 +1632,14 @@
     state.renderSeq += 1;
     state.listSeq += 1;
     state.detailSeq += 1;
+    if (listController) {
+      try { listController.abort(); } catch (_) {}
+      listController = null;
+    }
+    if (detailController) {
+      try { detailController.abort(); } catch (_) {}
+      detailController = null;
+    }
     clearTimeout(state.terminalTimer);
     state.terminalTimer = null;
     stopAllFetchTracking();
@@ -1561,6 +1683,8 @@
       if (label) payload.label = label;
       const res = await requestJson("POST", "/api/competitors/item", payload);
       if (!isActive()) return;
+      state.listLoadedAt = 0;
+      state.detailLoadedAt = 0;
       const beforeIds = new Set(state.items.map((it) => it.item_id));
       const returned = extractItemResponse(res, url);
       state.add.busy = false;
@@ -1603,6 +1727,8 @@
     try {
       const res = await requestJson("POST", "/api/competitors/item", { url: item.url, enabled: Boolean(enabled) });
       if (!isActive()) return;
+      state.listLoadedAt = 0;
+      state.detailLoadedAt = 0;
       const returned = extractItemResponse(res, item.url);
       if (!returned && findItem(key)) mergeItem({ ...item, enabled: Boolean(enabled) });
       await loadList({ silent: true, quiet: true });
@@ -1645,6 +1771,8 @@
     try {
       const res = await requestJson("POST", "/api/competitors/item", { url: item.url, interval_minutes: minutes });
       if (!isActive()) return;
+      state.listLoadedAt = 0;
+      state.detailLoadedAt = 0;
       const returned = extractItemResponse(res, item.url);
       if (!returned && findItem(key)) mergeItem({ ...item, interval_minutes: minutes });
       delete state.intervalDrafts[key];
@@ -1717,6 +1845,7 @@
       if (parsed.config) state.config = { ...state.config, ...parsed.config };
       if (parsed.items) {
         state.items = parsed.items;
+        state.listLoadedAt = Date.now();
         if (!findItem(id)) {
           stopFetchTracking(id);
           state.listError = "该监控对象已不存在，列表已更新";
@@ -1736,6 +1865,7 @@
         state.detail = { item: parsed.item || current, history: parsed.history };
         state.history = parsed.history;
         state.detailLoadedFor = id;
+        state.detailLoadedAt = Date.now();
         state.detailError = "";
         state.detailLoading = false;
       }
@@ -1789,6 +1919,8 @@
       if (rendered) payload.rendered = true;
       const res = await requestJson("POST", "/api/competitors/fetch", payload);
       if (!isActive()) return;
+      state.listLoadedAt = 0;
+      state.detailLoadedAt = 0;
       const rawTaskId = res && typeof res === "object" ? res.task_id : undefined;
       if (rawTaskId === undefined || rawTaskId === null || asText(rawTaskId) === "") {
         throw new Error("抓取请求未返回任务编号");
@@ -1847,6 +1979,8 @@
     try {
       const reply = await requestJson("POST", "/api/competitors/item", { url: item.url, featured_sku_id: skuId });
       if (!isActive()) return;
+      state.listLoadedAt = 0;
+      state.detailLoadedAt = 0;
       extractItemResponse(reply, item.url);
     } catch (error) {
       if (isActive()) showToast(errorText(error, "保存主推 SKU 失败"), "error");
@@ -2374,5 +2508,10 @@
     cleanupLightboxAfterClose(restoreFocus);
   }
 
-  globalThis.MiaoCompetitors = { render, leave, refresh, handleTasksTerminal, describeErrorCode };
+  function hasFreshCache() {
+    return state.items.length > 0 && state.listLoadedAt > 0
+      && (Date.now() - state.listLoadedAt) < 30000;
+  }
+
+  globalThis.MiaoCompetitors = { render, leave, refresh, handleTasksTerminal, describeErrorCode, hasFreshCache };
 })();

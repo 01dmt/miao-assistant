@@ -121,7 +121,16 @@
     const request = new AbortController();
     target.request = request;
     let retryDelay;
+    let timerId = null;
     try {
+      if (!document.hidden && typeof setTimeout === "function") {
+        timerId = setTimeout(() => {
+          timerId = null;
+          if (document.hidden) return;
+          if (target.request !== request) return;
+          try { request.abort(); } catch (_) {}
+        }, 10000);
+      }
       const data = await readResponse(await fetch(`/api/tasks/${target.name}`, {
         signal: request.signal, cache: "no-store",
       }));
@@ -134,6 +143,9 @@
       target.failures++;
       publish();
     } finally {
+      if (timerId !== null && typeof clearTimeout === "function") {
+        try { clearTimeout(timerId); } catch (_) {}
+      }
       if (target.request === request) {
         target.request = null;
         const wait = target.dirty ? 0 : retryDelay ?? delay(target);
