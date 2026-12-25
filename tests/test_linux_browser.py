@@ -107,6 +107,33 @@ class LinuxBrowserSupportTests(unittest.TestCase):
             self.assertEqual(cfg["vault_account"], "miao_shop_managed")
             self.assertEqual(cfg["bind_instance"], "cafe9999")
 
+    def test_headless_linux_with_virtual_display_starts_novnc_and_passes_display(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "miao.sqlite3"
+            mgr = browser.ManagedBrowserManager(role="shop")
+            vd_info = {
+                "ok": True,
+                "display": ":99",
+                "web_port": 3000,
+                "public_port": 4322,
+                "path": "/vnc.html?autoconnect=true&resize=scale",
+            }
+            with (
+                mock.patch.object(browser.sys, "platform", "linux"),
+                mock.patch.dict(os.environ, {"DISPLAY": "", "WAYLAND_DISPLAY": ""}, clear=False),
+                mock.patch.object(browser.virtual_display, "is_available", return_value=True),
+                mock.patch.object(browser.virtual_display, "ensure_started", return_value=vd_info) as vd_start,
+                mock.patch.object(mgr, "_resolve_binary", return_value=("cft", "/cft/chrome")),
+                mock.patch.object(browser, "_resolve_extension_unpacked_dir", return_value=Path(tmp)),
+                mock.patch.object(mgr, "start", return_value={"ok": True, "pid": 123}) as start_mock,
+            ):
+                res = mgr.open_setup_or_login(db)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["remote_display_port"], 4322)
+            self.assertEqual(res["remote_display_url_path"], "/vnc.html?autoconnect=true&resize=scale")
+            vd_start.assert_called_once()
+            self.assertEqual(start_mock.call_args.kwargs.get("extra_env"), {"DISPLAY": ":99"})
+
 
 if __name__ == "__main__":
     unittest.main()

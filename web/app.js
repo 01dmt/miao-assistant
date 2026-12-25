@@ -8527,6 +8527,7 @@
       loaded: Boolean(raw && typeof raw === "object" && !Array.isArray(raw)),
       supported: data.supported === true,
       has_display: data.has_display !== false,
+      virtual_display_available: data.virtual_display_available === true,
       config: {
         enabled: config.enabled === true,
         idle_release: config.idle_release !== false,
@@ -8885,7 +8886,7 @@
     const cftPercent = competitorBuyerCftPercent(cft);
     const busy = st.browserBusy || st.saving || st.clearing || st.reading || st.discover.loading;
     const idle = cfg.idle_release ? `空闲 ${cfg.idle_minutes} 分钟自动休眠` : "保持后台常驻";
-    const headlessLinux = browser.has_display === false;
+    const headlessLinux = browser.has_display === false && browser.virtual_display_available !== true;
     let note;
     if (cftInstalling) note = competitorBuyerCftDownloadText(cft);
     else if (cftError && cft?.installed !== true) {
@@ -9540,8 +9541,15 @@
           st.feedbackTone = instance ? "success" : "info";
         }
       } else {
-        st.feedback = res?.message
-          || (payload.action === "setup" ? "已打开买家浏览器配置窗，请加载取数桥插件" : "已打开买家登录窗，请在该窗口完成淘宝买家登录");
+        if (res?.remote_display_port && res?.remote_display_url_path && typeof window !== "undefined") {
+          const host = (window.location && window.location.hostname) || "127.0.0.1";
+          const vdUrl = `http://${host}:${res.remote_display_port}${res.remote_display_url_path}`;
+          if (typeof window.open === "function") window.open(vdUrl, "_blank", "noopener");
+          st.feedback = `${res.message || "已按需拉起远程买家登录窗"}（远程画面：${vdUrl}）`;
+        } else {
+          st.feedback = res?.message
+            || (payload.action === "setup" ? "已打开买家浏览器配置窗，请加载取数桥插件" : "已打开买家登录窗，请在该窗口完成淘宝买家登录");
+        }
         st.feedbackTone = "success";
       }
     } catch (err) {
@@ -9621,6 +9629,7 @@
     shopBrowserState.loaded = true;
     shopBrowserState.supported = parsed.supported;
     shopBrowserState.has_display = parsed.has_display;
+    shopBrowserState.virtual_display_available = parsed.virtual_display_available;
     shopBrowserState.config = parsed.config;
     shopBrowserState.extension_installed = parsed.extension_installed;
     shopBrowserState.extension_enabled = parsed.extension_enabled;
@@ -9709,7 +9718,7 @@
       : installed
         ? `<span class="badge green" data-shop-cft-ready>已内置自动加载取数桥</span>`
         : "";
-    const headlessLinux = st.has_display === false;
+    const headlessLinux = st.has_display === false && st.virtual_display_available !== true;
     const notes = [];
     if (installing) {
       const downloaded = competitorBuyerCftMb(cft.downloaded_mb);
@@ -9961,7 +9970,14 @@
         st.feedback = res?.message || "已切回后台并启用无感，已自动存档会话 Cookie 快照并待命";
         st.feedbackTone = "success";
       } else {
-        st.feedback = res?.message || "已打开店铺登录窗，请扫码登录店铺账号";
+        if (res?.remote_display_port && res?.remote_display_url_path && typeof window !== "undefined") {
+          const host = (window.location && window.location.hostname) || "127.0.0.1";
+          const vdUrl = `http://${host}:${res.remote_display_port}${res.remote_display_url_path}`;
+          if (typeof window.open === "function") window.open(vdUrl, "_blank", "noopener");
+          st.feedback = `${res.message || "已按需拉起远程店铺登录窗"}（远程画面：${vdUrl}）`;
+        } else {
+          st.feedback = res?.message || "已打开店铺登录窗，请扫码登录店铺账号";
+        }
         st.feedbackTone = "success";
       }
     } catch (err) {

@@ -40,6 +40,7 @@ from urllib.request import Request, urlopen
 from .collection_lock import session_operation
 from .db import read_connection, write_connection
 from .config import ALIMAMA_ROOT, CN, DATA_DIR, DEFAULT_DB, DEFAULT_EXTENSION_ID, SYCM_ROOT
+from . import virtual_display
 from .schema import ensure_miao_schema
 
 try:
@@ -2308,12 +2309,22 @@ class ManagedBrowserManager:
         with self._lock:
             return bool(self._active_pids(self._profile_dir(db_path)))
 
-    def _spawn_process(self, cmd: list[str], *, visible: bool) -> subprocess.Popen:
+    def _spawn_process(
+        self,
+        cmd: list[str],
+        *,
+        visible: bool,
+        extra_env: dict[str, str] | None = None,
+    ) -> subprocess.Popen:
         kwargs: dict[str, Any] = {
             "stdout": subprocess.DEVNULL,
             "stderr": subprocess.DEVNULL,
             "close_fds": True,
         }
+        if extra_env:
+            env = dict(os.environ)
+            env.update(extra_env)
+            kwargs["env"] = env
         if os.name == "nt":
             kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
             if not visible:
@@ -2356,6 +2367,7 @@ class ManagedBrowserManager:
         visible: bool = False,
         urls: list[str] | None = None,
         restore_session: bool = True,
+        extra_env: dict[str, str] | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             try:
@@ -2446,7 +2458,10 @@ class ManagedBrowserManager:
                 load_extension_dir=ext_dir,
             )
             try:
-                proc = self._spawn_process(cmd, visible=visible)
+                proc = (
+                    self._spawn_process(cmd, visible=visible, extra_env=extra_env)
+                    if extra_env else self._spawn_process(cmd, visible=visible)
+                )
             except OSError as exc:
                 self._last_error = f"无法启动专用浏览器：{exc}"
                 return {"ok": False, "error": self._last_error, "status": self.get_status(db_path)}
@@ -2497,15 +2512,28 @@ class ManagedBrowserManager:
     @session_operation(method=True)
     def open_setup_or_login(self, db_path: Path = DEFAULT_DB, *, force_setup: bool = False) -> dict[str, Any]:
         """Show the dedicated browser window for first-time extension setup or Taobao/SYCM QR login."""
+        remote_vd: dict[str, Any] | None = None
+        extra_env: dict[str, str] | None = None
         if sys.platform.startswith("linux") and not _has_linux_display():
-            return {
-                "ok": False,
-                "error": (
-                    "当前 Linux 环境无图形桌面（未检测到 DISPLAY/WAYLAND_DISPLAY），"
-                    "无法直接弹出本地登录窗；请在带桌面环境或按需启动网页浏览器（4321 端口）完成登录后再切回无感后台"
-                ),
-                "status": self.get_status(db_path),
-            }
+            if virtual_display.is_available():
+                vd = virtual_display.ensure_started()
+                if not vd.get("ok"):
+                    return {
+                        "ok": False,
+                        "error": str(vd.get("error") or "按需虚拟桌面启动失败"),
+                        "status": self.get_status(db_path),
+                    }
+                remote_vd = vd
+                extra_env = {"DISPLAY": str(vd.get("display") or ":99")}
+            else:
+                return {
+                    "ok": False,
+                    "error": (
+                        "当前 Linux 环境无图形桌面（未检测到 DISPLAY/WAYLAND_DISPLAY），"
+                        "无法直接弹出本地登录窗；请在带桌面环境或按需启动网页浏览器（4321 端口）完成登录后再切回无感后台"
+                    ),
+                    "status": self.get_status(db_path),
+                }
         cfg = self._config(db_path)
         profile_dir = self._profile_dir(db_path)
         bid, _ = self._resolve_binary(cfg, db_path=db_path)
@@ -2520,10 +2548,16 @@ class ManagedBrowserManager:
             # 竞品买家只登录个人淘宝账号，绝不打开商家后台（万相台 / 生意参谋）。
             urls.append(BUYER_HOME_URL)
             # 买家登录窗不恢复历史会话，避免把历史误开的卖家后台页面重新带出来。
-            res = self.start(db_path, visible=True, urls=urls, restore_session=False)
+            res = self.start(db_path, visible=True, urls=urls, restore_session=False, extra_env=extra_env)
             if isinstance(res, dict) and res.get("ok"):
                 # 手动打开登录窗即视为人工介入登录：清除二级自动恢复冷却。
                 self._reset_autofill_cooldown(db_path)
+                if remote_vd:
+                    res["remote_display_port"] = remote_vd["public_port"]
+                    res["remote_display_url_path"] = remote_vd["path"]
+                    res["message"] = "已按需拉起远程登录窗（支持扫码与拖滑块），登录买家号后回到本页点击「切回后台并启用无感」"
+            elif remote_vd:
+                _maybe_stop_virtual_display()
             if bid == "cft" and not auto_extension_loaded:
                 hint = EXTENSION_DIR_MISSING_ERROR
                 if isinstance(res, dict):
@@ -2539,10 +2573,16 @@ class ManagedBrowserManager:
             elif force_setup or not ext.get("installed") or not ext.get("enabled"):
                 urls.append(_extensions_page_url(bid or "edge"))
             urls.extend(["https://one.alimama.com/index.html", "https://sycm.taobao.com/"])
-            res = self.start(db_path, visible=True, urls=urls)
+            res = self.start(db_path, visible=True, urls=urls, extra_env=extra_env)
             if isinstance(res, dict) and res.get("ok"):
                 # 手动打开登录窗即视为人工介入登录：清除二级自动恢复冷却。
                 self._reset_autofill_cooldown(db_path)
+                if remote_vd:
+                    res["remote_display_port"] = remote_vd["public_port"]
+                    res["remote_display_url_path"] = remote_vd["path"]
+                    res["message"] = "已按需拉起远程登录窗（支持扫码、拖滑块与保存密码），登录店铺号后回到本页点击「切回后台并启用无感」"
+            elif remote_vd:
+                _maybe_stop_virtual_display()
             if bid == "cft" and not auto_extension_loaded:
                 hint = EXTENSION_DIR_MISSING_ERROR
                 if isinstance(res, dict):
@@ -3068,6 +3108,7 @@ class ManagedBrowserManager:
             self._visible = False
             self._vault_restored_pid = None
             self._save_persisted_state(profile_dir, None, False)
+            _maybe_stop_virtual_display()
             label = "闲置超时自动释放内存" if reason == "idle_release" else "已优雅关闭专用浏览器"
             return {"ok": True, "message": label, "status": self.get_status(db_path)}
 
@@ -3392,6 +3433,12 @@ class ManagedBrowserManager:
                 "role": self.role,
                 "platform": _platform_name(),
                 "has_display": _has_linux_display(),
+                "virtual_display_available": bool(
+                    sys.platform.startswith("linux")
+                    and not _has_linux_display()
+                    and virtual_display.is_available()
+                ),
+                "virtual_display_running": bool(virtual_display.is_running()),
                 "supported": bool(binary) if self.role == "buyer" else is_supported(self.role, db_path=db_path),
                 "config": cfg,
                 "detected_browsers": detected,
@@ -3423,6 +3470,14 @@ class ManagedBrowserManager:
 
 _MANAGER = ManagedBrowserManager(role="shop")
 _BUYER_MANAGER = ManagedBrowserManager(role="buyer")
+
+
+def _maybe_stop_virtual_display() -> None:
+    """Stop on-demand virtual display when neither shop nor buyer has a visible window open."""
+    if not virtual_display.is_running():
+        return
+    if not _MANAGER._visible and not _BUYER_MANAGER._visible:
+        virtual_display.stop()
 
 
 def get_manager(role: str = "shop") -> ManagedBrowserManager:
