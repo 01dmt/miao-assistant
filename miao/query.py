@@ -449,9 +449,18 @@ def _apply_supplement_metrics(
     return applied
 
 
-def _apply_daily_supplements(conn: sqlite3.Connection, shop: str, board: list[dict[str, Any]]) -> None:
+def _apply_daily_supplements(
+    conn: sqlite3.Connection,
+    shop: str,
+    board: list[dict[str, Any]],
+    *,
+    records: list[dict[str, Any]] | None = None,
+) -> None:
+    if not board:
+        return
     grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
-    for rec in _supplement_records(conn, shop):
+    source = _supplement_records(conn, shop) if records is None else records
+    for rec in source:
         grouped.setdefault((rec["item_id"], rec["date"]), []).append(rec)
     for entry in board or []:
         iid = str(entry.get("item_id") or "")
@@ -814,6 +823,7 @@ def _daily_campaign_plans_batch(
     days,
     *,
     promo_index=None,
+    promo_index_factory=None,
 ) -> dict[str, tuple[list[dict], str]]:
     """Load daily campaign plans for many days in two batched SQL queries."""
     day_list = list(dict.fromkeys(str(day) for day in days))
@@ -855,6 +865,8 @@ def _daily_campaign_plans_batch(
             entity = row["entity_id"]
             title = row["title"]
             attrs = json.loads(row["attrs"])
+            if not isinstance(attrs, dict):
+                continue
             cid = str(attrs.get("campaign_id") or entity)
             channel = _bq._campaign_channel(attrs, title or "")
             key = (channel, cid)
@@ -872,7 +884,11 @@ def _daily_campaign_plans_batch(
             results[day] = ([], coverage)
             continue
         if promo_index is None:
-            promo_index = _bq.PromoItemMapIndex(conn, shop)
+            promo_index = (
+                promo_index_factory()
+                if promo_index_factory is not None
+                else _bq.PromoItemMapIndex(conn, shop)
+            )
         mapping = promo_index.mapping_for(
             day, f"{day}T23:59:59.999999+08:00", allow_future_fallback=True,
         )
@@ -978,6 +994,8 @@ def _daily_applied_channel_orders(
     plans: list[dict],
     coverage: str,
     unmapped_channels: set[str],
+    *,
+    records: list[dict] | None = None,
 ) -> list[dict]:
     """Return watched ztc supplement orders that actually applied to item metrics."""
     ad_by_item: dict[str, dict[str, list[dict]]] = {}
@@ -986,7 +1004,8 @@ def _daily_applied_channel_orders(
         for iid in watched.intersection(plan["item_ids"]):
             ad_by_item.setdefault(iid, {}).setdefault(channel, []).append(plan)
     orders_by_item: dict[str, list[dict]] = {}
-    for rec in _supplement_records(conn, shop):
+    source = _supplement_records(conn, shop) if records is None else records
+    for rec in source:
         if rec["date"] != day or rec["item_id"] not in watched or rec["channel"] != "ztc":
             continue
         orders_by_item.setdefault(rec["item_id"], []).append(rec)
@@ -1035,11 +1054,14 @@ def _daily_watched_ad_totals(
     watched: set[str],
     plans: list[dict],
     coverage: str,
+    *,
+    records: list[dict] | None = None,
 ) -> dict:
     totals = _watched_plan_totals(plans, coverage, watched)
     orders = _daily_applied_channel_orders(
         conn, shop, day, watched, plans, coverage,
         set(totals.get("unmapped_channels") or ()),
+        records=records,
     )
     _apply_daily_ztc_order_totals(totals, orders, watched)
     return totals
@@ -1133,6 +1155,7 @@ def get_watched_daily(
     per_item_days: dict[str, dict[str, dict[str, Any]]] = {iid: {} for iid in watched_order}
 
     ad_totals_by_day: dict[str, dict] = {}
+    supplement_records: list[dict[str, Any]] = []
 
     # 2. Load settled daily dates from sycm.daily_items + alimama.campaigns
     if settled_dates:
@@ -1158,15 +1181,20 @@ def get_watched_daily(
 
         ad_by_item_day: dict[tuple[str, str], dict[str, list[dict]]] = {}
         candidate_iids = set(watched_order) or {key[0] for key in item_metrics_by_day}
-        promo_index = _bq.PromoItemMapIndex(conn, active_shop)
         daily_plans = _daily_campaign_plans_batch(
-            conn, active_shop, settled_dates, promo_index=promo_index,
+            conn, active_shop, settled_dates,
         )
         watched_set = set(watched_order)
+        supplement_records = _supplement_records(conn, active_shop)
+        supplement_by_day: dict[str, list[dict]] = {}
+        for rec in supplement_records:
+            if rec["item_id"] in watched_set and rec["channel"] == "ztc":
+                supplement_by_day.setdefault(rec["date"], []).append(rec)
         for dt in settled_dates:
             plans, coverage = daily_plans.get(dt, ([], "unavailable"))
             ad_totals_by_day[dt] = _daily_watched_ad_totals(
                 conn, active_shop, dt, watched_set, plans, coverage,
+                records=supplement_by_day.get(dt, []),
             )
             ad_totals_by_day[dt]["plans"] = plans
             for campaign in plans:
@@ -1314,7 +1342,7 @@ def get_watched_daily(
         or (d not in settled_ad)
         or any((iid, d) not in settled_flow for iid in watched_iids_list)
     ]
-    _apply_daily_supplements(conn, active_shop, board)
+    _apply_daily_supplements(conn, active_shop, board, records=supplement_records)
 
     return {
         "shop": active_shop,
@@ -2047,14 +2075,20 @@ def get_watched_campaigns(
             conn, active_shop, target_hourly_date, "alimama.live_campaigns", hourly_slots, hourly_fields,
         )
 
-    promo_index = _bq.PromoItemMapIndex(conn, active_shop)
-
     # Use business-day membership for each historical contribution.
     historical: dict[tuple[str, str], list[dict]] = {}
     item_history: dict[str, dict[tuple[str, str], list[dict]]] = {}
     historical_days = [day for day in avail_daily_dates if s <= day <= e]
+    promo_index: _bq.PromoItemMapIndex | None = None
+
+    def get_promo_index() -> _bq.PromoItemMapIndex:
+        nonlocal promo_index
+        if promo_index is None:
+            promo_index = _bq.PromoItemMapIndex(conn, active_shop)
+        return promo_index
+
     daily_plans = _daily_campaign_plans_batch(
-        conn, active_shop, historical_days, promo_index=promo_index,
+        conn, active_shop, historical_days, promo_index_factory=get_promo_index,
     )
     for day in historical_days:
         plans, coverage = daily_plans.get(day, ([], "unavailable"))
@@ -2102,10 +2136,18 @@ def get_watched_campaigns(
 
     all_known_cids = set(hist_map) | set(status_map) | set(live_map)
     ambiguous = _bq._ambiguous_campaign_ids(all_known_cids)
-    latest_mapping = promo_index.mapping_for("9999-12-31")
+    if promo_index is None and (status_map or live_map or any(hourly_snap_data.values())):
+        get_promo_index()
+    latest_mapping = promo_index.mapping_for("9999-12-31") if promo_index is not None else {}
+    effective_mappings: dict[tuple[str, str | None], dict] = {}
 
     def effective_items(day, key, at, ambiguous_ids):
-        return _bq._mapped_campaign_items(promo_index.mapping_for(day, at), key, ambiguous_ids)
+        snapshot = (day, at)
+        mapping = effective_mappings.get(snapshot)
+        if mapping is None:
+            mapping = promo_index.mapping_for(day, at) if promo_index is not None else {}
+            effective_mappings[snapshot] = mapping
+        return _bq._mapped_campaign_items(mapping, key, ambiguous_ids)
 
     live_items_by_key = {
         key: effective_items(row["report_date"], key, row["live_observed_at"], ambiguous)
