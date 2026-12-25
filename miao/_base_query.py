@@ -6,10 +6,12 @@ Uses only Python's standard library.
 """
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections import Counter
 from datetime import date, datetime, timedelta
 import json
 from pathlib import Path
+import re
 import sqlite3
 from typing import Any
 
@@ -165,6 +167,147 @@ def _promo_item_map(
                     continue
                 mapping.setdefault(key, Counter())[str(attrs["item_id"])] += 1
     return mapping
+
+
+def _obs_sort_key(value: float | None) -> float:
+    """Ascending sort key matching SQLite `ORDER BY julianday(observed_at) ASC`."""
+    return float("-inf") if value is None else float(value)
+
+
+class PromoItemMapIndex:
+    """Preloaded in-memory index of `alimama.promo_units` snapshots for one shop.
+
+    Loads every promo-unit row once in a single SQL query, parses each attrs JSON
+    exactly once, and resolves `mapping_for(day, at, allow_future_fallback=...)`
+    with per-campaign binary searches (no SQL and no JSON parsing per query).
+    Results are identical to `_promo_item_map`.
+    """
+
+    def __init__(self, conn: sqlite3.Connection, shop: str):
+        self.conn = conn
+        self.shop = shop
+        self._target_jd_cache: dict[str, float | None] = {}
+        self._cache: dict[tuple[str, str | None, bool], dict[tuple[str, str], Counter]] = {}
+        snapshot_obs: dict[tuple[str, str], float | None] = {}
+        grouped: dict[tuple[str, str], dict[tuple[str, str], Counter]] = {}
+        for report_date, scope, obs_jd, raw_attrs in conn.execute(
+            """
+            SELECT b.report_date, b.scope, julianday(b.observed_at) AS obs_jd, r.attrs
+            FROM warehouse_batch b
+            JOIN warehouse_row r
+              ON r.shop = b.shop AND r.dataset = b.dataset
+             AND r.report_date = b.report_date AND r.scope = b.scope
+            WHERE b.shop = ? AND b.dataset = 'alimama.promo_units'
+              AND b.status IN ('matched_count', 'returned', 'empty')
+            ORDER BY b.report_date ASC, julianday(b.observed_at) ASC, b.scope ASC
+            """,
+            (shop,),
+        ):
+            attrs = json.loads(raw_attrs)
+            if not (attrs.get("item_id") and attrs.get("campaign_id")):
+                continue
+            key = (_campaign_channel(attrs), str(attrs["campaign_id"]))
+            snap = (str(report_date), str(scope))
+            snapshot_obs[snap] = obs_jd
+            per_key = grouped.setdefault(key, {})
+            counter = per_key.get(snap)
+            if counter is None:
+                counter = Counter()
+                per_key[snap] = counter
+            counter[str(attrs["item_id"])] += 1
+        self._keys: dict[tuple[str, str], dict[str, Any]] = {}
+        for key, snapshots in grouped.items():
+            ordered = sorted(
+                snapshots.items(),
+                key=lambda item: (item[0][0], _obs_sort_key(snapshot_obs[item[0]]), item[0][1]),
+            )
+            report_dates: list[str] = []
+            blocks: list[list[tuple[float | None, str, Counter]]] = []
+            for (report_date, scope), counter in ordered:
+                if not report_dates or report_dates[-1] != report_date:
+                    report_dates.append(report_date)
+                    blocks.append([])
+                blocks[-1].append((snapshot_obs[(report_date, scope)], scope, counter))
+            obs_keys = [
+                [_obs_sort_key(entry[0]) for entry in block]
+                for block in blocks
+            ]
+            self._keys[key] = {
+                "report_dates": report_dates,
+                "blocks": blocks,
+                "obs_keys": obs_keys,
+            }
+
+    def _target_jd(self, at: str) -> float | None:
+        if at not in self._target_jd_cache:
+            row = self.conn.execute("SELECT julianday(?)", (at,)).fetchone()
+            self._target_jd_cache[at] = row[0] if row is not None else None
+        return self._target_jd_cache[at]
+
+    @staticmethod
+    def _last_at_or_before(block, obs_keys, target_jd: float):
+        index = bisect_right(obs_keys, target_jd) - 1
+        if index >= 0 and block[index][0] is not None:
+            return block[index]
+        return None
+
+    def _past_entry(self, data, day: str, target_jd: float | None, at_is_none: bool):
+        hi = bisect_right(data["report_dates"], day)
+        if hi <= 0:
+            return None
+        blocks = data["blocks"]
+        if at_is_none:
+            return blocks[hi - 1][-1]
+        if target_jd is None:
+            return None
+        obs_keys = data["obs_keys"]
+        for index in range(hi - 1, -1, -1):
+            entry = self._last_at_or_before(blocks[index], obs_keys[index], target_jd)
+            if entry is not None:
+                return entry
+        return None
+
+    def _future_entry(self, data, day: str, target_jd: float | None, at_is_none: bool):
+        report_dates = data["report_dates"]
+        blocks = data["blocks"]
+        hi = bisect_right(report_dates, day)
+        if at_is_none or target_jd is None:
+            return blocks[hi][0] if hi < len(blocks) else None
+        obs_keys = data["obs_keys"]
+        for index in range(0, hi):
+            block = blocks[index]
+            position = bisect_right(obs_keys[index], target_jd)
+            if position < len(block):
+                return block[position]
+        return blocks[hi][0] if hi < len(blocks) else None
+
+    def mapping_for(
+        self,
+        day: str,
+        at: str | None = None,
+        *,
+        allow_future_fallback: bool = False,
+    ) -> dict[tuple[str, str], Counter]:
+        """Resolve each campaign's effective item mapping for (day, at).
+
+        The returned mapping is cached and shared between identical queries;
+        callers must treat it as read-only.
+        """
+        day = str(day)
+        cache_key = (day, at, bool(allow_future_fallback))
+        mapping = self._cache.get(cache_key)
+        if mapping is None:
+            at_is_none = at is None
+            target_jd = None if at_is_none else self._target_jd(at)
+            mapping = {}
+            for key, data in self._keys.items():
+                entry = self._past_entry(data, day, target_jd, at_is_none)
+                if entry is None and allow_future_fallback:
+                    entry = self._future_entry(data, day, target_jd, at_is_none)
+                if entry is not None:
+                    mapping[key] = entry[2]
+            self._cache[cache_key] = mapping
+        return mapping
 
 
 def _campaign_has_zero_impact(campaign: dict, mode: str, fields) -> bool:
@@ -1614,8 +1757,161 @@ def _align_hourly_sources(*streams: list[dict[str, Any]], all_snapshots: bool) -
     return {hour: tuple(groups[scope]) for hour, scope in _pick_hourly_slots(list(groups), all_snapshots=True)}
 
 
-def list_watched_items(conn: sqlite3.Connection, shop: str | None = None) -> dict[str, Any]:
-    """Return watched products and candidate catalog items for the shop."""
+_QN_CATALOG_BASE_COLUMNS = ("item_id", "title", "state", "price", "stock", "sales_30d")
+
+
+def _sqlite_master_type(conn: sqlite3.Connection, name: str) -> str | None:
+    try:
+        row = conn.execute("SELECT type FROM sqlite_master WHERE name = ?", (name,)).fetchone()
+    except sqlite3.OperationalError:
+        return None
+    return str(row[0]) if row is not None and row[0] else None
+
+
+def _sqlite_int(value: Any) -> int:
+    """Approximate SQLite `CAST(value AS INTEGER)` for candidate ordering."""
+    if value is None:
+        return 0
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, (int, float)):
+        return int(value)
+    match = re.match(r"[+-]?\d+", str(value).lstrip())
+    return int(match.group(0)) if match else 0
+
+
+def _latest_qn_catalog_batch(conn: sqlite3.Connection, shop: str) -> sqlite3.Row | None:
+    """Latest `qn.item_catalog` batch by scope (mirrors latest_qn_catalog's MAX(scope))."""
+    return conn.execute(
+        """
+        SELECT report_date, scope, observed_at
+        FROM warehouse_batch
+        WHERE shop = ? AND dataset = 'qn.item_catalog'
+          AND instr(scope, '/') = 0
+          AND status IN ('matched_count', 'empty')
+        ORDER BY scope DESC
+        LIMIT 1
+        """,
+        (shop,),
+    ).fetchone()
+
+
+def _read_latest_qn_catalog_from_relation(
+    conn: sqlite3.Connection,
+    shop: str,
+    *,
+    item_ids: list[str] | None = None,
+    include_attrs: bool = False,
+) -> list[dict[str, Any]]:
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(latest_qn_catalog)")}
+    if not columns or "item_id" not in columns:
+        return []
+    selected = []
+    if "shop" in columns:
+        selected.append("shop")
+    selected.append("item_id")
+    for name in ("title", "state", "price", "stock", "sales_30d", "observed_at"):
+        if name in columns:
+            selected.append(name)
+    if include_attrs and "attrs" in columns:
+        selected.append("attrs")
+    if "pict_url" in columns:
+        selected.append("pict_url")
+    where = ["shop = ?"]
+    params: list[Any] = [shop]
+    if item_ids is not None:
+        if not item_ids:
+            return []
+        where.append(f"item_id IN ({','.join('?' for _ in item_ids)})")
+        params.extend(item_ids)
+    rows = conn.execute(
+        f"SELECT {', '.join(selected)} FROM latest_qn_catalog WHERE {' AND '.join(where)}",
+        params,
+    ).fetchall()
+    out = []
+    for row in rows:
+        item = dict(row)
+        for name in _QN_CATALOG_BASE_COLUMNS:
+            item.setdefault(name, None)
+        out.append(item)
+    return out
+
+
+def _read_latest_qn_catalog(
+    conn: sqlite3.Connection,
+    shop: str,
+    *,
+    item_ids: list[str] | None = None,
+    include_attrs: bool = False,
+) -> list[dict[str, Any]]:
+    """Read the latest `qn.item_catalog` snapshot without scanning older snapshots.
+
+    Uses the warehouse primary key prefix (shop, dataset, report_date, scope) and
+    falls back to `latest_qn_catalog` for legacy/custom databases.
+    """
+    ids: list[str] | None = None
+    if item_ids is not None:
+        ids = list(dict.fromkeys(str(iid) for iid in item_ids if iid is not None))
+        if not ids:
+            return []
+    relation_type = _sqlite_master_type(conn, "latest_qn_catalog")
+    if relation_type == "table":
+        try:
+            return _read_latest_qn_catalog_from_relation(
+                conn, shop, item_ids=ids, include_attrs=include_attrs,
+            )
+        except sqlite3.OperationalError:
+            return []
+    batch = None
+    try:
+        batch = _latest_qn_catalog_batch(conn, shop)
+    except sqlite3.OperationalError:
+        batch = None
+    if batch is not None:
+        try:
+            fields = [
+                "? AS shop",
+                "? AS observed_at",
+                "r.entity_id AS item_id",
+                "r.title AS title",
+                "json_extract(r.attrs, '$.state') AS state",
+                "json_extract(r.attrs, '$.price') AS price",
+                "json_extract(r.attrs, '$.stock') AS stock",
+                "json_extract(r.attrs, '$.sales_30d') AS sales_30d",
+            ]
+            if include_attrs:
+                fields.append("r.attrs AS attrs")
+            params: list[Any] = [
+                shop,
+                str(batch["observed_at"]),
+                shop,
+                str(batch["report_date"]),
+                str(batch["scope"]),
+            ]
+            sql = f"""
+                SELECT {', '.join(fields)}
+                FROM warehouse_row r
+                WHERE r.shop = ? AND r.dataset = 'qn.item_catalog'
+                  AND r.report_date = ? AND r.scope = ?
+            """
+            if ids is not None:
+                sql += f" AND r.entity_id IN ({','.join('?' for _ in ids)})"
+                params.extend(ids)
+            return [dict(row) for row in conn.execute(sql, params).fetchall()]
+        except sqlite3.OperationalError:
+            pass
+    try:
+        return _read_latest_qn_catalog_from_relation(
+            conn, shop, item_ids=ids, include_attrs=include_attrs,
+        )
+    except sqlite3.OperationalError:
+        return []
+
+
+def list_watched_items(
+    conn: sqlite3.Connection, shop: str | None = None, *, include_candidates: bool = True,
+) -> dict[str, Any]:
+    """Return watched products and (optionally) candidate catalog items for the shop."""
     active_shop = _default_shop(conn, shop)
     watched: list[dict[str, Any]] = []
     watched_columns: set[str] = set()
@@ -1623,86 +1919,111 @@ def list_watched_items(conn: sqlite3.Connection, shop: str | None = None) -> dic
         watched_columns = {row[1] for row in conn.execute("PRAGMA table_info(watched_items)")}
         has_sort = "sort_order" in watched_columns
         order = "w.sort_order, w.added_at, w.item_id" if has_sort else "w.added_at, w.item_id"
-        sort_column = "w.sort_order AS sort_order," if has_sort else ""
+        select_fields = [
+            "w.item_id", "w.alias", "w.title AS watched_title",
+            "w.pict_url", "w.enabled", "w.added_at",
+        ]
+        if has_sort:
+            select_fields.append("w.sort_order AS sort_order")
         rows = conn.execute(
             f"""
-            SELECT w.item_id, w.alias, COALESCE(NULLIF(w.title, ''), c.title, w.item_id) AS title,
-                   w.pict_url, w.enabled, w.added_at, {sort_column} c.state AS qn_state
+            SELECT {", ".join(select_fields)}
             FROM watched_items w
-            LEFT JOIN latest_qn_catalog c ON c.shop = w.shop AND c.item_id = w.item_id
             WHERE w.shop = ? AND w.enabled = 1
             ORDER BY {order}
             """,
             (active_shop,),
         ).fetchall()
+        catalog_by_id: dict[str, dict[str, Any]] = {}
+        watched_ids = [str(r["item_id"]) for r in rows]
+        if watched_ids:
+            try:
+                for catalog_row in _read_latest_qn_catalog(conn, active_shop, item_ids=watched_ids):
+                    catalog_by_id[str(catalog_row.get("item_id"))] = catalog_row
+            except sqlite3.OperationalError:
+                catalog_by_id = {}
         watched = []
         for position, r in enumerate(rows):
-            item = dict(r)
-            item["sort_order"] = int(item["sort_order"]) if has_sort else position
+            iid = r["item_id"]
+            watched_title = r["watched_title"]
+            catalog_row = catalog_by_id.get(str(iid)) or {}
+            catalog_title = catalog_row.get("title")
+            if watched_title:
+                title = watched_title
+            elif catalog_title is not None:
+                title = catalog_title
+            else:
+                title = iid
+            item: dict[str, Any] = {
+                "item_id": iid,
+                "alias": r["alias"],
+                "title": title,
+                "pict_url": r["pict_url"],
+                "enabled": r["enabled"],
+                "added_at": r["added_at"],
+            }
+            item["sort_order"] = int(r["sort_order"]) if has_sort else position
+            item["qn_state"] = catalog_row.get("state")
             watched.append(item)
     except sqlite3.OperationalError:
         watched = []
 
     candidates: list[dict[str, Any]] = []
-    try:
-        catalog_columns = {
-            row[1] for row in conn.execute("PRAGMA table_info(latest_qn_catalog)")
-        }
-        select_columns = ["item_id", "title", "state", "price", "stock", "sales_30d"]
-        if "pict_url" in catalog_columns:
-            select_columns.append("pict_url")
-        if "attrs" in catalog_columns:
-            select_columns.append("attrs")
-        crows = conn.execute(
-            f"""
-            SELECT {", ".join(select_columns)}
-            FROM latest_qn_catalog
-            WHERE shop = ?
-            ORDER BY CASE WHEN state = '出售中' THEN 0 ELSE 1 END,
-                     COALESCE(CAST(sales_30d AS INTEGER), 0) DESC, item_id
-            """,
-            (active_shop,),
-        ).fetchall()
-        watched_pictures: dict[str, str] = {}
-        if "pict_url" in watched_columns:
-            try:
-                for row in conn.execute(
-                    "SELECT item_id, pict_url FROM watched_items WHERE shop = ?",
-                    (active_shop,),
-                ):
-                    if row[1]:
-                        watched_pictures[str(row[0])] = str(row[1]).strip()
-            except sqlite3.OperationalError:
-                watched_pictures = {}
-        for r in crows:
-            item = dict(r)
-            attrs_raw = item.pop("attrs", None)
-            direct_pict = str(item.pop("pict_url", "") or "").strip()
-            pict_url = watched_pictures.get(str(item["item_id"]), "")
-            if not pict_url:
-                pict_url = direct_pict
-            if not pict_url and attrs_raw:
+    if include_candidates:
+        try:
+            crows = _read_latest_qn_catalog(conn, active_shop, include_attrs=True)
+            watched_pictures: dict[str, str] = {}
+            if "pict_url" in watched_columns:
                 try:
-                    attrs = json.loads(attrs_raw) if isinstance(attrs_raw, str) else attrs_raw
-                except (TypeError, ValueError):
-                    attrs = None
-                if isinstance(attrs, dict):
-                    for key in (
-                        "pict_url", "pictUrl", "pic_url", "picUrl",
-                        "image_url", "imageUrl", "main_image", "mainImage",
-                        "main_pic", "mainPic",
+                    for row in conn.execute(
+                        "SELECT item_id, pict_url FROM watched_items WHERE shop = ?",
+                        (active_shop,),
                     ):
-                        value = attrs.get(key)
-                        if value:
-                            pict_url = str(value).strip()
-                            if pict_url:
-                                break
-                if pict_url.startswith("//"):
-                    pict_url = "https:" + pict_url
-            item["pict_url"] = pict_url
-            candidates.append(item)
-    except sqlite3.OperationalError:
-        candidates = []
+                        if row[1]:
+                            watched_pictures[str(row[0])] = str(row[1]).strip()
+                except sqlite3.OperationalError:
+                    watched_pictures = {}
+            for r in crows:
+                item = {
+                    "item_id": r.get("item_id"),
+                    "title": r.get("title"),
+                    "state": r.get("state"),
+                    "price": r.get("price"),
+                    "stock": r.get("stock"),
+                    "sales_30d": r.get("sales_30d"),
+                }
+                attrs_raw = r.get("attrs")
+                direct_pict = str(r.get("pict_url", "") or "").strip()
+                pict_url = watched_pictures.get(str(item["item_id"]), "")
+                if not pict_url:
+                    pict_url = direct_pict
+                if not pict_url and attrs_raw:
+                    try:
+                        attrs = json.loads(attrs_raw) if isinstance(attrs_raw, str) else attrs_raw
+                    except (TypeError, ValueError):
+                        attrs = None
+                    if isinstance(attrs, dict):
+                        for key in (
+                            "pict_url", "pictUrl", "pic_url", "picUrl",
+                            "image_url", "imageUrl", "main_image", "mainImage",
+                            "main_pic", "mainPic",
+                        ):
+                            value = attrs.get(key)
+                            if value:
+                                pict_url = str(value).strip()
+                                if pict_url:
+                                    break
+                    if pict_url.startswith("//"):
+                        pict_url = "https:" + pict_url
+                item["pict_url"] = pict_url
+                candidates.append(item)
+            candidates.sort(key=lambda item: (
+                0 if item.get("state") == "出售中" else 1,
+                -_sqlite_int(item.get("sales_30d")),
+                str(item.get("item_id") or ""),
+            ))
+        except sqlite3.OperationalError:
+            candidates = []
 
     return {"shop": active_shop, "items": watched, "candidates": candidates}
 
@@ -2083,6 +2404,7 @@ def get_hourly_live(
     ad_by_scope_item = {}
     ad_unknown_mapping_by_scope = {}
     mappings_by_time = {}
+    promo_index: PromoItemMapIndex | None = None
     for slot in ad_hourly:
         by_item = {}
         unknown_mapping = {"cumulative": set(), "delta": set()}
@@ -2097,7 +2419,9 @@ def get_hourly_live(
             previous_at = campaign["prev_snapshot_at"] or current_at
             for observed_at in (current_at, previous_at):
                 if observed_at not in mappings_by_time:
-                    mappings_by_time[observed_at] = _promo_item_map(conn, active_shop, target_date, observed_at)
+                    if promo_index is None:
+                        promo_index = PromoItemMapIndex(conn, active_shop)
+                    mappings_by_time[observed_at] = promo_index.mapping_for(target_date, observed_at)
             current_items = _mapped_campaign_items(mappings_by_time[current_at], key, ambiguous)
             previous_items = _mapped_campaign_items(mappings_by_time[previous_at], key, ambiguous)
             # A shop-level plan without an effective mapping cannot prove zero for any product,
@@ -2144,7 +2468,7 @@ def get_hourly_live(
     # Collect all known links & titles
     link_titles: dict[str, str] = {}
     link_rank_score: dict[str, float] = {}
-    for r in conn.execute("SELECT item_id, title FROM latest_qn_catalog WHERE shop = ?", (active_shop,)):
+    for r in _read_latest_qn_catalog(conn, active_shop):
         link_titles[r["item_id"]] = r["title"] or r["item_id"]
     for s in item_hourly:
         for it in s["items"]:

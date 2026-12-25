@@ -803,43 +803,91 @@ _DAILY_AD_FIELDS = {
 }
 
 
-def _daily_campaign_plans(conn: sqlite3.Connection, shop: str, day: str) -> tuple[list[dict], str]:
-    batch = conn.execute(
-        "SELECT status, row_count, source_count, note FROM warehouse_batch "
-        "WHERE shop=? AND dataset='alimama.campaigns' AND report_date=? AND scope=?",
-        (shop, day, _bq.DAILY_CAMPAIGN_SCOPE),
-    ).fetchone()
-    if not batch:
-        return [], "unavailable"
-    coverage = daily_batch_coverage("alimama.campaigns", *batch)
-    plans: dict[tuple[str, str], dict] = {}
-    for row in conn.execute(
-        """
-        SELECT r.entity_id, r.title, r.attrs, m.metric, m.value
-        FROM warehouse_row r
-        LEFT JOIN warehouse_metric m USING (shop, dataset, report_date, scope, entity_id)
-        WHERE r.shop=? AND r.dataset='alimama.campaigns' AND r.report_date=? AND r.scope=?
-        ORDER BY (json_extract(r.attrs, '$.campaign_id') IS NOT NULL) DESC, r.entity_id
-        """,
-        (shop, day, _bq.DAILY_CAMPAIGN_SCOPE),
-    ):
-        entity, title, raw_attrs, metric, value = row
-        attrs = json.loads(raw_attrs)
-        cid = str(attrs.get("campaign_id") or entity)
-        channel = _bq._campaign_channel(attrs, title or "")
-        key = (channel, cid)
-        plan = plans.setdefault(key, {"entity_id": entity, "campaign_id": cid, "title": title or cid,
-                                      "channel": channel, "metrics": {}})
-        if metric is not None and entity == plan["entity_id"]:
-            plan["metrics"][metric] = float(value)
+def _day_chunks(days: list[str], size: int = 400):
+    for index in range(0, len(days), size):
+        yield days[index:index + size]
 
-    mapping = _bq._promo_item_map(
-        conn, shop, day, f"{day}T23:59:59.999999+08:00", allow_future_fallback=True,
-    )
-    ambiguous = _bq._ambiguous_campaign_ids(plans)
-    for key, plan in plans.items():
-        plan["item_ids"] = sorted(_bq._mapped_campaign_items(mapping, key, ambiguous))
-    return list(plans.values()), coverage
+
+def _daily_campaign_plans_batch(
+    conn: sqlite3.Connection,
+    shop: str,
+    days,
+    *,
+    promo_index=None,
+) -> dict[str, tuple[list[dict], str]]:
+    """Load daily campaign plans for many days in two batched SQL queries."""
+    day_list = list(dict.fromkeys(str(day) for day in days))
+    results: dict[str, tuple[list[dict], str]] = {day: ([], "unavailable") for day in day_list}
+    if not day_list:
+        return results
+    batches: dict[str, tuple] = {}
+    for chunk in _day_chunks(day_list):
+        placeholders = ",".join("?" for _ in chunk)
+        for row in conn.execute(
+            f"""
+            SELECT report_date, status, row_count, source_count, note
+            FROM warehouse_batch
+            WHERE shop = ? AND dataset = 'alimama.campaigns' AND scope = ?
+              AND report_date IN ({placeholders})
+            """,
+            (shop, _bq.DAILY_CAMPAIGN_SCOPE, *chunk),
+        ):
+            batches[str(row["report_date"])] = (
+                row["status"], row["row_count"], row["source_count"], row["note"],
+            )
+    plan_days = [day for day in day_list if day in batches]
+    plans_by_day: dict[str, dict[tuple[str, str], dict]] = {day: {} for day in plan_days}
+    for chunk in _day_chunks(plan_days):
+        placeholders = ",".join("?" for _ in chunk)
+        for row in conn.execute(
+            f"""
+            SELECT r.report_date, r.entity_id, r.title, r.attrs, m.metric, m.value
+            FROM warehouse_row r
+            LEFT JOIN warehouse_metric m USING (shop, dataset, report_date, scope, entity_id)
+            WHERE r.shop = ? AND r.dataset = 'alimama.campaigns' AND r.scope = ?
+              AND r.report_date IN ({placeholders})
+            ORDER BY r.report_date, (json_extract(r.attrs, '$.campaign_id') IS NOT NULL) DESC, r.entity_id
+            """,
+            (shop, _bq.DAILY_CAMPAIGN_SCOPE, *chunk),
+        ):
+            day = str(row["report_date"])
+            plans = plans_by_day[day]
+            entity = row["entity_id"]
+            title = row["title"]
+            attrs = json.loads(row["attrs"])
+            cid = str(attrs.get("campaign_id") or entity)
+            channel = _bq._campaign_channel(attrs, title or "")
+            key = (channel, cid)
+            plan = plans.setdefault(key, {
+                "entity_id": entity, "campaign_id": cid, "title": title or cid,
+                "channel": channel, "metrics": {},
+            })
+            metric = row["metric"]
+            if metric is not None and entity == plan["entity_id"]:
+                plan["metrics"][metric] = float(row["value"])
+    for day in plan_days:
+        coverage = daily_batch_coverage("alimama.campaigns", *batches[day])
+        plans = plans_by_day[day]
+        if not plans:
+            results[day] = ([], coverage)
+            continue
+        if promo_index is None:
+            promo_index = _bq.PromoItemMapIndex(conn, shop)
+        mapping = promo_index.mapping_for(
+            day, f"{day}T23:59:59.999999+08:00", allow_future_fallback=True,
+        )
+        ambiguous = _bq._ambiguous_campaign_ids(plans)
+        for key, plan in plans.items():
+            plan["item_ids"] = sorted(_bq._mapped_campaign_items(mapping, key, ambiguous))
+        results[day] = (list(plans.values()), coverage)
+    return results
+
+
+def _daily_campaign_plans(
+    conn: sqlite3.Connection, shop: str, day: str, *, promo_index=None,
+) -> tuple[list[dict], str]:
+    results = _daily_campaign_plans_batch(conn, shop, [day], promo_index=promo_index)
+    return results.get(str(day), ([], "unavailable"))
 
 
 def _sum_known(values) -> float | None:
@@ -1031,7 +1079,7 @@ def get_watched_daily(
     watched_pict: dict[str, str] = {}
     link_titles: dict[str, str] = {}
     try:
-        for r in conn.execute("SELECT item_id, title FROM latest_qn_catalog WHERE shop = ?", (active_shop,)):
+        for r in _bq._read_latest_qn_catalog(conn, active_shop):
             if r["item_id"]:
                 link_titles[str(r["item_id"])] = r["title"] or str(r["item_id"])
     except sqlite3.OperationalError:
@@ -1110,10 +1158,15 @@ def get_watched_daily(
 
         ad_by_item_day: dict[tuple[str, str], dict[str, list[dict]]] = {}
         candidate_iids = set(watched_order) or {key[0] for key in item_metrics_by_day}
+        promo_index = _bq.PromoItemMapIndex(conn, active_shop)
+        daily_plans = _daily_campaign_plans_batch(
+            conn, active_shop, settled_dates, promo_index=promo_index,
+        )
+        watched_set = set(watched_order)
         for dt in settled_dates:
-            plans, coverage = _daily_campaign_plans(conn, active_shop, dt)
+            plans, coverage = daily_plans.get(dt, ([], "unavailable"))
             ad_totals_by_day[dt] = _daily_watched_ad_totals(
-                conn, active_shop, dt, set(watched_order), plans, coverage,
+                conn, active_shop, dt, watched_set, plans, coverage,
             )
             ad_totals_by_day[dt]["plans"] = plans
             for campaign in plans:
@@ -1284,7 +1337,7 @@ def get_watched_sku(
 ) -> dict[str, Any]:
     """Read cached SKU sales/inventory rows from `sycm.sku_sales` for a watched item and window."""
     active_shop = _default_shop(conn, shop)
-    watched = list_watched_items(conn, active_shop).get("items") or []
+    watched = list_watched_items(conn, active_shop, include_candidates=False).get("items") or []
     target_iid = str(item_id or "").strip()
     if not target_iid and watched:
         target_iid = str(watched[0]["item_id"])
@@ -1549,7 +1602,7 @@ def get_watched_title(
 ) -> dict[str, Any]:
     """Read cached title analysis & keyword lists from `sycm.title_analysis`."""
     active_shop = _default_shop(conn, shop)
-    watched = list_watched_items(conn, active_shop).get("items") or []
+    watched = list_watched_items(conn, active_shop, include_candidates=False).get("items") or []
     target_iid = str(item_id or "").strip()
     if not target_iid and watched:
         target_iid = str(watched[0]["item_id"])
@@ -1869,21 +1922,44 @@ def get_watched_campaigns(
     # Load watched items (including pict_url & qn_state)
     watched_list: list[dict[str, Any]] = []
     try:
-        for r in conn.execute(
+        watched_rows = conn.execute(
             """
-            SELECT w.item_id, w.alias,
-                   COALESCE(NULLIF(w.title, ''), c.title, w.item_id) AS title,
-                   w.pict_url, w.added_at, c.state AS qn_state
+            SELECT w.item_id, w.alias, w.title AS watched_title, w.pict_url, w.added_at
             FROM watched_items w
-            LEFT JOIN latest_qn_catalog c ON c.shop = w.shop AND c.item_id = w.item_id
             WHERE w.shop = ? AND w.enabled = 1
             ORDER BY w.sort_order ASC, w.added_at ASC, w.item_id ASC
             """,
             (active_shop,),
-        ):
-            watched_list.append(dict(r))
+        ).fetchall()
+        catalog_by_id: dict[str, dict[str, Any]] = {}
+        watched_ids = [str(r["item_id"]) for r in watched_rows]
+        if watched_ids:
+            try:
+                for catalog_row in _bq._read_latest_qn_catalog(conn, active_shop, item_ids=watched_ids):
+                    catalog_by_id[str(catalog_row.get("item_id"))] = catalog_row
+            except sqlite3.OperationalError:
+                catalog_by_id = {}
+        for r in watched_rows:
+            iid = r["item_id"]
+            catalog_row = catalog_by_id.get(str(iid)) or {}
+            watched_title = r["watched_title"]
+            catalog_title = catalog_row.get("title")
+            if watched_title:
+                title = watched_title
+            elif catalog_title is not None:
+                title = catalog_title
+            else:
+                title = iid
+            watched_list.append({
+                "item_id": iid,
+                "alias": r["alias"],
+                "title": title,
+                "pict_url": r["pict_url"],
+                "added_at": r["added_at"],
+                "qn_state": catalog_row.get("state"),
+            })
     except sqlite3.OperationalError:
-        watched_info = list_watched_items(conn, active_shop)
+        watched_info = list_watched_items(conn, active_shop, include_candidates=False)
         watched_list = watched_info.get("items", [])
 
     # Latest live snapshot timestamp & available hourly/daily dates
@@ -1971,13 +2047,17 @@ def get_watched_campaigns(
             conn, active_shop, target_hourly_date, "alimama.live_campaigns", hourly_slots, hourly_fields,
         )
 
+    promo_index = _bq.PromoItemMapIndex(conn, active_shop)
+
     # Use business-day membership for each historical contribution.
     historical: dict[tuple[str, str], list[dict]] = {}
     item_history: dict[str, dict[tuple[str, str], list[dict]]] = {}
-    for day in avail_daily_dates:
-        if not s <= day <= e:
-            continue
-        plans, coverage = _daily_campaign_plans(conn, active_shop, day)
+    historical_days = [day for day in avail_daily_dates if s <= day <= e]
+    daily_plans = _daily_campaign_plans_batch(
+        conn, active_shop, historical_days, promo_index=promo_index,
+    )
+    for day in historical_days:
+        plans, coverage = daily_plans.get(day, ([], "unavailable"))
         for plan in plans:
             key = (plan["channel"], plan["campaign_id"])
             plan["coverage"] = coverage
@@ -2022,14 +2102,10 @@ def get_watched_campaigns(
 
     all_known_cids = set(hist_map) | set(status_map) | set(live_map)
     ambiguous = _bq._ambiguous_campaign_ids(all_known_cids)
-    latest_mapping = _bq._promo_item_map(conn, active_shop, "9999-12-31")
-    effective_mappings = {}
+    latest_mapping = promo_index.mapping_for("9999-12-31")
 
     def effective_items(day, key, at, ambiguous_ids):
-        snapshot = (day, at)
-        if snapshot not in effective_mappings:
-            effective_mappings[snapshot] = _bq._promo_item_map(conn, active_shop, day, at)
-        return _bq._mapped_campaign_items(effective_mappings[snapshot], key, ambiguous_ids)
+        return _bq._mapped_campaign_items(promo_index.mapping_for(day, at), key, ambiguous_ids)
 
     live_items_by_key = {
         key: effective_items(row["report_date"], key, row["live_observed_at"], ambiguous)
