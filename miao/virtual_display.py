@@ -76,8 +76,8 @@ def is_running() -> bool:
 def ensure_started(
     *,
     display: str = _DISPLAY,
-    width: int = 1280,
-    height: int = 820,
+    width: int = 1600,
+    height: int = 960,
     vnc_port: int = _VNC_PORT,
     web_port: int = _WEB_PORT,
 ) -> dict[str, Any]:
@@ -108,7 +108,7 @@ def ensure_started(
         started: list[subprocess.Popen] = []
         try:
             xvfb = subprocess.Popen(
-                ["Xvfb", display, "-screen", "0", f"{width}x{height}x24", "-nolisten", "tcp", "-ac"],
+                ["Xvfb", display, "-screen", "0", f"{width}x{height}x24", "+extension", "RANDR", "-nolisten", "tcp", "-ac"],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
@@ -131,6 +131,7 @@ def ensure_started(
                 [
                     "x11vnc", "-display", display, "-rfbport", str(vnc_port),
                     "-localhost", "-nopw", "-forever", "-shared", "-quiet",
+                    "-xkb", "-ncache", "0", "-repeat",
                 ],
                 env=env,
                 stdout=subprocess.DEVNULL,
