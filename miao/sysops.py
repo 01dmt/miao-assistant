@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import copy
 import ctypes
 import json
 import os
@@ -18,12 +19,25 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from typing import Any
 
 from .config import DATA_DIR, ROOT
 
 SETTINGS_FILENAME = "system_settings.json"
 VBS_NAME = "MiaoAssistant.vbs"
+SLEEP_POLICY_CACHE_TTL = 10.0
+
+_SLEEP_POLICY_CACHE_LOCK = threading.Lock()
+_sleep_policy_cache: tuple[float, dict[str, Any]] | None = None
+
+
+def invalidate_sleep_policy_cache() -> None:
+    """Clear the cached sleep policy snapshot so the next probe reads live settings."""
+    global _sleep_policy_cache
+    with _SLEEP_POLICY_CACHE_LOCK:
+        _sleep_policy_cache = None
+
 
 # Windows SetThreadExecutionState flags
 ES_CONTINUOUS = 0x80000000
@@ -393,7 +407,7 @@ def _run_cmd_text(cmd: list[str], timeout: float = 5.0) -> str:
     return raw.decode("utf-8", errors="ignore")
 
 
-def inspect_sleep_policy() -> dict[str, Any]:
+def _inspect_sleep_policy_uncached() -> dict[str, Any]:
     plat = _platform_name()
     standby_min: int | None = None
     hibernate_min: int | None = None
@@ -438,6 +452,26 @@ def inspect_sleep_policy() -> dict[str, Any]:
     }
 
 
+def inspect_sleep_policy(*, max_age: float = 0.0) -> dict[str, Any]:
+    """Read the host sleep policy, optionally served from a short-TTL cache.
+
+    ``max_age=0`` (the default) always probes live so callers that need exact
+    values keep the previous behavior.
+    """
+    global _sleep_policy_cache
+    if max_age > 0:
+        now = time.monotonic()
+        with _SLEEP_POLICY_CACHE_LOCK:
+            entry = _sleep_policy_cache
+            if entry is not None and (now - entry[0]) <= max_age:
+                return copy.deepcopy(entry[1])
+    result = _inspect_sleep_policy_uncached()
+    if max_age > 0:
+        with _SLEEP_POLICY_CACHE_LOCK:
+            _sleep_policy_cache = (time.monotonic(), copy.deepcopy(result))
+    return result
+
+
 def _apply_windows_power_plan(standby_min: int, hibernate_min: int) -> tuple[bool, str | None]:
     try:
         kwargs: dict[str, Any] = {"capture_output": True, "timeout": 8.0, "check": True}
@@ -445,6 +479,7 @@ def _apply_windows_power_plan(standby_min: int, hibernate_min: int) -> tuple[boo
             kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
         subprocess.run(["powercfg", "/change", "standby-timeout-ac", str(max(0, int(standby_min)))], **kwargs)
         subprocess.run(["powercfg", "/change", "hibernate-timeout-ac", str(max(0, int(hibernate_min)))], **kwargs)
+        invalidate_sleep_policy_cache()
         return True, None
     except Exception as exc:
         return False, f"修改 Windows 电源计划失败：{exc}"
@@ -501,6 +536,7 @@ def set_keep_awake_mode(mode: str, data_dir: Path = DATA_DIR) -> dict[str, Any]:
     settings["keep_awake_mode"] = mode
     settings["saved_power_plan"] = saved_plan
     save_system_settings(settings, data_dir)
+    invalidate_sleep_policy_cache()
 
     mode_labels = {
         "off": "已关闭系统保活并恢复原设置",
@@ -523,14 +559,28 @@ def restore_keep_awake_on_startup(data_dir: Path = DATA_DIR) -> None:
         _KEEP_AWAKE_MGR.start()
 
 
+def _inspect_sleep_policy_with_cache(max_age: float) -> dict[str, Any]:
+    """Call ``inspect_sleep_policy`` with a TTL while tolerating patched signatures."""
+    try:
+        return inspect_sleep_policy(max_age=max_age)
+    except TypeError:
+        return inspect_sleep_policy()
+
+
 def get_system_status(
     root: Path = ROOT,
     data_dir: Path = DATA_DIR,
     startup_dir: Path | None = None,
+    *,
+    use_cache: bool = False,
 ) -> dict[str, Any]:
     settings = load_system_settings(data_dir)
     mode = settings.get("keep_awake_mode", "off")
-    policy = inspect_sleep_policy()
+    policy = (
+        _inspect_sleep_policy_with_cache(SLEEP_POLICY_CACHE_TTL)
+        if use_cache
+        else inspect_sleep_policy()
+    )
     proc_active = _KEEP_AWAKE_MGR.active
     autostart = get_autostart_status(root=root, startup_dir=startup_dir)
 
