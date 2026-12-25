@@ -834,6 +834,15 @@ def prepare_dedicated_profile(
     if is_running:
         return
 
+    # 仅在确认无活进程时清理残留的 Chromium Singleton* 锁文件（Docker 重建容器后 hostname 变化会导致 rc=21 误锁）
+    for lock_name in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
+        lock_path = profile_dir / lock_name
+        if lock_path.exists() or lock_path.is_symlink():
+            try:
+                lock_path.unlink()
+            except OSError:
+                pass
+
     pref_path = default_dir / "Preferences"
     prefs: dict[str, Any] = {}
     if pref_path.is_file():
