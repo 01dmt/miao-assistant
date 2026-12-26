@@ -234,6 +234,32 @@ class RankParsingTests(unittest.TestCase):
                     market_rank.parse_rank_rows(payload)
                 self.assertEqual(ctx.exception.category, category)
 
+    def test_parse_nested_envelope_code_and_missing_list_container(self):
+        with self.assertRaises(market_rank.MarketRankApiError) as ctx:
+            market_rank.parse_rank_rows({
+                "code": 0,
+                "data": {"code": 504, "message": "timeout"},
+            })
+        self.assertEqual(ctx.exception.category, "timeout")
+
+        for payload in (
+            {"code": 0, "data": {"updateTime": "t"}},
+            {"code": 0, "data": {"data": {"recordCount": 0}}},
+            {"code": 0},
+            {"code": 0, "data": None},
+        ):
+            with self.subTest(payload=payload):
+                with self.assertRaises(market_rank.MarketRankApiError) as ctx:
+                    market_rank.parse_rank_rows(payload)
+                self.assertEqual(ctx.exception.category, "response")
+
+    def test_parse_explicit_empty_list_containers_stay_valid(self):
+        self.assertEqual(market_rank.parse_rank_rows({"code": 0, "data": []})[0], [])
+        self.assertEqual(
+            market_rank.parse_rank_rows({"code": 0, "data": {"data": [], "recordCount": 0}})[0],
+            [],
+        )
+
 
 class FetchTests(unittest.TestCase):
     def setUp(self):
@@ -489,6 +515,83 @@ class LookupWatchedTests(unittest.TestCase):
         self.assertEqual(result[ITEM]["status"], "unranked")
         self.assertEqual(result[OTHER]["status"], "unranked")
 
+    def test_shop_probe_without_record_count_falls_back_to_items(self):
+        calls: list[str] = []
+
+        def fake(path, params):
+            calls.append(params["keyWord"])
+            if params["keyWord"] == SHOP:
+                # Missing recordCount cannot prove completeness even with one row.
+                return {"code": 0, "data": {"data": [
+                    rank_row(ITEM, 5, is_self=True, shop=SHOP),
+                ]}}
+            return nested_payload([rank_row(params["keyWord"], 4)])
+
+        result = market_rank.lookup_watched_ranks(
+            self.db, SHOP, [(ITEM, CATE, "电吹风"), (OTHER, CATE, "电吹风")],
+            delay=0, api_caller=fake,
+        )
+        self.assertEqual(calls, [SHOP, ITEM, OTHER])
+        self.assertEqual(result[ITEM]["status"], "ranked")
+        self.assertEqual(result[OTHER]["status"], "ranked")
+
+    def test_nested_envelope_timeout_code_marks_status_timeout(self):
+        result = market_rank.lookup_watched_ranks(
+            self.db, SHOP, [(ITEM, CATE, "电吹风")], delay=0,
+            api_caller=lambda path, params: {
+                "code": 0, "data": {"data": {"code": 504, "message": "timeout"}},
+            },
+        )
+        self.assertEqual(result[ITEM]["status"], "timeout")
+        self.assertEqual(result[ITEM]["error"], market_rank.TIMEOUT_ERROR)
+
+    def test_missing_row_list_container_is_error_not_unranked(self):
+        for payload in (
+            {"code": 0, "data": {"updateTime": "t"}},
+            {"code": 0},
+            {"code": 0, "data": None},
+        ):
+            with self.subTest(payload=payload):
+                result = market_rank.lookup_watched_ranks(
+                    self.db, SHOP, [(ITEM, CATE, "电吹风")], delay=0,
+                    api_caller=lambda path, params, p=payload: p,
+                )
+                self.assertEqual(result[ITEM]["status"], "error")
+                self.assertIsNone(result[ITEM]["rank"])
+
+    def test_exact_item_search_paginates_and_finds_item(self):
+        calls: list[tuple[str, str]] = []
+
+        def fake(path, params):
+            calls.append((params["keyWord"], str(params["page"])))
+            if str(params["page"]) == "1":
+                return nested_payload([rank_row(OTHER, 3)], record_count=25)
+            return nested_payload([rank_row(ITEM, 7)], record_count=25)
+
+        result = market_rank.lookup_watched_ranks(
+            self.db, SHOP, [(ITEM, CATE, "电吹风")], delay=0, api_caller=fake,
+        )
+        self.assertEqual(calls, [(ITEM, "1"), (ITEM, "2")])
+        self.assertEqual(result[ITEM]["status"], "ranked")
+        self.assertEqual(result[ITEM]["rank"], 7)
+
+    def test_exact_item_search_truncated_pages_surface_coverage_error(self):
+        pages: list[int] = []
+
+        def fake(path, params):
+            page = int(params["page"])
+            pages.append(page)
+            rows = [rank_row(str(9000 + idx), idx + 1) for idx in range(20)]
+            return nested_payload(rows, record_count=150)
+
+        result = market_rank.lookup_watched_ranks(
+            self.db, SHOP, [(ITEM, CATE, "电吹风")], delay=0, api_caller=fake,
+        )
+        self.assertEqual(pages, [1, 2, 3, 4, 5])
+        self.assertEqual(result[ITEM]["status"], "error")
+        self.assertIsNone(result[ITEM]["rank"])
+        self.assertEqual(result[ITEM]["error"], market_rank.INCOMPLETE_SEARCH_ERROR)
+
     def test_shop_keyword_without_own_match_falls_back(self):
         calls: list[dict] = []
 
@@ -721,6 +824,39 @@ class LookupCompetitorTests(unittest.TestCase):
         self.assertEqual(result["status"], "ranked")
         self.assertEqual(result["rank"], 2)
 
+    def test_exact_search_paginates_to_find_item(self):
+        pages: list[int] = []
+
+        def fake(path, params):
+            page = int(params["page"])
+            pages.append(page)
+            if page == 1:
+                return nested_payload([rank_row(OTHER, 3)], record_count=25)
+            return nested_payload([rank_row(ITEM, 9)], record_count=25)
+
+        result = market_rank.lookup_competitor_live_rank(
+            self.db, ITEM, CATE, api_caller=fake, delay=0,
+        )
+        self.assertEqual(pages, [1, 2])
+        self.assertEqual(result["status"], "ranked")
+        self.assertEqual(result["rank"], 9)
+
+    def test_exact_search_truncated_surfaces_coverage_error(self):
+        pages: list[int] = []
+
+        def fake(path, params):
+            page = int(params["page"])
+            pages.append(page)
+            rows = [rank_row(str(9000 + idx), idx + 1) for idx in range(20)]
+            return nested_payload(rows, record_count=150)
+
+        result = market_rank.lookup_competitor_live_rank(
+            self.db, ITEM, CATE, api_caller=fake, delay=0,
+        )
+        self.assertEqual(pages, [1, 2, 3, 4, 5])
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(result["error"], market_rank.INCOMPLETE_SEARCH_ERROR)
+
 
 class DisplayTests(unittest.TestCase):
     def test_format_rank_display(self):
@@ -776,7 +912,10 @@ class SchemaTests(unittest.TestCase):
                 conn.execute("ALTER TABLE competitor_snapshots DROP COLUMN market_rank_json")
                 conn.execute(
                     "UPDATE sync_jobs SET capabilities_json=? WHERE job_id='watched_hourly'",
-                    (json.dumps(["sycm.item_overview", "sycm.item_flow"], ensure_ascii=False),),
+                    (json.dumps(
+                        ["sycm.item_overview", "sycm.item_flow", "alimama.live_campaigns"],
+                        ensure_ascii=False,
+                    ),),
                 )
                 conn.execute("DELETE FROM dataset_catalog WHERE dataset LIKE 'sycm.%market_rank'")
                 conn.execute(
@@ -817,7 +956,10 @@ class SchemaTests(unittest.TestCase):
                 conn.execute("ALTER TABLE competitor_snapshots DROP COLUMN market_rank_json")
                 conn.execute(
                     "UPDATE sync_jobs SET capabilities_json=? WHERE job_id='watched_hourly'",
-                    (json.dumps(["sycm.item_overview"], ensure_ascii=False),),
+                    (json.dumps(
+                        ["sycm.item_overview", "sycm.item_flow", "alimama.live_campaigns"],
+                        ensure_ascii=False,
+                    ),),
                 )
                 conn.execute("PRAGMA user_version=7")
         with write_connection(self.db) as conn:
@@ -837,6 +979,22 @@ class SchemaTests(unittest.TestCase):
                 )
             }
             self.assertEqual(datasets, {"sycm.live_market_rank", "sycm.daily_market_rank"})
+
+    def test_custom_watched_hourly_job_capabilities_are_never_rewritten(self):
+        with write_connection(self.db) as conn:
+            ensure_miao_schema(conn)
+            with immediate_transaction(conn):
+                conn.execute(
+                    "UPDATE sync_jobs SET capabilities_json=? WHERE job_id='watched_hourly'",
+                    (json.dumps(["sycm.item_overview"], ensure_ascii=False),),
+                )
+        with write_connection(self.db) as conn:
+            ensure_miao_schema(conn)
+            ensure_miao_schema(conn)
+            caps = json.loads(conn.execute(
+                "SELECT capabilities_json FROM sync_jobs WHERE job_id='watched_hourly'"
+            ).fetchone()[0])
+            self.assertEqual(caps, ["sycm.item_overview"])
 
 
 if __name__ == "__main__":

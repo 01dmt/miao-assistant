@@ -1160,6 +1160,25 @@ def get_watched_daily(
     # 2. Load settled daily dates from sycm.daily_items + alimama.campaigns
     if settled_dates:
         placeholders = ",".join("?" for _ in settled_dates)
+        # The earliest selected date may need its predecessor's rank to compute
+        # the same fallback CQC as a wider date range.  Load only that one date
+        # for the fallback calculation, never as a board row.
+        rank_dates = list(settled_dates)
+        prev_settled_market_rank_date: str | None = None
+        try:
+            prev_row = conn.execute(
+                "SELECT MAX(report_date) FROM warehouse_batch "
+                "WHERE shop = ? AND dataset = 'sycm.daily_market_rank' AND scope = 'rank' "
+                "AND report_date < ? "
+                "AND status IN ('matched_count', 'returned', 'empty', 'partial', 'error')",
+                (active_shop, settled_dates[0]),
+            ).fetchone()
+            if prev_row and prev_row[0]:
+                prev_settled_market_rank_date = str(prev_row[0])
+                rank_dates.insert(0, prev_settled_market_rank_date)
+        except sqlite3.OperationalError:
+            pass
+        rank_placeholders = ",".join("?" for _ in rank_dates)
         # 2a. sycm.daily_items
         item_metrics_by_day: dict[tuple[str, str], dict[str, float]] = {}
         try:
@@ -1269,11 +1288,11 @@ def get_watched_daily(
                  AND m.entity_id = r.entity_id
                  AND m.metric IN ('cateRankId', 'cateRankCycleCqc')
                 WHERE r.shop = ? AND r.dataset = 'sycm.daily_market_rank'
-                  AND r.scope = 'rank' AND r.report_date IN ({placeholders})
+                  AND r.scope = 'rank' AND r.report_date IN ({rank_placeholders})
                   AND b.status IN ('matched_count', 'returned', 'empty', 'partial', 'error')
                 GROUP BY r.report_date, r.entity_id, r.attrs
                 """,
-                (active_shop, *settled_dates),
+                (active_shop, *rank_dates),
             ):
                 iid = str(r["entity_id"] or "").strip()
                 if not iid:
@@ -1306,6 +1325,7 @@ def get_watched_daily(
                     "status": status,
                     "rank": rank_int,
                     "cqc": cqc,
+                    "cate_id": str(attrs.get("cate_id") or attrs.get("cateId") or ""),
                     "cate_name": str(attrs.get("cate_name") or ""),
                     "error": str(attrs.get("error") or ""),
                 }
@@ -1331,21 +1351,29 @@ def get_watched_daily(
                 search_uv = 0.0 if confirmed_empty else (fm or {}).get("uv")
                 search_pay = 0.0 if confirmed_empty else (fm or {}).get("payByrCnt")
                 market_rank = market_rank_by_item_day.get((iid, dt)) or {
-                    "status": "missing", "rank": None, "cqc": None, "cate_name": "", "error": "",
+                    "status": "missing", "rank": None, "cqc": None,
+                    "cate_id": "", "cate_name": "", "error": "",
                 }
                 market_rank_cqc = market_rank.get("cqc")
                 if market_rank_cqc is None and market_rank.get("status") == "ranked":
-                    try:
-                        prev_day = (date.fromisoformat(dt) - timedelta(days=1)).isoformat()
-                    except ValueError:
-                        prev_day = ""
+                    if dt == settled_dates[0] and prev_settled_market_rank_date:
+                        prev_day = prev_settled_market_rank_date
+                    else:
+                        try:
+                            prev_day = (date.fromisoformat(dt) - timedelta(days=1)).isoformat()
+                        except ValueError:
+                            prev_day = ""
                     prev_market_rank = market_rank_by_item_day.get((iid, prev_day)) or {}
                     prev_rank_value = prev_market_rank.get("rank")
                     curr_rank_value = market_rank.get("rank")
+                    prev_cate = str(prev_market_rank.get("cate_id") or "").strip()
+                    curr_cate = str(market_rank.get("cate_id") or "").strip()
+                    same_cate = not (prev_cate and curr_cate) or prev_cate == curr_cate
                     if (
                         prev_market_rank.get("status") == "ranked"
                         and prev_rank_value is not None
                         and curr_rank_value is not None
+                        and same_cate
                     ):
                         market_rank_cqc = int(prev_rank_value) - int(curr_rank_value)
                 per_item_days.setdefault(iid, {})[dt] = {

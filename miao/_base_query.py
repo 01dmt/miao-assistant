@@ -2608,14 +2608,12 @@ def get_hourly_live(
     market_rank_scopes = _warehouse_snapshots(
         conn, active_shop, "sycm.live_market_rank", target_date, all_snapshots=all_snapshots,
     )
-    market_rank_slots = _pick_hourly_slots(
-        list(market_rank_scopes), all_snapshots=all_snapshots, max_delay_minutes=max_delay_minutes,
-    )
+    # Index by exact logical scope; never collapse/fallback by hour label.
     market_rank_data = _read_live_entities(
-        conn, active_shop, target_date, "sycm.live_market_rank", market_rank_slots,
+        conn, active_shop, target_date, "sycm.live_market_rank",
+        [(scope, scope) for scope in market_rank_scopes],
         {"cate_rank": ("cateRankId", 0)},
     )
-    market_rank_scope_by_hour = {hour: scope for hour, scope in market_rank_slots}
 
     def item_stream(slots, scopes, data, source):
         stream = []
@@ -2944,11 +2942,15 @@ def get_hourly_live(
             record = None
             candidates: list[str] = []
             if slot:
-                candidates.append(str(slot.get("logical_slot") or ""))
+                slot_scope = str(slot.get("logical_slot") or "")
+                if slot_scope:
+                    candidates.append(slot_scope)
                 candidates.extend(str(scope) for scope in slot.get("related_slots") or [])
-            mr_scope = market_rank_scope_by_hour.get(hr)
-            if mr_scope:
-                candidates.append(str(mr_scope))
+                slot_rec = next((it for it in slot["items"] if it["item_id"] == iid), None)
+                if slot_rec is not None:
+                    rec_scope = str(slot_rec.get("logical_slot") or "")
+                    if rec_scope:
+                        candidates.append(rec_scope)
             for scope in candidates:
                 if scope and scope in market_rank_data:
                     record = market_rank_data[scope].get(iid)
