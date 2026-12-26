@@ -42,6 +42,7 @@ from urllib.request import Request, urlopen
 from .collection_lock import session_operation
 from .db import read_connection, write_connection
 from .config import ALIMAMA_ROOT, CN, DATA_DIR, DEFAULT_DB, DEFAULT_EXTENSION_ID, SYCM_ROOT
+from .qianniu_page_import import QIANNIU_SOLD_PAGE
 from . import virtual_display
 from .schema import ensure_miao_schema
 
@@ -187,6 +188,22 @@ def get_profile_dir(db_path: Path = DEFAULT_DB, *, role: str = "shop") -> Path:
 
 def _state_file(profile_dir: Path) -> Path:
     return profile_dir / STATE_FILENAME
+
+
+def _valid_debug_port(value: object) -> int | None:
+    """Return a fixed DevTools port in the valid local range, never guessing from bad data."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if 1024 <= value <= 65535 else None
+
+
+def _persisted_state_pid(data: object) -> int | None:
+    if not isinstance(data, dict):
+        return None
+    value = data.get("pid")
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if value > 0 else None
 
 
 def get_browser_config(db_path: Path = DEFAULT_DB, *, role: str = "shop") -> dict[str, Any]:
@@ -1187,7 +1204,7 @@ def _extensions_page_url(browser_id: str) -> str:
 
 _MANAGED_BROWSER_EXECUTABLE_KEYWORDS = (
     "chrome", "chromium", "msedge", "edge",
-    "chrome-for-testing", "chrome for testing",
+    "chrome-for-testing", "chrome for testing", "cft",
 )
 
 
@@ -1333,6 +1350,10 @@ def _command_line_is_cft(command_line: str, *, cft_binary: str = "") -> bool:
 
 _LOAD_EXTENSION_ARG_RE = re.compile(
     r"--load-extension(?:=|\s+)(.+?)(?=\s--|\s*$)", re.IGNORECASE
+)
+_DEBUG_PORT_ARG_RE = re.compile(
+    r"(?:^|\s)[\"']?--remote-debugging-port(?:=|\s+)[\"']?(\d+)[\"']?(?=\s|$)",
+    re.IGNORECASE,
 )
 
 
@@ -1799,6 +1820,7 @@ class ManagedBrowserManager:
         self._tracked_pid: int | None = None
         self._tracked_profile: Path | None = None
         self._debug_port: int | None = None
+        self._debug_port_pid: int | None = None
         self._visible: bool = False
         self._last_activity: float = 0.0
         self._last_error: str = ""
@@ -2064,18 +2086,7 @@ class ManagedBrowserManager:
 
     def _autofill_debug_port(self, profile_dir: Path) -> int:
         """Return a usable local DevTools port (>0) for the running browser, or 0."""
-        port = 0
-        try:
-            if self._debug_port:
-                port = int(self._debug_port)
-        except (TypeError, ValueError):
-            port = 0
-        if port <= 0:
-            try:
-                port = int(_read_devtools_active_port(profile_dir) or 0)
-            except Exception:
-                port = 0
-        return port if port > 0 else 0
+        return self._resolve_debug_port(profile_dir) or 0
 
     def _reset_autofill_cooldown(self, db_path: Path = DEFAULT_DB) -> None:
         """Clear the secondary auto-login cooldown after a manual login/hide; never raises."""
@@ -2263,21 +2274,158 @@ class ManagedBrowserManager:
         except (ValueError, TypeError):
             return None
 
-    def _resolve_debug_port(self, profile_dir: Path) -> int | None:
-        if self._debug_port and self._tracked_profile == profile_dir:
-            return self._debug_port
-        port = _read_devtools_active_port(profile_dir)
-        if port:
-            self._debug_port = port
-            return port
-        data = self._load_persisted_state(profile_dir)
+    def _debug_port_from_process(self, profile_dir: Path, pid: int) -> int | None:
+        """Recover a fixed port only from this verified shop browser's own argv."""
+        if self.role != "shop":
+            return None
         try:
-            saved_port = int(data.get("debug_port") or 0)
-            if 1024 <= saved_port <= 65535:
-                self._debug_port = saved_port
-                return saved_port
-        except (ValueError, TypeError):
-            pass
+            target_pid = int(pid)
+        except (TypeError, ValueError):
+            return None
+        if target_pid <= 0:
+            return None
+        try:
+            lines = _pid_command_lines([target_pid])
+        except Exception:
+            return None
+        raw_ports: list[str] = []
+        for line in lines:
+            text = str(line or "")
+            if not text or "--type=" in text.lower():
+                continue
+            if not _is_managed_browser_cmdline(text):
+                continue
+            if not _command_line_has_exact_profile_arg(text, profile_dir):
+                continue
+            raw_ports.extend(_DEBUG_PORT_ARG_RE.findall(text))
+        if len(raw_ports) != 1:
+            return None
+        try:
+            port = int(raw_ports[0])
+        except (TypeError, ValueError):
+            return None
+        return _valid_debug_port(port)
+
+    def _recover_debug_port(
+        self, profile_dir: Path, state_pid: int | None = None
+    ) -> int | None:
+        if self.role != "shop":
+            return None
+        pids: list[int] = []
+        if self._tracked_profile == profile_dir and self._tracked_pid is not None:
+            pids = [self._tracked_pid]
+        elif state_pid is not None:
+            pids = [state_pid]
+        else:
+            try:
+                pids = self._active_pids(profile_dir)
+            except Exception:
+                pids = []
+        ports: set[int] = set()
+        for pid in pids:
+            port = self._debug_port_from_process(profile_dir, pid)
+            if port is not None:
+                ports.add(port)
+        if len(ports) == 1:
+            return next(iter(ports))
+        return None
+
+    def _owned_active_pids(
+        self,
+        profile_dir: Path,
+        pids: list[int] | tuple[int, ...] | None = None,
+    ) -> list[int]:
+        if pids is None:
+            try:
+                raw_pids = self._active_pids(profile_dir)
+            except Exception:
+                raw_pids = []
+        else:
+            raw_pids = pids
+        result: list[int] = []
+        for raw in raw_pids or []:
+            if isinstance(raw, bool):
+                continue
+            try:
+                pid = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if pid > 0 and pid not in result:
+                result.append(pid)
+        return result
+
+    def _forget_debug_port(self, profile_dir: Path) -> None:
+        if self._tracked_profile in (None, profile_dir):
+            self._debug_port = None
+            self._debug_port_pid = None
+
+    def _resolve_debug_port(
+        self,
+        profile_dir: Path,
+        pids: list[int] | tuple[int, ...] | None = None,
+    ) -> int | None:
+        """Resolve a port only from evidence owned by a live managed process.
+
+        DevToolsActivePort has no PID attribution and can outlive the process
+        that wrote it, so it is never trusted here.  A cached port must be
+        pinned to an active PID, and a persisted pair must match an active PID.
+        """
+        active_pids = self._owned_active_pids(profile_dir, pids)
+        active_set = set(active_pids)
+        data = self._load_persisted_state(profile_dir)
+        state_pid = _persisted_state_pid(data)
+        state_port = _valid_debug_port(data.get("debug_port"))
+
+        # The live process's own launch arguments are the strongest evidence.
+        probe_pids = list(active_pids)
+        if not probe_pids:
+            if state_pid is not None:
+                probe_pids.append(state_pid)
+            if (
+                self._tracked_profile == profile_dir
+                and self._tracked_pid is not None
+                and self._tracked_pid not in probe_pids
+            ):
+                probe_pids.append(self._tracked_pid)
+        process_ports: list[tuple[int, int]] = []
+        if self.role == "shop":
+            for pid in probe_pids:
+                port = self._debug_port_from_process(profile_dir, pid)
+                if port is not None:
+                    process_ports.append((pid, port))
+        unique_ports = {port for _, port in process_ports}
+        if len(unique_ports) > 1:
+            self._forget_debug_port(profile_dir)
+            return None
+        if len(unique_ports) == 1:
+            pid, port = process_ports[0]
+            self._debug_port = port
+            self._debug_port_pid = pid
+            return port
+
+        # A persisted port is usable only when its PID is currently active.
+        if state_pid is not None and state_pid in active_set:
+            if state_port is not None:
+                self._debug_port = state_port
+                self._debug_port_pid = state_pid
+                return state_port
+            # Current PID state explicitly has no valid port; never revive a cache.
+            self._forget_debug_port(profile_dir)
+            return None
+
+        # A cached port is usable only when explicitly pinned to an active PID
+        # and the persisted state does not point at a different/old PID.
+        cached = _valid_debug_port(self._debug_port)
+        if (
+            cached is not None
+            and state_pid is None
+            and self._tracked_profile == profile_dir
+            and self._debug_port_pid in active_set
+            and (self._tracked_pid is None or self._tracked_pid in active_set)
+        ):
+            return cached
+
+        self._forget_debug_port(profile_dir)
         return None
 
     def _save_persisted_state(
@@ -2292,21 +2440,69 @@ class ManagedBrowserManager:
             profile_dir.mkdir(parents=True, exist_ok=True)
             if pid is None:
                 sf.unlink(missing_ok=True)
+                if self._tracked_profile in (None, profile_dir):
+                    self._tracked_pid = None
+                    self._debug_port = None
+                    self._debug_port_pid = None
+                return
+            if isinstance(pid, bool):
+                return
+            try:
+                pid_int = int(pid)
+            except (TypeError, ValueError):
+                return
+            if pid_int <= 0:
+                return
+            if debug_port is not None:
+                port_val = _valid_debug_port(debug_port) or 0
             else:
-                port_val = debug_port if debug_port is not None else self._debug_port
-                sf.write_text(
-                    json.dumps(
-                        {
-                            "pid": pid,
-                            "visible": visible,
-                            "debug_port": port_val or 0,
-                            "updated_at": datetime.now(CN).isoformat(timespec="seconds"),
-                        },
-                        ensure_ascii=False,
-                    ),
-                    encoding="utf-8",
+                previous = self._load_persisted_state(profile_dir)
+                previous_pid = _persisted_state_pid(previous)
+                previous_port = (
+                    _valid_debug_port(previous.get("debug_port"))
+                    if previous_pid == pid_int
+                    else None
                 )
-        except OSError:
+                pinned = (
+                    _valid_debug_port(self._debug_port)
+                    if self._tracked_profile == profile_dir
+                    and self._tracked_pid in (None, pid_int)
+                    and self._debug_port_pid == pid_int
+                    else None
+                )
+                preserved = previous_port
+                if (
+                    previous_port is not None
+                    and pinned is not None
+                    and pinned != previous_port
+                ):
+                    # A port resolved from this PID's own argv overrides stale state.
+                    preserved = pinned
+                if preserved is None and self.role == "shop":
+                    preserved = self._debug_port_from_process(profile_dir, pid_int)
+                if (
+                    preserved is None
+                    and previous_pid is None
+                    and pinned is not None
+                ):
+                    preserved = pinned
+                port_val = preserved or 0
+            if self._tracked_profile in (None, profile_dir):
+                self._debug_port = port_val or None
+                self._debug_port_pid = pid_int if port_val else None
+            sf.write_text(
+                json.dumps(
+                    {
+                        "pid": pid_int,
+                        "visible": visible,
+                        "debug_port": port_val,
+                        "updated_at": datetime.now(CN).isoformat(timespec="seconds"),
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+        except (OSError, TypeError, ValueError):
             pass
 
     def _active_pids(self, profile_dir: Path) -> list[int]:
@@ -2352,10 +2548,18 @@ class ManagedBrowserManager:
         if saved_pid and saved_pid not in pids and saved_pid in scanned_pids and _is_pid_alive(saved_pid):
             pids.append(saved_pid)
         if pids:
+            if (
+                (self._debug_port_pid is not None and self._debug_port_pid != pids[0])
+                or (self._tracked_pid is not None and self._tracked_pid != pids[0])
+            ):
+                self._debug_port = None
+                self._debug_port_pid = None
             self._tracked_pid = pids[0]
             self._tracked_profile = profile_dir
         elif self._tracked_profile == profile_dir:
             self._tracked_pid = None
+            self._debug_port = None
+            self._debug_port_pid = None
         return list(dict.fromkeys(pids))
 
     def mark_activity(self) -> None:
@@ -2527,6 +2731,7 @@ class ManagedBrowserManager:
             self._tracked_pid = int(proc.pid)
             self._tracked_profile = profile_dir
             self._debug_port = debug_port
+            self._debug_port_pid = int(proc.pid) if debug_port else None
             self._started_at = datetime.now(CN).isoformat(timespec="seconds")
             self._last_activity = time.monotonic()
             self._last_error = ""
@@ -2538,6 +2743,7 @@ class ManagedBrowserManager:
                 self._tracked_pid = None
                 self._tracked_profile = None
                 self._debug_port = None
+                self._debug_port_pid = None
                 self._started_at = ""
                 self._visible = False
                 self._vault_restored_pid = None
@@ -2546,7 +2752,10 @@ class ManagedBrowserManager:
                 self._last_error = error
                 return {"ok": False, "error": error, "status": self.get_status(db_path)}
 
-            self._save_persisted_state(profile_dir, int(proc.pid), visible, debug_port=debug_port)
+            # 冷启动明确写入本次进程的端口；无端口（如买家无头）必须写 0，不能继承旧 PID 的端口。
+            self._save_persisted_state(
+                profile_dir, int(proc.pid), visible, debug_port=debug_port or 0
+            )
 
             if not visible and os.name == "nt":
                 self._hide_until_ready(profile_dir, {int(proc.pid)}, timeout=8.0)
@@ -2567,8 +2776,33 @@ class ManagedBrowserManager:
             }
 
     @session_operation(method=True)
-    def open_setup_or_login(self, db_path: Path = DEFAULT_DB, *, force_setup: bool = False) -> dict[str, Any]:
-        """Show the dedicated browser window for first-time extension setup or Taobao/SYCM QR login."""
+    def open_setup_or_login(
+        self,
+        db_path: Path = DEFAULT_DB,
+        *,
+        force_setup: bool = False,
+        purpose: str = "",
+    ) -> dict[str, Any]:
+        """Show the dedicated browser window for first-time extension setup or Taobao/SYCM QR login.
+
+        ``purpose="supplement"`` is a shop-only login window that opens the fixed
+        Qianniu sold-orders page used by supplement order lookup without restoring
+        old tabs. It never accepts a caller-supplied URL and does not change the
+        normal shop/buyer login flow.
+        """
+        login_purpose = str(purpose or "").strip().lower()
+        if login_purpose and login_purpose != "supplement":
+            return {
+                "ok": False,
+                "error": "不支持的登录用途",
+                "status": self.get_status(db_path),
+            }
+        if login_purpose == "supplement" and self.role != "shop":
+            return {
+                "ok": False,
+                "error": "补单登录窗仅支持店铺浏览器",
+                "status": self.get_status(db_path),
+            }
         remote_vd: dict[str, Any] | None = None
         extra_env: dict[str, str] | None = None
         if sys.platform.startswith("linux") and not _has_linux_display():
@@ -2591,6 +2825,31 @@ class ManagedBrowserManager:
                     ),
                     "status": self.get_status(db_path),
                 }
+        if login_purpose == "supplement":
+            # 只打开固定千牛已卖出订单页；冷启动不恢复旧标签，也不附加扩展配置页。
+            res = self.start(
+                db_path,
+                visible=True,
+                urls=[QIANNIU_SOLD_PAGE],
+                restore_session=False,
+                extra_env=extra_env,
+            )
+            if isinstance(res, dict) and res.get("ok"):
+                self._reset_autofill_cooldown(db_path)
+                if remote_vd:
+                    res["remote_display_port"] = remote_vd["public_port"]
+                    res["remote_display_url_path"] = remote_vd["path"]
+                    res["message"] = (
+                        "已按需拉起远程千牛已卖出订单登录窗（支持扫码与拖滑块），"
+                        "登录店铺号后回到本页重新查询"
+                    )
+                else:
+                    res["message"] = (
+                        "已打开千牛已卖出订单页，请登录店铺号并完成授权后回到本页重新查询"
+                    )
+            elif remote_vd:
+                _maybe_stop_virtual_display()
+            return res
         cfg = self._config(db_path)
         profile_dir = self._profile_dir(db_path)
         bid, _ = self._resolve_binary(cfg, db_path=db_path)
@@ -2941,8 +3200,9 @@ class ManagedBrowserManager:
                 }
             affected = _win_set_windows_visible(set(pids), False) if os.name == "nt" else 0
             closed_tabs = 0
+            debug_port: int | None = None
             if cleanup_tabs:
-                debug_port = self._resolve_debug_port(profile_dir)
+                debug_port = self._resolve_debug_port(profile_dir, pids=pids)
                 if debug_port:
                     clean_res = cleanup_heavy_tabs(debug_port)
                     closed_tabs = int(clean_res.get("closed") or 0)
@@ -2950,7 +3210,12 @@ class ManagedBrowserManager:
                         _win_set_windows_visible(set(pids), False)
             self._visible = False
             self._last_activity = time.monotonic()
-            self._save_persisted_state(profile_dir, pids[0], False)
+            if cleanup_tabs:
+                self._save_persisted_state(
+                    profile_dir, pids[0], False, debug_port=debug_port or 0
+                )
+            else:
+                self._save_persisted_state(profile_dir, pids[0], False)
             if os.name == "nt":
                 msg = (f"已隐藏专用浏览器到后台并清理 {closed_tabs} 个辅助标签，已保留你的业务网页"
                        if closed_tabs else "已隐藏专用浏览器到后台，你的业务网页保持打开")
@@ -3162,6 +3427,7 @@ class ManagedBrowserManager:
             self._proc = None
             self._tracked_pid = None
             self._debug_port = None
+            self._debug_port_pid = None
             self._visible = False
             self._vault_restored_pid = None
             self._save_persisted_state(profile_dir, None, False)
@@ -3317,6 +3583,7 @@ class ManagedBrowserManager:
                 self._tracked_pid = None
                 self._tracked_profile = None
                 self._debug_port = None
+                self._debug_port_pid = None
                 self._visible = False
                 self._vault_restored_pid = None
                 self._save_persisted_state(profile_dir, None, False)
@@ -3436,7 +3703,21 @@ class ManagedBrowserManager:
         """Current managed-browser process and DevTools endpoint, without rebinding."""
         with self._lock:
             profile_dir = self._profile_dir(db_path)
-            return tuple(sorted(self._active_pids(profile_dir))), _read_devtools_active_port(profile_dir)
+            pids = self._active_pids(profile_dir)
+            port: int | None = None
+            if self.role == "shop":
+                active = self._owned_active_pids(profile_dir, pids)
+                ports = {
+                    candidate
+                    for candidate in (
+                        self._debug_port_from_process(profile_dir, pid)
+                        for pid in active
+                    )
+                    if candidate is not None
+                }
+                if len(ports) == 1:
+                    port = next(iter(ports))
+            return tuple(sorted(pids)), port
 
     @contextlib.contextmanager
     def _track_busy(self, op_name: str):

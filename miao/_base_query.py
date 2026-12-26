@@ -11,6 +11,7 @@ from collections import Counter
 from datetime import date, datetime, timedelta
 import json
 from pathlib import Path
+import re
 import sqlite3
 from typing import Any
 
@@ -22,6 +23,69 @@ ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DB = ROOT / "data" / "shop_data.sqlite3"
 ALIMAMA_FIELDS_PATH = ROOT / "tb" / "platforms" / "alimama" / "fields.json"
 DAILY_CAMPAIGN_SCOPE = "15d"
+OFFICIAL_MAPPING_SCOPE_PREFIX = "report:campaign_promotion:"
+_OFFICIAL_MAPPING_ATTR_MARKER = '%"report_campaign_promotion"%'
+_ISO_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+def _official_mapping_range(scope: Any) -> tuple[str, str] | None:
+    """Return (start, end) for official campaign×promotion backfill scopes."""
+    text = str(scope or "")
+    if not text.startswith(OFFICIAL_MAPPING_SCOPE_PREFIX):
+        return None
+    dates: list[str] = []
+    for token in _ISO_DATE_RE.findall(text[len(OFFICIAL_MAPPING_SCOPE_PREFIX):]):
+        try:
+            date.fromisoformat(token)
+        except ValueError:
+            continue
+        dates.append(token)
+    if not dates:
+        return None
+    if len(dates) == 1:
+        return dates[0], dates[0]
+    start, end = dates[0], dates[1]
+    return (start, end) if start <= end else None
+
+
+def _official_attrs_day(attrs: dict) -> tuple[str, str] | None:
+    """Official per-day rows carry their own report_date inside attrs."""
+    day = attrs.get("report_date")
+    if not isinstance(day, str) or not _ISO_DATE_RE.fullmatch(day):
+        return None
+    try:
+        date.fromisoformat(day)
+    except ValueError:
+        return None
+    return day, day
+
+
+def _official_snapshot_validity(
+    report_date: str,
+    scope: str,
+    parsed: tuple[str, str],
+    scope_dates: dict[str, set[str]],
+    *,
+    per_day: bool = False,
+) -> tuple[str, str] | None:
+    """Return the dates an official mapping snapshot may be applied to.
+
+    Official backfills historically stored one batch for a whole range at the
+    range start. If a collector stores one batch per day while reusing the
+    range scope, each batch only proves its own report_date, never the range.
+    """
+    start, end = parsed
+    report_date = str(report_date)
+    if per_day:
+        return (report_date, report_date) if start <= report_date <= end else None
+    if start == end:
+        return (start, end) if report_date == start else None
+    dates = scope_dates.get(str(scope)) or set()
+    if len(dates) > 1:
+        return (report_date, report_date) if start <= report_date <= end else None
+    # A single legacy batch for a cross-day scope covers the whole range; it is
+    # never an exact single-day snapshot (exact-day batches win over it).
+    return (start, end) if start <= report_date <= end else None
 
 
 def _campaign_channel(attrs: dict, title: str = "") -> str:
@@ -104,15 +168,84 @@ def _promo_item_map(
 ) -> dict:
     """Resolve each campaign's effective item mapping for (day, at).
 
-    1. Prefer each campaign's most recent `alimama.promo_units` snapshot on or before
-       (day, at), so paused/offline campaigns keep their last known item_id mapping
-       without overriding campaigns updated in newer snapshots.
-    2. When `allow_future_fallback=True` (used for historical settled daily reports),
-       campaigns that have no snapshot on or before (day, at) fall back to their
-       earliest recorded snapshot after (day, at).
+    1. Exact-day official Alimama campaign×promotion backfill snapshots win.
+       Official snapshots are date-scoped and never carry across days.
+    2. Remaining campaigns prefer their most recent live `alimama.promo_units`
+       snapshot on or before (day, at), so paused/offline campaigns keep their last
+       known item_id mapping without overriding campaigns updated in newer snapshots.
+    3. Legacy cross-day official range snapshots fill campaigns still missing after
+       live snapshots; they are never treated as exact single-day mappings.
+    4. When `allow_future_fallback=True` (used for historical settled daily reports),
+       live campaigns that have no snapshot on or before (day, at) fall back to their
+       earliest recorded live snapshot after (day, at).
     """
-    rows = conn.execute(
+    day = str(day)
+    mapping: dict[tuple[str, str], Counter] = {}
+    resolved_snapshot: dict[tuple[str, str], tuple[str, str]] = {}
+
+    official_rows = conn.execute(
         """
+        SELECT b.report_date, b.scope, julianday(b.observed_at) AS obs_jd, r.attrs
+        FROM warehouse_batch b
+        JOIN warehouse_row r
+          ON r.shop = b.shop AND r.dataset = b.dataset
+         AND r.report_date = b.report_date AND r.scope = b.scope
+        WHERE b.shop = ? AND b.dataset = 'alimama.promo_units'
+          AND b.status IN ('matched_count', 'returned', 'empty')
+          AND (b.scope LIKE ? OR r.attrs LIKE ?)
+        """,
+        (shop, f"{OFFICIAL_MAPPING_SCOPE_PREFIX}%", _OFFICIAL_MAPPING_ATTR_MARKER),
+    ).fetchall()
+    if official_rows:
+        scope_dates: dict[str, set[str]] = {}
+        for report_date, scope, _, _ in official_rows:
+            scope_dates.setdefault(str(scope), set()).add(str(report_date))
+        snapshots: dict[tuple[str, str], dict[str, Any]] = {}
+        for report_date, scope, obs_jd, raw_attrs in official_rows:
+            report_date = str(report_date)
+            scope = str(scope)
+            attrs = json.loads(raw_attrs)
+            if not isinstance(attrs, dict):
+                continue
+            parsed = _official_mapping_range(scope)
+            if parsed is None and attrs.get("source") == "report_campaign_promotion":
+                parsed = _official_attrs_day(attrs)
+            if parsed is None or not (attrs.get("item_id") and attrs.get("campaign_id")):
+                continue
+            snap = snapshots.get((report_date, scope))
+            if snap is None:
+                snap = {
+                    "report_date": report_date, "scope": scope, "obs_jd": obs_jd,
+                    "parsed": parsed, "items": {}, "per_day": bool(attrs.get("report_date")),
+                }
+                snapshots[(report_date, scope)] = snap
+            elif attrs.get("report_date"):
+                snap["per_day"] = True
+            key = (_campaign_channel(attrs), str(attrs["campaign_id"]))
+            snap["items"].setdefault(key, Counter())[str(attrs["item_id"])] += 1
+        exact_snaps = []
+        range_snaps = []
+        for snap in snapshots.values():
+            valid = _official_snapshot_validity(
+                snap["report_date"], snap["scope"], snap["parsed"], scope_dates,
+                per_day=bool(snap.get("per_day")),
+            )
+            if valid is None or not (valid[0] <= day <= valid[1]):
+                continue
+            rank = (snap["report_date"], _obs_sort_key(snap["obs_jd"]), snap["scope"])
+            (exact_snaps if valid[0] == valid[1] == day else range_snaps).append((rank, snap))
+        exact_snaps.sort(key=lambda item: item[0], reverse=True)
+        range_snaps.sort(key=lambda item: item[0], reverse=True)
+        for _, snap in exact_snaps:
+            for key, counter in snap["items"].items():
+                if key not in mapping:
+                    mapping[key] = Counter(counter)
+    exact_keys = set(mapping)
+
+    official_filter = "b.scope NOT LIKE ? AND r.attrs NOT LIKE ?"
+    official_params = (f"{OFFICIAL_MAPPING_SCOPE_PREFIX}%", _OFFICIAL_MAPPING_ATTR_MARKER)
+    rows = conn.execute(
+        f"""
         SELECT b.report_date, b.scope, r.attrs
         FROM warehouse_batch b
         JOIN warehouse_row r
@@ -121,29 +254,38 @@ def _promo_item_map(
         WHERE b.shop = ? AND b.dataset = 'alimama.promo_units'
           AND b.status IN ('matched_count', 'returned', 'empty')
           AND b.report_date <= ? AND (? IS NULL OR julianday(b.observed_at) <= julianday(?))
+          AND {official_filter}
         ORDER BY b.report_date DESC, julianday(b.observed_at) DESC, b.scope DESC
         """,
-        (shop, day, at, at),
+        (shop, day, at, at, *official_params),
     )
-    mapping: dict[tuple[str, str], Counter] = {}
-    resolved_snapshot: dict[tuple[str, str], tuple[str, str]] = {}
     for report_date, scope, raw_attrs in rows:
         attrs = json.loads(raw_attrs)
         if not isinstance(attrs, dict):
             continue
-        if attrs.get("item_id") and attrs.get("campaign_id"):
-            key = (_campaign_channel(attrs), str(attrs["campaign_id"]))
-            snap = (str(report_date), str(scope))
-            first_snap = resolved_snapshot.get(key)
-            if first_snap is None:
-                resolved_snapshot[key] = snap
-            elif first_snap != snap:
-                continue
-            mapping.setdefault(key, Counter())[str(attrs["item_id"])] += 1
+        if not (attrs.get("item_id") and attrs.get("campaign_id")):
+            continue
+        key = (_campaign_channel(attrs), str(attrs["campaign_id"]))
+        if key in exact_keys:
+            continue
+        snap = (str(report_date), str(scope))
+        first_snap = resolved_snapshot.get(key)
+        if first_snap is None:
+            resolved_snapshot[key] = snap
+        elif first_snap != snap:
+            continue
+        mapping.setdefault(key, Counter())[str(attrs["item_id"])] += 1
+
+    if official_rows:
+        for _, snap in range_snaps:
+            for key, counter in snap["items"].items():
+                if key not in mapping:
+                    mapping[key] = Counter(counter)
+    blocked_future = set(mapping)
 
     if allow_future_fallback:
         future_rows = conn.execute(
-            """
+            f"""
             SELECT b.report_date, b.scope, r.attrs
             FROM warehouse_batch b
             JOIN warehouse_row r
@@ -152,23 +294,27 @@ def _promo_item_map(
             WHERE b.shop = ? AND b.dataset = 'alimama.promo_units'
               AND b.status IN ('matched_count', 'returned', 'empty')
               AND (b.report_date > ? OR (? IS NOT NULL AND julianday(b.observed_at) > julianday(?)))
+              AND {official_filter}
             ORDER BY b.report_date ASC, julianday(b.observed_at) ASC, b.scope ASC
             """,
-            (shop, day, at, at),
+            (shop, day, at, at, *official_params),
         )
         for report_date, scope, raw_attrs in future_rows:
             attrs = json.loads(raw_attrs)
             if not isinstance(attrs, dict):
                 continue
-            if attrs.get("item_id") and attrs.get("campaign_id"):
-                key = (_campaign_channel(attrs), str(attrs["campaign_id"]))
-                snap = (str(report_date), str(scope))
-                first_snap = resolved_snapshot.get(key)
-                if first_snap is None:
-                    resolved_snapshot[key] = snap
-                elif first_snap != snap:
-                    continue
-                mapping.setdefault(key, Counter())[str(attrs["item_id"])] += 1
+            if not (attrs.get("item_id") and attrs.get("campaign_id")):
+                continue
+            key = (_campaign_channel(attrs), str(attrs["campaign_id"]))
+            if key in blocked_future:
+                continue
+            snap = (str(report_date), str(scope))
+            first_snap = resolved_snapshot.get(key)
+            if first_snap is None:
+                resolved_snapshot[key] = snap
+            elif first_snap != snap:
+                continue
+            mapping.setdefault(key, Counter())[str(attrs["item_id"])] += 1
     return mapping
 
 
@@ -200,8 +346,11 @@ class PromoItemMapIndex:
         self.max_at = max_at
         self._target_jd_cache: dict[str, float | None] = {}
         self._cache: dict[tuple[str, str | None, bool], dict[tuple[str, str], Counter]] = {}
+        self._latest_cache: dict[tuple[str, str], Counter] | None = None
         snapshot_obs: dict[tuple[str, str], float | None] = {}
         grouped: dict[tuple[str, str], dict[tuple[str, str], Counter]] = {}
+        official_grouped: dict[tuple[str, str], dict[str, Any]] = {}
+        official_scope_dates: dict[str, set[str]] = {}
         sql = """
             SELECT b.report_date, b.scope, julianday(b.observed_at) AS obs_jd, r.attrs
             FROM warehouse_batch b
@@ -223,10 +372,33 @@ class PromoItemMapIndex:
             attrs = json.loads(raw_attrs)
             if not isinstance(attrs, dict):
                 continue
+            report_date = str(report_date)
+            scope = str(scope)
+            parsed = _official_mapping_range(scope)
+            raw_text = str(raw_attrs).lower()
+            official_marker = _OFFICIAL_MAPPING_ATTR_MARKER.strip("%").lower() in raw_text
+            if parsed is not None or attrs.get("source") == "report_campaign_promotion" or official_marker:
+                official_scope_dates.setdefault(scope, set()).add(report_date)
+                if parsed is None and attrs.get("source") == "report_campaign_promotion":
+                    parsed = _official_attrs_day(attrs)
+                if parsed is None or not (attrs.get("item_id") and attrs.get("campaign_id")):
+                    continue
+                official_snap = official_grouped.get((report_date, scope))
+                if official_snap is None:
+                    official_snap = {
+                        "report_date": report_date, "scope": scope, "obs_jd": obs_jd,
+                        "parsed": parsed, "items": {}, "per_day": bool(attrs.get("report_date")),
+                    }
+                    official_grouped[(report_date, scope)] = official_snap
+                elif attrs.get("report_date"):
+                    official_snap["per_day"] = True
+                key = (_campaign_channel(attrs), str(attrs["campaign_id"]))
+                official_snap["items"].setdefault(key, Counter())[str(attrs["item_id"])] += 1
+                continue
             if not (attrs.get("item_id") and attrs.get("campaign_id")):
                 continue
             key = (_campaign_channel(attrs), str(attrs["campaign_id"]))
-            snap = (str(report_date), str(scope))
+            snap = (report_date, scope)
             snapshot_obs[snap] = obs_jd
             per_key = grouped.setdefault(key, {})
             counter = per_key.get(snap)
@@ -256,6 +428,17 @@ class PromoItemMapIndex:
                 "blocks": blocks,
                 "obs_keys": obs_keys,
             }
+        self._official: list[dict[str, Any]] = []
+        for official_snap in official_grouped.values():
+            valid = _official_snapshot_validity(
+                official_snap["report_date"], official_snap["scope"],
+                official_snap["parsed"], official_scope_dates,
+                per_day=bool(official_snap.get("per_day")),
+            )
+            if valid is None:
+                continue
+            official_snap["start"], official_snap["end"] = valid
+            self._official.append(official_snap)
 
     def _target_jd(self, at: str) -> float | None:
         if at not in self._target_jd_cache:
@@ -319,14 +502,75 @@ class PromoItemMapIndex:
             at_is_none = at is None
             target_jd = None if at_is_none else self._target_jd(at)
             mapping = {}
+            exact_official = []
+            range_official = []
+            for snap in self._official:
+                if not (snap["start"] <= day <= snap["end"]):
+                    continue
+                rank = (snap["report_date"], _obs_sort_key(snap["obs_jd"]), snap["scope"])
+                if snap["start"] == snap["end"] == day:
+                    exact_official.append((rank, snap))
+                else:
+                    range_official.append((rank, snap))
+            exact_official.sort(key=lambda item: item[0], reverse=True)
+            range_official.sort(key=lambda item: item[0], reverse=True)
+            for _, snap in exact_official:
+                for key, counter in snap["items"].items():
+                    if key not in mapping:
+                        mapping[key] = counter
+            exact_keys = set(mapping)
             for key, data in self._keys.items():
+                if key in exact_keys:
+                    continue
                 entry = self._past_entry(data, day, target_jd, at_is_none)
-                if entry is None and allow_future_fallback:
-                    entry = self._future_entry(data, day, target_jd, at_is_none)
                 if entry is not None:
                     mapping[key] = entry[2]
+            for _, snap in range_official:
+                for key, counter in snap["items"].items():
+                    if key not in mapping:
+                        mapping[key] = counter
+            if allow_future_fallback:
+                blocked = set(mapping)
+                for key, data in self._keys.items():
+                    if key in blocked:
+                        continue
+                    entry = self._future_entry(data, day, target_jd, at_is_none)
+                    if entry is not None:
+                        mapping[key] = entry[2]
             self._cache[cache_key] = mapping
         return {key: Counter(counter) for key, counter in mapping.items()}
+
+    def latest_mapping(self) -> dict[tuple[str, str], Counter]:
+        """Latest known mapping per campaign, ignoring date-range validity.
+
+        Only for display/association (for example the campaigns list unit count).
+        Daily/hourly attribution must use `mapping_for(day, at)` so an official
+        backfill never leaks onto dates it did not report.
+        """
+        if self._latest_cache is None:
+            mapping: dict[tuple[str, str], Counter] = {}
+            official_ranks: dict[tuple[str, str], tuple[str, float, str]] = {}
+            for snap in self._official:
+                rank = (snap["report_date"], _obs_sort_key(snap["obs_jd"]), snap["scope"])
+                for key, counter in snap["items"].items():
+                    current = official_ranks.get(key)
+                    if current is None or rank > current:
+                        official_ranks[key] = rank
+                        mapping[key] = counter
+            for key, data in self._keys.items():
+                report_dates = data["report_dates"]
+                hi = bisect_right(report_dates, "9999-12-31")
+                if hi <= 0:
+                    continue
+                entry = data["blocks"][hi - 1][-1]
+                live_rank = (
+                    report_dates[hi - 1], _obs_sort_key(entry[0]), entry[1],
+                )
+                current = official_ranks.get(key)
+                if current is None or live_rank > current:
+                    mapping[key] = entry[2]
+            self._latest_cache = mapping
+        return {key: Counter(counter) for key, counter in self._latest_cache.items()}
 
 
 def _sqlite_max_timestamp(conn: sqlite3.Connection, values) -> str | None:

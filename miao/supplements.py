@@ -5,13 +5,14 @@ from datetime import datetime
 from decimal import Decimal, InvalidOperation
 import importlib
 import math
+from pathlib import Path
 import re
 import sqlite3
 from typing import Any
 import uuid
 
 from .config import CN
-from .db import immediate_transaction, write_connection
+from .db import immediate_transaction, read_connection, write_connection
 from .schema import ensure_miao_schema
 
 _PAID_AT_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}")
@@ -21,6 +22,7 @@ _LOOKUP_PAID_AT_RE = re.compile(
 MAX_AMOUNT = 100_000_000
 MAX_UNITS = 1_000_000
 MAX_LOOKUP_KEY = 200
+MAX_LOOKUP_BATCH = 30
 CHANNELS = ("none", "ztc", "search")
 DEFAULT_CHANNEL = "none"
 _LOOKUP_SENSITIVE_RE = re.compile(
@@ -36,6 +38,13 @@ class _LazyQianniuOrders:
         module = importlib.import_module(f"{__package__}.qianniu_orders")
         return module.lookup_order(db_path, shop, order_id)
 
+    def lookup_orders(self, db_path, shop: str, order_ids: list[str]):
+        module = importlib.import_module(f"{__package__}.qianniu_orders")
+        batch = getattr(module, "lookup_orders", None)
+        if callable(batch):
+            return batch(db_path, shop, order_ids)
+        return _fallback_lookup_orders(module, db_path, shop, order_ids)
+
 
 # The Qianniu order adapter is supplied separately. Keep imports lazy/tolerant so
 # the supplement storage feature keeps working when the adapter is absent.
@@ -47,6 +56,16 @@ try:
     from . import qianniu_page_import
 except Exception:  # pragma: no cover - page import tool is optional at import time
     qianniu_page_import = None
+
+
+class SupplementDuplicate(ValueError):
+    """该商品订单已登记，请勿重复登记。"""
+
+    code = "supplement_duplicate"
+    message = "该商品订单已登记，请勿重复登记"
+
+    def __init__(self, message: str | None = None):
+        super().__init__(message or self.message)
 
 
 class LookupShopMismatch(ValueError):
@@ -312,45 +331,97 @@ def list_orders(conn: sqlite3.Connection, shop: str | None = None) -> list[dict[
     return [_record(row) for row in rows]
 
 
+def _is_unique_violation(exc: BaseException) -> bool:
+    code = getattr(exc, "sqlite_errorcode", None)
+    unique_codes = {
+        value for value in (
+            getattr(sqlite3, "SQLITE_CONSTRAINT_PRIMARYKEY", None),
+            getattr(sqlite3, "SQLITE_CONSTRAINT_UNIQUE", None),
+        ) if value is not None
+    }
+    if code in unique_codes:
+        return True
+    text = str(exc).lower()
+    return "unique constraint" in text or "primary key" in text
+
+
+def _registered_map(
+    db_path, shop: str, order_ids: list[str],
+) -> dict[str, list[dict[str, Any]]]:
+    """Read registered records per original order id (read-only, no lock held).
+
+    Missing database files or legacy databases without ``supplement_orders``
+    read as empty. Any real database error propagates instead of silently
+    pretending the order was never registered.
+    """
+    ids = list(dict.fromkeys(order_ids))
+    empty = {order_id: [] for order_id in ids}
+    if db_path is None or not ids:
+        return empty
+    path = Path(db_path).expanduser()
+    if not path.exists():
+        return empty
+    with read_connection(path) as conn:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(supplement_orders)")}
+        if not columns:
+            return empty
+        channel_expr = "channel" if "channel" in columns else "'none'"
+        group_expr = "group_id" if "group_id" in columns else "NULL"
+        placeholders = ", ".join("?" for _ in ids)
+        try:
+            rows = conn.execute(
+                f"""
+                SELECT shop, item_id, order_id, paid_at, amount, units, buyers, uv,
+                       {channel_expr}, {group_expr}
+                FROM supplement_orders
+                WHERE shop = ? AND order_id IN ({placeholders})
+                ORDER BY paid_at ASC, order_id ASC, item_id ASC
+                """,
+                (shop, *ids),
+            ).fetchall()
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return empty
+            raise
+    grouped = {order_id: [] for order_id in ids}
+    for row in rows:
+        record = _record(row)
+        grouped.setdefault(record["order_id"], []).append(record)
+    return grouped
+
+
 def add_order(db_path, payload: object) -> dict[str, Any]:
-    """Insert or update one unique (shop, item_id, order_id) supplement record."""
+    """Insert one unique (shop, item_id, order_id) supplement record."""
     record = validate_record(payload)
-    channel_given = isinstance(payload, dict) and "channel" in payload
-    with write_connection(db_path) as conn:
-        ensure_miao_schema(conn)
-        with immediate_transaction(conn):
-            existing = conn.execute(
-                """
-                SELECT channel, group_id FROM supplement_orders
-                WHERE shop = ? AND item_id = ? AND order_id = ?
-                """,
-                (record["shop"], record["item_id"], record["order_id"]),
-            ).fetchone()
-            if existing is not None and existing[1]:
-                raise ValueError("该订单属于合并组，不能单独修改")
-            if not channel_given:
-                # 旧客户端未传 channel：更新其他字段时保留已选渠道。
-                if existing and existing[0] in CHANNELS:
-                    record["channel"] = existing[0]
-            conn.execute(
-                """
-                INSERT INTO supplement_orders
-                    (shop, item_id, order_id, paid_at, amount, units, buyers, uv, channel)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(shop, item_id, order_id) DO UPDATE SET
-                    paid_at = excluded.paid_at,
-                    amount = excluded.amount,
-                    units = excluded.units,
-                    buyers = excluded.buyers,
-                    uv = excluded.uv,
-                    channel = excluded.channel
-                """,
-                (
-                    record["shop"], record["item_id"], record["order_id"],
-                    record["paid_at"], record["amount"], record["units"],
-                    record["buyers"], record["uv"], record["channel"],
-                ),
-            )
+    try:
+        with write_connection(db_path) as conn:
+            ensure_miao_schema(conn)
+            with immediate_transaction(conn):
+                existing = conn.execute(
+                    """
+                    SELECT 1 FROM supplement_orders
+                    WHERE shop = ? AND item_id = ? AND order_id = ?
+                    """,
+                    (record["shop"], record["item_id"], record["order_id"]),
+                ).fetchone()
+                if existing is not None:
+                    raise SupplementDuplicate()
+                conn.execute(
+                    """
+                    INSERT INTO supplement_orders
+                        (shop, item_id, order_id, paid_at, amount, units, buyers, uv, channel)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        record["shop"], record["item_id"], record["order_id"],
+                        record["paid_at"], record["amount"], record["units"],
+                        record["buyers"], record["uv"], record["channel"],
+                    ),
+                )
+    except sqlite3.IntegrityError as exc:
+        if _is_unique_violation(exc):
+            raise SupplementDuplicate() from None
+        raise
     return record
 
 
@@ -371,49 +442,54 @@ def add_group(db_path, payload: object) -> dict[str, Any]:
     group = validate_group(payload)
     shop = group["shop"]
     item_id = group["item_id"]
-    with write_connection(db_path) as conn:
-        ensure_miao_schema(conn)
-        with immediate_transaction(conn):
-            for order in group["orders"]:
-                existing = conn.execute(
-                    """
-                    SELECT 1 FROM supplement_orders
-                    WHERE shop = ? AND item_id = ? AND order_id = ?
-                    """,
-                    (shop, item_id, order["order_id"]),
-                ).fetchone()
-                if existing is not None:
-                    raise ValueError("订单已存在，不能加入合并组")
-            group_id = _new_group_id(conn)
-            records: list[dict[str, Any]] = []
-            for index, order in enumerate(group["orders"]):
-                buyers = group["buyers"] if index == 0 else 0
-                uv = group["uv"] if index == 0 else 0
-                conn.execute(
-                    """
-                    INSERT INTO supplement_orders
-                        (shop, item_id, order_id, paid_at, amount, units,
-                         buyers, uv, channel, group_id)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        shop, item_id, order["order_id"], order["paid_at"],
-                        order["amount"], order["units"], buyers, uv,
-                        group["channel"], group_id,
-                    ),
-                )
-                records.append({
-                    "shop": shop,
-                    "item_id": item_id,
-                    "order_id": order["order_id"],
-                    "paid_at": order["paid_at"],
-                    "amount": order["amount"],
-                    "units": order["units"],
-                    "buyers": buyers,
-                    "uv": uv,
-                    "channel": group["channel"],
-                    "group_id": group_id,
-                })
+    try:
+        with write_connection(db_path) as conn:
+            ensure_miao_schema(conn)
+            with immediate_transaction(conn):
+                for order in group["orders"]:
+                    existing = conn.execute(
+                        """
+                        SELECT 1 FROM supplement_orders
+                        WHERE shop = ? AND item_id = ? AND order_id = ?
+                        """,
+                        (shop, item_id, order["order_id"]),
+                    ).fetchone()
+                    if existing is not None:
+                        raise SupplementDuplicate()
+                group_id = _new_group_id(conn)
+                records: list[dict[str, Any]] = []
+                for index, order in enumerate(group["orders"]):
+                    buyers = group["buyers"] if index == 0 else 0
+                    uv = group["uv"] if index == 0 else 0
+                    conn.execute(
+                        """
+                        INSERT INTO supplement_orders
+                            (shop, item_id, order_id, paid_at, amount, units,
+                             buyers, uv, channel, group_id)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            shop, item_id, order["order_id"], order["paid_at"],
+                            order["amount"], order["units"], buyers, uv,
+                            group["channel"], group_id,
+                        ),
+                    )
+                    records.append({
+                        "shop": shop,
+                        "item_id": item_id,
+                        "order_id": order["order_id"],
+                        "paid_at": order["paid_at"],
+                        "amount": order["amount"],
+                        "units": order["units"],
+                        "buyers": buyers,
+                        "uv": uv,
+                        "channel": group["channel"],
+                        "group_id": group_id,
+                    })
+    except sqlite3.IntegrityError as exc:
+        if _is_unique_violation(exc):
+            raise SupplementDuplicate() from None
+        raise
     return {
         "shop": shop,
         "item_id": item_id,
@@ -428,108 +504,113 @@ def append_group(db_path, payload: object) -> dict[str, Any]:
     shop = request["shop"]
     item_id = request["item_id"]
     anchor_order_id = request["anchor_order_id"]
-    with write_connection(db_path) as conn:
-        ensure_miao_schema(conn)
-        with immediate_transaction(conn):
-            anchor = conn.execute(
-                """
-                SELECT paid_at, buyers, uv, channel, group_id
-                FROM supplement_orders
-                WHERE shop = ? AND item_id = ? AND order_id = ?
-                """,
-                (shop, item_id, anchor_order_id),
-            ).fetchone()
-            if anchor is None:
-                raise ValueError("锚点订单不存在")
-            anchor_date = str(anchor[0])[:10]
-            if {order["paid_at"][:10] for order in request["orders"]} != {anchor_date}:
-                raise ValueError("追加订单必须与原订单同一北京时间付款日")
-
-            existing_group = str(anchor[4]).strip() if anchor[4] is not None else ""
-            if existing_group:
-                members = conn.execute(
+    try:
+        with write_connection(db_path) as conn:
+            ensure_miao_schema(conn)
+            with immediate_transaction(conn):
+                anchor = conn.execute(
                     """
-                    SELECT buyers, uv FROM supplement_orders
+                    SELECT paid_at, buyers, uv, channel, group_id
+                    FROM supplement_orders
+                    WHERE shop = ? AND item_id = ? AND order_id = ?
+                    """,
+                    (shop, item_id, anchor_order_id),
+                ).fetchone()
+                if anchor is None:
+                    raise ValueError("锚点订单不存在")
+                anchor_date = str(anchor[0])[:10]
+                if {order["paid_at"][:10] for order in request["orders"]} != {anchor_date}:
+                    raise ValueError("追加订单必须与原订单同一北京时间付款日")
+
+                existing_group = str(anchor[4]).strip() if anchor[4] is not None else ""
+                if existing_group:
+                    members = conn.execute(
+                        """
+                        SELECT buyers, uv FROM supplement_orders
+                        WHERE shop = ? AND item_id = ? AND group_id = ?
+                        """,
+                        (shop, item_id, existing_group),
+                    ).fetchall()
+                    group_buyers = max((int(row[0]) for row in members), default=0)
+                    group_uv = max((int(row[1]) for row in members), default=0)
+                    group_id = existing_group
+                else:
+                    group_buyers = int(anchor[1])
+                    group_uv = int(anchor[2])
+                    group_id = _new_group_id(conn)
+                channel = anchor[3] if anchor[3] in CHANNELS else DEFAULT_CHANNEL
+
+                for order in request["orders"]:
+                    existing = conn.execute(
+                        """
+                        SELECT 1 FROM supplement_orders
+                        WHERE shop = ? AND item_id = ? AND order_id = ?
+                        """,
+                        (shop, item_id, order["order_id"]),
+                    ).fetchone()
+                    if existing is not None:
+                        raise SupplementDuplicate()
+
+                if not existing_group:
+                    conn.execute(
+                        """
+                        UPDATE supplement_orders SET group_id = ?
+                        WHERE shop = ? AND item_id = ? AND order_id = ?
+                        """,
+                        (group_id, shop, item_id, anchor_order_id),
+                    )
+                for order in request["orders"]:
+                    conn.execute(
+                        """
+                        INSERT INTO supplement_orders
+                            (shop, item_id, order_id, paid_at, amount, units,
+                             buyers, uv, channel, group_id)
+                        VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
+                        """,
+                        (
+                            shop, item_id, order["order_id"], order["paid_at"],
+                            order["amount"], order["units"], channel, group_id,
+                        ),
+                    )
+                conn.execute(
+                    """
+                    UPDATE supplement_orders SET buyers = 0, uv = 0, channel = ?
                     WHERE shop = ? AND item_id = ? AND group_id = ?
                     """,
-                    (shop, item_id, existing_group),
-                ).fetchall()
-                group_buyers = max((int(row[0]) for row in members), default=0)
-                group_uv = max((int(row[1]) for row in members), default=0)
-                group_id = existing_group
-            else:
-                group_buyers = int(anchor[1])
-                group_uv = int(anchor[2])
-                group_id = _new_group_id(conn)
-            channel = anchor[3] if anchor[3] in CHANNELS else DEFAULT_CHANNEL
-
-            for order in request["orders"]:
-                existing = conn.execute(
+                    (channel, shop, item_id, group_id),
+                )
+                first = conn.execute(
                     """
-                    SELECT 1 FROM supplement_orders
-                    WHERE shop = ? AND item_id = ? AND order_id = ?
+                    SELECT order_id FROM supplement_orders
+                    WHERE shop = ? AND item_id = ? AND group_id = ?
+                    ORDER BY paid_at ASC, order_id ASC
+                    LIMIT 1
                     """,
-                    (shop, item_id, order["order_id"]),
+                    (shop, item_id, group_id),
                 ).fetchone()
-                if existing is not None:
-                    raise ValueError("订单已存在，不能追加到合并组")
-
-            if not existing_group:
-                conn.execute(
+                if first is not None:
+                    conn.execute(
+                        """
+                        UPDATE supplement_orders SET buyers = ?, uv = ?
+                        WHERE shop = ? AND item_id = ? AND order_id = ?
+                        """,
+                        (group_buyers, group_uv, shop, item_id, first[0]),
+                    )
+                rows = conn.execute(
                     """
-                    UPDATE supplement_orders SET group_id = ?
-                    WHERE shop = ? AND item_id = ? AND order_id = ?
+                    SELECT shop, item_id, order_id, paid_at, amount, units,
+                           buyers, uv, channel, group_id
+                    FROM supplement_orders
+                    WHERE shop = ? AND item_id = ? AND group_id = ?
+                    ORDER BY paid_at ASC, order_id ASC
                     """,
-                    (group_id, shop, item_id, anchor_order_id),
-                )
-            for order in request["orders"]:
-                conn.execute(
-                    """
-                    INSERT INTO supplement_orders
-                        (shop, item_id, order_id, paid_at, amount, units,
-                         buyers, uv, channel, group_id)
-                    VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
-                    """,
-                    (
-                        shop, item_id, order["order_id"], order["paid_at"],
-                        order["amount"], order["units"], channel, group_id,
-                    ),
-                )
-            conn.execute(
-                """
-                UPDATE supplement_orders SET buyers = 0, uv = 0, channel = ?
-                WHERE shop = ? AND item_id = ? AND group_id = ?
-                """,
-                (channel, shop, item_id, group_id),
-            )
-            first = conn.execute(
-                """
-                SELECT order_id FROM supplement_orders
-                WHERE shop = ? AND item_id = ? AND group_id = ?
-                ORDER BY paid_at ASC, order_id ASC
-                LIMIT 1
-                """,
-                (shop, item_id, group_id),
-            ).fetchone()
-            if first is not None:
-                conn.execute(
-                    """
-                    UPDATE supplement_orders SET buyers = ?, uv = ?
-                    WHERE shop = ? AND item_id = ? AND order_id = ?
-                    """,
-                    (group_buyers, group_uv, shop, item_id, first[0]),
-                )
-            rows = conn.execute(
-                """
-                SELECT shop, item_id, order_id, paid_at, amount, units,
-                       buyers, uv, channel, group_id
-                FROM supplement_orders
-                WHERE shop = ? AND item_id = ? AND group_id = ?
-                ORDER BY paid_at ASC, order_id ASC
-                """,
-                (shop, item_id, group_id),
-            ).fetchall()
-            records = [_record(row) for row in rows]
+                    (shop, item_id, group_id),
+                ).fetchall()
+                records = [_record(row) for row in rows]
+    except sqlite3.IntegrityError as exc:
+        if _is_unique_violation(exc):
+            raise SupplementDuplicate() from None
+        raise
     return {
         "shop": shop,
         "item_id": item_id,
@@ -618,6 +699,15 @@ def _lookup_key(payload: dict[str, Any], key: str) -> str:
         raise ValueError(f"{key} 不能为空")
     if len(value) > MAX_LOOKUP_KEY or any(ord(ch) < 32 for ch in value):
         raise ValueError(f"无效的 {key}")
+    return value
+
+
+def _lookup_recheck_flag(payload: dict[str, Any]) -> bool:
+    if "recheck_registered" not in payload:
+        return False
+    value = payload["recheck_registered"]
+    if not isinstance(value, bool):
+        raise ValueError("recheck_registered 必须为布尔值")
     return value
 
 
@@ -772,6 +862,21 @@ def _lookup_units(value: object) -> int | None:
     return None
 
 
+def _lookup_sku_details(value: object) -> list[dict[str, Any]] | None:
+    """Whitelist per-SKU details to exactly ``{sku, units}`` entries."""
+    if not isinstance(value, list):
+        return None
+    details: list[dict[str, Any]] = []
+    for entry in value:
+        if not isinstance(entry, dict):
+            continue
+        details.append({
+            "sku": _lookup_string(entry.get("sku")),
+            "units": _lookup_units(entry.get("units")),
+        })
+    return details or None
+
+
 def _lookup_item(item: object) -> dict[str, Any]:
     if not isinstance(item, dict):
         raise LookupUnavailable("千牛订单查询返回格式无效")
@@ -784,7 +889,7 @@ def _lookup_item(item: object) -> dict[str, Any]:
 
     # Explicit output whitelist: buyer, receiver, phone, address, raw provider
     # fields and order creation timestamps must never leave this layer.
-    return {
+    result = {
         "item_id": _lookup_id(pick("item_id", "itemId")),
         "title": _lookup_string(pick("title")),
         "sku": _lookup_string(pick("sku")),
@@ -792,6 +897,10 @@ def _lookup_item(item: object) -> dict[str, Any]:
         "amount": _lookup_amount(pick("amount")),
         "units": _lookup_units(pick("units")),
     }
+    sku_details = _lookup_sku_details(pick("sku_details", "skuDetails"))
+    if sku_details is not None:
+        result["sku_details"] = sku_details
+    return result
 
 
 def _lookup_consensus(values: list[object]) -> object:
@@ -826,6 +935,63 @@ def _lookup_units_total(values: list[object]) -> int | None:
     return total
 
 
+def _aggregate_lookup_sku_details(
+    details: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    grouped: dict[str | None, list[int | None]] = {}
+    order: list[str | None] = []
+    for entry in details:
+        sku = _lookup_string(entry.get("sku"))
+        units = _lookup_units(entry.get("units"))
+        if sku not in grouped:
+            grouped[sku] = []
+            order.append(sku)
+        grouped[sku].append(units)
+    aggregated: list[dict[str, Any]] = []
+    for sku in order:
+        values = grouped[sku]
+        if any(value is None for value in values):
+            total = None
+        else:
+            total = sum(values)  # type: ignore[arg-type]
+            if total < 1 or total > MAX_UNITS:
+                total = None
+        aggregated.append({"sku": sku, "units": total})
+    return aggregated
+
+
+def _merge_lookup_sku_details(
+    rows: list[dict[str, Any]],
+) -> list[dict[str, Any]] | None:
+    entries: list[dict[str, Any]] = []
+    had_explicit = False
+    for row in rows:
+        details = row.get("sku_details")
+        if isinstance(details, list) and details:
+            had_explicit = True
+            for entry in details:
+                if isinstance(entry, dict):
+                    entries.append({
+                        "sku": _lookup_string(entry.get("sku")),
+                        "units": _lookup_units(entry.get("units")),
+                    })
+        else:
+            entries.append({
+                "sku": _lookup_string(row.get("sku")),
+                "units": _lookup_units(row.get("units")),
+            })
+    if not entries:
+        return None
+    aggregated = _aggregate_lookup_sku_details(entries)
+    partial_units = (
+        any(entry["units"] is None for entry in entries)
+        and any(entry["units"] is not None for entry in entries)
+    )
+    if len(aggregated) > 1 or partial_units or had_explicit:
+        return aggregated
+    return None
+
+
 def _merge_lookup_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Merge multiple sub-orders that point at the same real item ID.
 
@@ -853,16 +1019,26 @@ def _merge_lookup_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
             continue
         rows = groups[str(value)]
         if len(rows) == 1:
-            merged.append(dict(rows[0]))
+            row = dict(rows[0])
+            sku_details = _merge_lookup_sku_details(rows)
+            if sku_details is not None:
+                row["sku_details"] = sku_details
+            else:
+                row.pop("sku_details", None)
+            merged.append(row)
             continue
-        merged.append({
+        merged_row = {
             "item_id": str(value),
             "title": _lookup_consensus([row["title"] for row in rows]),
             "sku": _lookup_consensus([row["sku"] for row in rows]),
             "paid_at": _lookup_consensus([row["paid_at"] for row in rows]),
             "amount": _lookup_amount_total([row["amount"] for row in rows]),
             "units": _lookup_units_total([row["units"] for row in rows]),
-        })
+        }
+        sku_details = _merge_lookup_sku_details(rows)
+        if sku_details is not None:
+            merged_row["sku_details"] = sku_details
+        merged.append(merged_row)
     return merged
 
 
@@ -901,10 +1077,13 @@ def lookup_order(db_path, payload: object = None, order_id: str | None = None) -
     """Read-only Qianniu order lookup for supplement registration.
 
     Accepts ``{shop, order_id}`` (or ``lookup_order(db_path, shop, order_id)``)
-    and calls the separately supplied adapter. It never opens the local SQLite
-    database, never registers a supplement and never adds a watched item.
-    When the live adapter supplies a safe top-level ``buyer_tag``, it is passed
-    through unchanged; page import/export previews never include it.
+    and calls the separately supplied adapter. It checks local registrations
+    read-only before and after the lookup: an already registered order is
+    skipped by default, while ``recheck_registered: true`` still queries the
+    adapter and marks ``registered_items`` so other items can be checked.
+    It never registers a supplement and never adds a watched item. When the
+    live adapter supplies a safe top-level ``buyer_tag``, it is passed through
+    unchanged; page import/export previews never include it.
     """
     if isinstance(payload, str) and order_id is not None:
         payload = {"shop": payload, "order_id": order_id}
@@ -912,6 +1091,16 @@ def lookup_order(db_path, payload: object = None, order_id: str | None = None) -
         raise ValueError("查单请求必须为 JSON 对象")
     shop = _lookup_key(payload, "shop")
     order = _lookup_key(payload, "order_id")
+    recheck = _lookup_recheck_flag(payload)
+    registered = _registered_map(db_path, shop, [order]).get(order, [])
+    if registered and not recheck:
+        return {
+            "shop": shop,
+            "order_id": order,
+            "items": [],
+            "skipped_registered": True,
+            "registered_items": registered,
+        }
     adapter = _lookup_adapter()
     try:
         raw = adapter.lookup_order(db_path, shop, order)
@@ -935,7 +1124,212 @@ def lookup_order(db_path, payload: object = None, order_id: str | None = None) -
     buyer_tag = _lookup_buyer_tag(raw)
     if buyer_tag is not None:
         result["buyer_tag"] = buyer_tag
+    registered = _registered_map(db_path, shop, [order]).get(order, [])
+    if registered:
+        result["registered_items"] = registered
     return result
+
+
+def _fallback_lookup_orders(adapter, db_path, shop: str, order_ids: list[str]):
+    """Compatibility path for adapters that only expose single-order lookup."""
+    single = getattr(adapter, "lookup_order", None)
+    if not callable(single):
+        raise LookupUnavailable("千牛订单查询暂不可用，请稍后重试")
+    results: dict[str, object] = {}
+    halted = False
+    for order_id in order_ids:
+        try:
+            results[order_id] = single(db_path, shop, order_id)
+        except LookupError as exc:
+            if is_order_identity_error(exc, adapter):
+                results[order_id] = exc
+            else:
+                results[order_id] = None
+        except ValueError as exc:
+            results[order_id] = exc
+        except RuntimeError as exc:
+            results[order_id] = exc
+            halted = True
+            break
+        except Exception as exc:
+            results[order_id] = exc
+            halted = True
+            break
+    return results, halted
+
+
+def _batch_lookup_adapter():
+    adapter = qianniu_orders
+    if adapter is None:
+        try:
+            adapter = importlib.import_module(f"{__package__}.qianniu_orders")
+        except Exception:
+            raise LookupUnavailable("千牛订单查询暂不可用，请稍后重试") from None
+    if callable(getattr(adapter, "lookup_orders", None)) or callable(
+        getattr(adapter, "lookup_order", None)
+    ):
+        return adapter
+    raise LookupUnavailable("千牛订单查询暂不可用，请稍后重试")
+
+
+def _call_lookup_orders(adapter, db_path, shop: str, order_ids: list[str]):
+    batch = getattr(adapter, "lookup_orders", None)
+    if not callable(batch):
+        return _fallback_lookup_orders(adapter, db_path, shop, order_ids)
+    try:
+        outcome = batch(db_path, shop, order_ids)
+    except LookupError as exc:
+        if is_order_identity_error(exc, adapter):
+            raise
+        raise LookupUnavailable("千牛订单查询暂不可用，请稍后重试") from None
+    except ValueError as exc:
+        if is_order_identity_error(exc, adapter):
+            raise
+        raise ValueError(_safe_lookup_error(exc, "查单参数无效")) from None
+    except RuntimeError as exc:
+        raise LookupUnavailable(
+            _safe_lookup_error(exc, "千牛订单查询暂不可用，请稍后重试")
+        ) from None
+    except Exception:
+        raise LookupUnavailable("千牛订单查询失败，请稍后重试") from None
+    if not (isinstance(outcome, tuple) and len(outcome) == 2):
+        raise LookupUnavailable("千牛订单查询返回格式无效")
+    mapping, halted = outcome
+    if not isinstance(mapping, dict):
+        raise LookupUnavailable("千牛订单查询返回格式无效")
+    return mapping, bool(halted)
+
+
+def _lookup_batch_error(exc: BaseException, adapter=None) -> str:
+    if is_order_identity_error(exc, adapter):
+        return _safe_lookup_error(exc, "订单与店铺身份不一致")
+    if isinstance(exc, LookupShopMismatch):
+        return _safe_lookup_error(exc, "订单与店铺不匹配")
+    if isinstance(exc, ValueError):
+        return _safe_lookup_error(exc, "查单参数无效")
+    if isinstance(exc, LookupUnavailable):
+        return _safe_lookup_error(exc, "千牛订单查询暂不可用，请稍后重试")
+    if isinstance(exc, RuntimeError):
+        return _safe_lookup_error(exc, "千牛订单查询暂不可用，请稍后重试")
+    return "千牛订单查询失败，请稍后重试"
+
+
+def _lookup_batch_result(raw: object, shop: str, order_id: str, adapter=None) -> dict[str, Any]:
+    if raw is None:
+        return {"shop": shop, "order_id": order_id, "items": []}
+    if isinstance(raw, BaseException):
+        if isinstance(raw, LookupError) and not is_order_identity_error(raw, adapter):
+            return {"shop": shop, "order_id": order_id, "items": []}
+        return {
+            "shop": shop,
+            "order_id": order_id,
+            "error": _lookup_batch_error(raw, adapter),
+        }
+    try:
+        items = _lookup_items(raw, shop, order_id)
+    except Exception as exc:
+        return {
+            "shop": shop,
+            "order_id": order_id,
+            "error": _lookup_batch_error(exc, adapter),
+        }
+    result: dict[str, Any] = {"shop": shop, "order_id": order_id, "items": items}
+    buyer_tag = _lookup_buyer_tag(raw)
+    if buyer_tag is not None:
+        result["buyer_tag"] = buyer_tag
+    return result
+
+
+def lookup_orders(
+    db_path, payload: object = None, order_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    """Read-only batch Qianniu lookup for supplement registration.
+
+    Accepts ``{shop, order_ids}`` (or ``lookup_orders(db_path, shop, order_ids)``).
+    Order IDs are trimmed, emptied entries dropped, de-duplicated in input
+    order and kept as strings (leading zeroes preserved). At most 30 IDs are
+    accepted per batch. Orders already registered in the same shop are skipped
+    locally without calling the adapter (and an all-hit batch never resolves or
+    calls the adapter); after the adapter returns, the database is read again
+    so registrations that happened during the lookup are marked with
+    ``registered_items`` while keeping the upstream ``items``. One order's
+    failure never affects another order; the adapter's ``halted`` flag stops
+    the caller from sending further batches.
+    """
+    if isinstance(payload, str) and order_ids is not None:
+        payload = {"shop": payload, "order_ids": order_ids}
+    if not isinstance(payload, dict):
+        raise ValueError("批量查单请求必须为 JSON 对象")
+    shop = _lookup_key(payload, "shop")
+    if "order_id" in payload and "order_ids" in payload:
+        raise ValueError("order_id 与 order_ids 不能同时提交")
+    raw_ids = payload.get("order_ids")
+    if not isinstance(raw_ids, list):
+        raise ValueError("order_ids 必须为字符串数组")
+    if not 1 <= len(raw_ids) <= MAX_LOOKUP_BATCH:
+        raise ValueError(f"order_ids 必须包含 1 至 {MAX_LOOKUP_BATCH} 个订单号")
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_ids:
+        if type(raw) is not str:
+            raise ValueError("订单号必须为字符串")
+        text = raw.strip()
+        if not text:
+            continue
+        if len(text) > MAX_LOOKUP_KEY or any(ord(ch) < 32 for ch in text):
+            raise ValueError("无效的订单号")
+        if text not in seen:
+            seen.add(text)
+            normalized.append(text)
+    if not normalized:
+        raise ValueError("order_ids 不能为空")
+    if "recheck_registered" in payload:
+        raise ValueError("recheck_registered 仅支持单查")
+    pre_registered = _registered_map(db_path, shop, normalized)
+    skipped = {
+        order_id for order_id in normalized if pre_registered.get(order_id)
+    }
+    pending = [order_id for order_id in normalized if order_id not in skipped]
+    if pending:
+        adapter = _batch_lookup_adapter()
+        mapping, halted = _call_lookup_orders(adapter, db_path, shop, pending)
+    else:
+        adapter = None
+        mapping, halted = {}, False
+    results: list[dict[str, Any]] = []
+    returned: list[str] = []
+    for order_id in normalized:
+        if order_id in skipped:
+            results.append({
+                "shop": shop,
+                "order_id": order_id,
+                "items": [],
+                "skipped_registered": True,
+                "registered_items": pre_registered[order_id],
+            })
+            returned.append(order_id)
+            continue
+        if order_id in mapping:
+            entry = _lookup_batch_result(mapping[order_id], shop, order_id, adapter)
+        elif not halted:
+            entry = {"shop": shop, "order_id": order_id, "items": []}
+        else:
+            continue
+        results.append(entry)
+        returned.append(order_id)
+    if pending and returned:
+        post_registered = _registered_map(db_path, shop, returned)
+        for entry in results:
+            order_id = entry["order_id"]
+            records = post_registered.get(order_id) or []
+            if records:
+                entry["registered_items"] = records
+            elif entry.get("skipped_registered"):
+                entry["registered_items"] = pre_registered.get(order_id, [])
+    return {"shop": shop, "results": results, "halted": bool(halted)}
+
+
+lookup_batch = lookup_orders
 
 
 def _preview_adapter():
@@ -967,17 +1361,24 @@ def _run_preview_parser(adapter, parser, args):
         raise LookupUnavailable("千牛页面导入失败，请稍后重试") from None
 
 
-def preview_order(payload: object, *args) -> dict[str, Any]:
-    """Preview one Qianniu page-import snapshot entirely in memory.
+def preview_order(payload: object = None, *args, db_path=None) -> dict[str, Any]:
+    """Preview one Qianniu page-import snapshot without network or writes.
 
     Reuses the adapter's strict page snapshot validation and the same output
-    whitelist/sub-order aggregation as :func:`lookup_order`. It never reads or
-    writes files, never opens SQLite and never touches the network.
+    whitelist/sub-order aggregation as :func:`lookup_order`. It never touches
+    the network or writes files; when a database path is supplied it performs
+    the same post-preview read-only registration check as live lookup and
+    attaches ``registered_items`` while keeping the parsed ``items``.
     """
     if len(args) == 2 and isinstance(args[1], dict):
         payload = {"shop": payload, "order_id": args[0], "snapshot": args[1]}
     elif args and isinstance(args[0], dict):
+        if db_path is None and isinstance(payload, (str, Path)):
+            db_path = payload
         payload = args[0]
+    elif args and isinstance(payload, dict) and isinstance(args[0], (str, Path)):
+        if db_path is None:
+            db_path = args[0]
     if not isinstance(payload, dict):
         raise ValueError("查单预览请求必须为 JSON 对象")
     shop = _lookup_key(payload, "shop")
@@ -991,7 +1392,12 @@ def preview_order(payload: object, *args) -> dict[str, Any]:
         raise LookupUnavailable("千牛页面导入暂不可用，请稍后重试")
     raw = _run_preview_parser(adapter, parser, (shop, order, snapshot))
     items = _lookup_items(raw, shop, order)
-    return {"shop": shop, "order_id": order, "items": items}
+    result: dict[str, Any] = {"shop": shop, "order_id": order, "items": items}
+    if db_path is not None:
+        registered = _registered_map(db_path, shop, [order]).get(order, [])
+        if registered:
+            result["registered_items"] = registered
+    return result
 
 
 preview_snapshot = preview_order

@@ -336,7 +336,7 @@ class SupplementGroupStorageTests(unittest.TestCase):
             "paid_at": "2026-11-26T08:00", "amount": 50, "units": 1,
             "buyers": 1, "uv": 1, "channel": "none",
         })
-        with self.assertRaises(ValueError):
+        with self.assertRaises(supplements.SupplementDuplicate):
             supplements.add_group(self.db_path, group_payload([
                 order("ORDER-2", "2026-11-26T09:00", 10),
                 order("ORDER-1", "2026-11-26T10:00", 20),
@@ -352,7 +352,7 @@ class SupplementGroupStorageTests(unittest.TestCase):
             order("ORDER-3", "2026-11-26T11:00", 10),
             order("ORDER-4", "2026-11-26T12:00", 10),
         ]))
-        with self.assertRaises(ValueError):
+        with self.assertRaises(supplements.SupplementDuplicate):
             supplements.add_group(self.db_path, group_payload([
                 order("ORDER-5", "2026-11-26T13:00", 10),
                 order("ORDER-4", "2026-11-26T14:00", 10),
@@ -365,6 +365,42 @@ class SupplementGroupStorageTests(unittest.TestCase):
             [row["order_id"] for row in items if row.get("group_id") == first["group_id"]],
             ["ORDER-3", "ORDER-4"],
         )
+
+    def test_concurrent_add_group_duplicate_rejects_whole_group_atomically(self):
+        barrier = threading.Barrier(2)
+        outcomes = []
+        lock = threading.Lock()
+
+        def worker(orders):
+            barrier.wait()
+            try:
+                supplements.add_group(self.db_path, group_payload(orders))
+                outcome = "ok"
+            except supplements.SupplementDuplicate:
+                outcome = "duplicate"
+            with lock:
+                outcomes.append(outcome)
+
+        threads = [
+            threading.Thread(target=worker, args=([
+                order("ORDER-1", "2026-11-26T09:00", 10),
+                order("ORDER-2", "2026-11-26T10:00", 10),
+            ],)),
+            threading.Thread(target=worker, args=([
+                order("ORDER-2", "2026-11-26T10:00", 10),
+                order("ORDER-3", "2026-11-26T11:00", 10),
+            ],)),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(sorted(outcomes), ["duplicate", "ok"])
+        with db.read_connection(self.db_path) as conn:
+            items = supplements.list_orders(conn, SHOP)
+        order_ids = [row["order_id"] for row in items]
+        self.assertIn(order_ids, (["ORDER-1", "ORDER-2"], ["ORDER-2", "ORDER-3"]))
+        self.assertEqual(len({row["group_id"] for row in items}), 1)
 
     def test_add_group_transaction_rolls_back_on_insert_failure(self):
         with db.write_connection(self.db_path) as conn:
@@ -565,13 +601,61 @@ class SupplementGroupStorageTests(unittest.TestCase):
         self.assertEqual(set(items[0]), BASE_FIELDS)
         self.assertEqual((items[0]["buyers"], items[0]["uv"]), (1, 1))
 
+    def test_concurrent_append_group_duplicate_rejects_whole_append_atomically(self):
+        supplements.add_order(self.db_path, {
+            "shop": SHOP, "item_id": "101", "order_id": "ORDER-1",
+            "paid_at": "2026-11-26T09:00", "amount": 10, "units": 1,
+            "buyers": 1, "uv": 1, "channel": "ztc",
+        })
+        barrier = threading.Barrier(2)
+        outcomes = []
+        lock = threading.Lock()
+
+        def worker(orders):
+            barrier.wait()
+            try:
+                supplements.append_group(self.db_path, {
+                    "shop": SHOP, "item_id": "101", "anchor_order_id": "ORDER-1",
+                    "orders": orders,
+                })
+                outcome = "ok"
+            except supplements.SupplementDuplicate:
+                outcome = "duplicate"
+            with lock:
+                outcomes.append(outcome)
+
+        threads = [
+            threading.Thread(target=worker, args=([
+                order("ORDER-2", "2026-11-26T10:00", 10),
+                order("ORDER-3", "2026-11-26T11:00", 10),
+            ],)),
+            threading.Thread(target=worker, args=([
+                order("ORDER-3", "2026-11-26T11:00", 10),
+                order("ORDER-4", "2026-11-26T12:00", 10),
+            ],)),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(sorted(outcomes), ["duplicate", "ok"])
+        with db.read_connection(self.db_path) as conn:
+            items = supplements.list_orders(conn, SHOP)
+        order_ids = [row["order_id"] for row in items]
+        self.assertIn(order_ids, (
+            ["ORDER-1", "ORDER-2", "ORDER-3"],
+            ["ORDER-1", "ORDER-3", "ORDER-4"],
+        ))
+        self.assertEqual(len({row["group_id"] for row in items}), 1)
+        self.assertTrue(all(row["channel"] == "ztc" for row in items))
+
     def test_old_add_cannot_overwrite_group_members(self):
         result = supplements.add_group(self.db_path, group_payload([
             order("ORDER-1", "2026-11-26T09:00", 10),
             order("ORDER-2", "2026-11-26T10:00", 10),
         ], channel="ztc", buyers=1, uv=1))
         before = {row["order_id"]: row for row in result["items"]}
-        with self.assertRaises(ValueError):
+        with self.assertRaises(supplements.SupplementDuplicate):
             supplements.add_order(self.db_path, {
                 "shop": SHOP, "item_id": "101", "order_id": "ORDER-1",
                 "paid_at": "2026-11-27T09:00", "amount": 999, "units": 9,
@@ -741,10 +825,6 @@ class SupplementGroupHttpTests(unittest.TestCase):
         bad_payloads = [
             {"action": "add_group", **group_payload([
                 order("ORDER-2", "2026-11-26T09:00", 10),
-                order("ORDER-1", "2026-11-26T10:00", 10),
-            ])},
-            {"action": "add_group", **group_payload([
-                order("ORDER-2", "2026-11-26T09:00", 10),
                 order("ORDER-2", "2026-11-26T10:00", 10),
             ])},
             {"action": "add_group", **group_payload([
@@ -762,6 +842,17 @@ class SupplementGroupHttpTests(unittest.TestCase):
              "buyers": 1, "uv": 1, "orders": "not-a-list"},
             {"action": "add_group"},
         ]
+        status, error = self.post({
+            "action": "add_group", **group_payload([
+                order("ORDER-2", "2026-11-26T09:00", 10),
+                order("ORDER-1", "2026-11-26T10:00", 10),
+            ]),
+        })
+        self.assertEqual(status, 409)
+        self.assertEqual(error, {
+            "error": "该商品订单已登记，请勿重复登记",
+            "code": "supplement_duplicate",
+        })
         for payload in bad_payloads:
             with self.subTest(payload=payload):
                 status, error = self.post(payload)
@@ -788,8 +879,11 @@ class SupplementGroupHttpTests(unittest.TestCase):
             "paid_at": "2026-11-27T09:00", "amount": 999, "units": 9,
             "buyers": 0, "uv": 0, "channel": "search",
         })
-        self.assertEqual(status, 400)
-        self.assertIn("error", error)
+        self.assertEqual(status, 409)
+        self.assertEqual(error, {
+            "error": "该商品订单已登记，请勿重复登记",
+            "code": "supplement_duplicate",
+        })
 
         # 传任一成员即可整组切换渠道。
         status, data = self.post({
@@ -866,13 +960,20 @@ class SupplementGroupHttpTests(unittest.TestCase):
              "orders": [order("ORDER-4", "2026-11-26T13:00", 10)]},
             {"action": "append_group", "shop": SHOP, "item_id": "101",
              "anchor_order_id": "ORDER-1",
-             "orders": [order("ORDER-2", "2026-11-26T13:00", 10)]},
-            {"action": "append_group", "shop": SHOP, "item_id": "101",
-             "anchor_order_id": "ORDER-1",
              "orders": [order("ORDER-4", "2026-11-27T13:00", 10)]},
             {"action": "append_group", "shop": SHOP, "item_id": "101",
              "anchor_order_id": "ORDER-1", "orders": []},
         ]
+        status, error = self.post({
+            "action": "append_group", "shop": SHOP, "item_id": "101",
+            "anchor_order_id": "ORDER-1",
+            "orders": [order("ORDER-2", "2026-11-26T13:00", 10)],
+        })
+        self.assertEqual(status, 409)
+        self.assertEqual(error, {
+            "error": "该商品订单已登记，请勿重复登记",
+            "code": "supplement_duplicate",
+        })
         for payload in bad_payloads:
             with self.subTest(payload=payload):
                 status, error = self.post(payload)

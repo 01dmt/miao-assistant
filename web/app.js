@@ -46,6 +46,7 @@
       status: "idle",
       error: "",
       notice: "",
+      needsAuth: false,
       submitting: false,
       drafts: {},
       source: "live",
@@ -497,7 +498,388 @@
     return { label: labels.join(" · "), comparablePayWindow };
   }
 
-  function dailyReportSource(row, paid) {
+  const DAILY_AD_STATUS_LABELS = {
+    mapping_unknown: "缺映射",
+    unallocated: "未分配",
+    truncated: "日结不全",
+    partial: "日结不全",
+    failed: "日结失败",
+    unavailable: "日结未出",
+    missing_fields: "字段缺失",
+    inactive: "无投放",
+  };
+  const DAILY_AD_STATUS_DETAILS = {
+    mapping_unknown: "mapping_unknown：推广计划未映射到当前商品",
+    unallocated: "unallocated：推广计划跨商品无法分配",
+    truncated: "truncated：日结数据不完整",
+    partial: "partial：日结数据不完整",
+    failed: "failed：日结抓取失败",
+    unavailable: "unavailable：该日推广日结未出",
+    missing_fields: "missing_fields：日结字段缺失",
+    missing: "missing：该日已列入待补日结，官方日结尚未出数",
+    inactive: "无投放",
+  };
+  const DAILY_AD_PARTIAL_CODES = new Set([
+    "mapping_unknown", "unallocated", "truncated", "partial", "failed", "unavailable", "missing_fields",
+  ]);
+  const DAILY_COVERAGE_PARTIAL_CODES = new Set(["truncated", "partial", "failed", "unavailable"]);
+
+  function normalizeDailyDates(raw) {
+    if (!Array.isArray(raw)) return [];
+    return [...new Set(raw.map((value) => String(value ?? "").trim())
+      .filter((value) => /^\d{4}-\d{2}-\d{2}$/.test(value)))].sort();
+  }
+
+  function dailyAdTotalsMap(data) {
+    const raw = data && data.daily_ad_totals;
+    const map = new Map();
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return map;
+    for (const [date, totals] of Object.entries(raw)) {
+      if (totals && typeof totals === "object" && !Array.isArray(totals)) map.set(date, totals);
+    }
+    return map;
+  }
+
+  function dailyCoverageState(totals) {
+    if (!totals || typeof totals !== "object") return { partial: false, label: "", code: "", detail: "" };
+    const rawCode = String(totals.coverage || totals.status || "").trim();
+    if (DAILY_COVERAGE_PARTIAL_CODES.has(rawCode)) {
+      return {
+        partial: true,
+        label: DAILY_AD_STATUS_LABELS[rawCode] || "日结不全",
+        code: rawCode,
+        detail: DAILY_AD_STATUS_DETAILS[rawCode] || `后端状态：${rawCode}`,
+      };
+    }
+    if (totals.partial === true) {
+      return { partial: true, label: "日结不全", code: "partial", detail: DAILY_AD_STATUS_DETAILS.partial };
+    }
+    if (Number(totals.unmapped_plan_count) > 0) {
+      return { partial: true, label: "缺映射", code: "mapping_unknown", detail: DAILY_AD_STATUS_DETAILS.mapping_unknown };
+    }
+    if (Number(totals.unallocated_plan_count) > 0) {
+      return { partial: true, label: "未分配", code: "unallocated", detail: DAILY_AD_STATUS_DETAILS.unallocated };
+    }
+    return { partial: false, label: "", code: "", detail: "" };
+  }
+
+  function dailyChannelState(row, key, channelPaid) {
+    const statuses = row && row.ad_channel_status && typeof row.ad_channel_status === "object"
+      ? row.ad_channel_status : null;
+    const rawCode = statuses && statuses[key] !== null && statuses[key] !== undefined
+      ? String(statuses[key]).trim() : "";
+    if (rawCode) {
+      if (rawCode === "available") return { code: rawCode, label: "", detail: "", partial: false };
+      if (rawCode === "inactive") return { code: rawCode, label: "无投放", detail: "该渠道当日无投放", partial: false };
+      if (DAILY_AD_STATUS_LABELS[rawCode]) {
+        return {
+          code: rawCode,
+          label: DAILY_AD_STATUS_LABELS[rawCode],
+          detail: DAILY_AD_STATUS_DETAILS[rawCode] || `后端状态：${rawCode}`,
+          partial: DAILY_AD_PARTIAL_CODES.has(rawCode),
+        };
+      }
+      return { code: rawCode, label: rawCode, detail: `后端状态：${rawCode}`, partial: true };
+    }
+    if (!channelPaid || !channelPaid.participates) {
+      return { code: "", label: "", detail: "", partial: false };
+    }
+    if (channelPaid.spend === null || channelPaid.attributed === null) {
+      return {
+        code: "missing_fields",
+        label: DAILY_AD_STATUS_LABELS.missing_fields,
+        detail: DAILY_AD_STATUS_DETAILS.missing_fields,
+        partial: true,
+      };
+    }
+    if (channelPaid.spend < 0 || channelPaid.attributed < 0) {
+      return { code: "negative", label: "含负值", detail: "推广含负值", partial: false };
+    }
+    if (channelPaid.spend === 0) {
+      return { code: "zero_spend", label: "无花费", detail: "推广花费为 0", partial: false };
+    }
+    return { code: "available", label: "", detail: "", partial: false };
+  }
+
+  function buildDailyAdInfo(row, paid, dayTotals, missingSet = null) {
+    const channels = {};
+    const grouped = new Map();
+    const codes = [];
+    let hasBackendStatus = false;
+    const rawStatuses = row && row.ad_channel_status && typeof row.ad_channel_status === "object"
+      ? row.ad_channel_status : null;
+    for (const { key, label } of REPORT_AD_CHANNELS) {
+      const rawStatus = rawStatuses && rawStatuses[key] !== null && rawStatuses[key] !== undefined
+        ? String(rawStatuses[key]).trim() : "";
+      if (rawStatus) hasBackendStatus = true;
+      const state = dailyChannelState(row, key, paid.channels[key]);
+      channels[key] = { ...state, channelLabel: label };
+      if (!state.partial) continue;
+      if (!codes.includes(state.code)) codes.push(state.code);
+      const names = grouped.get(state.label) || [];
+      names.push(label);
+      grouped.set(state.label, names);
+    }
+    const parts = [];
+    for (const [label, names] of grouped) {
+      parts.push(names.length > 1 ? label : `${names[0]}${label}`);
+    }
+    const coverage = dailyCoverageState(dayTotals);
+    if (coverage.partial) {
+      hasBackendStatus = true;
+      if (!codes.includes(coverage.code)) codes.push(coverage.code);
+      if (!parts.length) parts.push(coverage.label);
+    }
+    let partial = parts.length > 0 || coverage.partial;
+    let pending = false;
+    let backendPending = false;
+    const rowDate = String(row?.date || "").trim();
+    const isBackendMissingDate = Boolean(row && missingSet && missingSet.has(rowDate));
+    if (row && row.missing) {
+      partial = true;
+      pending = true;
+      if (!parts.length) {
+        parts.push("日结未出");
+        if (!codes.includes("missing")) codes.push("missing");
+      }
+    } else if (!partial && isBackendMissingDate && dailyAllChannelsInactive({ channels })) {
+      // query.py puts both unmapped days and unsettled empty days in
+      // missing_daily_dates; an all-empty/inactive row is still waiting for
+      // its official daily settlement, not a confirmed no-delivery day.
+      partial = true;
+      pending = true;
+      parts.push("日结未出");
+      if (!codes.includes("missing")) codes.push("missing");
+    }
+    if (isBackendMissingDate) backendPending = true;
+    if (backendPending) hasBackendStatus = true;
+    if (!partial && row && (row.partial === true || row.status === "partial")) {
+      partial = true;
+      parts.push("日结不全");
+      codes.push("partial");
+    }
+    const reasonText = parts.join("、");
+    const reasonDetail = [
+      ...codes.map((code) => DAILY_AD_STATUS_DETAILS[code] || `后端状态：${code}`),
+      ...(coverage.partial && coverage.detail && !codes.includes(coverage.code) ? [coverage.detail] : []),
+    ].filter((value, index, list) => value && list.indexOf(value) === index).join("；");
+    return {
+      channels, partial, pending, reasonText, reasonCode: codes.join(","),
+      reasonDetail, coverage, hasBackendStatus,
+    };
+  }
+
+  function dailyRowIsPartial(row) {
+    if (!row) return false;
+    if (row.missing) return true;
+    if (row.adInfo?.partial) return true;
+    return dailyCoverageState(row.dayTotals).partial;
+  }
+
+  function dailyTotalsNeedsRepair(totals) {
+    return dailyCoverageState(totals).partial;
+  }
+
+  function dailyRowNeedsRepair(row, totals) {
+    if (!row) return false;
+    const paid = calculateReportPaidMetrics(row.metrics || {});
+    const info = buildDailyAdInfo(row, paid, totals);
+    return info.partial || dailyTotalsNeedsRepair(totals);
+  }
+
+  function collectDailyPendingDates(data, board, totalsByDate) {
+    const missing = normalizeDailyDates(data?.missing_daily_dates);
+    if (!missing.length) return [];
+    const missingSet = new Set(missing);
+    const rowsByDate = new Map();
+    for (const item of board || []) {
+      for (const row of item?.rows || []) {
+        const date = String(row?.date || "").trim();
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) continue;
+        const list = rowsByDate.get(date) || [];
+        list.push(row);
+        rowsByDate.set(date, list);
+      }
+    }
+    return missing.filter((date) => {
+      const rows = rowsByDate.get(date) || [];
+      const totals = totalsByDate.get(date) || null;
+      if (!rows.length) return !dailyCoverageState(totals).partial;
+      return rows.every((row) => {
+        const paid = calculateReportPaidMetrics(row.metrics || {});
+        return buildDailyAdInfo(row, paid, totals, missingSet).pending;
+      });
+    });
+  }
+
+  function collectDailyRepairDates(data, board, totalsByDate) {
+    const missing = normalizeDailyDates(data?.missing_daily_dates);
+    const dates = new Set(missing);
+    for (const [date, totals] of totalsByDate.entries()) {
+      if (dailyTotalsNeedsRepair(totals)) dates.add(date);
+    }
+    for (const item of board || []) {
+      for (const row of item?.rows || []) {
+        const date = String(row?.date || "").trim();
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) continue;
+        if (dailyRowNeedsRepair(row, totalsByDate.get(date) || null)) dates.add(date);
+      }
+    }
+    const sorted = [...dates].sort();
+    if (!sorted.length) return [];
+    const yesterday = _isoDaysAgo(1);
+    const maxDate = String(data?.date_range?.max_date || "").trim();
+    const recentFloor = shiftIsoDate(yesterday, -29);
+    const hasDataWindow = /^\d{4}-\d{2}-\d{2}$/.test(maxDate);
+    const dataFloor = hasDataWindow ? shiftIsoDate(maxDate, -29) : "";
+    const missingSet = new Set(missing);
+    return sorted.filter((date) => (
+      missingSet.has(date)
+      || date >= recentFloor
+      || (hasDataWindow && date >= dataFloor && date <= maxDate)
+    ));
+  }
+
+  function dailySpendReason(paid, info, dayTotals) {
+    if (info?.reasonText) {
+      return { text: info.reasonText, code: info.reasonCode, detail: info.reasonDetail || info.reasonText };
+    }
+    if (info?.coverage?.partial) {
+      return { text: info.coverage.label, code: info.coverage.code, detail: info.coverage.detail };
+    }
+    const coverage = dailyCoverageState(dayTotals);
+    if (coverage.partial) return { text: coverage.label, code: coverage.code, detail: coverage.detail };
+    const states = Object.values(info?.channels || {});
+    if (states.some((state) => state.code === "missing_fields")) {
+      return { text: "字段缺失", code: "missing_fields", detail: DAILY_AD_STATUS_DETAILS.missing_fields };
+    }
+    if (!states.some((state) => state.code) && !Object.values(paid.channels).some((channel) => channel.participates)) {
+      return { text: "日结未出", code: "unavailable", detail: DAILY_AD_STATUS_DETAILS.unavailable };
+    }
+    return { text: "字段缺失", code: "missing_fields", detail: DAILY_AD_STATUS_DETAILS.missing_fields };
+  }
+
+  function dailyAllChannelsInactive(info) {
+    const states = Object.values(info?.channels || {});
+    return states.length > 0 && states.every((state) => state.code === "inactive" || state.code === "");
+  }
+
+  function dailyRowMetricReason(row, paid, dayTotals, info, metric) {
+    if (!row || row.missing) {
+      return { text: "日结未出", code: "missing", detail: "该日尚无已结算日结数据" };
+    }
+    if (metric === "feeRatio" && isNum(paid.feeRatio)) return null;
+    if (metric === "roi" && isNum(paid.roi)) return null;
+    if (info?.pending) {
+      return {
+        text: "日结未出",
+        code: "missing",
+        detail: info.reasonDetail || DAILY_AD_STATUS_DETAILS.missing,
+      };
+    }
+    const m = row.metrics || {};
+    if (metric === "feeRatio") {
+      if (isNum(paid.feeRatio)) return null;
+      if (paid.spend === null) return dailySpendReason(paid, info, dayTotals);
+      if (paid.spend < 0) return { text: "含负值", code: "negative", detail: "推广花费含负值，费比留空" };
+      if (paid.spend === 0) {
+        return dailyAllChannelsInactive(info)
+          ? { text: "无投放", code: "inactive", detail: "该日无推广投放" }
+          : { text: "无花费", code: "no_spend", detail: "推广花费为 0，费比留空" };
+      }
+      if (!isNum(m.pay_amt)) return { text: "成交缺失", code: "missing_pay", detail: "商品成交金额缺失，费比留空" };
+      if (Number(m.pay_amt) <= 0) return { text: "无成交", code: "zero_pay", detail: "商品成交金额为 0，费比留空" };
+      return null;
+    }
+    if (metric === "roi") {
+      if (isNum(paid.roi)) return null;
+      if (paid.spend === null) return dailySpendReason(paid, info, dayTotals);
+      if (paid.spend < 0) return { text: "含负值", code: "negative", detail: "推广花费含负值，ROI 留空" };
+      if (paid.spend === 0) {
+        return dailyAllChannelsInactive(info)
+          ? { text: "无投放", code: "inactive", detail: "该日无推广投放" }
+          : { text: "无花费", code: "no_spend", detail: "推广花费为 0，ROI 留空" };
+      }
+      if (paid.attributedAmount === null) {
+        if (info?.reasonText) return { text: info.reasonText, code: info.reasonCode, detail: info.reasonDetail || info.reasonText };
+        return { text: "字段缺失", code: "missing_fields", detail: DAILY_AD_STATUS_DETAILS.missing_fields };
+      }
+      if (paid.attributedAmount < 0) return { text: "含负值", code: "negative", detail: "归因成交含负值，ROI 留空" };
+      return null;
+    }
+    return null;
+  }
+
+  function renderDailyRowReason(r) {
+    const fee = dailyRowMetricReason(r, r.paid, r.dayTotals, r.adInfo, "feeRatio");
+    const roi = dailyRowMetricReason(r, r.paid, r.dayTotals, r.adInfo, "roi");
+    if (!fee && !roi) return "";
+    let text;
+    let code;
+    let detail;
+    if (fee && roi) {
+      if (fee.text === roi.text) {
+        text = fee.text;
+        code = fee.code;
+        detail = fee.detail;
+      } else {
+        text = `费比 ${fee.text} · ROI ${roi.text}`;
+        code = `${fee.code},${roi.code}`;
+        detail = `费比：${fee.detail}；ROI：${roi.detail}`;
+      }
+    } else if (fee) {
+      text = `费比 ${fee.text}`;
+      code = fee.code;
+      detail = fee.detail;
+    } else {
+      text = `ROI ${roi.text}`;
+      code = roi.code;
+      detail = roi.detail;
+    }
+    return `<span class="daily-reason" data-daily-reason="${esc(code)}" title="${esc(detail)}">${esc(text)}</span>`;
+  }
+
+  function dailyChannelRoiReason(row, paidChannel, state, dayTotals, info) {
+    if (!row || row.missing) return { text: "日结未出", code: "missing", detail: "该日尚无已结算日结数据" };
+    if (isNum(paidChannel.roi)) return null;
+    if (info?.pending) {
+      return {
+        text: "日结未出",
+        code: "missing",
+        detail: info.reasonDetail || DAILY_AD_STATUS_DETAILS.missing,
+      };
+    }
+    if (state?.code === "inactive") return { text: "无投放", code: "inactive", detail: state.detail || "该渠道当日无投放" };
+    if (state?.label) return { text: state.label, code: state.code, detail: state.detail || state.label };
+    if (!paidChannel.participates) {
+      const coverage = dailyCoverageState(dayTotals);
+      if (coverage.partial) return { text: coverage.label, code: coverage.code, detail: coverage.detail };
+      return { text: "无投放", code: "inactive", detail: "该渠道当日无投放" };
+    }
+    if (paidChannel.spend === null) {
+      const coverage = dailyCoverageState(dayTotals);
+      if (coverage.partial) return { text: coverage.label, code: coverage.code, detail: coverage.detail };
+      return { text: "日结未出", code: "unavailable", detail: DAILY_AD_STATUS_DETAILS.unavailable };
+    }
+    if (paidChannel.spend < 0) return { text: "含负值", code: "negative", detail: "推广含负值" };
+    if (paidChannel.spend === 0) return { text: "无花费", code: "no_spend", detail: "推广花费为 0" };
+    if (paidChannel.attributed === null) return { text: "字段缺失", code: "missing_fields", detail: DAILY_AD_STATUS_DETAILS.missing_fields };
+    if (paidChannel.attributed < 0) return { text: "含负值", code: "negative", detail: "归因成交含负值" };
+    return null;
+  }
+
+  function renderDailyChannelRoiCell(r, key) {
+    const channel = r.paid.channels[key];
+    const state = r.adInfo?.channels?.[key] || null;
+    const reason = dailyChannelRoiReason(r, channel, state, r.dayTotals, r.adInfo);
+    const value = isNum(channel.roi) ? fmtNum(channel.roi, 2) : "—";
+    const showReason = Boolean(reason) && reason.code !== "inactive" && reason.code !== "no_spend";
+    const title = reason ? ` title="${esc(reason.detail || reason.text)}"` : "";
+    return `<td class="num"${title}><strong>${value}</strong>${showReason
+      ? `<span class="daily-reason" data-daily-reason="${esc(reason.code)}">${esc(reason.text)}</span>` : ""}</td>`;
+  }
+
+  function dailyReportSource(row, paid, adInfo = null) {
     const m = row.metrics || {};
     const item = [m.pay_amt, m.uv, m.pay_units, m.pay_buyers, m.cart_cnt, m.collect_cnt].some(isNum);
     const search = [m.search_item_uv, m.search_item_pay_buyers].some(isNum);
@@ -505,6 +887,11 @@
     let ads = paid.spend === 0 && paid.attributedAmount === 0 ? "无投放" : "缺数据";
     if (channels.some((channel) => channel.participates)) {
       ads = paid.spend === null || paid.attributedAmount === null ? "字段缺失" : "日结";
+    }
+    if (adInfo?.hasBackendStatus) {
+      if (adInfo.partial) ads = adInfo.reasonText || adInfo.coverage?.label || "字段缺失";
+      else if (dailyAllChannelsInactive(adInfo)) ads = "无投放";
+      else if (paid.spend !== null && paid.attributedAmount !== null) ads = "日结";
     }
     const hasNegativeRevision = channels.some((channel) => channel.spend < 0 || channel.attributed < 0);
     const supplementCount = supplementCountOf(m.supplement_count ?? row.supplement_count);
@@ -849,8 +1236,10 @@
     return attachApiWaiter(entry, signal);
   }
 
-  async function postJson(path, body, headers = {}) {
-    const timeoutMs = API_DEFAULT_TIMEOUT_MS;
+  async function postJson(path, body, headers = {}, options = {}) {
+    const opts = options && typeof options === "object" ? options : {};
+    const timeoutMs = Number.isFinite(Number(opts.timeoutMs)) && Number(opts.timeoutMs) > 0
+      ? Number(opts.timeoutMs) : API_DEFAULT_TIMEOUT_MS;
     const init = {
       method: "POST",
       headers: { "Content-Type": "application/json", ...headers },
@@ -2752,13 +3141,17 @@
     if (!guard.isCurrent()) return;
     const board = data.link_daily_board || [];
     const watchedList = watchData.items || [];
-    const missingDates = data.missing_daily_dates || [];
+    const missingDates = normalizeDailyDates(data.missing_daily_dates);
+    const missingSet = new Set(missingDates);
+    const totalsByDate = dailyAdTotalsMap(data);
+    const repairDates = collectDailyRepairDates(data, board, totalsByDate);
+    const pendingDates = collectDailyPendingDates(data, board, totalsByDate);
 
     if (!state.hourlyFocusItemId || !board.some((b) => b.item_id === state.hourlyFocusItemId)) {
       state.hourlyFocusItemId = board.length ? board[0].item_id : "";
     }
     const activeLink = board.find((b) => b.item_id === state.hourlyFocusItemId) || null;
-    const allRows = activeLink ? activeLink.rows : [];
+    const allRows = activeLink?.rows || [];
     const daysOpt = state.dailyRangeDays || "14";
     const endDate = data.date_range?.max_date || allRows.at(-1)?.date;
     const rowsByDate = new Map(allRows.map((row) => [row.date, row]));
@@ -2771,7 +3164,15 @@
         const date = day.toISOString().slice(0, 10);
         const row = rowsByDate.get(date) || { date, missing: true, metrics: {} };
         const paid = calculateReportPaidMetrics(row.metrics || {});
-        linkRows.push({ ...row, paid, sourceLabel: dailyReportSource(row, paid) });
+        const dayTotals = totalsByDate.get(date) || null;
+        const adInfo = buildDailyAdInfo(row, paid, dayTotals, missingSet);
+        linkRows.push({
+          ...row,
+          paid,
+          dayTotals,
+          adInfo,
+          sourceLabel: dailyReportSource(row, paid, adInfo),
+        });
       }
     }
     const displayRows = [...linkRows].reverse();
@@ -2783,6 +3184,43 @@
     state.dailyPaidDate = paidRow?.date || "";
     const { feeRatio: totalFeeRatio, roi: totalRoi, spend: totalPaidSpend, attributedAmount, channels } =
       paidRow?.paid || calculateReportPaidMetrics({});
+    const totalFeeReason = paidRow
+      ? dailyRowMetricReason(paidRow, paidRow.paid, paidRow.dayTotals, paidRow.adInfo, "feeRatio")
+      : { text: "日结未出", code: "missing", detail: "该日尚无已结算日结数据" };
+    const totalRoiReason = paidRow
+      ? dailyRowMetricReason(paidRow, paidRow.paid, paidRow.dayTotals, paidRow.adInfo, "roi")
+      : { text: "日结未出", code: "missing", detail: "该日尚无已结算日结数据" };
+    const activePartialRows = linkRows.filter((r) => dailyRowIsPartial(r));
+    const activePartial = activePartialRows.length > 0 || repairDates.length > 0;
+    const activePartialReasons = [...new Set(activePartialRows.map((r) => (
+      r.missing ? "日结未出" : (r.adInfo?.reasonText || r.adInfo?.coverage?.label || "日结不全")
+    )).filter(Boolean))];
+    const activePartialTitle = activePartialReasons.length
+      ? `部分日结：${activePartialReasons.slice(0, 4).join("、")}${activePartialReasons.length > 4 ? " 等" : ""}`
+      : "部分日期日结不完整";
+    const partialBadgeText = `部分日结${repairDates.length ? ` · 待补 ${repairDates.length} 天` : ""}${pendingDates.length ? ` · 日结待出 ${pendingDates.length} 天` : ""}`;
+    const pendingSummaryText = pendingDates.length
+      ? `日结待出 ${pendingDates.length} 天：${pendingDates.slice(0, 4).join("、")}${pendingDates.length > 4 ? " 等" : ""}（等待官方日结出数，非无投放）`
+      : "";
+    const activeBadge = !activeLink
+      ? `<span class="badge">暂无日结</span>`
+      : activePartial
+        ? `<span class="badge amber" data-daily-state="partial" data-daily-repair-count="${repairDates.length}" data-daily-pending-count="${pendingDates.length}" title="${esc(activePartialTitle)}">${esc(partialBadgeText)}</span>`
+        : `<span class="badge blue" data-daily-state="complete">正式日结</span>`;
+    const paidDateMissing = Boolean(paidRow && missingSet.has(String(paidRow.date || "").trim()));
+    const paidPartial = paidRow ? (dailyRowIsPartial(paidRow) || paidDateMissing) : true;
+    const paidPartialReason = paidRow
+      ? (
+        paidRow.missing ? "日结未出"
+          : (paidRow.adInfo?.reasonText || (paidDateMissing ? "日结待出" : (paidRow.adInfo?.coverage?.label || "日结不全")))
+      )
+      : "日结未出";
+    const paidPartialTitle = `部分日结：${paidPartialReason}${pendingDates.length ? `；日结待出 ${pendingDates.length} 天` : ""}`;
+    const paidBadge = !paidRow
+      ? `<span class="badge">暂无日结</span>`
+      : paidPartial
+        ? `<span class="badge amber" data-daily-state="partial" data-daily-repair-count="${repairDates.length}" data-daily-pending-count="${pendingDates.length}" title="${esc(paidPartialTitle)}">${esc(partialBadgeText)}</span>`
+        : `<span class="badge blue" data-daily-state="complete">正式日结</span>`;
     const linkPayAmt = paidRow?.metrics?.pay_amt;
     const paidSlices = REPORT_AD_CHANNELS.map((channel) => ({ ...channel, value: channels[channel.key].spend }));
 
@@ -2813,20 +3251,21 @@
 
     $("viewRoot").innerHTML = `
       ${dailySwitcherHtml}
-      <div class="card">
+      <div class="card" data-daily-state="${activePartial ? "partial" : "complete"}">
         <div class="card-header">
           <div class="item-head">
             ${activeLink?.pict_url ? `<img class="item-thumb item-thumb-lg" src="${esc(activeLink.pict_url)}" referrerpolicy="no-referrer" alt="" />` : ""}
             <div>
-              <div class="card-title">关注商品 · 日报经营表 <span class="badge blue">正式日结</span>${supplementTotal ? `<span class="badge amber supplement-deduct-badge" title="${esc(SUPPLEMENT_DEDUCT_HINT)}">已扣补单 ${supplementTotal} 笔</span>` : ""}</div>
+              <div class="card-title">关注商品 · 日报经营表 ${activeBadge}${supplementTotal ? `<span class="badge amber supplement-deduct-badge" title="${esc(SUPPLEMENT_DEDUCT_HINT)}">已扣补单 ${supplementTotal} 笔</span>` : ""}</div>
               <div class="card-sub">${activeLink ? `${activeLink.watched ? "★ 关注中 · " : ""}${activeLink.alias ? `[${esc(activeLink.alias)}] ` : ""}${esc(activeLink.title)}（${esc(activeLink.item_id)}）· 每日 09:00 自动抓取，若延迟 12:00 自动补抓` : "暂无关注商品往日日结数据"}</div>
+              ${pendingSummaryText ? `<div class="card-sub daily-pending-note" data-daily-pending-count="${pendingDates.length}">${esc(pendingSummaryText)}</div>` : ""}
               ${supplementTotal ? `<div class="card-sub supplement-deduct-note">补单扣除已计入本表：商品成交金额、支付件数、支付人数、访客各扣一次；同日同品同买家合并后按组只扣 1 笔（直通车扣直接成交笔数、归因金额、归因订单并保留点击花费，搜索按应扣买家/访客扣搜索买家与访客）；费比=推广花费÷扣减后商品成交金额，转化率按扣减后口径计算。</div>` : ""}
             </div>
           </div>
           <div class="toolbar">
             ${activeLink?.watched ? `<button class="btn" id="dailyEditAliasBtn">改备注</button>` : ""}
-            <button class="btn ${missingDates.length ? "btn-primary" : ""}" id="backfillDailyBtn" title="${missingDates.length ? `待补日结：${missingDates.join(", ")}` : "近 30 天截至昨日日结均已完整"}">
-              ${missingDates.length ? `补全往日日结 (缺 ${missingDates.length} 天)` : "检查/补全往日日结"}
+            <button class="btn ${repairDates.length ? "btn-primary" : ""}" id="backfillDailyBtn" data-daily-repair-count="${repairDates.length}" data-daily-pending-count="${pendingDates.length}" title="${repairDates.length ? `待补日结：${repairDates.slice(0, 8).join(", ")}${repairDates.length > 8 ? ` 等 ${repairDates.length} 天` : ""}${pendingDates.length ? `；日结待出 ${pendingDates.length} 天` : ""}` : "近 30 天截至昨日日结均已完整"}">
+              ${repairDates.length ? `补全往日日结 (${repairDates.length} 天待补)` : "检查/补全往日日结"}
             </button>
             <div class="preset-group" id="dailyRangeToggle">
               <button class="pill ${daysOpt === "7" ? "active" : ""}" data-days="7">近 7 天</button>
@@ -2862,7 +3301,7 @@
                 const m = r.metrics || {};
                 const { feeRatio, roi } = r.paid;
                 return `<tr>
-                  <td title="${esc(r.sourceLabel)}"><strong>${esc(r.date)}</strong>${renderSupplementDeductHint(m.supplement_count ?? r.supplement_count)}</td>
+                  <td title="${esc([r.sourceLabel, r.adInfo?.reasonDetail].filter(Boolean).join(" · "))}"><strong>${esc(r.date)}</strong>${renderSupplementDeductHint(m.supplement_count ?? r.supplement_count)}${renderDailyRowReason(r)}</td>
                   <td class="num col-group-start"><strong>${fmtCny(m.pay_amt, 2)}</strong></td>
                   <td class="num">${fmtCny(m.refund_amt, 2)}</td>
                   <td class="num">${fmtCny(m.pay_refund_amt, 2)}</td>
@@ -2889,7 +3328,7 @@
         <div style="margin-top:16px;">
           <div class="paid-header-bar">
             <div>
-              <div class="card-title">付费统计 · ${esc(paidRow?.date || "—")} <span class="badge blue">正式日结</span></div>
+              <div class="card-title">付费统计 · ${esc(paidRow?.date || "—")} ${paidBadge}</div>
               <div class="card-sub" style="margin-top:3px;">直通车 · 人群推广 · 全站推广（万相台口径 · 直接成交笔数 · 点击下方任意日期行切换）</div>
               <div class="card-sub" style="margin-top:2px;">付费合计 <strong>${fmtCny(totalPaidSpend, 2)}</strong> ｜ 归因成交 <strong>${fmtCny(attributedAmount, 2)}</strong> ｜ 单品成交 <strong>${fmtCny(linkPayAmt, 2)}</strong></div>
               ${supplementTotal ? `<div class="card-sub" style="margin-top:2px;">补单扣除：商品成交金额/件数/买家/访客各扣一次；同日同品同买家合并后按组只扣 1 笔（直通车扣直接成交笔数、归因金额、归因订单（保留点击花费）或搜索买家/访客）；费比=推广花费÷扣减后商品成交金额，转化率按扣减后口径计算。</div>` : ""}
@@ -2898,10 +3337,12 @@
               <div class="mini-kpi">
                 <div class="mini-kpi-label">总费比</div>
                 <div class="mini-kpi-val">${fmtPct(totalFeeRatio, 1)}</div>
+                ${!isNum(totalFeeRatio) && totalFeeReason ? `<div class="mini-kpi-reason" data-daily-reason="${esc(totalFeeReason.code)}" title="${esc(totalFeeReason.detail)}">${esc(totalFeeReason.text)}</div>` : ""}
               </div>
               <div class="mini-kpi">
                 <div class="mini-kpi-label">综合 ROI</div>
                 <div class="mini-kpi-val">${isNum(totalRoi) ? fmtNum(totalRoi, 2) + "x" : "—"}</div>
+                ${!isNum(totalRoi) && totalRoiReason ? `<div class="mini-kpi-reason" data-daily-reason="${esc(totalRoiReason.code)}" title="${esc(totalRoiReason.detail)}">${esc(totalRoiReason.text)}</div>` : ""}
               </div>
               ${renderDonutChart(paidSlices, totalPaidSpend)}
             </div>
@@ -2931,7 +3372,7 @@
                   return `<tr class="clickable" data-daily-paid-date="${esc(r.date)}" style="${active ? "background:var(--accent-soft);" : ""}">
                     <td><strong>${esc(r.date)}</strong></td>
                     <td class="num"><strong>${fmtCny(r.paid.channels.ztc.spend, 2)}</strong></td>
-                    <td class="num"><strong>${fmtNum(r.paid.channels.ztc.roi, 2)}</strong></td>
+                    ${renderDailyChannelRoiCell(r, "ztc")}
                     <td class="num">${fmtCny(calcPpc(r.paid.channels.ztc.spend, m.ztc_clicks), 2)}</td>
                     <td class="num"><strong>${fmtInt(m.ztc_clicks)}</strong></td>
                     <td class="num"><strong>${fmtInt(m.ztc_dir_orders)}</strong></td>
@@ -2941,7 +3382,7 @@
                     <td class="num"><strong>${fmtInt(m.ztc_collects)}</strong></td>
                     <td class="num" style="color:var(--muted);">${fmtRate(m.ztc_collects, m.ztc_clicks)}</td>
                     <td class="num"><strong>${fmtCny(r.paid.channels.crowd.spend, 2)}</strong></td>
-                    <td class="num"><strong>${fmtNum(r.paid.channels.crowd.roi, 2)}</strong></td>
+                    ${renderDailyChannelRoiCell(r, "crowd")}
                     <td class="num">${fmtCny(calcPpc(r.paid.channels.crowd.spend, m.crowd_clicks), 2)}</td>
                     <td class="num"><strong>${fmtInt(m.crowd_clicks)}</strong></td>
                     <td class="num"><strong>${fmtInt(m.crowd_dir_orders)}</strong></td>
@@ -2951,7 +3392,7 @@
                     <td class="num"><strong>${fmtInt(m.crowd_collects)}</strong></td>
                     <td class="num" style="color:var(--muted);">${fmtRate(m.crowd_collects, m.crowd_clicks)}</td>
                     <td class="num"><strong>${fmtCny(r.paid.channels.site.spend, 2)}</strong></td>
-                    <td class="num"><strong>${fmtNum(r.paid.channels.site.roi, 2)}</strong></td>
+                    ${renderDailyChannelRoiCell(r, "site")}
                     <td class="num">${fmtCny(calcPpc(r.paid.channels.site.spend, m.site_clicks), 2)}</td>
                     <td class="num"><strong>${fmtInt(m.site_clicks)}</strong></td>
                     <td class="num"><strong>${fmtInt(m.site_dir_orders)}</strong></td>
@@ -3016,6 +3457,7 @@
     $("backfillDailyBtn")?.addEventListener("click", async () => {
       try {
         const payload = { lookback_days: 30 };
+        if (repairDates.length) payload.dates = repairDates;
         if (state.shop) payload.shop = state.shop;
         await submitTask("/api/sync/backfill_daily", payload);
       } catch (err) {
@@ -3225,6 +3667,30 @@
     return Number.isFinite(num) ? num : null;
   }
 
+  function normalizeSupplementSkuDetails(rawDetails) {
+    if (!Array.isArray(rawDetails)) return null;
+    const details = [];
+    const bySku = new Map();
+    rawDetails.forEach((raw) => {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
+      if (!Object.hasOwn(raw, "sku") && !Object.hasOwn(raw, "units")) return;
+      const skuText = typeof raw.sku === "string" ? raw.sku.trim() : "";
+      const sku = skuText || null;
+      const unitsValue = lookupNumberOrNull(raw.units);
+      const units = unitsValue !== null && Number.isInteger(unitsValue) && unitsValue >= 1 ? unitsValue : null;
+      // 契约已按同规格汇总；这里再做一次防御性汇总，缺失件数保持缺失，绝不猜测。
+      if (sku && bySku.has(sku)) {
+        const existing = bySku.get(sku);
+        existing.units = existing.units !== null && units !== null ? existing.units + units : null;
+        return;
+      }
+      const detail = { sku, units };
+      details.push(detail);
+      if (sku) bySku.set(sku, detail);
+    });
+    return details.length ? details : null;
+  }
+
   function normalizeSupplementLookupItems(rawItems) {
     return (Array.isArray(rawItems) ? rawItems : [])
       .filter((raw) => raw && typeof raw === "object" && !Array.isArray(raw))
@@ -3232,6 +3698,8 @@
         const itemId = raw.item_id === null || raw.item_id === undefined ? "" : String(raw.item_id).trim();
         const title = raw.title === null || raw.title === undefined ? "" : String(raw.title);
         const sku = raw.sku === null || raw.sku === undefined ? "" : String(raw.sku);
+        const rawSkuDetails = raw.sku_details !== undefined ? raw.sku_details : raw.skuDetails;
+        const skuDetails = normalizeSupplementSkuDetails(rawSkuDetails);
         const paidRaw = raw.paid_at === null || raw.paid_at === undefined ? "" : String(raw.paid_at).trim();
         // 只使用千牛返回的付款时间；缺失就是缺失，绝不用创建时间或当前时间代替。
         const paidAt = paidRaw ? normalizeSupplementPaidAt(paidRaw) : "";
@@ -3239,7 +3707,10 @@
         const amount = amountValue !== null && amountValue >= 0 ? amountValue : null;
         const unitsValue = lookupNumberOrNull(raw.units);
         const units = unitsValue !== null && Number.isInteger(unitsValue) && unitsValue >= 1 ? unitsValue : null;
-        return { itemId, title, sku, paidAt, amount, units };
+        const item = { itemId, title, sku, paidAt, amount, units };
+        // 旧数据没有 sku_details 时保持原有结构，单规格原表现不变。
+        if (skuDetails) item.skuDetails = skuDetails;
+        return item;
       });
   }
 
@@ -3270,10 +3741,181 @@
     if (respShop && respShop !== requestedShop) {
       throw new Error(`${label}返回的店铺与当前店铺不一致，已忽略本次结果`);
     }
-    if (!Array.isArray(data.items)) {
+    const skippedFlag = data.skipped_registered === true || data.skippedRegistered === true;
+    if (!Array.isArray(data.items) && !skippedFlag) {
       throw new Error(`${label}返回缺少商品明细`);
     }
-    return normalizeSupplementLookupItems(data.items);
+    const registeredItems = normalizeSupplementRegisteredItems(
+      data.registered_items !== undefined ? data.registered_items : data.registeredItems,
+      requestedShop,
+    ).filter((record) => record.shop === requestedShop);
+    return {
+      items: normalizeSupplementLookupItems(Array.isArray(data.items) ? data.items : []),
+      registeredItems,
+      skippedRegistered: skippedFlag,
+    };
+  }
+
+  const SUPPLEMENT_LOOKUP_BATCH_MAX = 30;
+  const SUPPLEMENT_LOOKUP_BATCH_TIMEOUT_MAX_MS = 120000;
+
+  // 单笔沿用 60 秒；批量按单量放宽但始终有上限，避免整批长时间无反馈。
+  function supplementLookupBatchTimeoutMs(count) {
+    const n = Math.max(1, Number(count) || 1);
+    return Math.min(SUPPLEMENT_LOOKUP_TIMEOUT_MS + n * 12000, SUPPLEMENT_LOOKUP_BATCH_TIMEOUT_MAX_MS);
+  }
+
+  function normalizeSupplementBatchLookupResponse(data, requestedShop, requestedOrders) {
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+      throw new Error("千牛批量查询返回格式异常");
+    }
+    const respShop = data.shop === null || data.shop === undefined ? "" : String(data.shop).trim();
+    if (respShop !== requestedShop) {
+      throw new Error("千牛返回的店铺与当前店铺不一致，已忽略本次结果");
+    }
+    if (!Array.isArray(data.results)) {
+      throw new Error("千牛批量查询返回缺少订单结果");
+    }
+    if (typeof data.halted !== "boolean") {
+      throw new Error("千牛批量查询返回格式异常");
+    }
+    const requested = new Set(requestedOrders);
+    const byOrder = new Map();
+    const duplicates = new Set();
+    data.results.forEach((raw) => {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
+      const orderId = raw.order_id === null || raw.order_id === undefined ? "" : String(raw.order_id).trim();
+      // 严格按订单号匹配：不属于本批请求的响应一律忽略，绝不按位置串单。
+      if (!orderId || !requested.has(orderId)) return;
+      if (byOrder.has(orderId)) {
+        duplicates.add(orderId);
+        return;
+      }
+      byOrder.set(orderId, raw);
+    });
+    const registeredItems = normalizeSupplementRegisteredItems(
+      data.registered_items !== undefined ? data.registered_items : data.registeredItems,
+      requestedShop,
+    ).filter((record) => record.shop === requestedShop);
+    if (registeredItems.length) applySupplementShopRecords(requestedShop, registeredItems);
+    return { halted: data.halted, byOrder, duplicates, registeredItems };
+  }
+
+  function setSupplementBatchEntryError(entry, message, options = {}) {
+    entry.items = [];
+    entry.status = "error";
+    entry.error = message;
+    entry.notice = "";
+    entry.needsAuth = Boolean(options.needsAuth);
+    entry.halted = Boolean(options.halted);
+    entry.buyerTag = "";
+    entry.skippedRegistered = false;
+    entry.registeredItems = [];
+    entry.rechecking = false;
+  }
+
+  function applySupplementBatchResults(entries, parsed, requestedShop) {
+    const results = [];
+    entries.forEach((entry) => {
+      const raw = parsed.byOrder.get(entry.orderId);
+      if (!raw) {
+        const message = parsed.halted
+          ? "查询已因风控或授权校验中止，后续订单未继续查询；请处理后点击「重新查询」重试"
+          : "千牛未返回该订单的查询结果，请稍后重试";
+        setSupplementBatchEntryError(entry, message, { halted: parsed.halted });
+        results.push({ orderId: entry.orderId, status: "error", error: message });
+        return;
+      }
+      if (parsed.duplicates.has(entry.orderId)) {
+        const message = "千牛返回的订单结果重复，已忽略本次结果";
+        setSupplementBatchEntryError(entry, message);
+        results.push({ orderId: entry.orderId, status: "error", error: message });
+        return;
+      }
+      const respShop = raw.shop === null || raw.shop === undefined ? "" : String(raw.shop).trim();
+      if (respShop && respShop !== requestedShop) {
+        const message = "千牛返回的店铺与当前店铺不一致，已忽略本次结果";
+        setSupplementBatchEntryError(entry, message);
+        results.push({ orderId: entry.orderId, status: "error", error: message });
+        return;
+      }
+      const rawError = raw.error;
+      if (rawError !== undefined && rawError !== null && rawError !== "") {
+        const message = typeof rawError === "string"
+          ? rawError.trim()
+          : "千牛订单查询失败，请稍后重试";
+        const safeMessage = message || "千牛订单查询失败，请稍后重试";
+        setSupplementBatchEntryError(entry, safeMessage, {
+          needsAuth: isSupplementAuthErrorMessage(safeMessage),
+        });
+        results.push({
+          orderId: entry.orderId,
+          status: "error",
+          error: safeMessage,
+          needsAuth: entry.needsAuth,
+        });
+        return;
+      }
+      const skippedRegistered = raw.skipped_registered === true || raw.skippedRegistered === true;
+      if (!Array.isArray(raw.items) && !skippedRegistered) {
+        const message = "千牛返回缺少商品明细";
+        setSupplementBatchEntryError(entry, message);
+        results.push({ orderId: entry.orderId, status: "error", error: message });
+        return;
+      }
+      const registeredItems = normalizeSupplementRegisteredItems(
+        raw.registered_items !== undefined ? raw.registered_items : raw.registeredItems,
+        requestedShop,
+      ).filter((record) => record.shop === requestedShop);
+      if (!registeredItems.length && parsed.registeredItems?.length) {
+        parsed.registeredItems.forEach((record) => {
+          if (String(record.order_id ?? "").trim() === String(entry.orderId ?? "").trim()) {
+            registeredItems.push(record);
+          }
+        });
+      }
+      if (registeredItems.length) applySupplementShopRecords(requestedShop, registeredItems);
+      if (skippedRegistered) {
+        const records = registeredItems.length
+          ? registeredItems
+          : supplementOrderRegisteredRecords(requestedShop, entry.orderId);
+        entry.items = [];
+        entry.registeredItems = records;
+        entry.skippedRegistered = true;
+        entry.status = "skipped";
+        entry.error = "";
+        entry.notice = "";
+        entry.needsAuth = false;
+        entry.halted = false;
+        entry.buyerTag = "";
+        results.push({
+          orderId: entry.orderId,
+          status: "skipped",
+          items: [],
+          registeredItems: records,
+          data: supplementPublicLookupData(raw),
+        });
+        return;
+      }
+      const items = normalizeSupplementLookupItems(Array.isArray(raw.items) ? raw.items : []);
+      entry.items = items;
+      entry.status = items.length ? "ready" : "empty";
+      entry.error = "";
+      entry.notice = "";
+      entry.needsAuth = false;
+      entry.halted = false;
+      entry.skippedRegistered = false;
+      entry.registeredItems = registeredItems;
+      entry.buyerTag = normalizeSupplementBuyerTag(raw);
+      results.push({
+        orderId: entry.orderId,
+        status: entry.status,
+        items,
+        registeredItems,
+        data: supplementPublicLookupData(raw),
+      });
+    });
+    return results;
   }
 
   function parseSupplementOrderIds(raw) {
@@ -3297,6 +3939,8 @@
       status: options.status || "pending",
       error: options.error || "",
       notice: options.notice || "",
+      needsAuth: Boolean(options.needsAuth),
+      halted: false,
       submitting: false,
       watchSubmitting: false,
       watchErrors: {},
@@ -3307,6 +3951,10 @@
       source: options.source || "live",
       snapshotFileName: options.snapshotFileName || "",
       snapshotCapturedAt: options.snapshotCapturedAt || "",
+      registeredItems: [],
+      skippedRegistered: false,
+      rechecking: false,
+      snapshot: null,
     };
   }
 
@@ -3321,8 +3969,16 @@
       total: 0,
       done: 0,
       currentOrderId: "",
+      batchTotal: 0,
+      currentBatchIndex: 0,
+      currentBatchStart: 0,
+      currentBatchEnd: 0,
+      retrying: false,
+      halted: false,
+      batchError: "",
       error: options.error || "",
       confirmError: "",
+      confirmNotice: "",
       input: options.input ?? "",
     };
   }
@@ -3370,14 +4026,189 @@
     )) || null;
   }
 
+  const SUPPLEMENT_DUPLICATE_MESSAGE = "该商品订单已登记，请勿重复登记";
+
+  function isSupplementDuplicateError(err) {
+    if (!err) return false;
+    const code = String(err.code || err.data?.code || "").trim();
+    const message = String(err.message || err.data?.error || err.data?.message || "").trim();
+    return code === "supplement_duplicate" || /请勿重复登记/.test(message);
+  }
+
+  function normalizeSupplementRegisteredRecord(raw, fallbackShop = "") {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const shop = raw.shop === null || raw.shop === undefined ? String(fallbackShop ?? "").trim() : String(raw.shop).trim();
+    const rawItemId = raw.item_id !== undefined ? raw.item_id : raw.itemId;
+    const rawOrderId = raw.order_id !== undefined ? raw.order_id : raw.orderId;
+    const itemId = rawItemId === null || rawItemId === undefined ? "" : String(rawItemId).trim();
+    const orderId = rawOrderId === null || rawOrderId === undefined ? "" : String(rawOrderId).trim();
+    if (!shop || !itemId || !orderId) return null;
+    const amount = lookupNumberOrNull(raw.amount);
+    const units = lookupNumberOrNull(raw.units);
+    const buyers = lookupNumberOrNull(raw.buyers);
+    const uv = lookupNumberOrNull(raw.uv);
+    const record = {
+      shop,
+      item_id: itemId,
+      order_id: orderId,
+      paid_at: normalizeSupplementPaidAt(raw.paid_at ?? raw.paidAt),
+      amount: amount === null ? (raw.amount ?? 0) : amount,
+      units: units === null ? (raw.units ?? 0) : units,
+      buyers: buyers === null ? 0 : buyers,
+      uv: uv === null ? 0 : uv,
+      channel: normalizeSupplementChannel(raw.channel),
+    };
+    const groupId = raw.group_id ?? raw.groupId;
+    if (groupId !== null && groupId !== undefined && String(groupId).trim()) {
+      record.group_id = String(groupId).trim();
+    }
+    return record;
+  }
+
+  function normalizeSupplementRegisteredItems(rawItems, fallbackShop = "") {
+    const byKey = new Map();
+    (Array.isArray(rawItems) ? rawItems : []).forEach((raw) => {
+      const record = normalizeSupplementRegisteredRecord(raw, fallbackShop);
+      if (!record) return;
+      const key = supplementRegisteredKey(record.shop, record.item_id, record.order_id);
+      if (!byKey.has(key)) byKey.set(key, record);
+    });
+    return [...byKey.values()];
+  }
+
+  // 只把目标店铺的本地已登记记录并入当前店铺状态，跨店记录一律隔离。
+  function applySupplementShopRecords(shop, records, options = {}) {
+    const target = String(shop ?? "").trim();
+    if (!target) return [];
+    const normalized = normalizeSupplementRegisteredItems(records, target)
+      .filter((record) => record.shop === target);
+    if (!supplementShopStillMatches(target)) return normalized;
+    if (options.replace === true) {
+      state.supplementsItems = normalized;
+      return normalized;
+    }
+    const byKey = new Map();
+    (state.supplementsItems || []).forEach((rec) => {
+      if (!rec || typeof rec !== "object") return;
+      const recShop = String(rec.shop ?? target).trim();
+      if (recShop && recShop !== target) return;
+      const key = supplementRegisteredKey(recShop || target, rec.item_id, rec.order_id);
+      byKey.set(key, rec);
+    });
+    normalized.forEach((record) => {
+      const key = supplementRegisteredKey(record.shop, record.item_id, record.order_id);
+      const existing = byKey.get(key);
+      byKey.set(key, existing ? { ...existing, ...record } : record);
+    });
+    state.supplementsItems = [...byKey.values()];
+    return normalized;
+  }
+
+  async function loadLatestSupplementRecords(shop) {
+    const target = resolveSupplementShop(shop);
+    if (!target) return { ok: false, stale: false, items: [] };
+    try {
+      const data = await api("/api/supplements", { shop: target }, { cache: false, force: true });
+      if (!supplementShopStillMatches(target)) return { ok: false, stale: true, items: [] };
+      const items = applySupplementShopRecords(target, data?.items || [], { replace: true });
+      return { ok: true, stale: false, items };
+    } catch (err) {
+      if (!supplementShopStillMatches(target)) return { ok: false, stale: true, items: [] };
+      const items = (state.supplementsItems || []).filter((rec) => (
+        !rec || !rec.shop || String(rec.shop).trim() === target
+      ));
+      return { ok: false, stale: false, error: err, items };
+    }
+  }
+
+  function supplementOrderRegisteredRecords(shop, orderId) {
+    const targetShop = String(shop ?? "").trim();
+    const targetOrder = String(orderId ?? "").trim();
+    if (!targetOrder) return [];
+    return (state.supplementsItems || []).filter((rec) => {
+      if (!rec || typeof rec !== "object") return false;
+      const recShop = String(rec.shop ?? targetShop).trim();
+      if (targetShop && recShop && recShop !== targetShop) return false;
+      return String(rec.order_id ?? "").trim() === targetOrder;
+    });
+  }
+
+  function supplementOrderIsRegistered(shop, orderId) {
+    return supplementOrderRegisteredRecords(shop, orderId).length > 0;
+  }
+
+  // 提交前/查后按最新本地记录取消重复勾选；只取消已登记项，保留其他草稿与选择。
+  function reconcileSupplementSelectionsWithRegistered(batch) {
+    const ctx = supplementRenderContext(batch);
+    const countCtx = { ...ctx, submitting: false };
+    const merge = ctx.mergeGroups;
+    let dropped = 0;
+    (batch?.entries || []).forEach((entry, entryIndex) => {
+      if (!entry || entry.status !== "ready" || !Array.isArray(entry.items)) return;
+      entry.items.forEach((item, itemIndex) => {
+        const key = `${entryIndex}-${itemIndex}`;
+        const group = merge.groupByEntryItem.get(key);
+        if (group) {
+          if (group.leader.entryIndex !== entryIndex || group.leader.itemIndex !== itemIndex) return;
+          const leaderDraft = supplementDraftFor(group.leader.entry, group.leader.itemIndex);
+          if (!leaderDraft.selected) return;
+          const groupState = supplementGroupState(group, countCtx);
+          if (!groupState.newMembers.length) {
+            leaderDraft.selected = false;
+            dropped += 1;
+          }
+          return;
+        }
+        const draft = supplementDraftFor(entry, itemIndex);
+        if (!draft.selected) return;
+        const elig = supplementRowEligibility(entry, item, countCtx);
+        if (elig.registered) {
+          draft.selected = false;
+          dropped += 1;
+        }
+      });
+    });
+    return dropped;
+  }
+
+  function captureSupplementManualForm() {
+    const ids = [
+      "supplementItemId", "supplementOrderId", "supplementPaidAt", "supplementAmount",
+      "supplementUnits", "supplementBuyers", "supplementUv", "supplementChannel",
+    ];
+    const values = {};
+    ids.forEach((id) => {
+      const el = $(id);
+      if (el) values[id] = String(el.value ?? "");
+    });
+    return values;
+  }
+
+  function restoreSupplementManualForm(values) {
+    if (!values) return;
+    Object.entries(values).forEach(([id, value]) => {
+      const el = $(id);
+      if (el) el.value = value;
+    });
+    const channel = normalizeSupplementChannel(values.supplementChannel);
+    const root = $("viewRoot");
+    root?.querySelectorAll?.('[data-supplement-channel-target="manual"]').forEach((btn) => {
+      const active = btn.dataset?.supplementChannelOption === channel;
+      btn.classList?.toggle?.("is-active", active);
+      btn.setAttribute?.("aria-pressed", active ? "true" : "false");
+    });
+  }
+
   function supplementBatchCounts(batch) {
     const entries = Array.isArray(batch?.entries) ? batch.entries : [];
     return {
       total: entries.length,
-      done: entries.filter((entry) => ["ready", "empty", "error"].includes(entry.status)).length,
+      done: entries.filter((entry) => ["ready", "empty", "error", "skipped"].includes(entry.status)).length,
       success: entries.filter((entry) => entry.status === "ready").length,
       empty: entries.filter((entry) => entry.status === "empty").length,
-      failed: entries.filter((entry) => entry.status === "error").length,
+      failed: entries.filter((entry) => entry.status === "error" && !entry.halted).length,
+      halted: entries.filter((entry) => entry.status === "error" && entry.halted).length,
+      skipped: entries.filter((entry) => entry.status === "skipped").length,
       loading: entries.find((entry) => entry.status === "loading") || null,
       pending: entries.filter((entry) => entry.status === "pending").length,
     };
@@ -3387,18 +4218,43 @@
     if (!batch || batch.error) return "";
     const counts = supplementBatchCounts(batch);
     if (!counts.total) return "";
+    const skippedSuffix = counts.skipped ? ` · 已跳过已登记 ${counts.skipped}` : "";
     if (batch.running && counts.total === 1 && batch.entries[0]?.source === "snapshot") {
       return "正在解析本地 JSON 快照（非实时）…";
     }
     if (batch.running) {
+      if (batch.retrying) {
+        const current = batch.currentOrderId || counts.loading?.orderId || "";
+        return `正在重新查询订单 ${current}…（成功 ${counts.success} · 无结果 ${counts.empty} · 失败 ${counts.failed}${skippedSuffix}）`;
+      }
+      if (counts.total > 1) {
+        const start = Number(batch.currentBatchStart || 0) || 1;
+        const end = Number(batch.currentBatchEnd || 0) || counts.total;
+        const batchTotal = Number(batch.batchTotal || 0);
+        const batchIndex = Math.min(Number(batch.currentBatchIndex || 0) + 1, batchTotal || 1);
+        const batchLabel = batchTotal > 1 ? `（第 ${batchIndex}/${batchTotal} 批）` : "";
+        return `正在批量查询第 ${start}-${end} 单${batchLabel}…（成功 ${counts.success} · 无结果 ${counts.empty} · 失败 ${counts.failed}${skippedSuffix}）`;
+      }
       const current = counts.loading?.orderId || batch.currentOrderId || "";
       const index = Math.min(counts.done + 1, counts.total);
-      return `正在顺序查询第 ${index}/${counts.total} 单${current ? `（${current}）` : ""}…（成功 ${counts.success} · 无结果 ${counts.empty} · 失败 ${counts.failed}）`;
+      return `正在顺序查询第 ${index}/${counts.total} 单${current ? `（${current}）` : ""}…（成功 ${counts.success} · 无结果 ${counts.empty} · 失败 ${counts.failed}${skippedSuffix}）`;
+    }
+    if (batch.halted) {
+      const queried = counts.total - counts.halted - counts.skipped;
+      const queryableTotal = counts.total - counts.skipped;
+      const base = `查询已中止：已查询 ${queried}/${queryableTotal} 单：成功 ${counts.success} · 无结果 ${counts.empty} · 失败 ${counts.failed}${skippedSuffix}`;
+      return counts.halted
+        ? `${base}；剩余 ${counts.halted} 单未继续查询`
+        : `${base}；后续批次已停止`;
+    }
+    if (batch.batchError) {
+      return `查询已停止：已完成 ${counts.done}/${counts.total} 单：成功 ${counts.success} · 无结果 ${counts.empty} · 失败 ${counts.failed}${skippedSuffix}（后续批次未发送）`;
     }
     if (counts.done >= counts.total) {
-      return `查询完成 ${counts.total}/${counts.total} 单：成功 ${counts.success} · 无结果 ${counts.empty} · 失败 ${counts.failed}`;
+      const skippedNote = counts.skipped ? ` · 已跳过已登记 ${counts.skipped}（不访问千牛）` : "";
+      return `查询完成 ${counts.total}/${counts.total} 单：成功 ${counts.success} · 无结果 ${counts.empty} · 失败 ${counts.failed}${skippedNote}`;
     }
-    return `已完成 ${counts.done}/${counts.total} 单：成功 ${counts.success} · 无结果 ${counts.empty} · 失败 ${counts.failed}`;
+    return `已完成 ${counts.done}/${counts.total} 单：成功 ${counts.success} · 无结果 ${counts.empty} · 失败 ${counts.failed}${skippedSuffix}`;
   }
 
   function supplementEntryStatusMeta(entry) {
@@ -3407,9 +4263,45 @@
       case "ready": return { label: "成功", badge: "green" };
       case "empty": return { label: "无结果", badge: "amber" };
       case "error": return { label: "失败", badge: "red" };
+      case "skipped": return { label: "已跳过", badge: "" };
       case "pending": return { label: "待查询", badge: "" };
       default: return { label: "未查询", badge: "" };
     }
+  }
+
+  // 查单授权异常由后端以 503 + 中文提示返回（例如 needAuth 需要重新授权/登录失效）。
+  // 只识别登录/授权类提示，普通 503（如“暂不可用，请稍后重试”）保持原样展示，不误报。
+  function isSupplementAuthErrorMessage(message) {
+    const text = String(message || "").trim();
+    if (!text) return false;
+    return /重新授权|授权|登录|验证码|滑块|验证|login\.(?:taobao|tmall)\.com/i.test(text);
+  }
+
+  function isSupplementAuthError(err, message = "") {
+    const status = Number(err?.status || 0);
+    if (status && status !== 503 && status !== 401 && status !== 403) return false;
+    const code = String(err?.code || err?.data?.code || "").trim().toLowerCase();
+    if (code && !["lookup_unavailable", "need_auth", "auth_required", "unauthorized"].includes(code)) {
+      return false;
+    }
+    const text = String(message || err?.message || err?.data?.error || err?.data?.message || "");
+    return isSupplementAuthErrorMessage(text);
+  }
+
+  // 后端单次千牛请求超时 25 秒，子进程整体超时 45 秒；查单不能沿用 15 秒默认超时，
+  // 否则会提前中断请求、吞掉后端随后返回的 503 授权提示。仍保留 60 秒有限超时与重试引导。
+  const SUPPLEMENT_LOOKUP_TIMEOUT_MS = 60000;
+
+  function isSupplementLookupTimeoutError(err) {
+    return err?.code === "timeout" || err?.name === "TimeoutError";
+  }
+
+  function supplementLookupErrorMessage(err, timeoutMs = SUPPLEMENT_LOOKUP_TIMEOUT_MS) {
+    if (isSupplementLookupTimeoutError(err)) {
+      const seconds = Math.round(Number(timeoutMs || SUPPLEMENT_LOOKUP_TIMEOUT_MS) / 1000);
+      return `查询千牛订单超时（${seconds} 秒），请确认对应店铺已登录并完成授权后点击「重新查询」重试；已输入订单号与当前批量结果草稿会保留`;
+    }
+    return formatApiError(err, "查询千牛订单失败");
   }
 
   function batchStillCurrent(batch, seq) {
@@ -3427,6 +4319,7 @@
     if (batch) {
       batch.stopped = true;
       batch.running = false;
+      batch.retrying = false;
       batch.submitting = false;
       batch.currentOrderId = "";
       // 清理内存中的匿名买家标记，避免跨批次残留。
@@ -4207,6 +5100,88 @@
     </tr>`;
   }
 
+  function supplementItemSkuDetails(item) {
+    return Array.isArray(item?.skuDetails) && item.skuDetails.length ? item.skuDetails : null;
+  }
+
+  function supplementSkuDetailParts(detail) {
+    const sku = typeof detail?.sku === "string" && detail.sku.trim() ? detail.sku : "";
+    const units = Number.isInteger(detail?.units) && detail.units >= 1 ? detail.units : null;
+    return { sku, units, skuMissing: !sku, unitsMissing: units === null };
+  }
+
+  function renderSupplementSkuDetailLines(details, options = {}) {
+    const list = Array.isArray(details) ? details : [];
+    if (!list.length) return "";
+    const lines = list.map((detail) => {
+      const { sku, units, skuMissing, unitsMissing } = supplementSkuDetailParts(detail);
+      const classes = ["supplement-sku-line"];
+      if (skuMissing) classes.push("is-sku-missing");
+      if (unitsMissing) classes.push("is-units-missing");
+      const attrs = [
+        `class="${classes.join(" ")}"`,
+        `data-supplement-sku-line="1"`,
+        `data-supplement-sku-missing="${skuMissing ? "1" : "0"}"`,
+        `data-supplement-units-missing="${unitsMissing ? "1" : "0"}"`,
+      ];
+      if (!skuMissing) attrs.push(`data-supplement-sku="${esc(sku)}"`);
+      if (!unitsMissing) attrs.push(`data-supplement-units="${units}"`);
+      const orderIds = Array.isArray(detail?.orderIds) ? detail.orderIds.filter(Boolean) : [];
+      if (orderIds.length) attrs.push(`data-supplement-sku-orders="${esc(orderIds.join(","))}"`);
+      const nameHtml = skuMissing ? "（规格缺失）" : esc(sku);
+      const unitsHtml = unitsMissing ? "（件数缺失）" : `${esc(fmtInt(units))} 件`;
+      return `<div ${attrs.join(" ")}><span class="supplement-sku-name">${nameHtml}</span><span class="supplement-sku-sep" aria-hidden="true">×</span><span class="supplement-sku-units">${unitsHtml}</span></div>`;
+    }).join("");
+    const wrapperClass = options.className || "supplement-sku-lines";
+    const attrs = [`class="${esc(wrapperClass)}"`, `data-supplement-sku-lines="1"`];
+    if (options.groupSummary) attrs.push(`data-supplement-group-sku-summary="1"`);
+    if (options.memberKey) attrs.push(`data-supplement-group-member-skus="${esc(options.memberKey)}"`);
+    const label = options.label
+      ? `<div class="supplement-sku-summary-title">${esc(options.label)}</div>` : "";
+    return `<div ${attrs.join(" ")}>${label}${lines}</div>`;
+  }
+
+  function supplementMemberSkuDetails(member) {
+    const item = member?.item;
+    const details = supplementItemSkuDetails(item);
+    if (details) return details;
+    const sku = typeof item?.sku === "string" && item.sku.trim() ? item.sku : null;
+    const units = Number.isInteger(item?.units) && item.units >= 1 ? item.units : null;
+    return [{ sku, units }];
+  }
+
+  function supplementGroupSkuDetails(group) {
+    const members = Array.isArray(group?.members) ? group.members : [];
+    if (!members.some((member) => supplementItemSkuDetails(member?.item))) return null;
+    const details = [];
+    const bySku = new Map();
+    members.forEach((member) => {
+      const orderId = String(member?.orderId ?? "").trim();
+      supplementMemberSkuDetails(member).forEach((raw) => {
+        const { sku, units } = supplementSkuDetailParts(raw);
+        // 同规格跨原单汇总件数；任一件数缺失则汇总件数保持缺失，不猜测。
+        if (sku && bySku.has(sku)) {
+          const existing = bySku.get(sku);
+          existing.units = existing.units !== null && units !== null ? existing.units + units : null;
+          if (orderId && !existing.orderIds.includes(orderId)) existing.orderIds.push(orderId);
+          return;
+        }
+        const detail = { sku: sku || null, units, orderIds: orderId ? [orderId] : [] };
+        details.push(detail);
+        if (sku) bySku.set(sku, detail);
+      });
+    });
+    return details.length ? details : null;
+  }
+
+  function supplementItemInfoMissing(item, skuDetails = null) {
+    const missing = [];
+    if (!item?.title) missing.push("标题缺失");
+    const details = skuDetails || supplementItemSkuDetails(item);
+    if (!details && !item?.sku) missing.push("SKU 缺失");
+    return missing;
+  }
+
   function renderSupplementItemRow(entry, entryIndex, item, itemIndex, ctx) {
     const key = `${entryIndex}-${itemIndex}`;
     const itemId = String(item?.itemId ?? "").trim();
@@ -4251,11 +5226,13 @@
     if (String(unitsValue).trim() === "" || !Number.isInteger(unitsNum) || unitsNum < 1) missingFields.push("件数缺失或无效，请手填");
     const missingHint = missingFields.length
       ? `<div class="supplement-row-missing-hint">${esc(missingFields.join("；"))}</div>` : "";
-    const infoMissing = [];
-    if (!item?.title) infoMissing.push("标题缺失");
-    if (!item?.sku) infoMissing.push("SKU 缺失");
+    const skuDetails = supplementItemSkuDetails(item);
+    const infoMissing = supplementItemInfoMissing(item, skuDetails);
     const infoHint = infoMissing.length
       ? `<div class="supplement-row-missing-hint">${esc(infoMissing.join(" / "))}</div>` : "";
+    const skuHtml = skuDetails
+      ? renderSupplementSkuDetailLines(skuDetails, { className: "supplement-product-sku supplement-product-sku-list" })
+      : `<div class="supplement-product-sku">${esc(item?.sku || "（SKU 缺失）")}</div>`;
     const sameBuyerBadge = sameBuyerGroup
       ? `<span class="badge amber supplement-same-buyer-badge">疑似同一买家</span>` : "";
     const unidentifiedBadge = unidentifiedBuyer
@@ -4323,7 +5300,7 @@
           ${thumbHtml}
           <div class="supplement-product-info">
             <div class="supplement-product-name">${esc(item?.title || "（标题缺失）")}</div>
-            <div class="supplement-product-sku">${esc(item?.sku || "（SKU 缺失）")}</div>
+            ${skuHtml}
             <div class="supplement-product-id">ID ${esc(itemId || "缺失")}</div>
             ${sameBuyerBadge}
             ${unidentifiedBadge}
@@ -4381,11 +5358,17 @@
     const thumbHtml = pictUrl
       ? `<button type="button" class="supplement-thumb-btn" data-supplement-image-zoom="${esc(pictUrl)}" data-supplement-image-title="${esc(leader.item?.title || itemId)}" aria-label="放大商品图"><img class="supplement-thumb" src="${esc(pictUrl)}" referrerpolicy="no-referrer" alt="" loading="lazy" /></button>`
       : `<span class="supplement-thumb-placeholder" aria-label="暂无商品图">无图</span>`;
-    const infoMissing = [];
-    if (!leader.item?.title) infoMissing.push("标题缺失");
-    if (!leader.item?.sku) infoMissing.push("SKU 缺失");
+    const groupSkuDetails = supplementGroupSkuDetails(group);
+    const infoMissing = supplementItemInfoMissing(leader.item, groupSkuDetails);
     const infoHint = infoMissing.length
       ? `<div class="supplement-row-missing-hint">${esc(infoMissing.join(" / "))}</div>` : "";
+    const skuHtml = groupSkuDetails
+      ? renderSupplementSkuDetailLines(groupSkuDetails, {
+        className: "supplement-sku-lines supplement-group-sku-summary",
+        groupSummary: true,
+        label: "规格合计",
+      })
+      : `<div class="supplement-product-sku">${esc(leader.item?.sku || "（SKU 缺失）")}</div>`;
     const conflictHint = state.conflict
       ? `<div class="supplement-group-conflict-hint" role="alert">同人同日同品已存在 ${state.registeredUnitCount} 个独立合并组，禁止自动合并；请先核对已登记记录，避免重复计买家。</div>`
       : "";
@@ -4472,7 +5455,7 @@
           ${thumbHtml}
           <div class="supplement-product-info">
             <div class="supplement-product-name">${esc(leader.item?.title || "（标题缺失）")}</div>
-            <div class="supplement-product-sku">${esc(leader.item?.sku || "（SKU 缺失）")}</div>
+            ${skuHtml}
             <div class="supplement-product-id">ID ${esc(itemId)}</div>
             <span class="badge blue supplement-group-badge">同人同日同品 · 合并 ${count} 单</span>
             ${mixedBadge}
@@ -4501,6 +5484,7 @@
   function renderSupplementGroupDetailRow(group, groupState, ctx) {
     const key = group.key;
     const leaderDraft = supplementDraftFor(group.leader.entry, group.leader.itemIndex);
+    const groupSkuDetails = supplementGroupSkuDetails(group);
     const inherited = groupState.mixed || groupState.conflict;
     const buyersValue = inherited
       ? String(groupState.inheritedBuyers)
@@ -4532,6 +5516,18 @@
         ? fmtCny(amountNum, 2) : "—";
       const memberUnitsText = String(unitsValue).trim() !== "" && Number.isInteger(unitsNum) && unitsNum >= 1
         ? `${fmtInt(unitsNum)} 件` : "—";
+      const memberSkuDetails = groupSkuDetails
+        ? supplementMemberSkuDetails(member).map((detail) => ({
+          ...detail,
+          orderIds: member.orderId ? [member.orderId] : [],
+        }))
+        : null;
+      const memberSkuHtml = memberSkuDetails
+        ? renderSupplementSkuDetailLines(memberSkuDetails, {
+          className: "supplement-group-member-skus",
+          memberKey,
+        })
+        : "";
       return `<div class="supplement-group-member" data-supplement-group-member="${memberKey}" data-supplement-group-member-order="${esc(member.orderId)}" data-supplement-group-member-state="${memberState.registered ? "registered" : "new"}">
         <div class="supplement-group-member-head">
           <strong class="supplement-group-member-order-id">${esc(member.orderId)}</strong>
@@ -4540,6 +5536,7 @@
             ? `<span class="badge supplement-group-member-badge">已登记，不重复扣</span>`
             : `<span class="badge blue supplement-group-member-badge">${groupState.mixed ? "未登记，将追加到已登记组（不重复计人）" : "未登记，将合并登记"}</span>`}
         </div>
+        ${memberSkuHtml}
         <div class="supplement-group-member-fields">
           <label class="supplement-field">成交金额（元）
             <input class="input" id="supplementDetail-${memberKey}-amount" data-supplement-field="amount" data-supplement-row="${memberKey}" type="number" min="0" step="0.01" value="${esc(amountValue)}"${disabled} />
@@ -4570,31 +5567,91 @@
     </tr>`;
   }
 
-  function renderSupplementOrderStateRow(entry, entryIndex) {
+  function renderSupplementOrderStateRow(entry, entryIndex, ctx = null) {
     const orderId = String(entry?.orderId ?? "");
     const sourceBadge = entry?.source === "snapshot"
       ? `<span class="badge amber supplement-snapshot-badge">快照</span>` : "";
     if (!entry || entry.status === "pending" || entry.status === "loading") {
       const loading = entry?.status === "loading";
+      const loadingText = loading
+        ? (entry.rechecking
+          ? `正在核对本单其他商品 <code>${esc(orderId)}</code>…（仍会检查登记，不会自动登记）`
+          : `正在只读查询千牛订单 <code>${esc(orderId)}</code>…（不会自动登记补单）`)
+        : `等待查询 <code>${esc(orderId)}</code>…（不会自动登记补单）`;
       return `<tr class="supplement-result-row ${loading ? "is-loading" : "is-pending"}" data-supplement-entry="${entryIndex}" data-supplement-order="${esc(orderId)}" data-supplement-row-state="${loading ? "loading" : "pending"}">
         <td class="supplement-cell-select" data-label="选择"><input type="checkbox" disabled aria-label="不可选择" /></td>
-        <td class="supplement-cell-product" data-label="商品 / 规格" colspan="4">${loading ? `正在只读查询千牛订单 <code>${esc(orderId)}</code>…（不会自动登记补单）` : `等待查询 <code>${esc(orderId)}</code>…（不会自动登记补单）`}</td>
+        <td class="supplement-cell-product" data-label="商品 / 规格" colspan="4">${loadingText}</td>
         <td class="supplement-cell-status" data-label="登记状态"><span class="supplement-status-text is-loading">${loading ? "查询中" : "待查询"}</span></td>
       </tr>`;
     }
+    if (entry.status === "skipped" || entry.skippedRegistered) {
+      const shop = String(entry.shop || ctx?.effectiveShop || "");
+      const records = Array.isArray(entry.registeredItems) && entry.registeredItems.length
+        ? entry.registeredItems
+        : supplementOrderRegisteredRecords(shop, orderId);
+      const totals = supplementSkippedRecordTotals(records);
+      const recordsHtml = records.map((rec) => {
+        const itemId = String(rec.item_id ?? "");
+        const channel = normalizeSupplementChannel(rec.channel);
+        const paidAt = String(rec.paid_at || "").replace("T", " ");
+        const groupId = String(rec.group_id ?? "").trim();
+        const watched = (state.supplementsWatched || []).find((item) => (
+          String(item?.item_id ?? "") === itemId
+        ));
+        const itemLabel = watched ? (watched.alias || watched.title || itemId) : itemId;
+        return `<span class="supplement-skipped-item" data-supplement-skipped-item="${esc(itemId)}" data-supplement-skipped-order="${esc(rec.order_id ?? orderId)}">
+          <strong class="supplement-skipped-item-name">${esc(itemLabel || "缺失")}</strong>
+          ${watched && itemLabel !== itemId ? `<span class="sub-code">${esc(itemId)}</span>` : ""}
+          <span class="supplement-skipped-item-channel">${esc(supplementChannelLabel(channel))}</span>
+          ${paidAt ? `<span class="supplement-skipped-item-time">${esc(paidAt)}</span>` : ""}
+          ${groupId ? `<span class="badge supplement-skipped-group">合并组</span>` : ""}
+        </span>`;
+      }).join("");
+      const recheckDisabled = (!ctx?.canWrite || ctx?.submitting || entry.submitting) ? " disabled" : "";
+      return `<tr class="supplement-result-row is-skipped is-registered" data-supplement-entry="${entryIndex}" data-supplement-order="${esc(orderId)}" data-supplement-row-state="skipped" data-supplement-skipped-registered="1">
+        <td class="supplement-cell-select" data-label="选择"><input type="checkbox" disabled aria-label="已登记，已跳过查询，默认不可登记" /></td>
+        <td class="supplement-cell-product" data-label="商品 / 规格">
+          <span class="supplement-skipped-label">已登记 · 已跳过查询</span>
+          ${recordsHtml ? `<div class="supplement-skipped-items">${recordsHtml}</div>` : ""}
+        </td>
+        <td class="supplement-cell-order" data-label="订单号 / 付款时间"><div class="supplement-order-id">${esc(orderId)}</div>${sourceBadge}</td>
+        <td class="supplement-cell-amount" data-label="合计金额 / 件数" colspan="2">
+          <div class="supplement-skipped-total">
+            <span class="supplement-skipped-total-label">合计金额</span>
+            <strong class="supplement-amount">${esc(fmtCny(totals.amount, 2))}</strong>
+            <span class="supplement-skipped-total-sep" aria-hidden="true">/</span>
+            <span class="supplement-units">${esc(fmtInt(totals.units))} 件</span>
+          </div>
+        </td>
+        <td class="supplement-cell-status" data-label="登记状态">
+          <button type="button" class="btn btn-ghost supplement-recheck-btn" id="supplementRecheck-${entryIndex}" data-supplement-recheck="${esc(orderId)}"${recheckDisabled}>核对其他商品</button>
+          ${entry.recheckError ? `<span class="supplement-form-error" role="alert">${esc(entry.recheckError)}</span>` : ""}
+        </td>
+      </tr>`;
+    }
     const failed = entry.status === "error";
+    const halted = failed && Boolean(entry.halted);
+    const needsAuth = failed && Boolean(entry.needsAuth);
     const message = failed
       ? (entry.error || "查询千牛订单失败")
       : `千牛未返回订单信息（未查询到订单 ${orderId} 的商品明细）`;
-    return `<tr class="supplement-result-row ${failed ? "is-failed" : "is-empty"}" data-supplement-entry="${entryIndex}" data-supplement-order="${esc(orderId)}" data-supplement-row-state="${failed ? "error" : "empty"}">
+    return `<tr class="supplement-result-row ${failed ? "is-failed" : "is-empty"}" data-supplement-entry="${entryIndex}" data-supplement-order="${esc(orderId)}" data-supplement-row-state="${failed ? "error" : "empty"}"${needsAuth ? ' data-supplement-needs-auth="1"' : ""}${halted ? ' data-supplement-halted="1"' : ""}>
       <td class="supplement-cell-select" data-label="选择"><input type="checkbox" disabled aria-label="不可选择" /></td>
-      <td class="supplement-cell-product" data-label="商品 / 规格"><span class="supplement-failed-label">${failed ? "查询失败" : "无结果"}</span></td>
+      <td class="supplement-cell-product" data-label="商品 / 规格"><span class="supplement-failed-label">${failed ? (halted ? "已中止" : "查询失败") : "无结果"}</span></td>
       <td class="supplement-cell-order" data-label="订单号 / 付款时间"><div class="supplement-order-id">${esc(orderId)}</div>${sourceBadge}</td>
       <td class="supplement-cell-amount" data-label="说明" colspan="2"><div class="supplement-failed-message">${esc(message)}</div></td>
       <td class="supplement-cell-status" data-label="登记状态">
         <button type="button" class="supplement-link-btn" id="supplementRetry-${entryIndex}" data-supplement-retry="${esc(orderId)}">重新查询</button>
       </td>
     </tr>`;
+  }
+
+  function supplementSkippedRecordTotals(records) {
+    const list = Array.isArray(records) ? records : [];
+    return {
+      amount: list.reduce((sum, rec) => sum + (isNum(rec?.amount) ? Number(rec.amount) : 0), 0),
+      units: list.reduce((sum, rec) => sum + (isNum(rec?.units) ? Number(rec.units) : 0), 0),
+    };
   }
 
   function renderSupplementSameBuyerNotice(groups, mergeGroups = null) {
@@ -4622,13 +5679,19 @@
     let registeredCount = 0;
     const rows = [];
     entries.forEach((entry, entryIndex) => {
-      if (!entry || !entry.status || entry.status === "pending" || entry.status === "loading" || entry.status === "error" || entry.status === "empty") {
-        rows.push(renderSupplementOrderStateRow(entry, entryIndex));
+      if (!entry || !entry.status || entry.status === "pending" || entry.status === "loading" || entry.status === "error" || entry.status === "empty" || entry.status === "skipped") {
+        if (entry?.status === "skipped") {
+          const records = Array.isArray(entry.registeredItems) && entry.registeredItems.length
+            ? entry.registeredItems
+            : supplementOrderRegisteredRecords(entry.shop || batch.shop, entry.orderId);
+          registeredCount += records.length || 1;
+        }
+        rows.push(renderSupplementOrderStateRow(entry, entryIndex, ctx));
         return;
       }
       const items = Array.isArray(entry.items) ? entry.items : [];
       if (!items.length) {
-        rows.push(renderSupplementOrderStateRow({ ...entry, status: "empty" }, entryIndex));
+        rows.push(renderSupplementOrderStateRow({ ...entry, status: "empty" }, entryIndex, ctx));
         return;
       }
       items.forEach((item, itemIndex) => {
@@ -4658,6 +5721,35 @@
     });
     const progress = supplementBatchProgressText(batch);
     const buyerStats = supplementBatchBuyerStats(batch);
+    const authEntries = entries.filter((entry) => entry?.status === "error" && entry.needsAuth);
+    const authShop = String(authEntries[0]?.shop || batch?.shop || resolveSupplementShop() || "").trim();
+    const authLoginDisabled = supplementShopLoginButtonDisabled();
+    const authNotice = authEntries.length
+      ? `<div id="supplementAuthNotice" class="supplement-auth-notice" role="alert" data-supplement-auth-notice data-supplement-auth-shop="${esc(authShop)}">
+          <div class="supplement-auth-notice-main">
+            <strong class="supplement-auth-notice-title">店铺授权异常 · 请登录对应店铺后重试</strong>
+            <span class="supplement-auth-notice-text">${authEntries.length > 1 ? `有 ${authEntries.length} 笔订单` : "当前订单"}因店铺${authShop ? `「${esc(authShop)}」` : ""}授权异常查询失败，请点击「打开店铺登录窗」登录对应店铺，再点击失败订单的「重新查询」重试；已输入的订单号与当前批量结果草稿都会保留，不会自动登记。</span>
+          </div>
+          <button type="button" class="btn btn-primary supplement-auth-login-btn" data-supplement-shop-login="1" data-supplement-auth-login="1"${authLoginDisabled ? " disabled" : ""}>打开店铺登录窗</button>
+        </div>`
+      : "";
+    const haltedNotice = batch.halted
+      ? `<div id="supplementBatchHaltedNotice" class="supplement-halted-notice" role="alert" data-supplement-halted-notice>
+          <div class="supplement-auth-notice-main">
+            <strong class="supplement-auth-notice-title">查询已中止 · 已停止后续批次</strong>
+            <span class="supplement-auth-notice-text">查询触发风控或授权校验，已停止后续订单与批次查询；未继续查询的订单不会发送请求，也不会自动登记。请先完成店铺登录/授权或稍后重试，再对失败订单点击「重新查询」；已输入的订单号与当前草稿都会保留。</span>
+          </div>
+        </div>`
+      : "";
+    const batchErrorNotice = batch.batchError
+      ? `<div id="supplementBatchErrorNotice" class="supplement-halted-notice" role="alert">${esc(batch.batchError)}</div>`
+      : "";
+    const skippedNotice = counts.skipped
+      ? `<div id="supplementSkippedNotice" class="supplement-skipped-notice" role="note">
+          <strong>已跳过 ${counts.skipped} 笔本店已登记原单</strong>
+          <span>已跳过千牛查询（不访问千牛），默认不可登记；如需核对同一订单的其他商品，请点击「核对其他商品」。</span>
+        </div>`
+      : "";
     const sameBuyerNotice = renderSupplementSameBuyerNotice(ctx.buyerGroups, ctx.mergeGroups);
     const unidentifiedNotice = buyerStats.unidentifiedCount
       ? `<div id="supplementUnidentifiedNotice" class="supplement-unidentified-notice" role="note">
@@ -4678,11 +5770,17 @@
           <span class="supplement-pill is-registered" id="supplementCountRegistered">已登记 ${registeredCount}</span>
           <span class="supplement-pill is-failed" id="supplementCountFailed">查询失败 ${counts.failed}</span>
           ${counts.empty ? `<span class="supplement-pill is-empty" id="supplementCountEmpty">无结果 ${counts.empty}</span>` : ""}
+          ${counts.skipped ? `<span class="supplement-pill is-registered" id="supplementCountSkipped">已跳过 ${counts.skipped}</span>` : ""}
+          ${counts.halted ? `<span class="supplement-pill is-failed" id="supplementCountHalted">已中止 ${counts.halted}</span>` : ""}
           ${loadingCount > 0 ? `<span class="supplement-pill is-loading">查询中 ${loadingCount}</span>` : ""}
         </div>
         <div class="supplement-results-hint">点击商品图可放大 · 渠道单选</div>
       </div>
       ${progress ? `<div id="supplementBatchProgress" class="supplement-batch-progress" role="status">${esc(progress)}</div>` : ""}
+      ${haltedNotice}
+      ${batchErrorNotice}
+      ${skippedNotice}
+      ${authNotice}
       ${sameBuyerNotice}
       ${unidentifiedNotice}
       ${snapshotNote}
@@ -4711,6 +5809,7 @@
           <button type="button" id="supplementBatchConfirmBtn" class="btn btn-primary supplement-confirm-btn" data-supplement-batch-confirm disabled>确认登记所选 0 个买家下单</button>
         </div>
         <div id="supplementBatchConfirmError" class="supplement-footer-error" role="alert">${esc(batch.confirmError || "")}</div>
+        <div id="supplementBatchConfirmNotice" class="supplement-duplicate-notice" role="status">${esc(batch.confirmNotice || "")}</div>
       </div>`;
   }
 
@@ -4739,6 +5838,13 @@
       let readyCount = 0;
       let registeredCount = 0;
       (batch.entries || []).forEach((entry, entryIndex) => {
+        if (entry?.status === "skipped") {
+          const records = Array.isArray(entry.registeredItems) && entry.registeredItems.length
+            ? entry.registeredItems
+            : supplementOrderRegisteredRecords(entry.shop || batch.shop, entry.orderId);
+          registeredCount += records.length || 1;
+          return;
+        }
         if (!entry || entry.status !== "ready" || !Array.isArray(entry.items)) return;
         entry.items.forEach((item, itemIndex) => {
           const group = ctx.mergeGroups?.groupByEntryItem?.get(`${entryIndex}-${itemIndex}`);
@@ -4770,8 +5876,56 @@
       setText("#supplementCountRegistered", `已登记 ${registeredCount}`);
       setText("#supplementCountFailed", `查询失败 ${counts.failed}`);
       if (counts.empty) setText("#supplementCountEmpty", `无结果 ${counts.empty}`);
+      if (counts.skipped) setText("#supplementCountSkipped", `已跳过 ${counts.skipped}`);
+      if (counts.halted) setText("#supplementCountHalted", `已中止 ${counts.halted}`);
       setText("#supplementBatchProgress", supplementBatchProgressText(batch));
       setText("#supplementBatchConfirmError", batch.confirmError || "");
+      setText("#supplementBatchConfirmNotice", batch.confirmNotice || "");
+      if (counts.skipped) {
+        const skippedNoticeEl = preview.querySelector("#supplementSkippedNotice");
+        const skippedNoticeTitle = skippedNoticeEl?.querySelector?.("strong");
+        if (skippedNoticeTitle) skippedNoticeTitle.textContent = `已跳过 ${counts.skipped} 笔本店已登记原单`;
+        const skippedNoticeText = skippedNoticeEl?.querySelector?.("span");
+        if (skippedNoticeText) {
+          skippedNoticeText.textContent = "已跳过千牛查询（不访问千牛），默认不可登记；如需核对同一订单的其他商品，请点击「核对其他商品」。";
+        }
+        (batch.entries || []).forEach((entry, entryIndex) => {
+          if (entry?.status !== "skipped" && !entry?.skippedRegistered) return;
+          const row = preview.querySelector(`#supplementRecheck-${entryIndex}`)?.closest?.("tr");
+          if (!row) return;
+          const records = Array.isArray(entry.registeredItems) && entry.registeredItems.length
+            ? entry.registeredItems
+            : supplementOrderRegisteredRecords(entry.shop || batch.shop, entry.orderId);
+          const label = row.querySelector(".supplement-skipped-label");
+          if (label) label.textContent = "已登记 · 已跳过查询";
+          const totals = supplementSkippedRecordTotals(records);
+          const totalLabel = row.querySelector(".supplement-skipped-total-label");
+          if (totalLabel) totalLabel.textContent = "合计金额";
+          const totalAmount = row.querySelector(".supplement-skipped-total .supplement-amount");
+          if (totalAmount) totalAmount.textContent = fmtCny(totals.amount, 2);
+          const totalUnits = row.querySelector(".supplement-skipped-total .supplement-units");
+          if (totalUnits) totalUnits.textContent = `${fmtInt(totals.units)} 件`;
+          const recheckBtn = row.querySelector(".supplement-recheck-btn");
+          if (recheckBtn) recheckBtn.textContent = "核对其他商品";
+          row.querySelectorAll(".supplement-skipped-item").forEach((chip, chipIndex) => {
+            const rec = records[chipIndex];
+            if (!rec) return;
+            const itemId = String(rec.item_id ?? "");
+            const watched = (state.supplementsWatched || []).find((item) => (
+              String(item?.item_id ?? "") === itemId
+            ));
+            const name = chip.querySelector(".supplement-skipped-item-name");
+            const itemLabel = watched ? (watched.alias || watched.title || itemId) : itemId;
+            if (name) name.textContent = itemLabel || "缺失";
+            const channel = chip.querySelector(".supplement-skipped-item-channel");
+            if (channel) channel.textContent = supplementChannelLabel(normalizeSupplementChannel(rec.channel));
+            const time = chip.querySelector(".supplement-skipped-item-time");
+            if (time) time.textContent = String(rec.paid_at || "").replace("T", " ");
+            const group = chip.querySelector(".supplement-skipped-group");
+            if (group) group.textContent = "合并组";
+          });
+        });
+      }
     }
   }
 
@@ -4929,6 +6083,17 @@
     preview.querySelectorAll("[data-supplement-retry]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         await retrySupplementOrder(btn.dataset.supplementRetry || "");
+      });
+    });
+    preview.querySelectorAll("[data-supplement-recheck]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        await recheckSupplementOrder(btn.dataset.supplementRecheck || "");
+      });
+    });
+    preview.querySelectorAll("[data-supplement-shop-login]").forEach((btn) => {
+      btn.addEventListener("click", async (ev) => {
+        ev?.preventDefault?.();
+        await runSupplementShopLogin();
       });
     });
     preview.querySelectorAll("[data-supplement-image-zoom]").forEach((btn) => {
@@ -5111,6 +6276,68 @@
     state.supplementsBatch = batch;
     state.supplementsLookup = batch.entries[0];
     paintSupplementLookup();
+    // 查前读取本店最新登记记录，按原始订单号跳过已登记原单（含合并组成员），批次只查新单。
+    const latest = await loadLatestSupplementRecords(requestedShop);
+    if (!batchStillCurrent(batch, seq)) {
+      handleStaleSupplementBatch(batch);
+      return null;
+    }
+    if (String($("supplementLookupOrderId")?.value ?? "") !== batch.input) {
+      stopSupplementLookupTasks();
+      paintSupplementLookup();
+      return null;
+    }
+    if (latest.stale) {
+      handleStaleSupplementBatch(batch);
+      return null;
+    }
+    const skippedResults = [];
+    batch.entries.forEach((entry) => {
+      const records = supplementOrderRegisteredRecords(requestedShop, entry.orderId);
+      if (!records.length) return;
+      entry.status = "skipped";
+      entry.skippedRegistered = true;
+      entry.registeredItems = records;
+      entry.items = [];
+      entry.error = "";
+      entry.notice = "";
+      entry.needsAuth = false;
+      entry.halted = false;
+      entry.buyerTag = "";
+      entry.rechecking = false;
+      skippedResults.push({
+        orderId: entry.orderId,
+        status: "skipped",
+        items: [],
+        registeredItems: records,
+      });
+    });
+    const pendingEntries = batch.entries.filter((entry) => entry.status === "pending");
+    batch.done = supplementBatchCounts(batch).done;
+    paintSupplementLookup();
+    if (!pendingEntries.length) {
+      if (batchStillCurrent(batch, seq)) {
+        batch.running = false;
+        batch.currentOrderId = "";
+        paintSupplementLookup();
+      }
+      if (orderIds.length === 1) {
+        return {
+          shop: requestedShop,
+          order_id: orderIds[0],
+          items: [],
+          skipped_registered: true,
+          registered_items: skippedResults[0]?.registeredItems || [],
+        };
+      }
+      return skippedResults;
+    }
+    if (orderIds.length > 1) {
+      const batchResults = await lookupSupplementBatchOrder(batch, seq, requestedShop);
+      if (!Array.isArray(batchResults) || !skippedResults.length) return batchResults;
+      const byOrder = new Map([...skippedResults, ...batchResults].map((result) => [result.orderId, result]));
+      return batch.entries.map((entry) => byOrder.get(entry.orderId)).filter(Boolean);
+    }
     const results = [];
     let singleData = null;
     for (let index = 0; index < batch.entries.length; index += 1) {
@@ -5127,11 +6354,17 @@
       const entry = batch.entries[index];
       entry.status = "loading";
       entry.error = "";
+      entry.needsAuth = false;
       entry.buyerTag = "";
       batch.currentOrderId = entry.orderId;
       paintSupplementLookup();
       try {
-        const data = await postJson("/api/supplements/lookup", { shop: requestedShop, order_id: entry.orderId });
+        const data = await postJson(
+          "/api/supplements/lookup",
+          { shop: requestedShop, order_id: entry.orderId },
+          {},
+          { timeoutMs: SUPPLEMENT_LOOKUP_TIMEOUT_MS },
+        );
         if (!batchStillCurrent(batch, seq)) {
           handleStaleSupplementBatch(batch);
           return null;
@@ -5141,28 +6374,73 @@
           paintSupplementLookup();
           return null;
         }
-        const items = normalizeSupplementLookupResponse(data, requestedShop, entry.orderId, "千牛");
-        entry.items = items;
-        entry.status = items.length ? "ready" : "empty";
-        entry.error = "";
-        entry.notice = "";
-        entry.buyerTag = normalizeSupplementBuyerTag(data);
-        singleData = supplementPublicLookupData(data);
-        results.push({ orderId: entry.orderId, status: entry.status, items, data: supplementPublicLookupData(data) });
+        const envelope = normalizeSupplementLookupResponse(data, requestedShop, entry.orderId, "千牛");
+        if (envelope.registeredItems.length) {
+          applySupplementShopRecords(requestedShop, envelope.registeredItems);
+        }
+        const localRegistered = envelope.registeredItems.length
+          ? envelope.registeredItems
+          : supplementOrderRegisteredRecords(requestedShop, entry.orderId);
+        entry.registeredItems = localRegistered;
+        if (envelope.skippedRegistered) {
+          entry.items = [];
+          entry.status = "skipped";
+          entry.skippedRegistered = true;
+          entry.error = "";
+          entry.notice = "";
+          entry.needsAuth = false;
+          entry.buyerTag = "";
+          singleData = {
+            shop: requestedShop,
+            order_id: entry.orderId,
+            items: [],
+            skipped_registered: true,
+            registered_items: localRegistered,
+          };
+          results.push({
+            orderId: entry.orderId,
+            status: "skipped",
+            items: [],
+            registeredItems: localRegistered,
+            data: supplementPublicLookupData(data),
+          });
+        } else {
+          const items = envelope.items;
+          entry.items = items;
+          entry.status = items.length ? "ready" : "empty";
+          entry.skippedRegistered = false;
+          entry.error = "";
+          entry.notice = "";
+          entry.needsAuth = false;
+          entry.buyerTag = normalizeSupplementBuyerTag(data);
+          singleData = supplementPublicLookupData(data);
+          results.push({
+            orderId: entry.orderId,
+            status: entry.status,
+            items,
+            registeredItems: localRegistered,
+            data: supplementPublicLookupData(data),
+          });
+        }
       } catch (err) {
         if (!batchStillCurrent(batch, seq)) {
           handleStaleSupplementBatch(batch);
           return null;
         }
-        const message = formatApiError(err, "查询千牛订单失败");
+        const message = supplementLookupErrorMessage(err);
         entry.items = [];
         entry.status = "error";
         entry.error = message;
         entry.notice = "";
+        entry.needsAuth = !isSupplementLookupTimeoutError(err) && isSupplementAuthError(err, message);
         entry.buyerTag = "";
-        results.push({ orderId: entry.orderId, status: "error", error: message });
+        entry.skippedRegistered = false;
+        entry.registeredItems = [];
+        results.push({
+          orderId: entry.orderId, status: "error", error: message, needsAuth: entry.needsAuth,
+        });
       }
-      batch.done = index + 1;
+      batch.done = supplementBatchCounts(batch).done;
       paintSupplementLookup();
     }
     if (batchStillCurrent(batch, seq)) {
@@ -5171,6 +6449,125 @@
       paintSupplementLookup();
     }
     if (orderIds.length === 1) return singleData;
+    return results;
+  }
+
+  async function lookupSupplementBatchOrder(batch, seq, requestedShop) {
+    const pending = (Array.isArray(batch?.entries) ? batch.entries : [])
+      .map((entry, index) => ({ entry, index }))
+      .filter(({ entry }) => entry && entry.status === "pending");
+    const chunks = [];
+    for (let start = 0; start < pending.length; start += SUPPLEMENT_LOOKUP_BATCH_MAX) {
+      const slice = pending.slice(start, start + SUPPLEMENT_LOOKUP_BATCH_MAX);
+      chunks.push({
+        entries: slice.map(({ entry }) => entry),
+        start: slice[0].index + 1,
+        end: slice[slice.length - 1].index + 1,
+      });
+    }
+    batch.batchTotal = chunks.length;
+    const results = [];
+    const isCurrentInput = () => String($("supplementLookupOrderId")?.value ?? "") === batch.input;
+    const staleOrChanged = () => {
+      if (!batchStillCurrent(batch, seq)) {
+        handleStaleSupplementBatch(batch);
+        return true;
+      }
+      if (!isCurrentInput()) {
+        stopSupplementLookupTasks();
+        paintSupplementLookup();
+        return true;
+      }
+      return false;
+    };
+    const finishWithBatchError = (message, extra = "") => {
+      batch.batchError = `第 ${Number(batch.currentBatchIndex || 0) + 1}/${chunks.length} 批${extra}：${message}；已停止后续批次`;
+      const pendingMessage = "前一批查询失败，未继续查询；请处理后点击「重新查询」重试";
+      batch.entries.forEach((entry) => {
+        if (["ready", "empty", "error", "skipped"].includes(entry.status)) return;
+        setSupplementBatchEntryError(entry, pendingMessage);
+        results.push({ orderId: entry.orderId, status: "error", error: pendingMessage });
+      });
+      batch.running = false;
+      batch.currentOrderId = "";
+      batch.done = supplementBatchCounts(batch).done;
+      paintSupplementLookup();
+      return results;
+    };
+    for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex += 1) {
+      if (staleOrChanged()) return null;
+      const chunk = chunks[chunkIndex];
+      const orderIds = chunk.entries.map((entry) => entry.orderId);
+      batch.currentBatchIndex = chunkIndex;
+      batch.currentBatchStart = chunk.start;
+      batch.currentBatchEnd = chunk.end;
+      batch.currentOrderId = orderIds[0] || "";
+      chunk.entries.forEach((entry) => {
+        entry.status = "loading";
+        entry.error = "";
+        entry.notice = "";
+        entry.needsAuth = false;
+        entry.halted = false;
+        entry.buyerTag = "";
+      });
+      paintSupplementLookup();
+      let data;
+      try {
+        data = await postJson(
+          "/api/supplements/lookup",
+          { shop: requestedShop, order_ids: orderIds },
+          {},
+          { timeoutMs: supplementLookupBatchTimeoutMs(orderIds.length) },
+        );
+      } catch (err) {
+        if (staleOrChanged()) return null;
+        const message = supplementLookupErrorMessage(err, supplementLookupBatchTimeoutMs(orderIds.length));
+        const needsAuth = !isSupplementLookupTimeoutError(err) && isSupplementAuthError(err, message);
+        chunk.entries.forEach((entry) => {
+          setSupplementBatchEntryError(entry, message, { needsAuth });
+          results.push({ orderId: entry.orderId, status: "error", error: message, needsAuth });
+        });
+        return finishWithBatchError(message, "查询失败");
+      }
+      if (staleOrChanged()) return null;
+      let parsed;
+      try {
+        parsed = normalizeSupplementBatchLookupResponse(data, requestedShop, orderIds);
+      } catch (err) {
+        const message = formatApiError(err, "千牛批量查询返回异常");
+        chunk.entries.forEach((entry) => {
+          setSupplementBatchEntryError(entry, message);
+          results.push({ orderId: entry.orderId, status: "error", error: message });
+        });
+        return finishWithBatchError(message, "返回异常");
+      }
+      results.push(...applySupplementBatchResults(chunk.entries, parsed, requestedShop));
+      batch.done = supplementBatchCounts(batch).done;
+      if (parsed.halted) {
+        batch.halted = true;
+        const haltMessage = "查询已因风控或授权校验中止，后续订单未继续查询；请处理后点击「重新查询」重试";
+        const skippedEntries = [];
+        for (let later = chunkIndex + 1; later < chunks.length; later += 1) {
+          skippedEntries.push(...chunks[later].entries);
+        }
+        skippedEntries.forEach((entry) => {
+          if (["ready", "empty", "error", "skipped"].includes(entry.status)) return;
+          setSupplementBatchEntryError(entry, haltMessage, { halted: true });
+          results.push({ orderId: entry.orderId, status: "error", error: haltMessage });
+        });
+        batch.done = supplementBatchCounts(batch).done;
+        batch.running = false;
+        batch.currentOrderId = "";
+        paintSupplementLookup();
+        return results;
+      }
+      paintSupplementLookup();
+    }
+    if (batchStillCurrent(batch, seq)) {
+      batch.running = false;
+      batch.currentOrderId = "";
+      paintSupplementLookup();
+    }
     return results;
   }
 
@@ -5197,14 +6594,62 @@
     captureLookupDrafts();
     entry.status = "loading";
     entry.error = "";
+    entry.rechecking = false;
+    entry.needsAuth = false;
+    entry.halted = false;
     entry.buyerTag = "";
     entry.rowErrors = {};
+    batch.retrying = true;
     batch.running = true;
     batch.currentOrderId = entry.orderId;
     paintSupplementLookup();
+    // 重试前也读取最新本店记录：已登记原单直接跳过，不再访问千牛。
+    const latest = await loadLatestSupplementRecords(effectiveShop);
+    if (!batchStillCurrent(batch, batch.seq)) {
+      handleStaleSupplementBatch(batch);
+      return null;
+    }
+    if (String($("supplementLookupOrderId")?.value ?? "") !== batch.input) {
+      stopSupplementLookupTasks();
+      paintSupplementLookup();
+      return null;
+    }
+    if (latest.stale) {
+      handleStaleSupplementBatch(batch);
+      return null;
+    }
+    const latestRegistered = supplementOrderRegisteredRecords(effectiveShop, entry.orderId);
+    if (latestRegistered.length) {
+      entry.status = "skipped";
+      entry.skippedRegistered = true;
+      entry.registeredItems = latestRegistered;
+      entry.items = [];
+      entry.error = "";
+      entry.notice = "";
+      entry.needsAuth = false;
+      entry.halted = false;
+      entry.buyerTag = "";
+      entry.rowErrors = {};
+      entry.rechecking = false;
+      if (state.supplementsBatch === batch) {
+        if ((batch.entries || []).every((item) => !item?.halted)) batch.halted = false;
+        if ((batch.entries || []).every((item) => item?.status !== "error")) batch.batchError = "";
+        batch.retrying = false;
+        batch.running = false;
+        batch.currentOrderId = "";
+        batch.done = supplementBatchCounts(batch).done;
+        paintSupplementLookup();
+      }
+      return entry.status;
+    }
     const seq = batch.seq;
     try {
-      const data = await postJson("/api/supplements/lookup", { shop: entry.shop || effectiveShop, order_id: entry.orderId });
+      const data = await postJson(
+        "/api/supplements/lookup",
+        { shop: entry.shop || effectiveShop, order_id: entry.orderId },
+        {},
+        { timeoutMs: SUPPLEMENT_LOOKUP_TIMEOUT_MS },
+      );
       if (!batchStillCurrent(batch, seq)) {
         handleStaleSupplementBatch(batch);
         return null;
@@ -5214,27 +6659,249 @@
         paintSupplementLookup();
         return null;
       }
-      const items = normalizeSupplementLookupResponse(data, entry.shop || effectiveShop, entry.orderId, "千牛");
-      entry.items = items;
-      entry.status = items.length ? "ready" : "empty";
-      entry.error = "";
-      entry.notice = "";
-      entry.buyerTag = normalizeSupplementBuyerTag(data);
+      const envelope = normalizeSupplementLookupResponse(data, entry.shop || effectiveShop, entry.orderId, "千牛");
+      if (envelope.registeredItems.length) {
+        applySupplementShopRecords(entry.shop || effectiveShop, envelope.registeredItems);
+      }
+      const localRegistered = envelope.registeredItems.length
+        ? envelope.registeredItems
+        : supplementOrderRegisteredRecords(entry.shop || effectiveShop, entry.orderId);
+      entry.registeredItems = localRegistered;
+      if (envelope.skippedRegistered) {
+        entry.items = [];
+        entry.status = "skipped";
+        entry.skippedRegistered = true;
+        entry.error = "";
+        entry.notice = "";
+        entry.needsAuth = false;
+        entry.halted = false;
+        entry.buyerTag = "";
+      } else {
+        const items = envelope.items;
+        entry.items = items;
+        entry.status = items.length ? "ready" : "empty";
+        entry.skippedRegistered = false;
+        entry.error = "";
+        entry.notice = "";
+        entry.needsAuth = false;
+        entry.halted = false;
+        entry.buyerTag = normalizeSupplementBuyerTag(data);
+      }
     } catch (err) {
       if (!batchStillCurrent(batch, seq)) {
         handleStaleSupplementBatch(batch);
         return null;
       }
-      const message = formatApiError(err, "查询千牛订单失败");
+      const message = supplementLookupErrorMessage(err);
       entry.items = [];
       entry.status = "error";
       entry.error = message;
       entry.notice = "";
+      entry.needsAuth = !isSupplementLookupTimeoutError(err) && isSupplementAuthError(err, message);
+      entry.halted = false;
       entry.buyerTag = "";
+      entry.skippedRegistered = false;
+      entry.registeredItems = [];
     }
     if (state.supplementsBatch === batch) {
+      if ((batch.entries || []).every((item) => !item?.halted)) batch.halted = false;
+      if ((batch.entries || []).every((item) => item?.status !== "error")) batch.batchError = "";
+      batch.retrying = false;
       batch.running = false;
       batch.currentOrderId = "";
+      paintSupplementLookup();
+    }
+    return entry.status;
+  }
+
+  async function recheckSupplementSnapshotEntry(entry, batch) {
+    const effectiveShop = resolveSupplementShop(entry.shop || batch.shop || "");
+    if (!effectiveShop || !entry.snapshot) return null;
+    if (batch.submitting || batch.stopped || entry.status === "loading" || entry.status === "pending") return null;
+    if (!supplementEntryStillCurrent(entry, batch)) return null;
+    captureLookupDrafts();
+    const previousStatus = entry.status;
+    const previousItems = Array.isArray(entry.items) ? entry.items : [];
+    entry.status = "loading";
+    entry.error = "";
+    entry.notice = "";
+    entry.recheckError = "";
+    entry.rechecking = true;
+    batch.retrying = false;
+    batch.running = true;
+    batch.currentOrderId = entry.orderId;
+    batch.confirmError = "";
+    batch.confirmNotice = "";
+    paintSupplementLookup();
+    const seq = batch.seq;
+    const stillCurrent = () => (
+      state.supplementsBatch === batch
+      && batch.seq === seq
+      && !batch.stopped
+      && supplementShopStillMatches(effectiveShop)
+      && supplementEntryStillCurrent(entry, batch)
+    );
+    try {
+      const data = await postJson("/api/supplements/preview", {
+        shop: effectiveShop,
+        order_id: entry.orderId,
+        snapshot: entry.snapshot,
+      });
+      if (!stillCurrent()) {
+        entry.rechecking = false;
+        return null;
+      }
+      const envelope = normalizeSupplementLookupResponse(data, effectiveShop, entry.orderId, "快照");
+      if (envelope.registeredItems.length) {
+        applySupplementShopRecords(effectiveShop, envelope.registeredItems);
+      }
+      const localRegistered = envelope.registeredItems.length
+        ? envelope.registeredItems
+        : supplementOrderRegisteredRecords(effectiveShop, entry.orderId);
+      entry.registeredItems = localRegistered;
+      if (envelope.skippedRegistered) {
+        entry.items = [];
+        entry.status = "skipped";
+        entry.skippedRegistered = true;
+        entry.notice = "";
+      } else {
+        entry.items = envelope.items;
+        entry.status = envelope.items.length ? "ready" : "empty";
+        entry.skippedRegistered = false;
+        entry.notice = envelope.items.length ? "已解析 JSON 快照（非实时）" : "";
+      }
+      entry.error = "";
+      entry.buyerTag = "";
+    } catch (err) {
+      if (!stillCurrent()) {
+        entry.rechecking = false;
+        return null;
+      }
+      const message = formatApiError(err, "核对其他商品失败");
+      entry.status = previousStatus === "loading" || previousStatus === "pending" ? "error" : previousStatus;
+      entry.items = previousItems;
+      entry.recheckError = message;
+      showToast(message, "error");
+    }
+    entry.rechecking = false;
+    if (state.supplementsBatch === batch) {
+      batch.retrying = false;
+      batch.running = false;
+      batch.currentOrderId = "";
+      batch.done = supplementBatchCounts(batch).done;
+      paintSupplementLookup();
+    }
+    return entry.status;
+  }
+
+  async function recheckSupplementOrder(orderId) {
+    const batch = state.supplementsBatch;
+    const targetOrder = String(orderId ?? "").trim();
+    if (!batch || !targetOrder) return null;
+    const entry = (batch.entries || []).find((item) => item?.orderId === targetOrder);
+    if (!entry) return null;
+    if (batch.submitting || batch.stopped || entry.status === "loading" || entry.status === "pending") return null;
+    if (entry.source === "snapshot") return recheckSupplementSnapshotEntry(entry, batch);
+    const effectiveShop = resolveSupplementShop(entry.shop || batch.shop || "");
+    if (!effectiveShop) {
+      showToast("当前没有可用店铺，无法核对其他商品", "error");
+      return null;
+    }
+    if (!batchStillCurrent(batch, batch.seq)) return null;
+    if (String($("supplementLookupOrderId")?.value ?? "") !== batch.input) {
+      stopSupplementLookupTasks();
+      paintSupplementLookup();
+      return null;
+    }
+    captureLookupDrafts();
+    const previousStatus = entry.status;
+    const previousItems = Array.isArray(entry.items) ? entry.items : [];
+    entry.status = "loading";
+    entry.error = "";
+    entry.notice = "";
+    entry.needsAuth = false;
+    entry.halted = false;
+    entry.rechecking = true;
+    entry.recheckError = "";
+    entry.rowErrors = {};
+    entry.buyerTag = "";
+    batch.retrying = false;
+    batch.running = true;
+    batch.currentOrderId = entry.orderId;
+    batch.confirmError = "";
+    batch.confirmNotice = "";
+    paintSupplementLookup();
+    const seq = batch.seq;
+    const stillCurrent = () => (
+      batchStillCurrent(batch, seq)
+      && String($("supplementLookupOrderId")?.value ?? "") === batch.input
+    );
+    try {
+      const data = await postJson(
+        "/api/supplements/lookup",
+        {
+          shop: entry.shop || effectiveShop,
+          order_id: entry.orderId,
+          recheck_registered: true,
+        },
+        {},
+        { timeoutMs: SUPPLEMENT_LOOKUP_TIMEOUT_MS },
+      );
+      if (!stillCurrent()) {
+        if (!batchStillCurrent(batch, seq)) handleStaleSupplementBatch(batch);
+        else {
+          stopSupplementLookupTasks();
+          paintSupplementLookup();
+        }
+        return null;
+      }
+      const envelope = normalizeSupplementLookupResponse(data, entry.shop || effectiveShop, entry.orderId, "千牛");
+      if (envelope.registeredItems.length) {
+        applySupplementShopRecords(entry.shop || effectiveShop, envelope.registeredItems);
+      }
+      const localRegistered = envelope.registeredItems.length
+        ? envelope.registeredItems
+        : supplementOrderRegisteredRecords(entry.shop || effectiveShop, entry.orderId);
+      entry.registeredItems = localRegistered;
+      if (envelope.skippedRegistered) {
+        entry.items = [];
+        entry.status = "skipped";
+        entry.skippedRegistered = true;
+      } else {
+        entry.items = envelope.items;
+        entry.status = envelope.items.length ? "ready" : "empty";
+        entry.skippedRegistered = false;
+      }
+      entry.error = "";
+      entry.notice = "";
+      entry.needsAuth = false;
+      entry.halted = false;
+      entry.buyerTag = normalizeSupplementBuyerTag(data);
+    } catch (err) {
+      if (!stillCurrent()) {
+        if (!batchStillCurrent(batch, seq)) handleStaleSupplementBatch(batch);
+        else {
+          stopSupplementLookupTasks();
+          paintSupplementLookup();
+        }
+        return null;
+      }
+      const message = supplementLookupErrorMessage(err);
+      entry.status = previousStatus === "loading" || previousStatus === "pending" ? "error" : previousStatus;
+      entry.items = previousItems;
+      entry.error = "";
+      entry.recheckError = message;
+      entry.needsAuth = !isSupplementLookupTimeoutError(err) && isSupplementAuthError(err, message);
+      showToast(message, "error");
+    }
+    entry.rechecking = false;
+    if (state.supplementsBatch === batch) {
+      if ((batch.entries || []).every((item) => !item?.halted)) batch.halted = false;
+      if ((batch.entries || []).every((item) => item?.status !== "error")) batch.batchError = "";
+      batch.retrying = false;
+      batch.running = false;
+      batch.currentOrderId = "";
+      batch.done = supplementBatchCounts(batch).done;
       paintSupplementLookup();
     }
     return entry.status;
@@ -5384,6 +7051,7 @@
     batch.total = 1;
     batch.running = true;
     batch.currentOrderId = requestedOrder;
+    entry.snapshot = snapshot;
     state.supplementsBatch = batch;
     state.supplementsLookup = entry;
     paintSupplementLookup();
@@ -5396,6 +7064,8 @@
       return true;
     };
     try {
+      await loadLatestSupplementRecords(requestedShop);
+      if (!snapshotStillCurrent()) return null;
       const data = await postJson("/api/supplements/preview", {
         shop: requestedShop,
         order_id: requestedOrder,
@@ -5408,11 +7078,26 @@
         }
         return null;
       }
-      const items = normalizeSupplementLookupResponse(data, requestedShop, requestedOrder, "快照");
-      entry.items = items;
-      entry.status = items.length ? "ready" : "empty";
+      const envelope = normalizeSupplementLookupResponse(data, requestedShop, requestedOrder, "快照");
+      if (envelope.registeredItems.length) {
+        applySupplementShopRecords(requestedShop, envelope.registeredItems);
+      }
+      const localRegistered = envelope.registeredItems.length
+        ? envelope.registeredItems
+        : supplementOrderRegisteredRecords(requestedShop, requestedOrder);
+      entry.registeredItems = localRegistered;
+      entry.skippedRegistered = envelope.skippedRegistered;
+      if (envelope.skippedRegistered) {
+        entry.items = [];
+        entry.status = "skipped";
+        entry.notice = "";
+      } else {
+        const items = envelope.items;
+        entry.items = items;
+        entry.status = items.length ? "ready" : "empty";
+        entry.notice = items.length ? "已解析 JSON 快照（非实时）" : "";
+      }
       entry.error = "";
-      entry.notice = items.length ? "已解析 JSON 快照（非实时）" : "";
       entry.buyerTag = "";
       batch.running = false;
       batch.currentOrderId = "";
@@ -5433,6 +7118,8 @@
       entry.error = message;
       entry.notice = "";
       entry.buyerTag = "";
+      entry.skippedRegistered = false;
+      entry.registeredItems = [];
       batch.running = false;
       batch.currentOrderId = "";
       batch.done = 1;
@@ -5542,6 +7229,11 @@
       const staticError = $("supplementLookupError");
       if (staticError) staticError.textContent = "";
     };
+    const setConfirmNotice = (message) => {
+      if (batch) batch.confirmNotice = message || "";
+      const noticeEl = preview?.querySelector?.("#supplementBatchConfirmNotice");
+      if (noticeEl) noticeEl.textContent = message || "";
+    };
     if (!batch || !Array.isArray(batch.entries) || !batch.entries.length) {
       setConfirmError("请先查询千牛订单并查看预览");
       return null;
@@ -5561,6 +7253,23 @@
       return null;
     }
     captureLookupDrafts();
+    batch.confirmError = "";
+    batch.confirmNotice = "";
+    // 提交前再次读取最新本店登记记录：只取消已登记重复项的勾选，保留其他草稿与选择。
+    const latestBeforeSubmit = await loadLatestSupplementRecords(effectiveShop);
+    if (state.supplementsBatch !== batch || batch.stopped || !supplementShopStillMatches(batch.shop)) {
+      setConfirmError("订单号或店铺已变更，请重新查询后再登记");
+      return null;
+    }
+    if (latestBeforeSubmit.stale) {
+      setConfirmError("店铺已切换，请重新查询后再登记");
+      return null;
+    }
+    const droppedBeforeSubmit = reconcileSupplementSelectionsWithRegistered(batch);
+    if (droppedBeforeSubmit > 0) {
+      batch.confirmNotice = `检测到 ${droppedBeforeSubmit} 项已登记，已自动取消勾选，不会重复提交`;
+      paintSupplementLookup();
+    }
     const ctx = supplementRenderContext(batch);
     const countCtx = { ...ctx, submitting: false };
     const merge = ctx.mergeGroups;
@@ -5576,8 +7285,10 @@
         if (consumed.has(memberKey)) return;
         const group = merge.groupByEntryItem.get(memberKey);
         if (group) {
-          group.members.forEach((member) => consumed.add(`${member.entryIndex}-${member.itemIndex}`));
+          // 合并组按最早付款时间选 leader，leader 不一定先于其他成员出现在 entries 中；
+          // 必须先确认当前行就是 leader，再由 leader 标记整组已处理，否则会提前吞掉 leader 导致整组漏登记。
           if (group.leader.entryIndex !== entryIndex || group.leader.itemIndex !== itemIndex) return;
+          group.members.forEach((member) => consumed.add(`${member.entryIndex}-${member.itemIndex}`));
           const leaderDraft = entry.drafts?.[itemIndex] || {};
           const groupState = supplementGroupState(group, countCtx);
           const itemId = group.itemId;
@@ -5758,7 +7469,7 @@
         if (!draft.selected) return;
         const elig = supplementRowEligibility(entry, item, countCtx);
         if (!elig.eligible) {
-          if (!elig.registered) supplementDraftFor(entry, itemIndex).selected = false;
+          supplementDraftFor(entry, itemIndex).selected = false;
           return;
         }
         if (!supplementEntryStillCurrent(entry, batch)) {
@@ -5812,9 +7523,12 @@
       });
     });
     if (!tasks.length && !validationErrors.length) {
-      setConfirmError(conflictNotices.length
-        ? conflictNotices.join("；")
-        : "请先勾选要登记的补单商品");
+      const droppedMessage = droppedBeforeSubmit > 0
+        ? `检测到 ${droppedBeforeSubmit} 项已登记，已自动取消勾选，请勿重复登记`
+        : "";
+      setConfirmError([...conflictNotices, droppedMessage].filter(Boolean).join("；") || "请先勾选要登记的补单商品");
+      // 同一重复提示只保留在错误区，避免错误区与通知区各显示一次。
+      if (batch.confirmNotice) setConfirmNotice("");
       return null;
     }
     if (validationErrors.length) {
@@ -5880,6 +7594,10 @@
     const succeededOrderIds = new Set();
     const failedOrderIds = new Set();
     const failures = [];
+    const duplicateFailures = [];
+    const duplicateLabels = [];
+    const partialDuplicateLabels = [];
+    const allDuplicateLabels = [];
     let stopped = false;
     const clearTaskSelection = (task) => {
       if (task.draft) task.draft.selected = false;
@@ -5919,6 +7637,83 @@
     const batchStale = () => (
       state.supplementsBatch !== batch || batch.stopped || !supplementShopStillMatches(batch.shop)
     );
+    const handleDuplicateTask = async (task, err) => {
+      const shop = String(task.payload.shop || effectiveShop);
+      const message = SUPPLEMENT_DUPLICATE_MESSAGE;
+      const latest = await loadLatestSupplementRecords(shop);
+      if (batchStale()) {
+        failures.push("订单号已变更，已停止后续登记");
+        const taskOrderId = String(task.orderKey || "").trim();
+        if (taskOrderId) failedOrderIds.add(taskOrderId);
+        stopped = true;
+        return message;
+      }
+      const synthetic = [];
+      if (task.kind === "group") {
+        const found = task.members.filter((member) => supplementRecordOf(shop, task.payload.item_id, member.orderId));
+        // 只有拿不到最新列表、或列表里完全找不到冲突项时才用本地任务补齐；否则只标记真正已登记的成员。
+        if (!latest.ok || !found.length) {
+          task.members.forEach((member) => {
+            if (supplementRecordOf(shop, task.payload.item_id, member.orderId)) return;
+            synthetic.push({
+              shop,
+              item_id: task.payload.item_id,
+              order_id: member.orderId,
+              paid_at: member.paidAt,
+              amount: member.amount,
+              units: member.units,
+              buyers: 0,
+              uv: 0,
+              channel: normalizeSupplementChannel(task.payload.channel || task.inheritedChannel || "none"),
+            });
+          });
+        }
+      } else if (!supplementRecordOf(shop, task.payload.item_id, task.payload.order_id)) {
+        synthetic.push({ ...task.payload, shop });
+      }
+      if (synthetic.length) applySupplementShopRecords(shop, synthetic);
+      reconcileSupplementSelectionsWithRegistered(batch);
+      let partialGroupDuplicate = false;
+      if (task.kind === "group") {
+        const remaining = task.members.filter((member) => !supplementRecordOf(shop, task.payload.item_id, member.orderId));
+        task.members.forEach((member) => {
+          if (supplementRecordOf(shop, task.payload.item_id, member.orderId)) {
+            supplementDraftFor(member.entry, member.itemIndex).selected = false;
+          }
+        });
+        if (!remaining.length) {
+          task.draft.selected = false;
+          task.group.members.forEach((member) => {
+            supplementDraftFor(member.entry, member.itemIndex).selected = false;
+          });
+        } else {
+          // 只保留未登记成员的整组选择，下次确认会按最新登记记录走追加，不会把已登记项当新组。
+          partialGroupDuplicate = true;
+          task.draft.selected = true;
+        }
+      } else {
+        task.draft.selected = false;
+        if (task.entry && task.itemIndex != null) {
+          supplementDraftFor(task.entry, task.itemIndex).selected = false;
+        }
+      }
+      const label = task.kind === "group"
+        ? `${task.payload.action === "append_group" ? "追加合并订单" : "合并订单"} ${task.group.orderIds.join("、")} 商品 ${task.payload.item_id}`
+        : `订单 ${task.payload.order_id} 商品 ${task.payload.item_id}`;
+      const duplicateFailure = `${label}：${message}`;
+      failures.push(duplicateFailure);
+      duplicateFailures.push(duplicateFailure);
+      duplicateLabels.push(label);
+      if (partialGroupDuplicate) partialDuplicateLabels.push(label);
+      else allDuplicateLabels.push(label);
+      const taskOrderId = String(task.orderKey || "").trim();
+      if (taskOrderId) failedOrderIds.add(taskOrderId);
+      if (task.entry && task.itemIndex != null) {
+        // 重复项已合并到汇总错误区，行内不再重复显示同一提示。
+        task.entry.rowErrors = { ...(task.entry.rowErrors || {}), [task.itemIndex]: "" };
+      }
+      return message;
+    };
     for (const task of tasks) {
       const taskOrderId = String(task.orderKey || "").trim();
       if (batchStale() || (task.kind === "group"
@@ -6044,6 +7839,10 @@
             stopped = true;
             break;
           }
+          if (isSupplementDuplicateError(err)) {
+            await handleDuplicateTask(task, err);
+            continue;
+          }
           const message = formatApiError(err, "登记补单失败");
           const actionLabel = task.payload.action === "append_group" ? "追加合并订单" : "合并订单";
           failures.push(`${actionLabel} ${task.group.orderIds.join("、")} 商品 ${task.payload.item_id}：${message}`);
@@ -6079,6 +7878,10 @@
             stopped = true;
             break;
           }
+          if (isSupplementDuplicateError(err)) {
+            await handleDuplicateTask(task, err);
+            continue;
+          }
           const message = formatApiError(err, "登记补单失败");
           failures.push(`订单 ${task.payload.order_id} 商品 ${task.payload.item_id}：${message}`);
           if (recOrderId) failedOrderIds.add(recOrderId);
@@ -6101,14 +7904,37 @@
       const failedOrders = failedOrderIds.size;
       const succeededLabel = `${supplementBuyerCountText(succeededOrders, succeededUnidentified)} / ${succeededOriginal} 个原单 / ${succeededDetailRows} 个商品明细`;
       const failedLabel = `${failedOrders} 笔${failures.length !== failedOrders ? `（${failures.length} 个商品行）` : ""}`;
+      const otherFailures = failures.filter((failure) => !duplicateFailures.includes(failure));
+      const failureParts = [...otherFailures];
+      const priorNotice = String(batch.confirmNotice || "").trim();
+      if (failures.length && (duplicateFailures.length || priorNotice)) {
+        const duplicateParts = [];
+        if (priorNotice) duplicateParts.push(priorNotice.replace(/。$/, ""));
+        if (duplicateFailures.length) {
+          const duplicateIntro = `检测到已登记重复项（${duplicateLabels.length} 笔）`;
+          if (partialDuplicateLabels.length) {
+            const partialText = `${duplicateIntro}：${partialDuplicateLabels.join("；")}；已跳过重复项，未登记项保留勾选，请核对后再提交`;
+            if (allDuplicateLabels.length) {
+              duplicateParts.push(`${partialText}；${allDuplicateLabels.join("；")}；已自动取消勾选并跳过重复提交`);
+            } else {
+              duplicateParts.push(partialText);
+            }
+          } else {
+            duplicateParts.push(`${duplicateIntro}，已自动取消勾选并跳过重复提交：${allDuplicateLabels.join("；")}`);
+          }
+        }
+        failureParts.push(`${duplicateParts.join("；")}（${SUPPLEMENT_DUPLICATE_MESSAGE}）`);
+        batch.confirmNotice = "";
+      }
       batch.confirmError = failures.length
-        ? `已登记 ${succeededLabel}，${failedLabel}失败：${failures.join("；")}`
+        ? `已登记 ${succeededLabel}，${failedLabel}失败：${failureParts.join("；")}`
         : "";
       paintWatchedSupplements(state.supplementsItems || [], state.supplementsWatched || [], effectiveShop);
-      if (succeeded > 0) {
+      // 409 重复项已合并到页内错误区，不再叠加同文案 toast；同时避免窄屏 toast 遮挡底栏。
+      if (succeeded > 0 && !duplicateFailures.length) {
         showToast(`已登记 ${supplementBuyerCountText(succeededOrders, succeededUnidentified)}补单（${succeededOriginal} 个原单 / ${succeededDetailRows} 个商品明细${mergedOriginals ? `，合并 ${mergedOriginals} 个原单` : ""}${appendedOriginals ? `，追加 ${appendedOriginals} 个原单` : ""}）`, "success");
       }
-      if (failures.length) showToast(failures.length ? `部分补单登记失败：${failures[0]}` : "登记补单失败", "error");
+      if (otherFailures.length) showToast(`部分补单登记失败：${otherFailures[0]}`, "error");
     } else if (stopped) {
       showToast("订单号已变更，已停止后续登记", "error");
     }
@@ -6289,7 +8115,7 @@
         <div class="card-header">
           <div>
             <div class="card-title">批量查单</div>
-            <div class="card-sub">每行一个订单号，自动忽略空行和重复单号</div>
+            <div class="card-sub">每行一个订单号，自动忽略空行和重复单号；多单一次提交，每批最多 ${SUPPLEMENT_LOOKUP_BATCH_MAX} 单顺序查询</div>
           </div>
         </div>
         <form id="supplementLookupForm" class="supplement-batch-form" autocomplete="off">
@@ -6299,6 +8125,7 @@
           </div>
           <div class="supplement-batch-actions">
             <button type="submit" class="btn btn-primary supplement-lookup-btn" id="supplementLookupBtn"${lookupDisabled}>查询千牛订单</button>
+            ${supplementShopLoginHtml()}
             <div class="supplement-batch-links">
               <button type="button" class="supplement-link-btn" id="supplementManualOpenBtn">手工登记</button>
               <button type="button" class="supplement-link-btn" id="supplementSnapshotOpenBtn">快照导入</button>
@@ -6309,7 +8136,7 @@
           <span class="supplement-lookup-status" id="supplementLookupStatus" role="status"></span>
           <span class="supplement-form-error" id="supplementLookupError" role="alert"></span>
         </div>
-        <div class="card-sub supplement-lookup-hint">每行一单，支持粘贴多行与回车换行；自动去空行、去首尾空格、去重，保留长数字字符串和前导零；按行顺序只读查询，单号失败不影响其他单号；查询不会自动登记；缺少真实商品 ID 时禁止按标题猜商品 ID。</div>
+        <div class="card-sub supplement-lookup-hint">每行一单，支持粘贴多行与回车换行；自动去空行、去首尾空格、去重，保留长数字字符串和前导零；按输入顺序只读查询，单号失败不影响其他单号；超过 ${SUPPLEMENT_LOOKUP_BATCH_MAX} 单自动分批顺序发送，遇到风控或授权等全局阻断会停止后续批次并提示；查询不会自动登记；缺少真实商品 ID 时禁止按标题猜商品 ID。</div>
       </section>
       <section class="card supplement-results-card" id="supplementResultsCard">
         <div id="supplementLookupPreview" class="supplement-results" aria-live="polite"></div>
@@ -6433,6 +8260,16 @@
     });
     updateSupplementOrderCount(lookupOrderValue);
 
+    const supplementShopLoginNodes = new Set([
+      $("supplementShopLoginBtn"),
+      ...(view?.querySelectorAll?.("[data-supplement-shop-login]") || []),
+    ].filter(Boolean));
+    supplementShopLoginNodes.forEach((btn) => {
+      btn.addEventListener("click", async (ev) => {
+        ev?.preventDefault?.();
+        await runSupplementShopLogin();
+      });
+    });
     const manualOpenBtn = $("supplementManualOpenBtn");
     manualOpenBtn?.addEventListener("click", () => {
       const details = $("supplementManualFallback");
@@ -6466,15 +8303,47 @@
       if (errorEl) errorEl.textContent = "";
       const addBtn = $("supplementAddBtn");
       if (addBtn) addBtn.disabled = true;
+      const manualShop = resolveSupplementShop(effectiveShop);
       try {
-        await addSupplementRecord(record, effectiveShop);
+        // 手工登记提交前也读取最新本店记录，重复商品直接拦截，避免 409 重复提交。
+        const latest = await loadLatestSupplementRecords(manualShop);
+        if (latest.stale) {
+          const message = "店铺已切换，请重新提交";
+          const errNow = $("supplementFormError");
+          if (errNow) errNow.textContent = message;
+          showToast(message, "error");
+          return;
+        }
+        if (supplementRecordOf(manualShop, record.item_id, record.order_id)) {
+          const manualDraft = captureSupplementManualForm();
+          paintWatchedSupplements(state.supplementsItems || [], state.supplementsWatched || [], manualShop);
+          restoreSupplementManualForm(manualDraft);
+          const errNow = $("supplementFormError");
+          if (errNow) errNow.textContent = SUPPLEMENT_DUPLICATE_MESSAGE;
+          return;
+        }
+        await addSupplementRecord(record, manualShop);
         showToast(`已登记补单 ${record.order_id}`, "success");
       } catch (err) {
-        const message = formatApiError(err, "登记补单失败");
-        if (errorEl) errorEl.textContent = message;
-        showToast(message, "error");
+        if (isSupplementDuplicateError(err)) {
+          const manualDraft = captureSupplementManualForm();
+          await loadLatestSupplementRecords(manualShop);
+          if (!supplementRecordOf(manualShop, record.item_id, record.order_id)) {
+            applySupplementShopRecords(manualShop, [{ ...record, shop: manualShop }]);
+          }
+          paintWatchedSupplements(state.supplementsItems || [], state.supplementsWatched || [], manualShop);
+          restoreSupplementManualForm(manualDraft);
+          const errNow = $("supplementFormError");
+          if (errNow) errNow.textContent = SUPPLEMENT_DUPLICATE_MESSAGE;
+        } else {
+          const message = formatApiError(err, "登记补单失败");
+          const errNow = $("supplementFormError");
+          if (errNow) errNow.textContent = message;
+          showToast(message, "error");
+        }
       } finally {
-        if (addBtn) addBtn.disabled = !canWrite;
+        const addBtnNow = $("supplementAddBtn");
+        if (addBtnNow) addBtnNow.disabled = !canWrite;
       }
     });
     view?.querySelectorAll("[data-supplement-channel-option]").forEach((btn) => {
@@ -6562,12 +8431,14 @@
       ev?.stopPropagation?.();
       closeSupplementImageDialog();
     });
+    paintSupplementShopBrowserSection();
     paintSupplementLookup();
     paintSupplementBookmarklet();
   }
 
   async function renderWatchedSupplements() {
     const guard = captureTabRenderGuard();
+    shopBrowserState.supplementActive = true;
     stopSupplementLookupTasks();
     state.supplementsLookupSeq = Number(state.supplementsLookupSeq || 0) + 1;
     state.supplementsLookupInput = "";
@@ -6578,6 +8449,7 @@
     const seq = state.supplementsLookupSeq;
     state.supplementsBatch = createSupplementBatch("", { seq });
     state.supplementsLookup = createSupplementLookupEntry("", "", { seq, status: "idle" });
+    const browserStatusPromise = loadSupplementShopBrowserStatus();
     const knownShop = String(state.shop || "").trim();
     let watchData;
     let data;
@@ -6599,6 +8471,8 @@
     const watched = Array.isArray(watchData?.items) ? watchData.items : [];
     const candidates = Array.isArray(watchData?.candidates) ? watchData.candidates : [];
     const items = Array.isArray(data?.items) ? data.items : [];
+    await browserStatusPromise;
+    if (!guard.isCurrent()) return;
     state.supplementsShop = effectiveShop;
     state.supplementsItems = items;
     state.supplementsWatched = watched;
@@ -10048,6 +11922,9 @@
     feedback: "",
     feedbackTone: "",
     cftAutoLoginPending: false,
+    cftAutoLoginPurpose: "",
+    // 补单页也会复用 role=shop 的登录流程；非受管环境保持降级，不启用买家端。
+    supplementActive: false,
   };
 
   // 后端 /api/browser/status 非阻塞探测在冷启动时会先返回 pending:true、supported:null。
@@ -10058,7 +11935,15 @@
   let browserStatusPollSeq = 0;
   let browserStatusPollAttempts = 0;
 
+  function browserPendingContextActive() {
+    return state.tab === "auth" || Boolean(shopBrowserState.supplementActive);
+  }
+
   function browserPendingRoles() {
+    if (shopBrowserState.supplementActive) {
+      return shopBrowserState.isLocal && shopBrowserState.loaded && shopBrowserState.pending === true
+        ? ["shop"] : [];
+    }
     if (state.tab !== "auth") return [];
     const roles = [];
     if (competitorBuyerState.isLocal && competitorBuyerState.buyerBrowser?.pending === true) roles.push("buyer");
@@ -10102,18 +11987,18 @@
     }
     if (shopSettled) {
       if (shopBrowserCft()?.installing) startShopBrowserCftPolling();
-      paintShopBrowserSection();
+      paintShopBrowserUi();
     }
   }
 
   function restartBrowserStatusPendingPolling() {
     stopBrowserStatusPendingPolling();
-    if (state.tab !== "auth" || !browserPendingRoles().length) return;
+    if (!browserPendingContextActive() || !browserPendingRoles().length) return;
     const seq = browserStatusPollSeq;
     const tick = async () => {
       browserStatusPollTimer = null;
       if (seq !== browserStatusPollSeq) return;
-      if (state.tab !== "auth") {
+      if (!browserPendingContextActive()) {
         stopBrowserStatusPendingPolling();
         return;
       }
@@ -10125,7 +12010,7 @@
       browserStatusPollAttempts += 1;
       const results = await fetchPendingBrowserStatuses(roles);
       if (seq !== browserStatusPollSeq) return;
-      if (state.tab !== "auth") {
+      if (!browserPendingContextActive()) {
         stopBrowserStatusPendingPolling();
         return;
       }
@@ -10325,6 +12210,137 @@
     bindShopBrowserSection(mount);
   }
 
+  function supplementShopLoginButtonDisabled() {
+    return Boolean(shopBrowserState.busy || shopBrowserCft()?.installing);
+  }
+
+  function supplementShopLoginHintText() {
+    const st = shopBrowserState;
+    const cft = shopBrowserCft();
+    if (cft?.installing) {
+      return "";
+    }
+    if (!st.loaded) {
+      return "点击「打开店铺登录窗」复用本机店铺浏览器登录流程；非受管环境不会影响补单查询与草稿。";
+    }
+    if (st.pending === true) return "正在检测本机店铺浏览器能力，完成后会自动刷新。";
+    if (!st.supported) return "当前环境未启用内置店铺浏览器，请在已登录千牛的浏览器中操作后重试。";
+    if (!cft) return "当前环境未提供内置浏览器组件，请在已登录千牛的浏览器中操作后重试。";
+    if (cft.installed !== true) return "点击后会先自动准备内置浏览器，完成后自动打开店铺登录窗。";
+    const shop = resolveSupplementShop();
+    return shop
+      ? `登录店铺「${shop}」后回到本页重新查询；不会自动登记，也不会清空已输入订单号与批量结果草稿。`
+      : "登录对应店铺后回到本页重新查询；不会自动登记，也不会清空已输入订单号与批量结果草稿。";
+  }
+
+  function supplementShopFeedbackView() {
+    const st = shopBrowserState;
+    const cft = shopBrowserCft();
+    if (cft?.installing) {
+      const percent = competitorBuyerCftPercent(cft);
+      return {
+        feedback: `正在准备内置浏览器 ${percent}%，完成后将自动打开店铺登录窗。`,
+        tone: "info",
+      };
+    }
+    return {
+      feedback: String(st.feedback || "").trim(),
+      tone: String(st.feedbackTone || "").trim(),
+    };
+  }
+
+  function supplementShopLoginHtml() {
+    const hintText = supplementShopLoginHintText();
+    const { feedback, tone } = supplementShopFeedbackView();
+    const disabled = supplementShopLoginButtonDisabled();
+    return `<div class="supplement-shop-login-box" data-supplement-shop-login-box>
+      <button type="button" class="btn supplement-shop-login-btn" id="supplementShopLoginBtn" data-supplement-shop-login="1"${disabled ? " disabled" : ""}>打开店铺登录窗</button>
+      <div class="supplement-shop-login-hint" id="supplementShopLoginHint" data-supplement-shop-hint${hintText ? "" : " hidden"}>${esc(hintText)}</div>
+      <div class="supplement-shop-login-feedback${tone ? ` is-${esc(tone)}` : ""}" id="supplementShopLoginFeedback" role="${tone === "error" ? "alert" : "status"}" data-supplement-shop-feedback${feedback ? "" : " hidden"}>${esc(feedback)}</div>
+    </div>`;
+  }
+
+  function paintSupplementShopBrowserSection() {
+    if (!shopBrowserState.supplementActive) return;
+    const disabled = supplementShopLoginButtonDisabled();
+    const hintText = supplementShopLoginHintText();
+    const { feedback, tone } = supplementShopFeedbackView();
+    const view = $("viewRoot");
+    const collect = (selector, id) => {
+      const nodes = [];
+      const byId = id ? $(id) : null;
+      if (byId) nodes.push(byId);
+      const parsed = view && typeof view.querySelectorAll === "function"
+        ? Array.from(view.querySelectorAll(selector) || []) : [];
+      parsed.forEach((node) => { if (!nodes.includes(node)) nodes.push(node); });
+      return nodes;
+    };
+    collect("[data-supplement-shop-login]", "supplementShopLoginBtn").forEach((btn) => {
+      btn.disabled = disabled;
+    });
+    collect("[data-supplement-shop-hint]", "supplementShopLoginHint").forEach((el) => {
+      el.textContent = hintText;
+      el.hidden = !hintText;
+      if (hintText) el.removeAttribute?.("hidden");
+      else el.setAttribute?.("hidden", "");
+    });
+    collect("[data-supplement-shop-feedback]", "supplementShopLoginFeedback").forEach((el) => {
+      el.textContent = feedback;
+      el.hidden = !feedback;
+      if (feedback) el.removeAttribute?.("hidden");
+      else el.setAttribute?.("hidden", "");
+      el.setAttribute?.("role", tone === "error" ? "alert" : "status");
+      if (el.dataset) el.dataset.supplementTone = tone;
+      const toneClasses = ["is-error", "is-success", "is-info"];
+      if (el.classList && typeof el.classList.remove === "function" && typeof el.classList.add === "function") {
+        toneClasses.forEach((cls) => el.classList.remove(cls));
+        el.classList.add("supplement-shop-login-feedback");
+        if (tone) el.classList.add(`is-${tone}`);
+      } else {
+        el.setAttribute?.("class", `supplement-shop-login-feedback${tone ? ` is-${tone}` : ""}`);
+      }
+    });
+  }
+
+  function paintShopBrowserUi() {
+    paintShopBrowserSection();
+    paintSupplementShopBrowserSection();
+  }
+
+  async function loadSupplementShopBrowserStatus() {
+    shopBrowserState.supplementActive = true;
+    shopBrowserState.isLocal = true;
+    try {
+      const status = await api("/api/browser/status", { role: "shop" }, { cache: false });
+      if (status && typeof status === "object" && !Array.isArray(status) && Object.keys(status).length) {
+        applyShopBrowserData(status);
+        if (shopBrowserState.pending === true) restartBrowserStatusPendingPolling();
+      }
+    } catch {
+      // 非受管环境或旧后端没有该接口时保持降级提示，不阻断补单查询、输入与草稿。
+    }
+    return shopBrowserState;
+  }
+
+  async function runSupplementShopLogin() {
+    shopBrowserState.supplementActive = true;
+    if (shopBrowserState.busy) return;
+    if (!shopBrowserState.loaded || shopBrowserState.pending === true) {
+      await loadSupplementShopBrowserStatus();
+      paintSupplementShopBrowserSection();
+      if (shopBrowserState.pending === true) return;
+    }
+    shopBrowserState.isLocal = true;
+    const cft = shopBrowserCft();
+    if (!shopBrowserState.loaded || !shopBrowserState.supported || !cft) {
+      shopBrowserState.feedback = "当前环境未启用内置店铺浏览器，请在已登录千牛的浏览器中完成店铺登录后重试";
+      shopBrowserState.feedbackTone = "error";
+      paintSupplementShopBrowserSection();
+      return;
+    }
+    await runShopBrowserAction("login", { purpose: "supplement" });
+  }
+
   function shopBrowserErrorText(err, fallback = "店铺无感后台浏览器操作失败，请稍后重试") {
     const code = String(err?.code || "").trim().toLowerCase();
     if (code && Object.hasOwn(COMPETITOR_BUYER_ERRORS, code)) return COMPETITOR_BUYER_ERRORS[code];
@@ -10333,14 +12349,19 @@
     return fallback;
   }
 
+  function shopBrowserPollingActive() {
+    return Boolean(shopBrowserState.isLocal)
+      && (state.tab === "auth" || Boolean(shopBrowserState.supplementActive));
+  }
+
   function startShopBrowserCftPolling() {
     if (shopBrowserCftPollTimer !== null) return;
-    if (state.tab !== "auth" || !shopBrowserState.isLocal) return;
+    if (!shopBrowserPollingActive()) return;
     const seq = ++shopBrowserCftPollSeq;
     const pollOnce = async () => {
       shopBrowserCftPollTimer = null;
       if (seq !== shopBrowserCftPollSeq) return;
-      if (state.tab !== "auth" || !shopBrowserState.isLocal) return;
+      if (!shopBrowserPollingActive()) return;
       let status = null;
       try {
         status = await api("/api/browser/status", { role: "shop" });
@@ -10348,7 +12369,7 @@
         status = null;
       }
       if (seq !== shopBrowserCftPollSeq) return;
-      if (state.tab !== "auth" || !shopBrowserState.isLocal) return;
+      if (!shopBrowserPollingActive()) return;
       if (status && typeof status === "object" && !Array.isArray(status) && Object.keys(status).length) {
         applyShopBrowserData(status);
       }
@@ -10356,45 +12377,54 @@
       if (!cft) {
         stopShopBrowserCftPolling();
         shopBrowserState.cftAutoLoginPending = false;
-        paintShopBrowserSection();
+        shopBrowserState.cftAutoLoginPurpose = "";
+        paintShopBrowserUi();
         return;
       }
       if (cft.installed === true && cft.installing !== true) {
         stopShopBrowserCftPolling();
         const autoLogin = shopBrowserState.cftAutoLoginPending;
+        const autoLoginPurpose = shopBrowserState.cftAutoLoginPurpose || "";
         shopBrowserState.cftAutoLoginPending = false;
-        paintShopBrowserSection();
-        if (autoLogin) await runShopBrowserAction("login");
+        shopBrowserState.cftAutoLoginPurpose = "";
+        paintShopBrowserUi();
+        if (autoLogin) {
+          await runShopBrowserAction("login", autoLoginPurpose ? { purpose: autoLoginPurpose } : {});
+        }
         return;
       }
       if (cft.installing !== true) {
         stopShopBrowserCftPolling();
         shopBrowserState.cftAutoLoginPending = false;
+        shopBrowserState.cftAutoLoginPurpose = "";
         if (cft.error) {
           shopBrowserState.feedback = `内置浏览器自动准备失败：${cft.error}`;
           shopBrowserState.feedbackTone = "error";
         }
-        paintShopBrowserSection();
+        paintShopBrowserUi();
         return;
       }
-      paintShopBrowserSection();
+      paintShopBrowserUi();
       shopBrowserCftPollTimer = setTimeout(pollOnce, SHOP_CFT_POLL_MS);
     };
     shopBrowserCftPollTimer = setTimeout(pollOnce, SHOP_CFT_POLL_MS);
   }
 
-  async function startShopBrowserCftInstall() {
+  async function startShopBrowserCftInstall(options = {}) {
     const st = shopBrowserState;
     if (st.busy) return;
+    const purpose = String(options?.purpose || "").trim();
     st.busy = true;
     st.feedback = "";
     st.feedbackTone = "";
     st.cftAutoLoginPending = true;
-    paintShopBrowserSection();
+    st.cftAutoLoginPurpose = purpose;
+    paintShopBrowserUi();
     let continueLogin = false;
     const failCft = (message) => {
       const text = String(message || "未知错误");
       st.cftAutoLoginPending = false;
+      st.cftAutoLoginPurpose = "";
       stopShopBrowserCftPolling();
       const cft = shopBrowserCft();
       if (cft && cft.installed !== true) {
@@ -10459,16 +12489,18 @@
     }
     if (continueLogin) {
       st.cftAutoLoginPending = false;
-      await runShopBrowserAction("login");
+      st.cftAutoLoginPurpose = "";
+      await runShopBrowserAction("login", purpose ? { purpose } : {});
       return;
     }
-    paintShopBrowserSection();
+    paintShopBrowserUi();
   }
 
-  async function runShopBrowserAction(action) {
+  async function runShopBrowserAction(action, options = {}) {
     const st = shopBrowserState;
     if (!st.isLocal || !st.supported || st.busy) return;
     const key = String(action || "").trim();
+    const purpose = String(options?.purpose || "").trim();
     if (key === "open_web_chrome") {
       const host = (typeof window !== "undefined" && window.location && window.location.hostname) || "127.0.0.1";
       const webUrl = `https://${host}:4321/`;
@@ -10477,19 +12509,20 @@
       }
       st.feedback = `已打开网页版 Chrome（${webUrl}）。若打不开，请先在 NAS 运行 docker compose --profile vnc up -d miao-chromium；登录店铺号后回到本页点击「同步登录态并启用无感」。`;
       st.feedbackTone = "info";
-      paintShopBrowserSection();
+      paintShopBrowserUi();
       return;
     }
     if (key === "login") {
       const cft = shopBrowserCft();
       if (cft?.installing) {
         st.cftAutoLoginPending = true;
+        st.cftAutoLoginPurpose = purpose;
         startShopBrowserCftPolling();
-        paintShopBrowserSection();
+        paintShopBrowserUi();
         return;
       }
       if (!cft || cft.installed !== true) {
-        await startShopBrowserCftInstall();
+        await startShopBrowserCftInstall(purpose ? { purpose } : {});
         return;
       }
     }
@@ -10497,11 +12530,11 @@
     st.busy = true;
     st.feedback = "";
     st.feedbackTone = "";
-    paintShopBrowserSection();
+    paintShopBrowserUi();
     try {
       const payload = key === "hide"
         ? { role: "shop", action: "hide", enable: true, idle_release: true }
-        : { role: "shop", action: "login" };
+        : { role: "shop", action: "login", ...(purpose ? { purpose } : {}) };
       const res = await postJson("/api/browser/action", payload);
       if (res && res.ok === false) {
         const err = new Error(String(res.message || res.error || ""));
@@ -10531,7 +12564,7 @@
       st.feedbackTone = "error";
     } finally {
       st.busy = false;
-      paintShopBrowserSection();
+      paintShopBrowserUi();
     }
   }
 
@@ -10550,6 +12583,7 @@
     const isLocal = local === platform;
     competitorBuyerState.isLocal = isLocal;
     shopBrowserState.isLocal = isLocal;
+    shopBrowserState.supplementActive = false;
     if (!isLocal) {
       stopCompetitorBuyerCftPolling();
       stopShopBrowserCftPolling();
@@ -20283,10 +22317,13 @@
       resetReviewProductContextOnLeave();
     }
     if (state.tab !== "watched_supplements") stopSupplementLookupTasks();
+    if (state.tab !== "watched_supplements") shopBrowserState.supplementActive = false;
     if (state.tab !== "auth") {
       stopCompetitorBuyerCftPolling();
-      stopShopBrowserCftPolling();
-      stopBrowserStatusPendingPolling();
+      if (state.tab !== "watched_supplements") {
+        stopShopBrowserCftPolling();
+        stopBrowserStatusPendingPolling();
+      }
     }
     if (state.tab !== "competitors") globalThis.MiaoCompetitors?.leave?.();
 

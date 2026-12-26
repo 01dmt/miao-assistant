@@ -10,9 +10,15 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
+from miao import autofill_recovery
+from miao import browser
+from miao.collection_lock import CollectionBusy
+from miao import db, schema
+from miao import qianniu_managed_session as qms
 from miao import qianniu_orders as qo
 from miao import qianniu_page_import as qpi
 from miao import supplements as sp
@@ -201,8 +207,8 @@ class FakeSession:
         self.calls = []
         self.closed = False
 
-    def post(self, url, data=None, headers=None, timeout=None):
-        self.calls.append(("POST", url, data, headers, timeout))
+    def post(self, url, data=None, headers=None, timeout=None, allow_redirects=True):
+        self.calls.append(("POST", url, data, headers, timeout, allow_redirects))
         if self.post_error:
             raise self.post_error
         if self.list_response is not None:
@@ -237,7 +243,8 @@ class LiveLookupTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.db_path = Path(tmp.name) / "miao.sqlite3"
-        self.db_path.write_bytes(b"not-a-real-db")
+        with db.write_connection(self.db_path) as conn:
+            schema.ensure_miao_schema(conn)
         self._env = patch.dict(os.environ, {}, clear=False)
         self._env.start()
         self.addCleanup(self._env.stop)
@@ -826,6 +833,254 @@ class LiveLookupTests(unittest.TestCase):
         self.assertIn("验证", message)
         self.assertNotIn("隐私买家", message)
         self.assertNotIn("secret-token", message)
+
+    def test_need_auth_with_empty_orders_is_unavailable_not_not_found(self):
+        cases = [
+            {"error": "", "extra": {"needAuth": True, "durexURI": "https://secret.example/token=abc"}, "mainOrders": []},
+            {"error": "", "extra": {"needAuth": "true"}, "mainOrders": []},
+            {"error": "", "needAuth": True, "mainOrders": []},
+            {"error": "", "data": {"extra": {"needAuth": True}, "mainOrders": []}},
+            {"error": "", "extra": {"needAuth": True}},
+        ]
+        for payload in cases:
+            with self.subTest(payload=payload):
+                session = FakeSession(list_payloads=[payload])
+                with patch.object(qo, "_open_session", return_value=session):
+                    with self.assertRaises(qo.LookupUnavailable) as ctx:
+                        qo.lookup_order(self.db_path, SHOP, ORDER)
+                self.assertNotIsInstance(ctx.exception, qo.OrderNotFound)
+                message = str(ctx.exception)
+                self.assertIn("千牛订单查询需要重新授权", message)
+                self.assertNotIn("secret.example", message)
+                self.assertNotIn("token=abc", message)
+                post_calls = [call for call in session.calls if call[0] == "POST"]
+                self.assertEqual(len(post_calls), 1)
+
+    def test_need_auth_false_still_returns_not_found_and_matching_order_still_succeeds(self):
+        session = FakeSession(list_payloads=[
+            {"error": "", "extra": {"needAuth": False}, "mainOrders": []},
+            {"error": "", "extra": {"needAuth": "false"}, "mainOrders": []},
+        ])
+        with patch.object(qo, "_open_session", return_value=session):
+            with self.assertRaises(qo.OrderNotFound):
+                qo.lookup_order(self.db_path, SHOP, ORDER)
+        post_calls = [call for call in session.calls if call[0] == "POST"]
+        self.assertEqual(len(post_calls), 2)
+
+        session_with_match = FakeSession(
+            list_payloads=[{"error": "", "extra": {"needAuth": False}, "mainOrders": [order_payload()]}],
+        )
+        with patch.object(qo, "_open_session", return_value=session_with_match):
+            result = qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertEqual(len(result["items"]), 1)
+
+    def test_extra_need_auth_with_exact_list_match_continues_to_authorized_detail(self):
+        order = order_payload()
+        detail = detail_payload()
+        session = FakeSession(
+            list_payloads=[{
+                "error": "",
+                "extra": {"needAuth": True, "durexURI": "https://secret.example/token=abc"},
+                "mainOrders": [order],
+            }],
+            detail=detail,
+        )
+        with patch.object(qo, "_open_session", return_value=session), \
+                patch.object(qo, "_lookup_export",
+                             side_effect=AssertionError("详情已确认时不应回退旧导出")):
+            result = qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertEqual(result["shop"], SHOP)
+        self.assertEqual(result["order_id"], ORDER)
+        self.assertEqual(len(result["items"]), 1)
+        self.assertEqual(result["items"][0]["item_id"], ITEM)
+        detail_calls = [
+            call for call in session.calls
+            if call[0] == "GET" and call[1].startswith(qo.ORDER_DETAIL_URL)
+        ]
+        self.assertEqual(len(detail_calls), 1)
+        self.assertNotIn("secret.example", json.dumps(result, ensure_ascii=False))
+
+    def test_non_extra_need_auth_still_blocks_even_with_matching_order(self):
+        payloads = (
+            {"error": "", "needAuth": True, "mainOrders": [order_payload()]},
+            {"error": "", "data": {"needAuth": True}, "mainOrders": [order_payload()]},
+            {"error": "", "data": {"extra": {"needAuth": True}}, "mainOrders": [order_payload()]},
+            {"error": "", "needAuth": True, "extra": {"needAuth": True}, "mainOrders": [order_payload()]},
+        )
+        for payload in payloads:
+            with self.subTest(payload=payload):
+                session = FakeSession(list_payloads=[payload])
+                with patch.object(qo, "_open_session", return_value=session), \
+                        patch.object(qo, "_lookup_export",
+                                     side_effect=AssertionError("非 extra 标记不应回退旧导出")):
+                    with self.assertRaises(qo.LookupUnavailable) as ctx:
+                        qo.lookup_order(self.db_path, SHOP, ORDER)
+                self.assertIn("千牛订单查询需要重新授权", str(ctx.exception))
+
+    def test_extra_need_auth_exact_match_requires_independent_detail_confirmation(self):
+        list_with_extra = {
+            "error": "",
+            "extra": {"needAuth": True},
+            "mainOrders": [order_payload()],
+        }
+        cases = (
+            ("detail_need_auth", {"extra": {"needAuth": True}}, "千牛订单查询需要重新授权"),
+            ("missing_main_order", {"extra": {}}, "详情返回异常"),
+            ("missing_seller", detail_payload(), "缺少店铺信息"),
+            ("missing_order_id", detail_payload(), "缺少订单号"),
+        )
+        for name, detail, expected in cases:
+            with self.subTest(case=name):
+                if name == "missing_seller":
+                    detail["mainOrder"].pop("seller", None)
+                elif name == "missing_order_id":
+                    detail["mainOrder"]["orderInfo"]["lines"][0]["content"] = [
+                        {"type": "namevalue", "value": {"name": "成交时间:", "value": CREATE_TIME}},
+                    ]
+                session = FakeSession(list_payloads=[list_with_extra], detail=detail)
+                with patch.object(qo, "_open_session", return_value=session), \
+                        patch.object(qo, "_lookup_export",
+                                     side_effect=AssertionError("详情不全不应回退旧导出")):
+                    with self.assertRaises(qo.LookupUnavailable) as ctx:
+                        qo.lookup_order(self.db_path, SHOP, ORDER)
+                self.assertIn(expected, str(ctx.exception))
+
+    def test_extra_need_auth_exact_match_rejects_shop_or_order_identity_mismatch(self):
+        list_with_extra = {
+            "error": "",
+            "extra": {"needAuth": True},
+            "mainOrders": [order_payload()],
+        }
+        cases = (
+            ("shop", detail_payload(seller=OTHER_SHOP)),
+            ("order", detail_payload()),
+        )
+        for name, detail in cases:
+            with self.subTest(case=name):
+                if name == "order":
+                    detail["mainOrder"]["orderInfo"]["lines"][0]["content"][0]["value"]["value"] = ORDER_OLD
+                session = FakeSession(list_payloads=[list_with_extra], detail=detail)
+                with patch.object(qo, "_open_session", return_value=session), \
+                        patch.object(qo, "_lookup_export",
+                                     side_effect=AssertionError("身份冲突不应回退旧导出")):
+                    with self.assertRaises(qo.OrderIdentityError):
+                        qo.lookup_order(self.db_path, SHOP, ORDER)
+
+    def test_extra_need_auth_detail_must_independently_confirm_payment(self):
+        list_order = order_payload()
+        # 即使列表带付款时间，也不能代替详情确认；详情未付款时不返回商品行。
+        list_order["payInfo"]["payTime"] = "2026-12-17 09:42:51"
+        list_with_extra = {
+            "error": "",
+            "extra": {"needAuth": True},
+            "mainOrders": [list_order],
+        }
+        detail = detail_payload(paid_time=None)
+        detail["orderBar"]["nodes"] = [{"date": CREATE_TIME, "text": "买家下单"}]
+        session = FakeSession(list_payloads=[list_with_extra], detail=detail)
+        with patch.object(qo, "_open_session", return_value=session), \
+                patch.object(qo, "_lookup_export",
+                             side_effect=AssertionError("详情未确认付款不应回退旧导出")):
+            result = qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertEqual(result["items"], [])
+
+    def test_extra_need_auth_without_exact_match_never_falls_back_to_export(self):
+        payloads = (
+            {"error": "", "extra": {"needAuth": True}, "mainOrders": []},
+            {"error": "", "extra": {"needAuth": True}, "mainOrders": [order_payload(order_id=ORDER_OLD, trade_id=ORDER_OLD)]},
+            {"error": "", "extra": {"needAuth": True}},
+        )
+        for payload in payloads:
+            with self.subTest(payload=payload):
+                session = FakeSession(list_payloads=[payload])
+                with patch.object(qo, "_open_session", return_value=session), \
+                        patch.object(qo, "_lookup_export",
+                                     side_effect=AssertionError("空列表/无关单不应回退旧导出")):
+                    with self.assertRaises(qo.LookupUnavailable) as ctx:
+                        qo.lookup_order(self.db_path, SHOP, ORDER)
+                self.assertIn("千牛订单查询需要重新授权", str(ctx.exception))
+
+    def test_extra_need_auth_with_slider_or_abnormal_status_never_auto_relogin(self):
+        # 非受管模式也应优先识别安全验证/异常状态，不进入详情或导出。
+        cases = (
+            FakeResponse(
+                status=200,
+                json_data={
+                    "error": "",
+                    "extra": {"needAuth": True, "message": "请拖动滑块完成安全验证"},
+                    "mainOrders": [order_payload()],
+                },
+                url=qo.ORDER_LIST_URL,
+            ),
+            FakeResponse(
+                status=403,
+                json_data={"extra": {"needAuth": True}, "mainOrders": [order_payload()]},
+                url=qo.ORDER_LIST_URL,
+            ),
+            FakeResponse(
+                status=503,
+                json_data={"extra": {"needAuth": True}, "mainOrders": [order_payload()]},
+                url=qo.ORDER_LIST_URL,
+            ),
+        )
+        for response in cases:
+            with self.subTest(status=response.status_code):
+                session = FakeSession(list_response=response)
+                with patch.object(qo, "_open_session", return_value=session), \
+                        patch.object(qo, "_lookup_export",
+                                     side_effect=AssertionError("安全验证/异常状态不应回退旧导出")):
+                    with self.assertRaises(qo.LookupUnavailable):
+                        qo.lookup_order(self.db_path, SHOP, ORDER)
+
+    def test_risk_marker_in_url_or_location_never_falls_back_to_export(self):
+        cases = (
+            FakeResponse(
+                status=200,
+                text="",
+                url="https://login.taobao.com/punish?token=secret",
+            ),
+            FakeResponse(
+                status=200,
+                text="",
+                headers={"Location": "https://trade.taobao.com/punish?token=secret"},
+                url=qo.ORDER_LIST_URL,
+            ),
+            FakeResponse(
+                status=302,
+                text="",
+                headers={"Location": "https://login.taobao.com/punish?token=secret"},
+                url=qo.ORDER_LIST_URL,
+            ),
+            FakeResponse(
+                status=200,
+                json_data={
+                    "error": "",
+                    "extra": {"needAuth": True},
+                    "mainOrders": [order_payload()],
+                },
+                url="https://trade.taobao.com/punish?token=secret",
+            ),
+        )
+        for response in cases:
+            with self.subTest(status=response.status_code, url=response.url):
+                session = FakeSession(list_response=response)
+                with patch.object(qo, "_open_session", return_value=session), \
+                        patch.object(qo, "_lookup_export",
+                                     side_effect=AssertionError("URL/Location 风控不应回退旧导出")):
+                    with self.assertRaises(qo.LookupUnavailable) as ctx:
+                        qo.lookup_order(self.db_path, SHOP, ORDER)
+                message = str(ctx.exception)
+                self.assertIn("验证", message)
+                self.assertNotIn("secret", message)
+
+    def test_detail_need_auth_without_main_order_reports_reauth(self):
+        session = FakeSession(
+            detail={"extra": {"needAuth": True}},
+        )
+        with patch.object(qo, "_open_session", return_value=session):
+            with self.assertRaises(qo.LookupUnavailable) as ctx:
+                qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertIn("千牛订单查询需要重新授权", str(ctx.exception))
 
     def test_provider_error_text_is_not_echoed(self):
         session = FakeSession(
@@ -1477,7 +1732,8 @@ class PageImportTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.tmp_path = Path(tmp.name)
         self.db_path = self.tmp_path / "miao.sqlite3"
-        self.db_path.write_bytes(b"not-a-real-db")
+        with db.write_connection(self.db_path) as conn:
+            schema.ensure_miao_schema(conn)
         self._env = patch.dict(os.environ, {}, clear=False)
         self._env.start()
         self.addCleanup(self._env.stop)
@@ -2284,6 +2540,1769 @@ async function run(cfg) {
   process.stdout.write(JSON.stringify(out));
 })().catch(err => { console.error(err); process.exit(1); });
 """
+
+
+class _CookieSink:
+    def __init__(self):
+        self.set_calls = []
+
+    def set(self, name, value, domain=None):
+        self.set_calls.append((name, value, domain))
+
+
+class _CookieSession(FakeSession):
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.cookies = _CookieSink()
+
+
+class _FakeShopManager:
+    def __init__(
+        self,
+        *,
+        wake=None,
+        generation=((4321,), 9222),
+        ensure_error=None,
+        effective_binding="a1b2c3d4",
+        attempt_result=None,
+        attempt_error=None,
+        attempt_hook=None,
+    ):
+        self.wake = wake if wake is not None else {"managed": True, "ready": True}
+        self.generation = generation
+        self.ensure_error = ensure_error
+        self.effective_binding = effective_binding
+        self.attempt_result = attempt_result
+        self.attempt_error = attempt_error
+        self.attempt_hook = attempt_hook
+        self.attempt_calls = []
+        self.ensure_calls = []
+        self.mark_calls = 0
+
+    def ensure_ready_for_collection(self, db_path):
+        self.ensure_calls.append(Path(db_path))
+        if self.ensure_error is not None:
+            raise self.ensure_error
+        return dict(self.wake) if isinstance(self.wake, dict) else self.wake
+
+    def session_generation(self, db_path):
+        return self.generation
+
+    def _load_persisted_state(self, profile_dir):
+        if not isinstance(self.generation, (tuple, list)) or not self.generation:
+            return {}
+        pids = self.generation[0] or ()
+        port = self.generation[1] if len(self.generation) > 1 else 0
+        pid = 0
+        for candidate in pids:
+            if isinstance(candidate, bool):
+                continue
+            try:
+                value = int(candidate)
+            except (TypeError, ValueError):
+                continue
+            if value > 0:
+                pid = value
+                break
+        if pid and isinstance(port, int) and not isinstance(port, bool):
+            return {"pid": pid, "debug_port": port}
+        return {}
+
+    def is_running(self, db_path):
+        pids = self.generation[0] if isinstance(self.generation, (tuple, list)) and self.generation else ()
+        return bool(pids)
+
+    def get_effective_binding(self, db_path):
+        return self.effective_binding
+
+    def mark_activity(self):
+        self.mark_calls += 1
+
+    def attempt_autofill_relogin(self, db_path, *, save_vault=True):
+        self.attempt_calls.append((Path(db_path), bool(save_vault)))
+        if self.attempt_hook is not None:
+            self.attempt_hook()
+        if self.attempt_error is not None:
+            raise self.attempt_error
+        if self.attempt_result is None:
+            return {"ok": True, "reason": "recovered"}
+        if callable(self.attempt_result):
+            return self.attempt_result()
+        return dict(self.attempt_result)
+
+
+class _LegacyShopManager:
+    """Fake manager without session_generation, to test profile-port fallback."""
+
+    def __init__(self):
+        self.mark_calls = 0
+        self.ensure_calls = []
+
+    def ensure_ready_for_collection(self, db_path):
+        self.ensure_calls.append(Path(db_path))
+        return {"managed": True, "ready": True}
+
+    def is_running(self, db_path):
+        return True
+
+    def get_effective_binding(self, db_path):
+        return "a1b2c3d4"
+
+    def mark_activity(self):
+        self.mark_calls += 1
+
+
+class _FakeCdpClient:
+    instances = []
+    result = {"cookies": []}
+
+    def __init__(self, ws_url, *, timeout=10.0):
+        self.ws_url = ws_url
+        self.timeout = timeout
+        self.calls = []
+        self.__class__.instances.append(self)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def send(self, method, params=None, *, timeout=10.0):
+        self.calls.append((method, params, timeout))
+        return copy.deepcopy(self.__class__.result)
+
+
+class ManagedShopBrowserTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.db_path = self.root / "miao.sqlite3"
+        with db.write_connection(self.db_path) as conn:
+            schema.ensure_miao_schema(conn)
+        self._env = patch.dict(os.environ, {}, clear=False)
+        self._env.start()
+        self.addCleanup(self._env.stop)
+        for key in (
+            "MIAO_QIANNIU_ORDER_EXPORT",
+            "MIAO_QIANNIU_EXPORT_FILE",
+            "MIAO_QIANNIU_EXPORT_DIR",
+        ):
+            os.environ.pop(key, None)
+        _FakeCdpClient.instances = []
+        _FakeCdpClient.result = {"cookies": []}
+        detect = patch.object(
+            browser, "detect_profile_instance_id", return_value="a1b2c3d4"
+        )
+        detect.start()
+        self.addCleanup(detect.stop)
+
+    def _write_config(self, key, *, enabled=True, platform=None, bind_instance=""):
+        payload = {
+            "enabled": bool(enabled),
+            "platform": platform if platform is not None else browser._platform_name(),
+            "bind_instance": bind_instance,
+        }
+        with db.write_connection(self.db_path) as conn:
+            conn.execute(
+                "INSERT INTO miao_settings(key, value_json, updated_at) VALUES(?, ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at",
+                (key, json.dumps(payload, ensure_ascii=False), "2026-12-26T00:00:00+08:00"),
+            )
+
+    def _write_raw_config(self, key, raw):
+        with db.write_connection(self.db_path) as conn:
+            conn.execute("PRAGMA ignore_check_constraints = ON")
+            conn.execute(
+                "INSERT INTO miao_settings(key, value_json, updated_at) VALUES(?, ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at",
+                (key, raw, "2026-12-26T00:00:00+08:00"),
+            )
+
+    def _enable_shop_config(self, *, bind_instance="a1b2c3d4"):
+        self._write_config(
+            "managed_browser_config", enabled=True, bind_instance=bind_instance
+        )
+
+    def _valid_cdp_cookies(self):
+        return [
+            {"domain": ".taobao.com", "name": "unb", "value": "secret-unb", "path": "/"},
+            {"domain": ".taobao.com", "name": "cookie2", "value": "secret-cookie2", "path": "/"},
+            {"domain": ".tmall.com", "name": "_tb_token_", "value": "secret-token", "path": "/"},
+        ]
+
+    def test_managed_shop_config_is_read_only_from_shop_role(self):
+        self.assertFalse(qms.is_managed_shop_browser(self.db_path))
+        self._write_config("managed_buyer_browser_config", enabled=True)
+        self.assertFalse(qms.is_managed_shop_browser(self.db_path))
+        self._enable_shop_config()
+        self.assertTrue(qms.is_managed_shop_browser(self.db_path))
+        self._write_config("managed_browser_config", enabled=True, platform="plan9")
+        self.assertFalse(qms.is_managed_shop_browser(self.db_path))
+        self.assertFalse(qms.is_managed_shop_browser(":memory:"))
+        self.assertFalse(qms.is_managed_shop_browser(None))
+
+    def test_load_managed_cookies_uses_shop_manager_and_filters_domains(self):
+        self._enable_shop_config()
+        manager = _FakeShopManager()
+        raw = self._valid_cdp_cookies() + [
+            {"domain": "eviltaobao.com", "name": "unb", "value": "evil", "path": "/"},
+            {"domain": "taobao.com.evil.example", "name": "cookie2", "value": "evil2", "path": "/"},
+            {"domain": ".example.com", "name": "cookie2", "value": "other", "path": "/"},
+        ]
+        with patch.object(browser, "get_manager", return_value=manager) as get_manager, \
+                patch.object(qms, "_fetch_cdp_cookies", return_value=raw):
+            cookies = qms.load_managed_shop_cookies(self.db_path)
+        self.assertEqual(get_manager.call_args.kwargs.get("role"), "shop")
+        self.assertEqual(manager.ensure_calls, [])
+        self.assertEqual(manager.mark_calls, 1)
+        names = {(domain, name) for domain, name, _ in cookies}
+        self.assertIn((".taobao.com", "unb"), names)
+        self.assertIn((".taobao.com", "cookie2"), names)
+        self.assertIn((".tmall.com", "_tb_token_"), names)
+        self.assertNotIn(("eviltaobao.com", "unb"), names)
+        self.assertNotIn(("taobao.com.evil.example", "cookie2"), names)
+        self.assertNotIn((".example.com", "cookie2"), names)
+
+    def test_load_managed_cookies_prompts_for_login_window_when_not_ready(self):
+        self._enable_shop_config()
+        cases = (
+            (_FakeShopManager(generation=((), 9222)), "打开店铺登录窗"),
+            (_FakeShopManager(generation=((), None)), "打开店铺登录窗"),
+            (_FakeShopManager(generation=None), "打开店铺登录窗"),
+            (_FakeShopManager(generation=((4321,), 0)), "打开店铺登录窗"),
+            (_FakeShopManager(generation=((4321,), 22)), "打开店铺登录窗"),
+        )
+        for manager, expected in cases:
+            with self.subTest(manager=manager), \
+                    patch.object(browser, "get_manager", return_value=manager), \
+                    patch.object(qms, "_fetch_cdp_cookies", side_effect=AssertionError("不应连接 CDP")):
+                with self.assertRaises(qms.ManagedSessionError) as ctx:
+                    qms.load_managed_shop_cookies(self.db_path)
+            self.assertIn(expected, str(ctx.exception))
+            self.assertEqual(manager.mark_calls, 0)
+            self.assertEqual(manager.ensure_calls, [])
+
+    def test_load_managed_cookies_requires_unb_and_cookie2(self):
+        self._enable_shop_config()
+        manager = _FakeShopManager()
+        cases = (
+            [{"domain": ".taobao.com", "name": "unb", "value": "secret-only-unb", "path": "/"}],
+            [{"domain": ".taobao.com", "name": "cookie2", "value": "secret-only-cookie2", "path": "/"}],
+            [{"domain": ".example.com", "name": "unb", "value": "secret-other", "path": "/"},
+             {"domain": ".example.com", "name": "cookie2", "value": "secret-other2", "path": "/"}],
+        )
+        for raw in cases:
+            with self.subTest(raw=raw), \
+                    patch.object(browser, "get_manager", return_value=manager), \
+                    patch.object(qms, "_fetch_cdp_cookies", return_value=raw):
+                with self.assertRaises(qms.ManagedSessionError) as ctx:
+                    qms.load_managed_shop_cookies(self.db_path)
+            message = str(ctx.exception)
+            self.assertIn("打开店铺登录窗", message)
+            self.assertNotIn("secret", message)
+
+    def test_load_managed_cookies_rejects_residual_devtools_port_without_state(self):
+        self._enable_shop_config()
+        manager = _LegacyShopManager()
+        profile_dir = self.root / "shop-profile"
+        profile_dir.mkdir()
+        with patch.object(browser, "get_manager", return_value=manager), \
+                patch.object(browser, "get_profile_dir", return_value=profile_dir) as get_profile_dir, \
+                patch.object(browser, "_read_devtools_active_port", return_value=9222), \
+                patch.object(qms, "_fetch_cdp_cookies",
+                             side_effect=AssertionError("残留端口文件不应连接 CDP")) as fetch:
+            with self.assertRaises(qms.ManagedSessionError) as ctx:
+                qms.load_managed_shop_cookies(self.db_path)
+        self.assertIn("打开店铺登录窗", str(ctx.exception))
+        get_profile_dir.assert_called_once_with(self.db_path, role="shop")
+        fetch.assert_not_called()
+        self.assertEqual(manager.mark_calls, 0)
+        self.assertEqual(manager.ensure_calls, [])
+
+    def test_zero_pid_never_uses_residual_profile_port_or_wakes_browser(self):
+        self._enable_shop_config()
+        stopped = _FakeShopManager(generation=((), 9333))
+        profile_dir = self.root / "shop-profile"
+        with patch.object(browser, "get_manager", return_value=stopped), \
+                patch.object(browser, "get_profile_dir", return_value=profile_dir), \
+                patch.object(qms, "_profile_active_port",
+                             side_effect=AssertionError("零 PID 不应读取残留端口")), \
+                patch.object(qms, "_fetch_cdp_cookies", side_effect=AssertionError("不应连接 CDP")):
+            with self.assertRaises(qms.ManagedSessionError) as ctx:
+                qms.load_managed_shop_cookies(self.db_path)
+        self.assertIn("打开店铺登录窗", str(ctx.exception))
+        self.assertEqual(stopped.ensure_calls, [])
+
+    def test_three_tuple_generation_preserves_profile_path_and_rejects_mismatch(self):
+        self._enable_shop_config()
+        profile_dir = self.root / "shop-profile"
+        manager = _FakeShopManager(generation=((4321,), None, profile_dir))
+        manager._load_persisted_state = (
+            lambda path: {"pid": 4321, "debug_port": 9333}
+        )
+        manager._resolve_debug_port = (
+            lambda path: (_ for _ in ()).throw(AssertionError("不应信任缓存"))
+        )
+        with patch.object(browser, "get_manager", return_value=manager), \
+                patch.object(browser, "get_profile_dir", return_value=profile_dir), \
+                patch.object(qms, "_fetch_cdp_cookies",
+                             return_value=self._valid_cdp_cookies()) as fetch:
+            cookies = qms.load_managed_shop_cookies(self.db_path)
+        self.assertTrue(cookies)
+        fetch.assert_called_once_with(9333)
+        self.assertEqual(manager.ensure_calls, [])
+
+        other_profile = self.root / "other-profile"
+        manager = _FakeShopManager(generation=((4321,), 9333, other_profile))
+        with patch.object(browser, "get_manager", return_value=manager), \
+                patch.object(browser, "get_profile_dir", return_value=profile_dir), \
+                patch.object(qms, "_fetch_cdp_cookies",
+                             side_effect=AssertionError("路径不一致不应连接 CDP")):
+            with self.assertRaises(qms.ManagedSessionError) as ctx:
+                qms.load_managed_shop_cookies(self.db_path)
+        self.assertIn("打开店铺登录窗", str(ctx.exception))
+        self.assertEqual(manager.ensure_calls, [])
+
+    def test_active_pid_does_not_accept_persisted_port_from_another_pid(self):
+        self._enable_shop_config()
+        manager = browser.ManagedBrowserManager(role="shop")
+        profile_dir = browser.get_profile_dir(self.db_path, role="shop")
+        manager._save_persisted_state(profile_dir, 111, False, debug_port=9333)
+        with patch.object(browser, "get_manager", return_value=manager), \
+                patch.object(manager, "_active_pids", return_value=[222]), \
+                patch.object(
+                    manager, "_resolve_debug_port",
+                    side_effect=AssertionError("不应信任缓存端口"),
+                ), \
+                patch.object(qms, "_fetch_cdp_cookies",
+                             side_effect=AssertionError("不应连接旧 PID 端口")):
+            with self.assertRaises(qms.ManagedSessionError) as ctx:
+                qms.load_managed_shop_cookies(self.db_path)
+        self.assertIn("打开店铺登录窗", str(ctx.exception))
+
+    def test_real_manager_restart_uses_current_state_pair_not_cached_port(self):
+        self._enable_shop_config()
+        manager = browser.ManagedBrowserManager(role="shop")
+        profile_dir = browser.get_profile_dir(self.db_path, role="shop")
+        manager._save_persisted_state(profile_dir, 111, False, debug_port=41234)
+        fetched = []
+
+        def fetch(port):
+            fetched.append(port)
+            return self._valid_cdp_cookies()
+
+        with patch.object(browser, "get_manager", return_value=manager), \
+                patch.object(manager, "_active_pids", return_value=[111]), \
+                patch.object(qms, "_fetch_cdp_cookies", side_effect=fetch):
+            qms.load_managed_shop_cookies(self.db_path)
+        self.assertEqual(fetched, [41234])
+
+        manager._save_persisted_state(profile_dir, 222, False, debug_port=41235)
+        manager._debug_port = 41234
+        manager._tracked_profile = profile_dir
+        profile_dir.mkdir(parents=True, exist_ok=True)
+        (profile_dir / "DevToolsActivePort").write_text(
+            "41234\n/devtools/browser/stale", encoding="utf-8"
+        )
+        with patch.object(browser, "get_manager", return_value=manager), \
+                patch.object(manager, "_active_pids", return_value=[222]), \
+                patch.object(qms, "_fetch_cdp_cookies", side_effect=fetch):
+            qms.load_managed_shop_cookies(self.db_path)
+        self.assertEqual(fetched, [41234, 41235])
+
+    def test_residual_port_file_and_cache_rejected_without_matching_state(self):
+        self._enable_shop_config()
+        manager = browser.ManagedBrowserManager(role="shop")
+        profile_dir = browser.get_profile_dir(self.db_path, role="shop")
+        profile_dir.mkdir(parents=True, exist_ok=True)
+        (profile_dir / "DevToolsActivePort").write_text(
+            "41234\n/devtools/browser/stale", encoding="utf-8"
+        )
+        manager._debug_port = 41234
+        manager._tracked_profile = profile_dir
+        state_file = profile_dir / browser.STATE_FILENAME
+        cases = (
+            ("missing", None),
+            ("old-pid", json.dumps({"pid": 111, "debug_port": 41234})),
+        )
+        for label, raw in cases:
+            with self.subTest(label=label):
+                if raw is None:
+                    state_file.unlink(missing_ok=True)
+                else:
+                    state_file.write_text(raw, encoding="utf-8")
+                with patch.object(browser, "get_manager", return_value=manager), \
+                        patch.object(manager, "_active_pids", return_value=[222]), \
+                        patch.object(
+                            qms, "_fetch_cdp_cookies",
+                            side_effect=AssertionError("残留端口不应连接 CDP"),
+                        ) as fetch:
+                    with self.assertRaises(qms.ManagedSessionError) as ctx:
+                        qms.load_managed_shop_cookies(self.db_path)
+                self.assertIn("打开店铺登录窗", str(ctx.exception))
+                fetch.assert_not_called()
+
+    def test_invalid_current_state_rejected_without_cached_or_file_port(self):
+        self._enable_shop_config()
+        manager = browser.ManagedBrowserManager(role="shop")
+        profile_dir = browser.get_profile_dir(self.db_path, role="shop")
+        profile_dir.mkdir(parents=True, exist_ok=True)
+        (profile_dir / "DevToolsActivePort").write_text(
+            "41234\n/devtools/browser/stale", encoding="utf-8"
+        )
+        manager._debug_port = 41234
+        manager._tracked_profile = profile_dir
+        state_file = profile_dir / browser.STATE_FILENAME
+        cases = (
+            "",
+            "not-json",
+            "[]",
+            "{}",
+            json.dumps({"pid": 222}),
+            json.dumps({"debug_port": 41235}),
+            json.dumps({"pid": "222", "debug_port": 41235}),
+            json.dumps({"pid": 222, "debug_port": "41235"}),
+            json.dumps({"pid": True, "debug_port": 41235}),
+            json.dumps({"pid": 222, "debug_port": True}),
+            json.dumps({"pid": 222, "debug_port": 0}),
+            json.dumps({"pid": 222, "debug_port": 999}),
+            json.dumps({"pid": 222, "debug_port": 65536}),
+            json.dumps({"pid": 111, "debug_port": 41235}),
+        )
+        for raw in cases:
+            with self.subTest(raw=raw):
+                state_file.write_text(raw, encoding="utf-8")
+                with patch.object(browser, "get_manager", return_value=manager), \
+                        patch.object(manager, "_active_pids", return_value=[222]), \
+                        patch.object(
+                            qms, "_fetch_cdp_cookies",
+                            side_effect=AssertionError("无效状态不应连接 CDP"),
+                        ) as fetch:
+                    with self.assertRaises(qms.ManagedSessionError) as ctx:
+                        qms.load_managed_shop_cookies(self.db_path)
+                self.assertIn("打开店铺登录窗", str(ctx.exception))
+                fetch.assert_not_called()
+
+    def test_cdp_fetch_uses_fixed_order_urls_on_loopback_page_target(self):
+        paths = []
+
+        def fake_json(port, path):
+            paths.append(path)
+            return [{
+                "type": "page",
+                "webSocketDebuggerUrl": f"ws://127.0.0.1:{port}/devtools/page/test",
+            }]
+
+        _FakeCdpClient.result = {"cookies": self._valid_cdp_cookies()}
+        with patch.object(qms, "_local_cdp_json", side_effect=fake_json), \
+                patch.object(qms, "_CdpClient", _FakeCdpClient):
+            raw = qms._fetch_cdp_cookies(9222)
+        self.assertTrue(raw)
+        self.assertEqual(paths, ["/json/list"])
+        self.assertEqual(len(_FakeCdpClient.instances), 1)
+        instance = _FakeCdpClient.instances[0]
+        self.assertEqual(instance.ws_url, "ws://127.0.0.1:9222/devtools/page/test")
+        self.assertEqual(instance.calls[0][0], "Network.getCookies")
+        self.assertEqual(
+            instance.calls[0][1]["urls"],
+            [qo.ORDER_LIST_URL, qo.ORDER_DETAIL_URL, qo.TRADE_SNAP_URL],
+        )
+
+    def test_cdp_client_is_resolved_from_existing_loopback_helper(self):
+        _FakeCdpClient.result = {"cookies": self._valid_cdp_cookies()}
+        urls = [qo.ORDER_LIST_URL, qo.ORDER_DETAIL_URL, qo.TRADE_SNAP_URL]
+        with patch.object(autofill_recovery, "_LocalCdpClient", _FakeCdpClient):
+            cookies = qms._cdp_cookies(
+                "ws://127.0.0.1:9222/devtools/page/test",
+                "Network.getCookies",
+                {"urls": urls},
+            )
+        self.assertTrue(cookies)
+        self.assertEqual(_FakeCdpClient.instances[0].calls[0][0], "Network.getCookies")
+        self.assertEqual(_FakeCdpClient.instances[0].calls[0][1], {"urls": urls})
+
+    def test_cdp_fetch_rejects_non_loopback_or_wrong_port_ws_url(self):
+        def fake_json(port, path):
+            return [{
+                "type": "page",
+                "webSocketDebuggerUrl": f"ws://127.0.0.1:{port + 1}/devtools/page/test",
+            }, {
+                "type": "page",
+                "webSocketDebuggerUrl": f"ws://10.0.0.8:{port}/devtools/page/test",
+            }]
+
+        with patch.object(qms, "_local_cdp_json", side_effect=fake_json), \
+                patch.object(qms, "_CdpClient", _FakeCdpClient):
+            with self.assertRaises(qms.ManagedSessionError) as ctx:
+                qms._fetch_cdp_cookies(9222)
+        self.assertIn("打开店铺登录窗", str(ctx.exception))
+        self.assertEqual(_FakeCdpClient.instances, [])
+
+    def test_ws_url_validation_rejects_credentials_and_path_tricks(self):
+        self.assertTrue(qms._valid_ws_url(
+            "ws://127.0.0.1:9222/devtools/browser/abc-123", 9222, "/devtools/browser/"
+        ))
+        self.assertFalse(qms._valid_ws_url(
+            "ws://user:pass@127.0.0.1:9222/devtools/browser/abc", 9222, "/devtools/browser/"
+        ))
+        self.assertFalse(qms._valid_ws_url(
+            "ws://127.0.0.1:9222/devtools/browser/../page/x", 9222, "/devtools/browser/"
+        ))
+        self.assertFalse(qms._valid_ws_url(
+            "ws://127.0.0.1:9222/devtools/browser/", 9222, "/devtools/browser/"
+        ))
+        self.assertFalse(qms._valid_ws_url(
+            "wss://127.0.0.1:9222/devtools/browser/abc", 9222, "/devtools/browser/"
+        ))
+        self.assertFalse(qms._valid_ws_url(
+            "ws://127.0.0.1:9222/devtools/browser/abc?x=1", 9222, "/devtools/browser/"
+        ))
+
+    def test_cdp_fetch_never_extracts_all_browser_cookies(self):
+        def fake_json(port, path):
+            return [{
+                "type": "page",
+                "webSocketDebuggerUrl": f"ws://localhost:{port}/devtools/page/test",
+            }]
+
+        _FakeCdpClient.result = {"cookies": self._valid_cdp_cookies()}
+        with patch.object(qms, "_local_cdp_json", side_effect=fake_json), \
+                patch.object(qms, "_CdpClient", _FakeCdpClient):
+            raw = qms._fetch_cdp_cookies(9222)
+        self.assertTrue(raw)
+        calls = _FakeCdpClient.instances[0].calls
+        self.assertEqual([call[0] for call in calls], ["Network.getCookies"])
+        self.assertEqual(
+            calls[0][1]["urls"],
+            [qo.ORDER_LIST_URL, qo.ORDER_DETAIL_URL, qo.TRADE_SNAP_URL],
+        )
+
+    def test_cookie_domain_filter_is_strict(self):
+        self.assertTrue(qms._is_taobao_domain(".taobao.com"))
+        self.assertTrue(qms._is_taobao_domain("trade.taobao.com"))
+        self.assertTrue(qms._is_taobao_domain(".tmall.com"))
+        self.assertTrue(qms._is_taobao_domain(".alibaba.com"))
+        self.assertTrue(qms._is_taobao_domain(".alimama.com"))
+        self.assertFalse(qms._is_taobao_domain("eviltaobao.com"))
+        self.assertFalse(qms._is_taobao_domain("taobao.com.evil.example"))
+        self.assertFalse(qms._is_taobao_domain("taobao.com "))
+        self.assertFalse(qms._is_taobao_domain(""))
+        self.assertTrue(qms._cookie_path_in_scope("/"))
+        self.assertFalse(qms._cookie_path_in_scope("/trade"))
+        self.assertFalse(qms._cookie_path_in_scope("/trade/itemlist"))
+        self.assertFalse(qms._cookie_path_in_scope("/detail"))
+        self.assertFalse(qms._cookie_path_in_scope("/evil"))
+        self.assertFalse(qms._cookie_path_in_scope("relative"))
+        cookies = qms._filter_taobao_cookies([
+            {"domain": ".taobao.com", "name": "unb", "value": "1", "path": "/"},
+            {"domain": ".taobao.com", "name": "cookie2", "value": "2", "path": "/"},
+            {"domain": ".taobao.com", "name": "list_only", "value": "x", "path": "/trade/itemlist"},
+            {"domain": ".taobao.com", "name": "evil", "value": "3", "path": "/evil"},
+            {"domain": "evil.example", "name": "evil2", "value": "4", "path": "/"},
+        ])
+        self.assertEqual({name for _, name, _ in cookies}, {"unb", "cookie2"})
+
+    def test_non_root_cookie_path_is_excluded_before_http_jar(self):
+        self._enable_shop_config()
+        manager = _FakeShopManager()
+        raw = self._valid_cdp_cookies() + [{
+            "domain": ".taobao.com",
+            "name": "list_only",
+            "value": "secret-list-only",
+            "path": "/trade/itemlist",
+        }]
+        with patch.object(browser, "get_manager", return_value=manager), \
+                patch.object(qms, "_fetch_cdp_cookies", return_value=raw):
+            cookies = qms.load_managed_shop_cookies(self.db_path)
+        self.assertEqual(
+            {name for _, name, _ in cookies},
+            {"unb", "cookie2", "_tb_token_"},
+        )
+        session = _CookieSession()
+        with patch.object(qo, "_new_session", return_value=session):
+            qo._session_with_cookies(cookies)
+        self.assertNotIn(
+            "list_only",
+            {name for name, _, _ in session.cookies.set_calls},
+        )
+
+    def test_managed_config_read_error_fails_closed_without_system_chrome(self):
+        with patch.object(
+            browser, "get_browser_config", side_effect=RuntimeError("config broken")
+        ):
+            with self.assertRaises(qms.ManagedSessionError) as ctx:
+                qms.is_managed_shop_browser(self.db_path)
+        self.assertIn("打开店铺登录窗", str(ctx.exception))
+        self.assertNotIn("config broken", str(ctx.exception))
+
+        with patch.object(
+            browser, "get_browser_config", side_effect=RuntimeError("config broken")
+        ), patch.object(qo, "_load_cookies", side_effect=AssertionError("不应读取系统 Chrome")), \
+                patch.object(qo, "_lookup_live_via_subprocess",
+                             side_effect=AssertionError("不应启动子进程")), \
+                patch.object(qo, "_lookup_export",
+                             side_effect=AssertionError("受管配置异常不应回退导出文件")):
+            with self.assertRaises(qo.LookupUnavailable) as ctx:
+                qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertNotIsInstance(ctx.exception, qo.OrderNotFound)
+        self.assertIn("打开店铺登录窗", str(ctx.exception))
+        self.assertNotIn("config broken", str(ctx.exception))
+
+    def test_managed_config_malformed_or_unexpected_error_fails_closed(self):
+        with patch.object(browser, "get_browser_config", return_value={"enabled": "yes"}):
+            with self.assertRaises(qms.ManagedSessionError) as ctx:
+                qms.is_managed_shop_browser(self.db_path)
+        self.assertIn("打开店铺登录窗", str(ctx.exception))
+        with patch.object(
+            qms, "is_managed_shop_browser", side_effect=RuntimeError("boom")
+        ), patch.object(qo, "_lookup_export",
+                        side_effect=AssertionError("受管配置异常不应回退导出文件")):
+            with self.assertRaises(qo.LookupUnavailable) as ctx:
+                qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertIn("打开店铺登录窗", str(ctx.exception))
+
+    def test_managed_malformed_stored_config_json_fails_closed(self):
+        bad_values = (
+            "{not-json",
+            "[]",
+            "\"enabled\"",
+            json.dumps({"enabled": "true", "platform": browser._platform_name()}),
+            json.dumps({"enabled": True, "platform": browser._platform_name(), "browser": 1}),
+            json.dumps({"enabled": True, "platform": 123}),
+        )
+        for raw in bad_values:
+            with self.subTest(raw=raw):
+                self._write_raw_config("managed_browser_config", raw)
+                with self.assertRaises(qms.ManagedSessionError) as ctx:
+                    qms.is_managed_shop_browser(self.db_path)
+                self.assertIn("打开店铺登录窗", str(ctx.exception))
+                with patch.object(
+                    qo, "_lookup_export",
+                    side_effect=AssertionError("配置错误不应回退导出文件"),
+                ), patch.object(
+                    qo, "_load_cookies",
+                    side_effect=AssertionError("配置错误不应读取系统 Chrome"),
+                ):
+                    with self.assertRaises(qo.LookupUnavailable) as ctx:
+                        qo.lookup_order(self.db_path, SHOP, ORDER)
+                self.assertIn("打开店铺登录窗", str(ctx.exception))
+        self._enable_shop_config()
+        self.assertTrue(qms.is_managed_shop_browser(self.db_path))
+
+    def test_corrupt_sqlite_fails_closed_without_system_chrome_loader(self):
+        corrupt = self.root / "corrupt.sqlite3"
+        corrupt.write_bytes(b"not-a-real-db")
+        with self.assertRaises(qms.ManagedSessionError) as ctx:
+            qms.is_managed_shop_browser(corrupt)
+        self.assertIn("打开店铺登录窗", str(ctx.exception))
+        with patch.object(
+            qo, "_load_cookies",
+            side_effect=AssertionError("损坏 SQLite 不应回退系统 Chrome loader"),
+        ), patch.object(
+            qo, "_lookup_live_via_subprocess",
+            side_effect=AssertionError("损坏 SQLite 不应启动子进程"),
+        ), patch.object(
+            qo, "_lookup_export",
+            side_effect=AssertionError("损坏 SQLite 不应回退导出文件"),
+        ):
+            with self.assertRaises(qo.LookupUnavailable) as ctx:
+                qo.lookup_order(corrupt, SHOP, ORDER)
+        self.assertNotIsInstance(ctx.exception, qo.OrderNotFound)
+        self.assertIn("打开店铺登录窗", str(ctx.exception))
+
+    def test_managed_instance_must_match_shop_config_and_profile(self):
+        self._enable_shop_config(bind_instance="a1b2c3d4")
+        manager = _FakeShopManager(effective_binding="b2c3d4e5")
+        with patch.object(browser, "get_manager", return_value=manager), \
+                patch.object(qms, "_fetch_cdp_cookies",
+                             side_effect=AssertionError("归属不一致不应连接 CDP")):
+            with self.assertRaises(qms.ManagedSessionError) as ctx:
+                qms.load_managed_shop_cookies(self.db_path)
+        self.assertIn("打开店铺登录窗", str(ctx.exception))
+
+        with patch.object(browser, "detect_profile_instance_id", return_value="b2c3d4e5"), \
+                patch.object(browser, "get_manager", return_value=_FakeShopManager()), \
+                patch.object(qms, "_fetch_cdp_cookies",
+                             side_effect=AssertionError("归属不一致不应连接 CDP")):
+            with self.assertRaises(qms.ManagedSessionError) as ctx:
+                qms.load_managed_shop_cookies(self.db_path)
+        self.assertIn("打开店铺登录窗", str(ctx.exception))
+
+    def test_managed_manager_must_be_shop_role_and_fail_before_wake(self):
+        self._enable_shop_config(bind_instance="a1b2c3d4")
+        manager = _FakeShopManager()
+        manager.role = "buyer"
+        with patch.object(browser, "get_manager", return_value=manager), \
+                patch.object(qms, "_fetch_cdp_cookies",
+                             side_effect=AssertionError("不应唤醒或复用买家浏览器")):
+            with self.assertRaises(qms.ManagedSessionError) as ctx:
+                qms.load_managed_shop_cookies(self.db_path)
+        self.assertIn("打开店铺登录窗", str(ctx.exception))
+        self.assertEqual(manager.ensure_calls, [])
+
+    def test_managed_instance_without_binding_or_detected_id_fails_closed(self):
+        self._enable_shop_config(bind_instance="")
+        with patch.object(browser, "detect_profile_instance_id", return_value=""), \
+                patch.object(browser, "get_manager",
+                             return_value=_FakeShopManager(effective_binding="")), \
+                patch.object(qms, "_fetch_cdp_cookies",
+                             side_effect=AssertionError("未确认归属不应连接 CDP")):
+            with self.assertRaises(qms.ManagedSessionError) as ctx:
+                qms.load_managed_shop_cookies(self.db_path)
+        self.assertIn("打开店铺登录窗", str(ctx.exception))
+
+    def test_real_shop_manager_fixed_port_resolves_without_devtools_active_port(self):
+        self._enable_shop_config(bind_instance="a1b2c3d4")
+        manager = browser.ManagedBrowserManager(role="shop")
+        profile_dir = browser.get_profile_dir(self.db_path, role="shop")
+        manager._save_persisted_state(
+            profile_dir, os.getpid(), False, debug_port=9333
+        )
+        self.assertFalse((profile_dir / "DevToolsActivePort").exists())
+        with patch.object(browser, "get_manager", return_value=manager) as get_manager, \
+                patch.object(
+                    manager, "ensure_ready_for_collection",
+                    side_effect=AssertionError("查单不得唤醒或写入受管浏览器"),
+                ), \
+                patch.object(manager, "_active_pids", return_value=[os.getpid()]), \
+                patch.object(
+                    manager, "_resolve_debug_port",
+                    side_effect=AssertionError("不应信任缓存端口"),
+                ), \
+                patch.object(qms, "_fetch_cdp_cookies",
+                             return_value=self._valid_cdp_cookies()) as fetch:
+            generation = manager.session_generation(self.db_path)
+            self.assertEqual(generation, ((os.getpid(),), None))
+            cookies = qms.load_managed_shop_cookies(self.db_path)
+            fetch.assert_called_once_with(9333)
+        self.assertTrue(cookies)
+        self.assertEqual(get_manager.call_args.kwargs.get("role"), "shop")
+
+    def test_managed_lookup_uses_shop_session_and_never_system_chrome_or_buyer(self):
+        self._enable_shop_config()
+        manager = _FakeShopManager()
+        session = _CookieSession()
+        manager_roles = []
+
+        def get_manager(*, role="shop"):
+            manager_roles.append(role)
+            if role != "shop":
+                raise AssertionError(f"不应访问 {role} 浏览器")
+            return manager
+
+        with patch.object(browser, "get_manager", side_effect=get_manager), \
+                patch.object(qms, "_fetch_cdp_cookies", return_value=self._valid_cdp_cookies()), \
+                patch.object(qo, "_load_cookies", side_effect=AssertionError("不应读取系统 Chrome")), \
+                patch.object(qo, "_lookup_live_via_subprocess", side_effect=AssertionError("不应启动子进程")), \
+                patch.object(qo, "_new_session", return_value=session):
+            result = qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertEqual(result["shop"], SHOP)
+        self.assertEqual(result["order_id"], ORDER)
+        self.assertEqual(result["items"][0]["item_id"], ITEM)
+        self.assertTrue(session.closed)
+        self.assertEqual(manager_roles, ["shop"])
+        self.assertEqual(manager.ensure_calls, [])
+        self.assertEqual(manager.mark_calls, 1)
+        set_names = {name for name, _, _ in session.cookies.set_calls}
+        self.assertIn("unb", set_names)
+        self.assertIn("cookie2", set_names)
+        self.assertNotIn("evil", set_names)
+        post_calls = [call for call in session.calls if call[0] == "POST"]
+        self.assertTrue(post_calls)
+        self.assertIs(post_calls[0][5], False)
+        detail_calls = [
+            call for call in session.calls
+            if call[0] == "GET" and "orderDetailQianNiu" in call[1]
+        ]
+        self.assertTrue(detail_calls)
+        self.assertIs(detail_calls[0][3], False)
+
+    def test_managed_unavailable_raises_lookup_unavailable_not_order_not_found(self):
+        self._enable_shop_config()
+        manager = _FakeShopManager(generation=((), 0))
+        before = self.db_path.read_bytes()
+        with patch.object(browser, "get_manager", return_value=manager), \
+                patch.object(qo, "_load_cookies", side_effect=AssertionError("不应读取系统 Chrome")), \
+                patch.object(qo, "_lookup_live_via_subprocess", side_effect=AssertionError("不应启动子进程")):
+            with self.assertRaises(qo.LookupUnavailable) as ctx:
+                qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertNotIsInstance(ctx.exception, qo.OrderNotFound)
+        self.assertIn("打开店铺登录窗", str(ctx.exception))
+        self.assertEqual(self.db_path.read_bytes(), before)
+
+    def test_managed_missing_login_cookies_raises_lookup_unavailable_with_prompt(self):
+        self._enable_shop_config()
+        manager = _FakeShopManager()
+        with patch.object(browser, "get_manager", return_value=manager), \
+                patch.object(qms, "_fetch_cdp_cookies", return_value=[
+                    {"domain": ".taobao.com", "name": "unb", "value": "secret-only-unb", "path": "/"},
+                ]), \
+                patch.object(qo, "_load_cookies", side_effect=AssertionError("不应读取系统 Chrome")), \
+                patch.object(qo, "_lookup_live_via_subprocess", side_effect=AssertionError("不应启动子进程")):
+            with self.assertRaises(qo.LookupUnavailable) as ctx:
+                qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertNotIsInstance(ctx.exception, qo.OrderNotFound)
+        message = str(ctx.exception)
+        self.assertIn("打开店铺登录窗", message)
+        self.assertIn("未登录千牛", message)
+        self.assertNotIn("secret", message)
+
+    def test_managed_cdp_error_message_cannot_leak_cookie_value(self):
+        self._enable_shop_config()
+        manager = _FakeShopManager()
+        with patch.object(browser, "get_manager", return_value=manager), \
+                patch.object(qms, "load_managed_shop_cookies",
+                             side_effect=qms.ManagedSessionError("bad secret-cookie-value")), \
+                patch.object(qo, "_load_cookies", side_effect=AssertionError("不应读取系统 Chrome")):
+            with self.assertRaises(qo.LookupUnavailable) as ctx:
+                qo.lookup_order(self.db_path, SHOP, ORDER)
+        message = str(ctx.exception)
+        self.assertIn("打开店铺登录窗", message)
+        self.assertNotIn("secret-cookie-value", message)
+
+    def test_managed_login_or_reauth_failure_does_not_fall_back_to_export(self):
+        self._enable_shop_config()
+        manager = _FakeShopManager(generation=((), 0))
+        with patch.object(browser, "get_manager", return_value=manager), \
+                patch.object(qo, "_lookup_export",
+                             side_effect=AssertionError("受管登录失败不应回退导出文件")):
+            with self.assertRaises(qo.LookupUnavailable) as ctx:
+                qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertIn("打开店铺登录窗", str(ctx.exception))
+
+        need_auth = {"error": "", "extra": {"needAuth": True}, "mainOrders": []}
+        session = FakeSession(list_payloads=[need_auth])
+        with patch.object(qo, "_open_session", return_value=session), \
+                patch.object(qo, "_lookup_export",
+                             side_effect=AssertionError("受管授权不足不应回退导出文件")):
+            with self.assertRaises(qo.LookupUnavailable) as ctx:
+                qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertIn("打开店铺登录窗", str(ctx.exception))
+
+    def test_managed_need_auth_list_and_detail_prompt_shop_login_window(self):
+        self._enable_shop_config()
+        need_auth = {"error": "", "extra": {"needAuth": True}, "mainOrders": []}
+        session = FakeSession(list_payloads=[need_auth, need_auth])
+        with patch.object(qo, "_open_session", return_value=session), \
+                patch.object(qo, "_lookup_live_via_subprocess", side_effect=AssertionError("不应启动子进程")):
+            with self.assertRaises(qo.LookupUnavailable) as ctx:
+                qo.lookup_order(self.db_path, SHOP, ORDER)
+        message = str(ctx.exception)
+        self.assertIn("千牛订单查询需要重新授权", message)
+        self.assertIn("打开店铺登录窗", message)
+        self.assertNotIn("Chrome", message)
+
+        detail_need_auth = {"extra": {"needAuth": True}}
+        session = FakeSession(detail=detail_need_auth)
+        with patch.object(qo, "_open_session", return_value=session), \
+                patch.object(qo, "_lookup_live_via_subprocess", side_effect=AssertionError("不应启动子进程")):
+            with self.assertRaises(qo.LookupUnavailable) as ctx:
+                qo.lookup_order(self.db_path, SHOP, ORDER)
+        message = str(ctx.exception)
+        self.assertIn("千牛订单查询需要重新授权", message)
+        self.assertIn("打开店铺登录窗", message)
+        self.assertNotIn("Chrome", message)
+
+    def test_managed_success_false_with_need_auth_takes_priority_and_blocks_export(self):
+        self._enable_shop_config()
+        cases = (
+            {"success": False, "needAuth": True, "mainOrders": []},
+            {"success": False, "extra": {"needAuth": True}, "error": "查询失败", "mainOrders": []},
+            {"success": False, "data": {"needAuth": True}, "mainOrders": []},
+        )
+        for payload in cases:
+            with self.subTest(payload=payload):
+                session = FakeSession(list_payloads=[payload])
+                with patch.object(qo, "_open_session", return_value=session), \
+                        patch.object(qo, "_lookup_export",
+                                     side_effect=AssertionError("授权不足不应回退导出文件")):
+                    with self.assertRaises(qo.LookupUnavailable) as ctx:
+                        qo.lookup_order(self.db_path, SHOP, ORDER)
+                message = str(ctx.exception)
+                self.assertIn("千牛订单查询需要重新授权", message)
+                self.assertIn("打开店铺登录窗", message)
+                self.assertNotIn("Chrome", message)
+
+        detail_payload = {"success": False, "extra": {"needAuth": True}}
+        session = FakeSession(detail=detail_payload)
+        with patch.object(qo, "_open_session", return_value=session), \
+                patch.object(qo, "_lookup_export",
+                             side_effect=AssertionError("授权不足不应回退导出文件")):
+            with self.assertRaises(qo.LookupUnavailable) as ctx:
+                qo.lookup_order(self.db_path, SHOP, ORDER)
+        message = str(ctx.exception)
+        self.assertIn("千牛订单查询需要重新授权", message)
+        self.assertIn("打开店铺登录窗", message)
+
+    def test_managed_http_429_500_with_explicit_need_auth_blocks_export(self):
+        self._enable_shop_config()
+        responses = (
+            FakeResponse(
+                status=429,
+                json_data={"error": "too many requests", "extra": {"needAuth": True}},
+            ),
+            FakeResponse(
+                status=500,
+                json_data={"success": False, "needAuth": True, "mainOrders": []},
+            ),
+            FakeResponse(
+                status=500,
+                text='{"error": "boom", "data": {"needAuth": true}}',
+            ),
+        )
+        for response in responses:
+            with self.subTest(status=response.status_code):
+                session = FakeSession(list_response=response)
+                with patch.object(qo, "_open_session", return_value=session), \
+                        patch.object(
+                            qo, "_lookup_export",
+                            side_effect=AssertionError("HTTP 错误合并 needAuth 不应回退导出文件"),
+                        ):
+                    with self.assertRaises(qo.LookupUnavailable) as ctx:
+                        qo.lookup_order(self.db_path, SHOP, ORDER)
+                message = str(ctx.exception)
+                self.assertIn("千牛订单查询需要重新授权", message)
+                self.assertIn("打开店铺登录窗", message)
+
+    def test_managed_need_auth_with_unrelated_orders_or_incomplete_detail_blocks_export(self):
+        self._enable_shop_config()
+        unrelated = order_payload(order_id=ORDER_OLD, trade_id=ORDER_OLD)
+        session = FakeSession(list_payloads=[
+            {"error": "", "extra": {"needAuth": True}, "mainOrders": [unrelated]},
+            {"error": "", "extra": {"needAuth": True}, "mainOrders": [unrelated]},
+        ])
+        with patch.object(qo, "_open_session", return_value=session), \
+                patch.object(qo, "_lookup_export",
+                             side_effect=AssertionError("无关订单合并 needAuth 不应回退导出文件")):
+            with self.assertRaises(qo.LookupUnavailable) as ctx:
+                qo.lookup_order(self.db_path, SHOP, ORDER)
+        message = str(ctx.exception)
+        self.assertIn("千牛订单查询需要重新授权", message)
+        self.assertIn("打开店铺登录窗", message)
+
+        incomplete_detail = {
+            "extra": {"needAuth": True},
+            "mainOrder": {"id": ORDER, "orderInfo": {"id": ORDER}},
+        }
+        session = FakeSession(detail=incomplete_detail)
+        with patch.object(qo, "_open_session", return_value=session), \
+                patch.object(qo, "_lookup_export",
+                             side_effect=AssertionError("不完整详情合并 needAuth 不应回退导出文件")):
+            with self.assertRaises(qo.LookupUnavailable) as ctx:
+                qo.lookup_order(self.db_path, SHOP, ORDER)
+        message = str(ctx.exception)
+        self.assertIn("千牛订单查询需要重新授权", message)
+        self.assertIn("打开店铺登录窗", message)
+
+    def test_managed_subprocess_and_system_chrome_cookie_fallback_are_blocked(self):
+        self._enable_shop_config()
+        with patch.object(qo, "_open_session", side_effect=qo._NeedSubprocess()), \
+                patch.object(qo, "_lookup_live_via_subprocess", side_effect=AssertionError("不应启动子进程")):
+            with self.assertRaises(qo.LookupUnavailable) as ctx:
+                qo._lookup_live(self.db_path, SHOP, ORDER)
+        self.assertIn("打开店铺登录窗", str(ctx.exception))
+        with patch.object(qo, "_is_managed_shop_mode", return_value=True):
+            with self.assertRaises(qo.LookupUnavailable) as ctx:
+                qo._lookup_live_via_subprocess(self.db_path, SHOP, ORDER)
+        self.assertIn("打开店铺登录窗", str(ctx.exception))
+        with self.assertRaises(qo.LookupUnavailable) as ctx:
+            qo._load_cookies(self.db_path)
+        self.assertIn("打开店铺登录窗", str(ctx.exception))
+
+    def test_managed_redirect_is_not_followed_and_blocks_export_fallback(self):
+        self._enable_shop_config()
+        session = FakeSession(
+            list_response=FakeResponse(
+                status=302,
+                headers={"Location": "https://example.invalid/redirect"},
+            )
+        )
+        with patch.object(qo, "_open_session", return_value=session), \
+                patch.object(qo, "_lookup_export",
+                             side_effect=AssertionError("受管跳转不应回退导出文件")):
+            with self.assertRaises(qo.LookupUnavailable) as ctx:
+                qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertIn("打开店铺登录窗", str(ctx.exception))
+        post_calls = [call for call in session.calls if call[0] == "POST"]
+        self.assertTrue(post_calls)
+        self.assertIs(post_calls[0][5], False)
+
+    def _write_shop_auto_config(
+        self,
+        *,
+        auto_relogin=True,
+        bind_instance="a1b2c3d4",
+        include_auto_relogin=True,
+    ):
+        payload = {
+            "enabled": True,
+            "platform": browser._platform_name(),
+            "bind_instance": bind_instance,
+        }
+        if include_auto_relogin:
+            payload["auto_relogin"] = bool(auto_relogin)
+        with db.write_connection(self.db_path) as conn:
+            conn.execute(
+                "INSERT INTO miao_settings(key, value_json, updated_at) VALUES(?, ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at",
+                (
+                    "managed_browser_config",
+                    json.dumps(payload, ensure_ascii=False),
+                    "2026-12-26T00:00:00+08:00",
+                ),
+            )
+
+    def _insert_review_binding(self, *, shop=SHOP, instance_id="a1b2c3d4"):
+        from miao import auth
+
+        with db.write_connection(self.db_path) as conn:
+            conn.execute(
+                "INSERT INTO review_shop_bindings"
+                "(platform, shop, tenant_id, instance_id, uid) VALUES(?, ?, ?, ?, ?)",
+                (auth.current_platform(), shop, f"tenant-{shop}", instance_id, None),
+            )
+
+    def _binding_state(self):
+        with db.read_connection(self.db_path) as conn:
+            config = conn.execute(
+                "SELECT value_json FROM miao_settings WHERE key='managed_browser_config'"
+            ).fetchone()
+            bindings = conn.execute(
+                "SELECT platform, shop, tenant_id, instance_id, uid "
+                "FROM review_shop_bindings ORDER BY platform, shop"
+            ).fetchall()
+        return (
+            config[0] if config else None,
+            [tuple(row) for row in bindings],
+        )
+
+    def test_managed_auto_relogin_success_rebuilds_session_and_retries_once(self):
+        self._write_shop_auto_config()
+        self._insert_review_binding()
+        before = self._binding_state()
+        manager = _FakeShopManager()
+        need_auth = {"error": "", "extra": {"needAuth": True}, "mainOrders": []}
+        first = FakeSession(list_payloads=[need_auth])
+        second = FakeSession()
+        sessions = iter([first, second])
+        with patch.object(browser, "get_manager", return_value=manager), \
+                patch.object(qo, "_open_session",
+                             side_effect=lambda _db: next(sessions)) as open_session, \
+                patch.object(qo, "_lookup_export",
+                             side_effect=AssertionError("受管登录恢复不应回退导出")), \
+                patch.object(browser, "save_browser_config",
+                             side_effect=AssertionError("不得改写后台账号绑定")):
+            result = qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertEqual(result["shop"], SHOP)
+        self.assertEqual(result["order_id"], ORDER)
+        self.assertEqual(result["items"][0]["item_id"], ITEM)
+        self.assertEqual(open_session.call_count, 2)
+        self.assertEqual(manager.attempt_calls, [(self.db_path, False)])
+        self.assertEqual(manager.ensure_calls, [])
+        self.assertTrue(first.closed)
+        self.assertTrue(second.closed)
+        self.assertEqual(self._binding_state(), before)
+
+    def test_managed_auto_relogin_recovers_missing_cookie_session(self):
+        self._write_shop_auto_config()
+        self._insert_review_binding()
+        manager = _FakeShopManager()
+        second_session = _CookieSession()
+        cookie_fetches = iter([
+            [{"domain": ".taobao.com", "name": "unb", "value": "only-unb", "path": "/"}],
+            self._valid_cdp_cookies(),
+        ])
+        with patch.object(browser, "get_manager", return_value=manager), \
+                patch.object(qms, "_fetch_cdp_cookies",
+                             side_effect=lambda _port: next(cookie_fetches)) as fetch, \
+                patch.object(qo, "_new_session", return_value=second_session), \
+                patch.object(qo, "_lookup_export",
+                             side_effect=AssertionError("受管登录恢复不应回退导出")):
+            result = qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertEqual(result["shop"], SHOP)
+        self.assertEqual(fetch.call_count, 2)
+        self.assertEqual(manager.attempt_calls, [(self.db_path, False)])
+        self.assertEqual(manager.ensure_calls, [])
+
+    def test_managed_auto_relogin_switch_off_and_missing_binding_do_not_retry(self):
+        need_auth = {"error": "", "extra": {"needAuth": True}, "mainOrders": []}
+        cases = (
+            (False, True, "千牛订单查询需要重新授权"),
+            (True, False, "千牛订单查询需要重新授权"),
+        )
+        for auto_relogin, with_binding, expected in cases:
+            with self.subTest(auto_relogin=auto_relogin, with_binding=with_binding):
+                if with_binding:
+                    self._insert_review_binding()
+                else:
+                    with db.write_connection(self.db_path) as conn:
+                        conn.execute("DELETE FROM review_shop_bindings")
+                self._write_shop_auto_config(auto_relogin=auto_relogin)
+                manager = _FakeShopManager()
+                session = FakeSession(list_payloads=[need_auth])
+                with patch.object(browser, "get_manager", return_value=manager), \
+                        patch.object(qo, "_open_session", return_value=session), \
+                        patch.object(qo, "_lookup_export",
+                                     side_effect=AssertionError("不得回退导出")):
+                    with self.assertRaises(qo.LookupUnavailable) as ctx:
+                        qo.lookup_order(self.db_path, SHOP, ORDER)
+                self.assertIn(expected, str(ctx.exception))
+                self.assertEqual(manager.attempt_calls, [])
+
+    def test_managed_auto_relogin_requires_matching_shop_binding(self):
+        self._write_shop_auto_config()
+        self._insert_review_binding(instance_id="ffffffff")
+        manager = _FakeShopManager()
+        need_auth = {"error": "", "extra": {"needAuth": True}, "mainOrders": []}
+        session = FakeSession(list_payloads=[need_auth])
+        with patch.object(browser, "get_manager", return_value=manager), \
+                patch.object(qo, "_open_session", return_value=session):
+            with self.assertRaises(qo.LookupUnavailable) as ctx:
+                qo.lookup_order(self.db_path, SHOP, ORDER)
+        message = str(ctx.exception)
+        self.assertIn("绑定", message)
+        self.assertIn("不一致", message)
+        self.assertIn("打开店铺登录窗", message)
+        self.assertEqual(manager.attempt_calls, [])
+
+    def test_managed_auto_relogin_accepts_account_source_binding(self):
+        self._write_shop_auto_config()
+        manager = _FakeShopManager()
+        need_auth = {"error": "", "extra": {"needAuth": True}, "mainOrders": []}
+        first = FakeSession(list_payloads=[need_auth])
+        second = FakeSession()
+        sessions = iter([first, second])
+        record = {
+            "shop": SHOP,
+            "enabled": True,
+            "instance_id": "a1b2c3d4",
+        }
+        with patch.object(browser, "get_manager", return_value=manager), \
+                patch("miao.account_sources.get_shop_source", return_value=record), \
+                patch.object(qo, "_open_session",
+                             side_effect=lambda _db: next(sessions)):
+            result = qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertEqual(result["shop"], SHOP)
+        self.assertEqual(manager.attempt_calls, [(self.db_path, False)])
+
+    def test_managed_auto_relogin_challenge_fails_closed_without_leaking(self):
+        self._write_shop_auto_config()
+        self._insert_review_binding()
+        manager = _FakeShopManager(attempt_result={
+            "ok": False,
+            "reason": "challenge",
+            "message": "secret-cookie-value 滑块 token=secret",
+        })
+        need_auth = {"error": "", "extra": {"needAuth": True}, "mainOrders": []}
+        session = FakeSession(list_payloads=[need_auth])
+        with patch.object(browser, "get_manager", return_value=manager), \
+                patch.object(qo, "_open_session", return_value=session) as open_session:
+            with self.assertRaises(qo.LookupUnavailable) as ctx:
+                qo.lookup_order(self.db_path, SHOP, ORDER)
+        message = str(ctx.exception)
+        self.assertIn("滑块", message)
+        self.assertIn("验证", message)
+        self.assertIn("打开店铺登录窗", message)
+        self.assertNotIn("secret", message)
+        self.assertEqual(manager.attempt_calls, [(self.db_path, False)])
+        self.assertEqual(open_session.call_count, 1)
+
+    def test_managed_auto_relogin_failure_has_cooldown(self):
+        self._write_shop_auto_config()
+        self._insert_review_binding()
+        manager = _FakeShopManager(attempt_result={"ok": False, "reason": "challenge"})
+        need_auth = {"error": "", "extra": {"needAuth": True}, "mainOrders": []}
+        with patch.object(browser, "get_manager", return_value=manager), \
+                patch.object(qo, "_open_session",
+                             side_effect=lambda _db: FakeSession(list_payloads=[need_auth])):
+            with self.assertRaises(qo.LookupUnavailable):
+                qo.lookup_order(self.db_path, SHOP, ORDER)
+            with self.assertRaises(qo.LookupUnavailable) as ctx:
+                qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertIn("冷却", str(ctx.exception))
+        self.assertIn("打开店铺登录窗", str(ctx.exception))
+        self.assertEqual(manager.attempt_calls, [(self.db_path, False)])
+
+    def test_managed_auto_relogin_retry_once_still_fails_clearly(self):
+        self._write_shop_auto_config()
+        self._insert_review_binding()
+        manager = _FakeShopManager()
+        need_auth = {"error": "", "extra": {"needAuth": True}, "mainOrders": []}
+        sessions = iter([
+            FakeSession(list_payloads=[need_auth]),
+            FakeSession(list_payloads=[need_auth]),
+        ])
+        with patch.object(browser, "get_manager", return_value=manager), \
+                patch.object(qo, "_open_session",
+                             side_effect=lambda _db: next(sessions)) as open_session:
+            with self.assertRaises(qo.LookupUnavailable) as ctx:
+                qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertIn("打开店铺登录窗", str(ctx.exception))
+        self.assertEqual(open_session.call_count, 2)
+        self.assertEqual(manager.attempt_calls, [(self.db_path, False)])
+
+    def test_managed_auto_relogin_skips_rate_limit_risk_and_identity_conflict(self):
+        self._write_shop_auto_config()
+        self._insert_review_binding()
+        manager = _FakeShopManager()
+        cases = (
+            FakeResponse(
+                status=429,
+                json_data={
+                    "error": "too many requests",
+                    "extra": {"needAuth": True},
+                    "mainOrders": [],
+                },
+                url=qo.ORDER_LIST_URL,
+            ),
+            FakeResponse(
+                status=200,
+                text="<html>rgv587_flag 滑块 验证码</html>",
+                url=qo.ORDER_LIST_URL,
+            ),
+            FakeResponse(
+                status=403,
+                text="forbidden",
+                url=qo.ORDER_LIST_URL,
+            ),
+        )
+        for response in cases:
+            with self.subTest(status=response.status_code):
+                session = FakeSession(list_response=response)
+                with patch.object(browser, "get_manager", return_value=manager), \
+                        patch.object(qo, "_open_session", return_value=session):
+                    with self.assertRaises(qo.LookupUnavailable) as ctx:
+                        qo.lookup_order(self.db_path, SHOP, ORDER)
+                self.assertIn("打开店铺登录窗", str(ctx.exception))
+        self.assertEqual(manager.attempt_calls, [])
+
+    def test_managed_auto_relogin_reports_not_cft_limitation(self):
+        self._write_shop_auto_config()
+        self._insert_review_binding()
+        manager = _FakeShopManager(attempt_result={"ok": False, "reason": "not_cft"})
+        need_auth = {"error": "", "extra": {"needAuth": True}, "mainOrders": []}
+        session = FakeSession(list_payloads=[need_auth])
+        with patch.object(browser, "get_manager", return_value=manager), \
+                patch.object(qo, "_open_session", return_value=session):
+            with self.assertRaises(qo.LookupUnavailable) as ctx:
+                qo.lookup_order(self.db_path, SHOP, ORDER)
+        message = str(ctx.exception)
+        self.assertIn("自动补登", message)
+        self.assertIn("千牛页面", message)
+        self.assertIn("打开店铺登录窗", message)
+
+    def test_managed_extra_need_auth_exact_match_after_relogin_uses_detail(self):
+        self._write_shop_auto_config()
+        self._insert_review_binding()
+        manager = _FakeShopManager()
+        need_auth = {"error": "", "extra": {"needAuth": True}, "mainOrders": []}
+        first = FakeSession(list_payloads=[need_auth])
+        second = FakeSession(
+            list_payloads=[{
+                "error": "",
+                "extra": {"needAuth": True, "durexURI": "https://secret.example/token=abc"},
+                "mainOrders": [order_payload()],
+            }],
+            detail=detail_payload(),
+        )
+        sessions = iter([first, second])
+        with patch.object(browser, "get_manager", return_value=manager), \
+                patch.object(qo, "_open_session",
+                             side_effect=lambda _db: next(sessions)) as open_session, \
+                patch.object(qo, "_lookup_export",
+                             side_effect=AssertionError("补登后 extra.needAuth 精确命中应走详情")), \
+                patch.object(browser, "save_browser_config",
+                             side_effect=AssertionError("不得改写后台账号绑定")):
+            result = qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertEqual(result["shop"], SHOP)
+        self.assertEqual(result["order_id"], ORDER)
+        self.assertEqual(result["items"][0]["item_id"], ITEM)
+        self.assertEqual(open_session.call_count, 2)
+        self.assertEqual(manager.attempt_calls, [(self.db_path, False)])
+        self.assertNotIn("secret.example", json.dumps(result, ensure_ascii=False))
+
+    def test_managed_extra_need_auth_exact_match_does_not_relogin(self):
+        self._write_shop_auto_config()
+        self._insert_review_binding()
+        manager = _FakeShopManager()
+        session = FakeSession(
+            list_payloads=[{
+                "error": "",
+                "extra": {"needAuth": True},
+                "mainOrders": [order_payload()],
+            }],
+            detail=detail_payload(),
+        )
+        with patch.object(browser, "get_manager", return_value=manager), \
+                patch.object(qo, "_open_session", return_value=session), \
+                patch.object(qo, "_lookup_export",
+                             side_effect=AssertionError("精确命中详情有效时不应回退导出")):
+            result = qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertEqual(result["items"][0]["item_id"], ITEM)
+        self.assertEqual(manager.attempt_calls, [])
+
+    def test_managed_auto_relogin_old_config_uses_main_default(self):
+        # 旧配置没有 auto_relogin 字段时，main 的 get_browser_config 默认 True。
+        self._write_shop_auto_config(include_auto_relogin=False)
+        self._insert_review_binding()
+        manager = _FakeShopManager()
+        need_auth = {"error": "", "extra": {"needAuth": True}, "mainOrders": []}
+        sessions = iter([
+            FakeSession(list_payloads=[need_auth]),
+            FakeSession(),
+        ])
+        with patch.object(browser, "get_manager", return_value=manager), \
+                patch.object(qo, "_open_session",
+                             side_effect=lambda _db: next(sessions)), \
+                patch.object(qo, "_lookup_export",
+                             side_effect=AssertionError("旧配置默认开启时不应回退导出")):
+            result = qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertEqual(result["order_id"], ORDER)
+        self.assertEqual(manager.attempt_calls, [(self.db_path, False)])
+
+    def test_managed_auto_relogin_refuses_shared_instance_without_target_shop(self):
+        self._write_shop_auto_config()
+        # 同一实例被两个店铺共享；未指定目标店铺时无法确认应补登哪一个。
+        self._insert_review_binding(shop=SHOP, instance_id="a1b2c3d4")
+        self._insert_review_binding(shop=OTHER_SHOP, instance_id="a1b2c3d4")
+        manager = _FakeShopManager()
+        with patch.object(browser, "get_manager", return_value=manager):
+            results = (
+                qms.attempt_managed_shop_relogin(self.db_path),
+                qms.attempt_managed_shop_relogin(self.db_path, ""),
+                qms.attempt_managed_shop_relogin(self.db_path, "默认店铺"),
+            )
+        for result in results:
+            self.assertFalse(result.get("ok"))
+            self.assertFalse(result.get("attempted"))
+            self.assertTrue(result.get("skipped"))
+            self.assertEqual(result.get("reason"), "no_target_shop")
+        self.assertEqual(manager.attempt_calls, [])
+
+    def test_managed_shared_instance_without_server_current_shop_refuses_relogin(self):
+        self._write_shop_auto_config()
+        # 同一实例绑定两个店铺；服务端没有独立确认当前店铺时，请求店名不足。
+        self._insert_review_binding(shop=SHOP, instance_id="a1b2c3d4")
+        self._insert_review_binding(shop=OTHER_SHOP, instance_id="a1b2c3d4")
+        manager = _FakeShopManager()
+        need_auth = {"error": "", "extra": {"needAuth": True}, "mainOrders": []}
+        session = FakeSession(list_payloads=[need_auth])
+        with patch.object(browser, "get_manager", return_value=manager), \
+                patch.object(qo, "_open_session", return_value=session), \
+                patch.object(qo, "_lookup_export",
+                             side_effect=AssertionError("共享实例未确认当前店铺不应回退导出")):
+            with self.assertRaises(qo.LookupUnavailable) as ctx:
+                qo.lookup_order(self.db_path, SHOP, ORDER)
+        message = str(ctx.exception)
+        self.assertIn("绑定", message)
+        self.assertIn("拒绝自动补登", message)
+        self.assertIn("打开店铺登录窗", message)
+        self.assertEqual(manager.attempt_calls, [])
+
+        with patch.object(browser, "get_manager", return_value=manager):
+            result = qms.attempt_managed_shop_relogin(self.db_path, SHOP)
+        self.assertFalse(result.get("ok"))
+        self.assertFalse(result.get("attempted"))
+        self.assertTrue(result.get("skipped"))
+        self.assertEqual(result.get("reason"), "binding_mismatch")
+        self.assertEqual(manager.attempt_calls, [])
+
+    def test_managed_shared_instance_allows_only_matching_server_current_shop(self):
+        self._write_shop_auto_config()
+        self._insert_review_binding(shop=SHOP, instance_id="a1b2c3d4")
+        self._insert_review_binding(shop=OTHER_SHOP, instance_id="a1b2c3d4")
+        manager = _FakeShopManager()
+        # 只有服务端/管理器明确确认当前店铺就是目标店铺时才允许继续。
+        manager.current_shop = SHOP
+        need_auth = {"error": "", "extra": {"needAuth": True}, "mainOrders": []}
+        sessions = iter([
+            FakeSession(list_payloads=[need_auth]),
+            FakeSession(),
+        ])
+        with patch.object(browser, "get_manager", return_value=manager), \
+                patch.object(qo, "_open_session",
+                             side_effect=lambda _db: next(sessions)):
+            result = qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertEqual(result["order_id"], ORDER)
+        self.assertEqual(manager.attempt_calls, [(self.db_path, False)])
+
+    def test_managed_shared_instance_rejects_mismatched_server_current_shop(self):
+        self._write_shop_auto_config()
+        self._insert_review_binding(shop=SHOP, instance_id="a1b2c3d4")
+        self._insert_review_binding(shop=OTHER_SHOP, instance_id="a1b2c3d4")
+        manager = _FakeShopManager()
+        manager.current_shop = OTHER_SHOP
+        need_auth = {"error": "", "extra": {"needAuth": True}, "mainOrders": []}
+        session = FakeSession(list_payloads=[need_auth])
+        with patch.object(browser, "get_manager", return_value=manager), \
+                patch.object(qo, "_open_session", return_value=session):
+            with self.assertRaises(qo.LookupUnavailable):
+                qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertEqual(manager.attempt_calls, [])
+
+    def test_managed_shared_instance_requires_configured_server_shop_match(self):
+        self._write_shop_auto_config()
+        self._insert_review_binding(shop=SHOP, instance_id="a1b2c3d4")
+        self._insert_review_binding(shop=OTHER_SHOP, instance_id="a1b2c3d4")
+        manager = _FakeShopManager()
+        need_auth = {"error": "", "extra": {"needAuth": True}, "mainOrders": []}
+        sessions = iter([
+            FakeSession(list_payloads=[need_auth]),
+            FakeSession(),
+        ])
+        with patch.object(browser, "get_manager", return_value=manager), \
+                patch.object(qms, "_configured_auth_shop", return_value=SHOP), \
+                patch.object(qo, "_open_session",
+                             side_effect=lambda _db: next(sessions)):
+            result = qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertEqual(result["order_id"], ORDER)
+        self.assertEqual(manager.attempt_calls, [(self.db_path, False)])
+
+    def test_managed_shared_account_source_bindings_refuse_relogin(self):
+        self._write_shop_auto_config()
+        manager = _FakeShopManager()
+        target = {
+            "shop": SHOP,
+            "enabled": True,
+            "instance_id": "a1b2c3d4",
+        }
+        shared = {
+            "shops": [
+                target,
+                {
+                    "shop": OTHER_SHOP,
+                    "enabled": True,
+                    "instance_id": "a1b2c3d4",
+                },
+            ],
+            "platform": browser._platform_name(),
+        }
+        need_auth = {"error": "", "extra": {"needAuth": True}, "mainOrders": []}
+        session = FakeSession(list_payloads=[need_auth])
+        with patch.object(browser, "get_manager", return_value=manager), \
+                patch("miao.account_sources.get_shop_source", return_value=target), \
+                patch("miao.account_sources.list_sources", return_value=shared), \
+                patch.object(qo, "_open_session", return_value=session):
+            with self.assertRaises(qo.LookupUnavailable) as ctx:
+                qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertIn("拒绝自动补登", str(ctx.exception))
+        self.assertEqual(manager.attempt_calls, [])
+
+    def test_managed_security_verification_and_abnormal_status_never_relogin(self):
+        self._write_shop_auto_config()
+        self._insert_review_binding()
+        manager = _FakeShopManager()
+        cases = (
+            (
+                "200_slider",
+                FakeResponse(
+                    status=200,
+                    json_data={
+                        "error": "",
+                        "extra": {
+                            "needAuth": True,
+                            "message": "请拖动滑块完成安全验证",
+                        },
+                        "mainOrders": [order_payload()],
+                    },
+                    url=qo.ORDER_LIST_URL,
+                ),
+            ),
+            (
+                "403_need_auth",
+                FakeResponse(
+                    status=403,
+                    json_data={"extra": {"needAuth": True}, "mainOrders": []},
+                    url=qo.ORDER_LIST_URL,
+                ),
+            ),
+            (
+                "503_need_auth",
+                FakeResponse(
+                    status=503,
+                    json_data={"extra": {"needAuth": True}, "mainOrders": []},
+                    url=qo.ORDER_LIST_URL,
+                ),
+            ),
+            (
+                "429_login_url",
+                FakeResponse(
+                    status=429,
+                    text="<html>请稍后重试</html>",
+                    url="https://login.taobao.com/member/login.jhtml?token=secret",
+                ),
+            ),
+            (
+                "429_need_auth_login_url",
+                FakeResponse(
+                    status=429,
+                    json_data={"extra": {"needAuth": True}},
+                    url="https://login.taobao.com/member/login.jhtml?token=secret",
+                ),
+            ),
+        )
+        for name, response in cases:
+            with self.subTest(case=name):
+                session = FakeSession(list_response=response)
+                with patch.object(browser, "get_manager", return_value=manager), \
+                        patch.object(qo, "_open_session", return_value=session), \
+                        patch.object(qo, "_lookup_export",
+                                     side_effect=AssertionError("安全验证/异常状态不应回退导出")):
+                    with self.assertRaises(qo.LookupUnavailable) as ctx:
+                        qo.lookup_order(self.db_path, SHOP, ORDER)
+                message = str(ctx.exception)
+                self.assertNotIn("secret", message)
+        self.assertEqual(manager.attempt_calls, [])
+
+    def test_managed_risk_in_url_or_location_never_relogin(self):
+        self._write_shop_auto_config()
+        self._insert_review_binding()
+        manager = _FakeShopManager()
+        cases = (
+            (
+                "200_login_punish_url",
+                FakeResponse(
+                    status=200,
+                    text="",
+                    url="https://login.taobao.com/punish?token=secret",
+                ),
+            ),
+            (
+                "200_location_punish",
+                FakeResponse(
+                    status=200,
+                    text="",
+                    headers={"Location": "https://trade.taobao.com/punish?token=secret"},
+                    url=qo.ORDER_LIST_URL,
+                ),
+            ),
+            (
+                "302_login_punish_location",
+                FakeResponse(
+                    status=302,
+                    text="",
+                    headers={"Location": "https://login.taobao.com/punish?token=secret"},
+                    url=qo.ORDER_LIST_URL,
+                ),
+            ),
+            (
+                "200_need_auth_punish_url",
+                FakeResponse(
+                    status=200,
+                    json_data={
+                        "error": "",
+                        "extra": {"needAuth": True},
+                        "mainOrders": [order_payload()],
+                    },
+                    url="https://trade.taobao.com/punish?token=secret",
+                ),
+            ),
+        )
+        for name, response in cases:
+            with self.subTest(case=name):
+                session = FakeSession(list_response=response)
+                with patch.object(browser, "get_manager", return_value=manager), \
+                        patch.object(qo, "_open_session", return_value=session), \
+                        patch.object(qo, "_lookup_export",
+                                     side_effect=AssertionError("URL/Location 风控不应回退导出")):
+                    with self.assertRaises(qo.LookupUnavailable) as ctx:
+                        qo.lookup_order(self.db_path, SHOP, ORDER)
+                message = str(ctx.exception)
+                self.assertIn("验证", message)
+                self.assertIn("打开店铺登录窗", message)
+                self.assertNotIn("secret", message)
+        self.assertEqual(manager.attempt_calls, [])
+
+    def test_managed_non_200_logout_or_need_auth_never_relogin(self):
+        self._write_shop_auto_config()
+        self._insert_review_binding()
+        manager = _FakeShopManager()
+        cases = (
+            (
+                "201_extra_need_auth",
+                FakeResponse(
+                    status=201,
+                    json_data={
+                        "error": "",
+                        "extra": {"needAuth": True},
+                        "mainOrders": [],
+                    },
+                    url=qo.ORDER_LIST_URL,
+                ),
+            ),
+            (
+                "201_top_need_auth",
+                FakeResponse(
+                    status=201,
+                    json_data={"success": False, "needAuth": True, "mainOrders": []},
+                    url=qo.ORDER_LIST_URL,
+                ),
+            ),
+            (
+                "202_need_auth",
+                FakeResponse(
+                    status=202,
+                    json_data={"extra": {"needAuth": True}},
+                    url=qo.ORDER_LIST_URL,
+                ),
+            ),
+            (
+                "201_login_url",
+                FakeResponse(
+                    status=201,
+                    text="",
+                    url="https://login.taobao.com/member/login.jhtml?token=secret",
+                ),
+            ),
+            (
+                "302_location_login",
+                FakeResponse(
+                    status=302,
+                    text="",
+                    headers={
+                        "Location": "https://login.taobao.com/member/login.jhtml?token=secret"
+                    },
+                    url=qo.ORDER_LIST_URL,
+                ),
+            ),
+            (
+                "302_url_login",
+                FakeResponse(
+                    status=302,
+                    text="",
+                    url="https://login.taobao.com/member/login.jhtml?token=secret",
+                ),
+            ),
+            (
+                "200_success_false_need_auth",
+                FakeResponse(
+                    status=200,
+                    json_data={"success": False, "extra": {"needAuth": True}},
+                    url=qo.ORDER_LIST_URL,
+                ),
+            ),
+            (
+                "200_error_need_auth",
+                FakeResponse(
+                    status=200,
+                    json_data={"error": "查询失败", "extra": {"needAuth": True}},
+                    url=qo.ORDER_LIST_URL,
+                ),
+            ),
+        )
+        for name, response in cases:
+            with self.subTest(case=name):
+                session = FakeSession(list_response=response)
+                with patch.object(browser, "get_manager", return_value=manager), \
+                        patch.object(qo, "_open_session", return_value=session), \
+                        patch.object(qo, "_lookup_export",
+                                     side_effect=AssertionError("非安全 200 掉登不应回退导出")):
+                    with self.assertRaises(qo.LookupUnavailable) as ctx:
+                        qo.lookup_order(self.db_path, SHOP, ORDER)
+                message = str(ctx.exception)
+                self.assertIn("打开店铺登录窗", message)
+                self.assertNotIn("secret", message)
+        self.assertEqual(manager.attempt_calls, [])
+
+    def test_managed_normal_200_login_url_still_relogins_once(self):
+        self._write_shop_auto_config()
+        self._insert_review_binding()
+        manager = _FakeShopManager()
+        sessions = iter([
+            FakeSession(list_response=FakeResponse(
+                status=200,
+                text="",
+                url="https://login.taobao.com/member/login.jhtml?token=secret",
+            )),
+            FakeSession(),
+        ])
+        with patch.object(browser, "get_manager", return_value=manager), \
+                patch.object(qo, "_open_session",
+                             side_effect=lambda _db: next(sessions)) as open_session, \
+                patch.object(qo, "_lookup_export",
+                             side_effect=AssertionError("正常200掉登补登后不应回退导出")):
+            result = qo.lookup_order(self.db_path, SHOP, ORDER)
+        self.assertEqual(result["order_id"], ORDER)
+        self.assertEqual(open_session.call_count, 2)
+        self.assertEqual(manager.attempt_calls, [(self.db_path, False)])
+
+    def test_managed_extra_need_auth_detail_incomplete_or_reauth_no_export(self):
+        self._write_shop_auto_config()
+        manager = _FakeShopManager()
+        list_with_extra = {
+            "error": "",
+            "extra": {"needAuth": True},
+            "mainOrders": [order_payload()],
+        }
+        detail_missing_seller = detail_payload()
+        detail_missing_seller["mainOrder"].pop("seller", None)
+        cases = (
+            ("missing_seller", detail_missing_seller, "缺少店铺信息"),
+            ("missing_main_order", {"extra": {}}, "详情返回异常"),
+            ("detail_need_auth", {"extra": {"needAuth": True}}, "千牛订单查询需要重新授权"),
+        )
+        for name, detail, expected in cases:
+            with self.subTest(case=name):
+                session = FakeSession(list_payloads=[list_with_extra], detail=detail)
+                with patch.object(browser, "get_manager", return_value=manager), \
+                        patch.object(qo, "_open_session", return_value=session), \
+                        patch.object(qo, "_lookup_export",
+                                     side_effect=AssertionError("详情不全/拒绝授权不应回退导出")):
+                    with self.assertRaises(qo.LookupUnavailable) as ctx:
+                        qo.lookup_order(self.db_path, SHOP, ORDER)
+                self.assertIn(expected, str(ctx.exception))
+        self.assertEqual(manager.attempt_calls, [])
+
+    def test_managed_auto_relogin_is_deduplicated_for_concurrent_callers(self):
+        self._write_shop_auto_config()
+        self._insert_review_binding()
+        started = threading.Event()
+        release = threading.Event()
+
+        def hook():
+            started.set()
+            release.wait(timeout=5.0)
+
+        manager = _FakeShopManager(attempt_hook=hook)
+        results = []
+
+        def worker():
+            results.append(qms.attempt_managed_shop_relogin(self.db_path, SHOP))
+
+        with patch.object(browser, "get_manager", return_value=manager):
+            first = threading.Thread(target=worker)
+            first.start()
+            self.assertTrue(started.wait(timeout=5.0))
+            second = threading.Thread(target=worker)
+            second.start()
+            time.sleep(0.05)
+            release.set()
+            first.join(timeout=5.0)
+            second.join(timeout=5.0)
+            third = qms.attempt_managed_shop_relogin(self.db_path, SHOP)
+        self.assertEqual(len(results), 2)
+        self.assertTrue(all(result.get("ok") for result in results))
+        self.assertEqual(manager.attempt_calls, [(self.db_path, False)])
+        self.assertFalse(third.get("ok"))
+        self.assertEqual(third.get("reason"), "cooldown")
+        self.assertEqual(manager.attempt_calls, [(self.db_path, False)])
+
+    def test_non_managed_path_still_uses_chrome_cookie_loader(self):
+        session = _CookieSession()
+        with patch.object(qo, "_load_cookies",
+                          return_value=[(".taobao.com", "unb", "u"), (".taobao.com", "cookie2", "c")]) as load, \
+                patch.object(qo, "_new_session", return_value=session), \
+                patch.object(qms, "load_managed_shop_cookies", side_effect=AssertionError("不应读取受管会话")), \
+                patch.object(browser, "get_manager", side_effect=AssertionError("不应访问受管浏览器")):
+            opened = qo._open_session(self.db_path)
+        self.assertIs(opened, session)
+        load.assert_called_once_with(self.db_path)
+        self.assertEqual(
+            {name for name, _, _ in session.cookies.set_calls},
+            {"unb", "cookie2"},
+        )
 
 
 if __name__ == "__main__":

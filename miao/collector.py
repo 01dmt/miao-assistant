@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import wraps
 import json
@@ -760,6 +761,58 @@ def _num(v: Any) -> float | None:
         return None
 
 
+def _previous_batch_state(dataset: str, previous: tuple) -> tuple[int, bool, bool]:
+    """Return (row_count, resists_degraded_refresh, resists_empty_refresh)."""
+    prev_status, row_count, source_count, note = previous
+    prev_status = str(prev_status or "")
+    row_count = int(row_count or 0)
+    if dataset in ("sycm.daily_items", "alimama.campaigns"):
+        coverage = daily_batch_coverage(dataset, prev_status, row_count, source_count, note)
+        strong = coverage in ("complete", "empty", "legacy")
+        rows_valid = row_count > 0 and prev_status in ("matched_count", "returned")
+        return row_count, strong or rows_valid, strong and (row_count > 0 or coverage == "empty")
+    if dataset in ("sycm.daily_item_flow", "alimama.promo_units"):
+        strong = prev_status in ("matched_count", "returned", "empty")
+        return row_count, strong or row_count > 0, strong and (row_count > 0 or prev_status == "empty")
+    return row_count, False, False
+
+
+def _should_preserve_batch(dataset: str, status: str, row_count: int, previous: tuple | None) -> bool:
+    """Never replace already valid rows with an empty or degraded refresh."""
+    if previous is None or dataset not in (
+        "sycm.daily_items", "alimama.campaigns", "sycm.daily_item_flow", "alimama.promo_units",
+    ):
+        return False
+    previous_rows, resists_degraded, resists_empty = _previous_batch_state(dataset, previous)
+    if status in ("partial", "missing", "error"):
+        return resists_degraded
+    if row_count == 0 and status in ("empty", "returned", "matched_count"):
+        return resists_empty and previous_rows > 0
+    return False
+
+
+@contextmanager
+def _batch_transaction(conn: sqlite3.Connection):
+    """Commit standalone writes; nest as a savepoint inside an outer transaction."""
+    if conn.in_transaction:
+        name = f"miao_batch_{uuid.uuid4().hex[:12]}"
+        conn.execute(f"SAVEPOINT {name}")
+        try:
+            yield
+        except BaseException:
+            try:
+                conn.execute(f"ROLLBACK TO SAVEPOINT {name}")
+                conn.execute(f"RELEASE SAVEPOINT {name}")
+            except sqlite3.Error:
+                pass
+            raise
+        else:
+            conn.execute(f"RELEASE SAVEPOINT {name}")
+    else:
+        with immediate_transaction(conn):
+            yield
+
+
 def _save_wh_batch(
     conn: sqlite3.Connection,
     shop: str,
@@ -775,7 +828,7 @@ def _save_wh_batch(
     expected_count: int | None = None,
     failed_items: list[str] | None = None,
     replace_scope: bool = False,
-) -> None:
+) -> bool:
     session = getattr(_collection, "session", None)
     if session is not None:
         if shop != session.shop:
@@ -803,19 +856,16 @@ def _save_wh_batch(
                 cycle = value.get("cycleCrc") if isinstance(value, dict) else None
                 metric_records.append((*key, metric, numeric, _num(cycle), None, None))
     check_cancel()
-    transaction = immediate_transaction(conn) if not conn.in_transaction else conn
-    with transaction:
-        if status in ("partial", "missing", "error") and (daily_counted or daily_flow):
+    with _batch_transaction(conn):
+        if (dataset in ("sycm.daily_items", "alimama.campaigns", "sycm.daily_item_flow", "alimama.promo_units")
+                and (status in ("partial", "missing", "error") or row_count == 0)):
             previous = conn.execute(
                 "SELECT status, row_count, source_count, note FROM warehouse_batch "
                 "WHERE shop=? AND dataset=? AND report_date=? AND scope=?",
                 (shop, dataset, report_date, scope),
             ).fetchone()
-            if previous and (
-                (daily_counted and daily_batch_coverage(dataset, *previous) in ("complete", "empty"))
-                or (daily_flow and previous[0] in ("matched_count", "returned", "empty"))
-            ):
-                return
+            if previous and _should_preserve_batch(dataset, status, row_count, tuple(previous)):
+                return False
         where = "shop=? AND dataset=? AND scope=?"
         params = (shop, dataset, scope)
         if not replace_scope:
@@ -837,6 +887,7 @@ def _save_wh_batch(
         conn.executemany("INSERT INTO warehouse_metric VALUES(?,?,?,?,?,?,?,?,?,?)", metric_records)
         check_cancel()
     check_cancel()
+    return True
 
 
 def _save_item_batch(conn, shop, dataset, day, scope, stamp, rows, targets, failed, *, note, unit):
@@ -2336,21 +2387,92 @@ def _parse_daily_flow_roots(payload: dict) -> list[tuple[str, dict]]:
 
 
 def daily_batch_coverage(dataset: str, status: str, row_count: int, source_count: int | None, note: str) -> str:
+    status = str(status or "")
+    note = str(note or "")
+    row_count = int(row_count or 0)
+    if isinstance(source_count, bool):
+        return "truncated"
     if status == "error":
         return "failed"
     if status == "missing":
         return "unavailable"
     if status == "partial" or (source_count is not None and source_count != row_count):
         return "truncated"
-    if status == "empty" and row_count == 0 and source_count == 0 and not note.startswith("喵助理往日日结补全"):
+    legacy_note = note.startswith("喵助理往日日结补全")
+    if status == "empty" and row_count == 0 and source_count == 0 and not legacy_note:
         return "empty"
-    if status == "matched_count" and row_count > 0 and source_count == row_count:
-        if not note.startswith("喵助理往日日结补全"):
-            return "complete"
+    if status == "matched_count" and row_count > 0 and source_count == row_count and not legacy_note:
+        return "complete"
     limit = 50 if dataset == "sycm.daily_items" else 100
     if row_count >= limit:
         return "truncated"
     return "legacy" if row_count > 0 else "unavailable"
+
+
+def _load_daily_campaign_rows(
+    conn: sqlite3.Connection, shop: str, day: str,
+) -> list[tuple[str, str, dict[str, Any], dict[str, Any]]]:
+    rows = conn.execute(
+        "SELECT entity_id, title, attrs FROM warehouse_row "
+        "WHERE shop = ? AND dataset = 'alimama.campaigns' AND scope = '15d' AND report_date = ?",
+        (shop, day),
+    ).fetchall()
+    if not rows:
+        return []
+    metrics: dict[str, dict[str, Any]] = {}
+    for entity_id, metric, value in conn.execute(
+        "SELECT entity_id, metric, value FROM warehouse_metric "
+        "WHERE shop = ? AND dataset = 'alimama.campaigns' AND scope = '15d' AND report_date = ?",
+        (shop, day),
+    ):
+        metrics.setdefault(str(entity_id), {})[str(metric)] = value
+    out: list[tuple[str, str, dict[str, Any], dict[str, Any]]] = []
+    for entity_id, title, raw_attrs in rows:
+        try:
+            attrs = json.loads(raw_attrs)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(attrs, dict):
+            continue
+        out.append((str(entity_id), str(title or entity_id), attrs, metrics.get(str(entity_id), {})))
+    return out
+
+
+def _mapping_missing_daily_days(
+    conn: sqlite3.Connection, shop: str, days: list[str], watched_iids: list[str],
+) -> set[str]:
+    if not watched_iids:
+        return set()
+    day_set = set(days)
+    ready_days: set[str] = set()
+    for dt, sc, st, rc, source_count, note in conn.execute(
+        "SELECT report_date, scope, status, row_count, source_count, note FROM warehouse_batch "
+        "WHERE shop = ? AND dataset = 'alimama.campaigns' AND scope = '15d'",
+        (shop,),
+    ):
+        day = str(dt)
+        if day in day_set and daily_batch_coverage("alimama.campaigns", st, rc, source_count, note) in ("complete", "empty"):
+            ready_days.add(day)
+    missing: set[str] = set()
+    for day in ready_days:
+        rows = _load_daily_campaign_rows(conn, shop, day)
+        if rows and _unmapped_daily_campaign_keys(conn, shop, day, rows):
+            missing.add(day)
+    return missing
+
+
+def _ad_batch_has_complete_rows(conn: sqlite3.Connection, shop: str, day: str) -> bool:
+    row = conn.execute(
+        "SELECT status, row_count, source_count, note FROM warehouse_batch "
+        "WHERE shop = ? AND dataset = 'alimama.campaigns' AND scope = '15d' AND report_date = ?",
+        (shop, day),
+    ).fetchone()
+    if not row:
+        return False
+    return (
+        daily_batch_coverage("alimama.campaigns", *row) == "complete"
+        and int(row[1] or 0) > 0
+    )
 
 
 def find_missing_daily_dates(
@@ -2365,7 +2487,11 @@ def find_missing_daily_dates(
     has_sycm: set[str] = set()
     has_ad: set[str] = set()
     has_flow: set[tuple[str, str]] = set()
+    empty_sycm: set[str] = set()
+    empty_ad: set[str] = set()
+    empty_flow: set[tuple[str, str]] = set()
     watched_iids: list[str] = []
+    mapping_missing: set[str] = set()
     if db_path.is_file():
         with read_connection(db_path) as conn:
             watched_iids = [
@@ -2383,22 +2509,112 @@ def find_missing_daily_dates(
                 """,
                 (active_shop,),
             ):
-                if ds == "sycm.daily_items" and sc == "rank" and daily_batch_coverage(ds, st, rc, source_count, note) in ("complete", "empty"):
-                    has_sycm.add(str(dt))
-                elif ds == "alimama.campaigns" and sc == "15d" and daily_batch_coverage(ds, st, rc, source_count, note) in ("complete", "empty"):
-                    has_ad.add(str(dt))
+                day = str(dt)
+                if ds == "sycm.daily_items" and sc == "rank":
+                    coverage = daily_batch_coverage(ds, st, rc, source_count, note)
+                    if coverage in ("complete", "empty"):
+                        has_sycm.add(day)
+                        if coverage == "empty":
+                            empty_sycm.add(day)
+                elif ds == "alimama.campaigns" and sc == "15d":
+                    coverage = daily_batch_coverage(ds, st, rc, source_count, note)
+                    if coverage in ("complete", "empty"):
+                        has_ad.add(day)
+                        if coverage == "empty":
+                            empty_ad.add(day)
                 elif ds == "sycm.daily_item_flow" and st in ("matched_count", "returned", "empty"):
                     parts = str(sc or "").split(":", 2)
-                    if len(parts) == 3 and parts[:2] == ["day", dt]:
-                        has_flow.add((str(dt), parts[2]))
+                    if len(parts) == 3 and parts[:2] == ["day", day]:
+                        key = (day, parts[2])
+                        has_flow.add(key)
+                        if st == "empty" and int(rc or 0) == 0:
+                            empty_flow.add(key)
+            mapping_missing = _mapping_missing_daily_days(conn, active_shop, days, watched_iids)
+    yesterday_s = yesterday.isoformat()
+    pending_all_empty = bool(watched_iids) and (
+        yesterday_s in empty_sycm
+        and yesterday_s in empty_ad
+        and all((yesterday_s, iid) in empty_flow for iid in watched_iids)
+    )
     out: list[tuple[str, bool, bool, list[str]]] = []
     for d in days:
         ms = d not in has_sycm
         ma = d not in has_ad
         mf = [iid for iid in watched_iids if (d, iid) not in has_flow]
+        if d in mapping_missing:
+            ma = True
+        if d == yesterday_s and pending_all_empty:
+            ms = True
+            ma = True
+            mf = list(watched_iids)
         if ms or ma or mf:
             out.append((d, ms, ma, mf))
     return out
+
+
+_PROMO_DATE_KEYS = (
+    "statDate", "stat_date", "reportDate", "report_date", "reportDay", "report_day",
+    "date", "day", "bizDate", "biz_date", "theDate", "dt",
+    "statDateStr", "dateStr", "dayStr", "bizDateStr",
+)
+_PROMO_MAX_SPAN_DAYS = 31
+_PROMO_MAX_PAGES = 50
+_PROMO_PAGE_SIZE = 100
+
+
+def _plan_metrics_zero_impact(metrics: dict[str, Any]) -> bool:
+    """True only for an explicit all-zero delivery row (not unknown/missing fields)."""
+    if not isinstance(metrics, dict) or not metrics:
+        return False
+    if "charge" not in metrics or metrics.get("charge") is None:
+        return False
+    values: list[float] = []
+    for value in metrics.values():
+        if value is None:
+            continue
+        numeric = _num(value)
+        if numeric is None:
+            return False
+        values.append(numeric)
+    return bool(values) and all(value == 0 for value in values)
+
+
+def _unmapped_daily_campaign_keys(
+    conn: sqlite3.Connection,
+    shop: str,
+    day: str,
+    rows: list[tuple[str, str, dict, dict[str, Any]]],
+) -> set[tuple[str, str]]:
+    keys: list[tuple[str, str]] = []
+    for entity_id, title, attrs, metrics in rows:
+        if _plan_metrics_zero_impact(metrics):
+            continue
+        cid = str(attrs.get("campaign_id") or entity_id).strip()
+        if not cid:
+            continue
+        channel = _campaign_channel(attrs, title or "")
+        if channel not in ("ztc", "crowd", "site"):
+            continue
+        keys.append((channel, cid))
+    unique = list(dict.fromkeys(keys))
+    if not unique:
+        return set()
+    mapping = _promo_item_map(
+        conn, shop, day, f"{day}T23:59:59.999999+08:00", allow_future_fallback=True,
+    )
+    ambiguous = _ambiguous_campaign_ids(unique)
+    return {key for key in unique if not _mapped_campaign_items(mapping, key, ambiguous)}
+
+
+def _chunk_dates_by_span(dates: list[str], max_span_days: int = _PROMO_MAX_SPAN_DAYS) -> list[list[str]]:
+    ordered = sorted({date.fromisoformat(day) for day in dates})
+    chunks: list[list[date]] = []
+    for day in ordered:
+        if not chunks or (day - chunks[-1][0]).days + 1 > max_span_days:
+            chunks.append([day])
+        else:
+            chunks[-1].append(day)
+    return [[day.isoformat() for day in chunk] for chunk in chunks]
 
 
 @_collection_operation(background=True)
@@ -2434,7 +2650,17 @@ def backfill_daily_settled(
     check_cancel()
     if dates:
         all_watched = list(watched_titles.keys())
-        plan = [(d.strip(), True, True, list(all_watched)) for d in sorted(set(dates)) if d.strip() and d.strip() <= report_date]
+        cleaned_dates: set[str] = set()
+        for raw_date in dates:
+            text = str(raw_date or "").strip()
+            if not text:
+                continue
+            normalized = _normalize_promo_day(text)
+            if normalized is None:
+                raise ValueError(f"补全日期格式应为 YYYY-MM-DD：{text}")
+            if normalized <= report_date:
+                cleaned_dates.add(normalized)
+        plan = [(d, True, True, list(all_watched)) for d in sorted(cleaned_dates)]
     else:
         plan = find_missing_daily_dates(db_path, active_shop, lookback_days=lookback_days)
 
@@ -2523,6 +2749,11 @@ def backfill_daily_settled(
     err_parts: list[str] = []
     failures: list[dict[str, str]] = []
     filled_dates: list[str] = []
+    mapping_candidates: dict[str, set[tuple[str, str]]] = {}
+    mapping_failed_dates: set[str] = set()
+    mapping_only_days: set[str] = set()
+    mapping_filled = 0
+    mapping_attempted = False
 
     with TemporaryDirectory(prefix="miao-daily-") as tmp:
         stage = Path(tmp).resolve()
@@ -2538,6 +2769,12 @@ def backfill_daily_settled(
             for d, need_sycm, need_ad, flow_iids in plan:
                 check_cancel()
                 day_ok = True
+                day_sycm_empty: bool | None = None
+                day_ad_empty: bool | None = None
+                flow_empty_flags: list[bool] = []
+                ad_mapping_only = (
+                    not dates and need_ad and _ad_batch_has_complete_rows(conn, active_shop, d)
+                )
                 stamp = datetime.now(CN).isoformat(timespec="seconds")
                 for needed, platform, dataset, scope, page_size, parser, label in (
                     (need_sycm, "sycm", "sycm.daily_items", "rank", 50, _parse_sycm_daily_items, "日结单品"),
@@ -2545,6 +2782,20 @@ def backfill_daily_settled(
                 ):
                     check_cancel()
                     if not needed:
+                        continue
+                    if dataset == "alimama.campaigns" and ad_mapping_only:
+                        rows = _load_daily_campaign_rows(conn, active_shop, d)
+                        unmapped = _unmapped_daily_campaign_keys(conn, active_shop, d, rows) if watched_titles else set()
+                        if unmapped:
+                            mapping_candidates[d] = unmapped
+                            mapping_only_days.add(d)
+                            emit(f"正在重试 {d} 历史计划商品映射...")
+                            log(f"[日结计划] {d} 已有完整计划数据，仅重试商品映射")
+                        else:
+                            ok_count += 1
+                            log(f"[{label}] {d} 已完成（无需重试映射）")
+                        emit(done_delta=1)
+                        interruptible_wait(delay)
                         continue
                     emit(f"正在补全 {d} {label}...")
                     on_retry = make_retry_cb(f"[{label}] {d}")
@@ -2564,7 +2815,7 @@ def backfill_daily_settled(
 
                     try:
                         rows, count, coverage, detail = _collect_pages(fetch, parser, platform=platform, page_size=page_size)
-                        _save_wh_batch(
+                        written = _save_wh_batch(
                             conn, active_shop, dataset, d, scope, stamp, rows, status=coverage,
                             source_count=count, expected_count=count,
                             failed_items=[] if coverage in ("matched_count", "empty") else [scope],
@@ -2574,6 +2825,16 @@ def backfill_daily_settled(
                             if isinstance(detail, Exception):
                                 raise detail
                             raise RuntimeError(detail)
+                        if not written:
+                            raise RuntimeError("本次空结果未覆盖已有有效日结数据")
+                        if dataset == "sycm.daily_items":
+                            day_sycm_empty = coverage == "empty" and len(rows) == 0
+                        elif dataset == "alimama.campaigns":
+                            day_ad_empty = coverage == "empty" and len(rows) == 0
+                        if dataset == "alimama.campaigns" and watched_titles:
+                            unmapped = _unmapped_daily_campaign_keys(conn, active_shop, d, rows)
+                            if unmapped:
+                                mapping_candidates[d] = unmapped
                         ok_count += 1
                         log(f"[{label}] {d} 成功 ({len(rows)} 条)")
                     except TaskCancelled:
@@ -2615,7 +2876,7 @@ def backfill_daily_settled(
                             rows = _flatten_flow_rows(iid, title, {"code": 0, "data": [node for _, node in roots]})
                         except (AttributeError, RuntimeError, TypeError) as exc:
                             rows, coverage, detail = [], "error", exc
-                        _save_wh_batch(
+                        written = _save_wh_batch(
                             conn, active_shop, "sycm.daily_item_flow", d, f"day:{d}:{iid}", stamp, rows,
                             status=coverage, source_count=count,
                             note="喵助理日结流量来源（预期数单位：商品；source_count 为根节点，行数含子节点）",
@@ -2625,6 +2886,9 @@ def backfill_daily_settled(
                             if isinstance(detail, Exception):
                                 raise detail
                             raise RuntimeError(detail)
+                        if not written:
+                            raise RuntimeError("本次空结果未覆盖已有有效流量来源数据")
+                        flow_empty_flags.append(coverage == "empty" and len(rows) == 0)
                         ok_count += 1
                         emit(done_delta=1)
                         log(f"[日结流量来源] {d} {iid} 成功 ({len(rows)} 节点)")
@@ -2637,13 +2901,77 @@ def backfill_daily_settled(
                         _record_collection_failure(log, failures, "sycm", f"[日结流量来源] {d} {iid}", exc)
                     interruptible_wait(max(0.4, delay * 0.5))
 
+                if (
+                    day_ok and d == report_date and watched_titles
+                    and day_sycm_empty is True and day_ad_empty is True
+                    and len(flow_empty_flags) == len(watched_titles) and all(flow_empty_flags)
+                ):
+                    day_ok = False
+                    err_parts.append(f"待出数:{d}")
+                    _record_collection_failure(
+                        log, failures, "sycm", f"[日结待出数] {d}",
+                        RuntimeError("昨日单品、计划、流量均返回 0，待平台出数"),
+                    )
+                    log(f"[日结待出数] {d} 单品、计划、流量均返回 0，待平台出数")
                 if day_ok:
                     filled_dates.append(d)
+
+            if mapping_candidates:
+                mapping_attempted = True
+                emit("正在补全历史计划商品映射...")
+                for day in sorted(mapping_candidates):
+                    check_cancel()
+                    keys = mapping_candidates.get(day) or set()
+                    try:
+                        mres = backfill_historical_promo_units(
+                            db_path, day, day, shop=active_shop, delay=delay,
+                        )
+                    except TaskCancelled:
+                        raise
+                    except Exception as exc:
+                        mapping_failed_dates.add(day)
+                        err_parts.append(f"promo_units:{day}")
+                        _record_collection_failure(
+                            log, failures, "alimama", f"[历史计划映射] {day}", exc,
+                        )
+                        log(f"[历史计划映射] {day} 失败，保留未知归因")
+                    else:
+                        mstatus = str(mres.get("status") or ("ok" if mres.get("ok") else "partial"))
+                        still_failed = False
+                        if mstatus == "ok" and mres.get("verified"):
+                            mapping = _promo_item_map(
+                                conn, active_shop, day, f"{day}T23:59:59.999999+08:00",
+                                allow_future_fallback=True,
+                            )
+                            ambiguous = _ambiguous_campaign_ids(keys)
+                            if any(not _mapped_campaign_items(mapping, key, ambiguous) for key in keys):
+                                still_failed = True
+                        elif mstatus != "ok":
+                            still_failed = True
+                        if still_failed:
+                            mapping_failed_dates.add(day)
+                            err_parts.append(f"promo_units:{day}")
+                            _record_collection_failure(
+                                log, failures, "alimama", f"[历史计划映射] {day}",
+                                RuntimeError(str(mres.get("detail") or "历史计划商品映射不完整")),
+                            )
+                            log(f"[历史计划映射] {day} 未完整覆盖，标记为部分完成")
+                        else:
+                            mapping_filled += 1
+                            if day in mapping_only_days:
+                                ok_count += 1
+                            log(f"[历史计划映射] {day} 成功")
+                    if delay > 0:
+                        time.sleep(delay)
+                if mapping_failed_dates:
+                    filled_dates = [day for day in filled_dates if day not in mapping_failed_dates]
 
             check_cancel()
             if seal_commit is not None:
                 seal_commit()
-            status = "ok" if not err_parts else ("partial" if ok_count > 0 else "error")
+            status = "ok" if not err_parts else (
+                "partial" if (ok_count > 0 or mapping_attempted) else "error"
+            )
             summary = f"日结补全：成功 {ok_count}/{step_total} 项（完整补齐 {len(filled_dates)}/{len(plan)} 天）"
             if err_parts:
                 summary += f"；失败: {', '.join(err_parts[:6])}"
@@ -2663,6 +2991,7 @@ def backfill_daily_settled(
         "filled_dates": filled_dates,
         "logs": logs,
         "failures": failures,
+        "mapping_filled_dates": mapping_filled,
     }
     if yesterday_in_plan:
         notification = deliver_daily_report()
@@ -2671,45 +3000,160 @@ def backfill_daily_settled(
     return result
 
 
-def _parse_campaign_promotion_units(payload: dict) -> list[tuple[str, str, dict, dict[str, Any]]]:
-    """Extract official (campaign_id -> item_id) rows from /report/query.json (campaign x promotion)."""
+def _normalize_promo_day(value: Any) -> str | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, dict):
+        return _normalize_promo_day(value.get("value"))
+    if isinstance(value, (int, float)):
+        ts = float(value)
+        if ts != ts or ts in (float("inf"), float("-inf")):
+            return None
+        if ts.is_integer() and 19000101 <= int(ts) <= 29991231:
+            compact = str(int(ts))
+            try:
+                return date(int(compact[:4]), int(compact[4:6]), int(compact[6:8])).isoformat()
+            except ValueError:
+                return None
+        if ts > 1e12:
+            ts /= 1000.0
+        try:
+            return datetime.fromtimestamp(ts, CN).date().isoformat()
+        except (OverflowError, OSError, ValueError):
+            return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    if raw.isdigit():
+        if len(raw) == 8:
+            try:
+                return date(int(raw[:4]), int(raw[4:6]), int(raw[6:8])).isoformat()
+            except ValueError:
+                return None
+        if len(raw) in (10, 13):
+            try:
+                ts = int(raw) / (1000.0 if len(raw) == 13 else 1.0)
+                return datetime.fromtimestamp(ts, CN).date().isoformat()
+            except (OverflowError, OSError, ValueError):
+                return None
+        if len(raw) >= 8 and raw[:8].isdigit():
+            try:
+                return date(int(raw[:4]), int(raw[4:6]), int(raw[6:8])).isoformat()
+            except ValueError:
+                return None
+        return None
+    match = re.match(r"^(\d{4})[-/.]?(\d{1,2})[-/.]?(\d{1,2})", raw)
+    if match:
+        try:
+            return date(int(match.group(1)), int(match.group(2)), int(match.group(3))).isoformat()
+        except ValueError:
+            return None
+    return None
+
+
+def _promo_row_day(row: dict) -> str | None:
+    for key in _PROMO_DATE_KEYS:
+        if key in row:
+            day = _normalize_promo_day(row.get(key))
+            if day:
+                return day
+    return None
+
+
+def _promo_text_id(value: Any) -> str:
+    if isinstance(value, dict):
+        value = value.get("value", value.get("id"))
+    if value is None or isinstance(value, (dict, list, bool)):
+        return ""
+    return str(value).strip()
+
+
+def _item_id_from_promo_link(link: str) -> str:
+    match = re.search(r"item\.htm\?[^#]*\bid=(\d+)", link)
+    if not match:
+        match = re.search(r"[?&]id=(\d+)", link)
+    return match.group(1) if match else ""
+
+
+def _parse_campaign_promotion_units_meta(
+    payload: dict,
+    *,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    allow_missing_date: bool | None = None,
+) -> tuple[list[tuple[str, str, dict, dict[str, Any]]], int, int]:
+    """Parse report rows, keeping each row on its actual report date.
+
+    Returns (rows, invalid_row_count, duplicate_row_count). Rows with an
+    explicit date outside the requested range are rejected instead of leaking
+    across days. Missing dates are only accepted for a single-day request;
+    unparseable dates are always rejected.
+    """
+    if allow_missing_date is None:
+        allow_missing_date = (
+            start_date is None or end_date is None or start_date == end_date
+        )
     data = payload.get("data") if isinstance(payload, dict) else None
     items = data.get("list") if isinstance(data, dict) else None
     if not isinstance(items, list):
-        return []
+        return [], 0, 0
     out: list[tuple[str, str, dict, dict[str, Any]]] = []
-    seen: set[tuple[str, str, str]] = set()
+    seen: set[tuple[str, str, str, str]] = set()
+    invalid = 0
+    duplicate = 0
     for r in items:
         if not isinstance(r, dict):
+            invalid += 1
             continue
-        cid = str(r.get("campaignId") or "").strip()
+        cid = _promo_text_id(r.get("campaignId"))
         if not cid:
+            invalid += 1
             continue
+        explicit_day = _promo_row_day(r)
+        date_key_present = any(key in r for key in _PROMO_DATE_KEYS)
+        if explicit_day is not None:
+            if (start_date and explicit_day < start_date) or (end_date and explicit_day > end_date):
+                invalid += 1
+                continue
+            day = explicit_day
+        elif date_key_present or not allow_missing_date:
+            invalid += 1
+            continue
+        else:
+            day = start_date or ""
         biz = str(r.get("originalBizCode") or r.get("bizCode") or "").strip()
         scene_name = str(r.get("originalSceneName") or r.get("scene1Name") or "").strip()
         cname = str(r.get("campaignName") or "").strip()
         promos = r.get("promotions") if isinstance(r.get("promotions"), list) else []
         candidates: list[tuple[str, str]] = []
-        for p in promos:
-            if not isinstance(p, dict):
+        for promo in promos:
+            if not isinstance(promo, dict):
                 continue
-            pid = str(p.get("promotionId") or "").strip()
-            link = str(p.get("linkUrl") or "")
-            ptype = str(p.get("subPromotionTypeStr") or "").upper()
+            link = str(promo.get("linkUrl") or "")
+            pid = _promo_text_id(promo.get("promotionId"))
+            if not pid and "item.htm" in link:
+                pid = _item_id_from_promo_link(link)
+            ptype = str(promo.get("subPromotionTypeStr") or "").upper()
             if pid and (ptype == "ITEM" or "item.htm" in link):
-                candidates.append((pid, str(p.get("promotionName") or "").strip()))
+                candidates.append((pid, str(promo.get("promotionName") or "").strip()))
         if not candidates:
-            pid = str(r.get("promotionId") or "").strip()
             link = str(r.get("linkUrl") or "")
+            pid = _promo_text_id(r.get("promotionId"))
+            if not pid and "item.htm" in link:
+                pid = _item_id_from_promo_link(link)
             if pid and "item.htm" in link:
                 candidates.append((pid, str(r.get("promotionName") or cname).strip()))
         for iid, title in candidates:
-            key = (biz, cid, iid)
+            key = (day, biz, cid, iid)
             if key in seen:
+                duplicate += 1
                 continue
             seen.add(key)
-            entity_id = f"report:{biz or 'unit'}:{cid}:{iid}"
-            attrs = {
+            entity_id = (
+                f"report:{day}:{biz or 'unit'}:{cid}:{iid}" if day
+                else f"report:{biz or 'unit'}:{cid}:{iid}"
+            )
+            attrs: dict[str, Any] = {
                 "item_id": iid,
                 "campaign_id": cid,
                 "bizCode": biz,
@@ -2718,8 +3162,176 @@ def _parse_campaign_promotion_units(payload: dict) -> list[tuple[str, str, dict,
                 "campaignName": cname,
                 "source": "report_campaign_promotion",
             }
+            if day:
+                attrs["report_date"] = day
             out.append((entity_id, title or iid, attrs, {}))
-    return out
+    return out, invalid, duplicate
+
+
+def _parse_campaign_promotion_units(
+    payload: dict,
+    *,
+    start_date: str | None = None,
+    end_date: str | None = None,
+) -> list[tuple[str, str, dict, dict[str, Any]]]:
+    """Extract official (campaign_id -> item_id) rows from /report/query.json (campaign x promotion)."""
+    rows, _, _ = _parse_campaign_promotion_units_meta(payload, start_date=start_date, end_date=end_date)
+    return rows
+
+
+def _validate_promo_date(value: str, label: str) -> date:
+    text = str(value or "").strip()
+    if not text:
+        raise ValueError(f"{label} 不能为空")
+    day = _normalize_promo_day(text)
+    if day is None:
+        raise ValueError(f"{label}格式应为 YYYY-MM-DD")
+    return date.fromisoformat(day)
+
+
+def _fetch_campaign_promotion_day(
+    db_path: Path,
+    day: str,
+    *,
+    delay: float,
+    page_size: int,
+    allow_missing_date: bool,
+) -> dict[str, Any]:
+    rows_by_id: dict[str, tuple[str, str, dict, dict[str, Any]]] = {}
+    seen_entities: set[str] = set()
+    seen_raw_rows: set[str] = set()
+    total: int | None = None
+    raw_entries = 0
+    invalid_rows = 0
+    duplicate_rows = 0
+    status = "partial"
+    detail = ""
+    offset = 0
+    for page in range(1, _PROMO_MAX_PAGES + 1):
+        check_cancel()
+        if page > 1 and delay > 0:
+            time.sleep(delay)
+        body = {
+            "bizCode": "universalBP",
+            "fromRealTime": False,
+            "source": "baseReport",
+            "from": "pcBaseReport",
+            "byPage": True,
+            "byPageWithoutCount": False,
+            "totalTag": True,
+            "needCountAccelerate": True,
+            "rptType": "campaign",
+            "queryDomains": ["campaign", "promotion"],
+            "queryFieldIn": ["charge"],
+            "startTime": day,
+            "endTime": day,
+            "splitType": "day",
+            "effectEqual": 15,
+            "havingList": [],
+            "pageSize": page_size,
+            "pageNo": page,
+            "offset": offset,
+            "orderField": "charge",
+            "orderBy": "desc",
+            "unifyType": "zhai",
+        }
+        payload = _call_json_cli(
+            "alimama",
+            ["api", "/report/query.json", "--method", "POST", "--body", json.dumps(body, ensure_ascii=False)],
+            db_path=db_path,
+        )
+        if not isinstance(payload, dict) or payload.get("success") is False:
+            raise RuntimeError("万相台历史计划商品报表返回失败")
+        data = payload.get("data")
+        if not isinstance(data, dict):
+            raise RuntimeError("万相台历史计划商品报表未返回数据对象")
+        raw_list = data.get("list")
+        if not isinstance(raw_list, list):
+            raise RuntimeError("万相台历史计划商品报表未返回列表")
+        raw_signatures = [
+            json.dumps(item, ensure_ascii=False, sort_keys=True, default=str) for item in raw_list
+        ]
+        if len(set(raw_signatures)) != len(raw_signatures):
+            status, detail = "partial", "单页返回重复行"
+            break
+        if any(signature in seen_raw_rows for signature in raw_signatures):
+            status, detail = "partial", "分页返回重复行"
+            break
+        seen_raw_rows.update(raw_signatures)
+        raw_count = data.get("count")
+        if raw_count is not None:
+            if isinstance(raw_count, bool) or not str(raw_count).strip().isdigit():
+                raise RuntimeError("万相台历史计划商品报表声明总数格式异常")
+            page_total = int(str(raw_count).strip())
+            if total is None:
+                total = page_total
+            elif total != page_total:
+                status, detail = "partial", "分页声明总数不一致"
+                break
+        parsed, invalid, duplicate = _parse_campaign_promotion_units_meta(
+            payload,
+            start_date=day,
+            end_date=day,
+            allow_missing_date=allow_missing_date,
+        )
+        invalid_rows += invalid
+        duplicate_rows += duplicate
+        raw_entries += len(raw_list)
+        page_ids = {row[0] for row in parsed}
+        if page_ids & seen_entities:
+            status, detail = "partial", "分页返回重复计划商品"
+            break
+        seen_entities.update(page_ids)
+        for row in parsed:
+            rows_by_id.setdefault(row[0], row)
+        if invalid_rows:
+            status, detail = "partial", "报表含无法识别日期或计划的行"
+            break
+        if duplicate_rows:
+            status, detail = "partial", "报表含重复计划商品行"
+            break
+        if raw_entries and len(rows_by_id) < raw_entries:
+            status, detail = "partial", "解析后的计划商品行数少于原始行数"
+            break
+        if not raw_list:
+            if total is None:
+                status, detail = "partial", "未声明总数且返回空列表"
+            elif total == 0 and raw_entries == 0:
+                status, detail = "empty", "已匹配声明总数"
+            elif raw_entries >= total:
+                status, detail = "matched_count", "已匹配声明总数"
+            else:
+                status, detail = "partial", "返回行数少于声明总数"
+            break
+        if total is not None:
+            if raw_entries > total:
+                status, detail = "partial", "返回行数超过声明总数"
+                break
+            if raw_entries == total:
+                status, detail = "matched_count", "已匹配声明总数"
+                break
+            if len(raw_list) < page_size:
+                status, detail = "partial", "末页行数少于声明总数"
+                break
+        elif len(raw_list) < page_size:
+            status, detail = ("returned", "已返回末页") if raw_entries else ("partial", "未返回有效行")
+            break
+        if page >= _PROMO_MAX_PAGES:
+            status, detail = "partial", "超出分页调用预算"
+            break
+        offset += page_size
+    if status in ("matched_count", "returned") and not rows_by_id:
+        if raw_entries > 0:
+            status, detail = "partial", "报表行未包含可用商品映射"
+        else:
+            status, detail = "empty", "无可用商品映射"
+    return {
+        "status": status,
+        "detail": detail,
+        "rows": list(rows_by_id.values()),
+        "raw_entries": raw_entries,
+        "total": total,
+    }
 
 
 @_collection_operation
@@ -2733,83 +3345,82 @@ def backfill_historical_promo_units(
 ) -> dict[str, Any]:
     """Fetch official historical (campaign_id -> item_id) mapping via Alimama campaign x promotion report.
 
-    Unlike live `/adgroup/horizontal/findPage.json`, `/report/query.json` with
-    `rptType=campaign, queryDomains=['campaign','promotion']` returns official
-    `promotionId` (item_id) even for deleted historical campaigns across ztc/crowd/site.
+    Each report date is fetched as its own single-day query, then stored on that
+    actual report date. Rows with missing dates are only accepted for single-day
+    reports; partial, empty or failed responses never overwrite existing valid
+    mapping rows.
     """
     active_shop = _collection_shop(db_path, shop)
-    if not start_date or not end_date:
-        raise ValueError("start_date 和 end_date 不能为空")
-    page_size = 100
-    all_rows: list[tuple[str, str, dict, dict[str, Any]]] = []
-    offset = 0
-    total: int | None = None
-    while True:
-        body = {
-            "bizCode": "universalBP",
-            "fromRealTime": False,
-            "source": "baseReport",
-            "from": "pcBaseReport",
-            "byPage": True,
-            "byPageWithoutCount": False,
-            "totalTag": True,
-            "needCountAccelerate": True,
-            "rptType": "campaign",
-            "queryDomains": ["campaign", "promotion"],
-            "queryFieldIn": ["charge"],
-            "startTime": start_date,
-            "endTime": end_date,
-            "splitType": "day",
-            "effectEqual": 15,
-            "havingList": [],
-            "pageSize": page_size,
-            "pageNo": (offset // page_size) + 1,
-            "offset": offset,
-            "orderField": "charge",
-            "orderBy": "desc",
-            "unifyType": "zhai",
-        }
-        payload = _call_json_cli(
-            "alimama",
-            ["api", "/report/query.json", "--method", "POST", "--body", json.dumps(body, ensure_ascii=False)],
-            db_path=db_path,
+    start = _validate_promo_date(start_date, "start_date")
+    end = _validate_promo_date(end_date, "end_date")
+    if end < start:
+        raise ValueError("end_date 不能早于 start_date")
+    span = (end - start).days + 1
+    if span > _PROMO_MAX_SPAN_DAYS:
+        raise ValueError(f"历史计划商品映射单次最多查询 {_PROMO_MAX_SPAN_DAYS} 天（当前 {span} 天）")
+    start_s, end_s = start.isoformat(), end.isoformat()
+    day_results: list[tuple[str, dict[str, Any]]] = []
+    for index in range(span):
+        check_cancel()
+        if index > 0 and delay > 0:
+            time.sleep(delay)
+        day = (start + timedelta(days=index)).isoformat()
+        result = _fetch_campaign_promotion_day(
+            db_path,
+            day,
+            delay=delay,
+            page_size=_PROMO_PAGE_SIZE,
+            allow_missing_date=(span == 1),
         )
-        data = payload.get("data") if isinstance(payload, dict) else None
-        raw_list = data.get("list") if isinstance(data, dict) else None
-        if not isinstance(raw_list, list):
-            raise RuntimeError("万相台历史计划商品报表未返回列表")
-        if total is None and isinstance(data.get("count"), int):
-            total = data["count"]
-        all_rows.extend(_parse_campaign_promotion_units(payload))
-        offset += page_size
-        if not raw_list or (total is not None and offset >= total) or offset >= 5000:
+        day_results.append((day, result))
+        if result["status"] == "partial":
             break
-        time.sleep(delay)
 
-    scope = f"report:campaign_promotion:{start_date}:{end_date}"
-    observed_at = f"{start_date}T00:00:00+08:00"
-    status = "matched_count" if all_rows else "empty"
-    with write_connection(db_path) as conn:
-        ensure_miao_schema(conn)
-        _save_wh_batch(
-            conn,
-            active_shop,
-            "alimama.promo_units",
-            start_date,
-            scope,
-            observed_at,
-            all_rows,
-            status=status,
-            source_count=len(all_rows),
-            note=f"万相台历史计划×商品官方归属补全（{start_date} ~ {end_date}）",
-        )
+    parsed_total = sum(len(result["rows"]) for _, result in day_results)
+    partial = next(((day, result) for day, result in day_results if result["status"] == "partial"), None)
+    saved_dates: list[str] = []
+    saved_rows = 0
+    if partial is not None:
+        status = "partial"
+        detail = partial[1].get("detail") or "历史计划商品映射不完整"
+    elif all(result["status"] == "empty" for _, result in day_results):
+        status = "empty"
+        detail = "无可用商品映射"
+    else:
+        with write_connection(db_path) as conn:
+            ensure_miao_schema(conn)
+            for day, result in day_results:
+                if not result["rows"]:
+                    continue
+                written = _save_wh_batch(
+                    conn,
+                    active_shop,
+                    "alimama.promo_units",
+                    day,
+                    f"report:campaign_promotion:{day}:{day}",
+                    f"{day}T00:00:00+08:00",
+                    result["rows"],
+                    status="matched_count" if result["total"] is not None else "returned",
+                    source_count=len(result["rows"]),
+                    note=f"万相台历史计划×商品官方归属补全（{start_s} ~ {end_s}）",
+                )
+                if written:
+                    saved_rows += len(result["rows"])
+                    saved_dates.append(day)
+        status = "ok"
+        detail = "已按单日写入官方归属"
     return {
-        "ok": True,
+        "ok": status in ("ok", "empty"),
+        "status": status,
+        "detail": detail,
         "shop": active_shop,
-        "start_date": start_date,
-        "end_date": end_date,
-        "row_count": len(all_rows),
-        "scope": scope,
+        "start_date": start_s,
+        "end_date": end_s,
+        "row_count": saved_rows,
+        "parsed_row_count": parsed_total,
+        "dates": saved_dates,
+        "scope": f"report:campaign_promotion:{start_s}:{end_s}",
+        "verified": True,
     }
 
 

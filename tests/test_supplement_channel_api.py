@@ -70,30 +70,40 @@ class SupplementChannelStorageTests(unittest.TestCase):
             "shop", "item_id", "order_id", "paid_at", "amount", "units", "buyers", "uv", "channel",
         })
 
-    def test_old_client_without_channel_does_not_erase_selected_channel(self):
+    def test_duplicate_add_never_overwrites_and_set_channel_is_explicit(self):
         supplements.add_order(self.db_path, record(channel="ztc"))
-        updated = supplements.add_order(self.db_path, record(
-            amount=300, units=3, buyers=0, uv=0,
-        ))
-        self.assertEqual(updated["channel"], "ztc")
+        for duplicate in (
+            record(amount=300, units=3, buyers=0, uv=0),
+            record(channel="search", amount=300, units=3),
+            record(channel="none", amount=300, units=3),
+        ):
+            with self.subTest(duplicate=duplicate):
+                with self.assertRaises(supplements.SupplementDuplicate):
+                    supplements.add_order(self.db_path, duplicate)
 
         with db.read_connection(self.db_path) as conn:
             item = supplements.list_orders(conn, SHOP)[0]
         self.assertEqual(item["channel"], "ztc")
         self.assertEqual((item["amount"], item["units"], item["buyers"], item["uv"]),
-                         (300, 3, 0, 0))
+                         (199.5, 2, 1, 1))
 
-        # 新单未传 channel 默认 none；显式传 none 可以重置已有选择。
+        # 新单未传 channel 默认 none。
         supplements.add_order(self.db_path, record(order_id="ORDER-NEW"))
-        supplements.add_order(self.db_path, record(channel="none"))
         with db.read_connection(self.db_path) as conn:
             items = {row["order_id"]: row for row in supplements.list_orders(conn, SHOP)}
         self.assertEqual(items["ORDER-NEW"]["channel"], "none")
-        self.assertEqual(items["ORDER-1"]["channel"], "none")
+        self.assertEqual(items["ORDER-1"]["channel"], "ztc")
 
-        supplements.add_order(self.db_path, record(channel="search"))
+        # 已有记录只能通过显式 set_channel 修改渠道，其他字段保持不变。
+        supplements.set_channel(self.db_path, {
+            "shop": SHOP, "item_id": "101", "order_id": "ORDER-1", "channel": "search",
+        })
         with db.read_connection(self.db_path) as conn:
-            self.assertEqual(supplements.list_orders(conn, SHOP)[0]["channel"], "search")
+            items = {row["order_id"]: row for row in supplements.list_orders(conn, SHOP)}
+        self.assertEqual(items["ORDER-1"]["channel"], "search")
+        self.assertEqual((items["ORDER-1"]["amount"], items["ORDER-1"]["units"]),
+                         (199.5, 2))
+        self.assertEqual(items["ORDER-NEW"]["channel"], "none")
 
     def test_validation_rejects_invalid_channel(self):
         invalid_channels = [
@@ -276,7 +286,7 @@ class SupplementChannelHttpTests(unittest.TestCase):
         response = self.client.getresponse()
         return response.status, json.loads(response.read())
 
-    def test_http_add_channel_set_channel_and_legacy_client_preservation(self):
+    def test_http_add_channel_duplicate_conflict_and_set_channel(self):
         status, data = self.post({"action": "add", **record()})
         self.assertEqual(status, 200)
         self.assertEqual(data["items"][0]["channel"], "none")
@@ -288,14 +298,22 @@ class SupplementChannelHttpTests(unittest.TestCase):
         by_order = {row["order_id"]: row for row in data["items"]}
         self.assertEqual(by_order["ORDER-ZTC"]["channel"], "ztc")
 
-        # 旧客户端不传 channel 更新同一单：只更新字段，保留已选渠道。
+        # 重复登记必须 409，不得覆盖原渠道或金额。
         status, data = self.post({"action": "add", **record(
             order_id="ORDER-ZTC", paid_at="2026-11-26T11:00", amount=300, units=3,
         )})
-        self.assertEqual(status, 200)
-        updated = next(row for row in data["items"] if row["order_id"] == "ORDER-ZTC")
-        self.assertEqual((updated["channel"], updated["amount"], updated["units"]),
-                         ("ztc", 300, 3))
+        self.assertEqual(status, 409)
+        self.assertEqual(data, {
+            "error": "该商品订单已登记，请勿重复登记",
+            "code": "supplement_duplicate",
+        })
+        status, data = self.get("/api/supplements?shop=" + quote(SHOP))
+        by_order = {row["order_id"]: row for row in data["items"]}
+        self.assertEqual(
+            (by_order["ORDER-ZTC"]["channel"], by_order["ORDER-ZTC"]["amount"],
+             by_order["ORDER-ZTC"]["units"]),
+            ("ztc", 199.5, 2),
+        )
 
         # set_channel 只改渠道并返回同结构的当前店铺列表。
         status, data = self.post({
@@ -307,7 +325,7 @@ class SupplementChannelHttpTests(unittest.TestCase):
         changed = next(row for row in data["items"] if row["order_id"] == "ORDER-ZTC")
         self.assertEqual(changed["channel"], "search")
         self.assertEqual((changed["amount"], changed["units"], changed["buyers"], changed["uv"]),
-                         (300, 3, 1, 1))
+                         (199.5, 2, 1, 1))
         self.assertEqual(len(data["items"]), 2)
 
         status, data = self.post({

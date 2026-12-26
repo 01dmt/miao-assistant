@@ -13,11 +13,62 @@ function normalizeMockChannel(value) {
   return key === "ztc" || key === "search" ? key : "none";
 }
 
+function shopBrowserStatusFixture(overrides = {}) {
+  return {
+    role: "shop",
+    supported: true,
+    config: { enabled: false, idle_release: true, idle_minutes: 10, bind_instance: "" },
+    extension_installed: true,
+    extension_enabled: true,
+    extension_auto_loaded: true,
+    cft: {
+      installed: true,
+      version: "131.0.6778.85",
+      installing: false,
+      stage: "done",
+      percent: 100,
+      downloaded_mb: 152.0,
+      total_mb: 152.0,
+      error: "",
+    },
+    detected_instance_id: "",
+    effective_binding: "",
+    running: false,
+    visible: false,
+    last_error: "",
+    vault_account: null,
+    ...overrides,
+  };
+}
+
 const jsonResponse = (data, status = 200) => ({
   ok: status >= 200 && status < 300,
   status,
   json: async () => data,
 });
+
+class MockAbortController {
+  constructor() {
+    this.signal = {
+      aborted: false,
+      listeners: new Set(),
+      addEventListener(type, fn) {
+        if (type === "abort" && typeof fn === "function") this.listeners.add(fn);
+      },
+      removeEventListener(type, fn) {
+        if (type === "abort") this.listeners.delete(fn);
+      },
+    };
+  }
+
+  abort() {
+    if (this.signal.aborted) return;
+    this.signal.aborted = true;
+    for (const fn of Array.from(this.signal.listeners)) {
+      try { fn(); } catch (_) {}
+    }
+  }
+}
 
 function decodeHtml(str) {
   return String(str ?? "")
@@ -364,6 +415,8 @@ function app({
   supplements = [], fetchOverride = null, confirmHandler = () => true,
   clipboard = null,
   bookmarklet = "javascript:(()=>{alert('qn');})();",
+  shopBrowserStatus = shopBrowserStatusFixture(),
+  onBrowserAction = null,
 } = {}) {
   const nodes = new Map();
   const node = (id) => {
@@ -402,6 +455,7 @@ function app({
     Blob,
     URLSearchParams,
     URL: MockURL,
+    AbortController: MockAbortController,
     localStorage: localStorageMock,
     sessionStorage: sessionStorageMock,
     console: {
@@ -495,6 +549,27 @@ function app({
           shop: watchedShop,
           items: watched.map((item) => ({ ...item })),
           candidates: candidates.map((item) => ({ ...item })),
+        });
+      }
+      if (endpoint === "/api/browser/status" && method === "GET") {
+        const role = new URL(url, "http://localhost").searchParams.get("role") || "";
+        if (role !== "shop") throw new Error(`Unexpected browser status role: ${role || "(missing)"}`);
+        const status = typeof shopBrowserStatus === "function"
+          ? shopBrowserStatus({ url, role }) : shopBrowserStatus;
+        return jsonResponse(status);
+      }
+      if (endpoint === "/api/browser/action" && method === "POST") {
+        if (parsedBody?.role !== "shop") {
+          throw new Error(`Unexpected browser action role: ${parsedBody?.role}`);
+        }
+        if (onBrowserAction) {
+          const custom = await onBrowserAction(parsedBody, { url });
+          if (custom) return custom;
+        }
+        return jsonResponse({
+          ok: true,
+          message: parsedBody?.action === "login" ? "已打开店铺登录窗" : "已处理",
+          status: typeof shopBrowserStatus === "function" ? shopBrowserStatus({ url, role: "shop" }) : shopBrowserStatus,
         });
       }
       if (endpoint === "/api/supplements/bookmarklet" && method === "GET") {
@@ -640,6 +715,7 @@ function app({
   ];
   const optionalExports = [
     "retrySupplementOrder",
+    "recheckSupplementOrder",
     "normalizeSupplementBuyerTag",
     "supplementSameBuyerGroups",
     "supplementMergeGroups",
@@ -735,6 +811,30 @@ async function submitLookup(ui, text) {
   input.value = text;
   input.handlers.input?.();
   return ui.node("supplementLookupForm").handlers.submit({ preventDefault() {} });
+}
+
+// 兼容单笔与批量查询的模拟响应：单笔请求原样返回 payloads[order_id]，
+// 批量请求按 order_ids 组装 {shop, results, halted}（去重/顺序由被测前端保证）。
+function lookupFixtureResponse(body, payloads, options = {}) {
+  const shop = options.shop || body?.shop || "测试店";
+  const halted = Boolean(options.halted);
+  const ids = Array.isArray(body?.order_ids) ? body.order_ids : [body?.order_id];
+  const results = ids.map((id) => {
+    const raw = payloads?.[String(id)];
+    if (raw === undefined) return { shop, order_id: String(id), error: "千牛未返回订单信息" };
+    if (raw && typeof raw === "object" && raw.error) {
+      return {
+        shop: raw.shop || shop,
+        order_id: raw.order_id || String(id),
+        error: raw.error,
+      };
+    }
+    return { shop, order_id: String(id), ...(raw || {}) };
+  });
+  if (Array.isArray(body?.order_ids)) {
+    return jsonResponse({ shop, results, halted });
+  }
+  return jsonResponse(payloads?.[String(body?.order_id)]);
 }
 
 async function addManualRecord(ui, fields = {}) {
@@ -1276,7 +1376,7 @@ test("same order with multiple items displays as one order while select-all sele
   assert.equal(ui.node("supplementLookupOrderId").value, "ORD-MULTI-ITEMS");
 });
 
-test("multi-line batch lookup renders flat rows, trims and dedupes long numbers, queries sequentially and retries only failed orders", async () => {
+test("multi-line batch lookup sends one batch request, renders flat rows, trims and dedupes long numbers, and retries only failed orders", async () => {
   const payloads = {
     "0001234567890123456789": {
       shop: "测试店",
@@ -1314,8 +1414,13 @@ test("multi-line batch lookup renders flat rows, trims and dedupes long numbers,
     ],
     fetchOverride: async ({ endpoint, body }) => {
       if (endpoint !== "/api/supplements/lookup") return null;
-      if (retryMode) return jsonResponse(body.order_id === "ORD-FAIL-1" ? retryPayload : payloads[body.order_id]);
-      return new Promise((resolve) => pending.push({ orderId: body.order_id, resolve }));
+      if (retryMode) {
+        if (Array.isArray(body.order_ids)) {
+          return lookupFixtureResponse(body, { ...payloads, "ORD-FAIL-1": retryPayload });
+        }
+        return jsonResponse(body.order_id === "ORD-FAIL-1" ? retryPayload : payloads[body.order_id]);
+      }
+      return new Promise((resolve) => pending.push({ body, resolve }));
     },
   });
   ui.state.shop = "测试店";
@@ -1332,33 +1437,23 @@ test("multi-line batch lookup renders flat rows, trims and dedupes long numbers,
   assert.equal(ui.node("supplementOrderCount").textContent, "共 4 单");
   const submit = ui.node("supplementLookupForm").handlers.submit({ preventDefault() {} });
   await settle(3);
-  assert.equal(pending.length, 1, "lookups must run one at a time");
-  assert.equal(pending[0].orderId, "0001234567890123456789");
-  assert.match(ui.previewHtml(), /正在顺序查询第 1\/4 单/);
+  assert.equal(pending.length, 1, "multi-order lookup must be submitted as one batch request");
+  assert.deepEqual(pending[0].body, {
+    shop: "测试店",
+    order_ids: ["0001234567890123456789", "ORD-FAIL-1", "ORD-EMPTY-1", "ORD-OK-1"],
+  });
+  assert.match(ui.previewHtml(), /正在批量查询第 1-4 单/);
   assert.match(ui.previewHtml(), /正在只读查询千牛订单 <code>0001234567890123456789<\/code>/);
   assert.match(ui.previewHtml(), /data-supplement-row-state="loading"/);
 
-  pending[0].resolve(jsonResponse(payloads["0001234567890123456789"]));
-  await settle(5);
-  assert.equal(pending.length, 2);
-  assert.equal(pending[1].orderId, "ORD-FAIL-1");
-
-  pending[1].resolve(jsonResponse(payloads["ORD-FAIL-1"], 503));
-  await settle(5);
-  assert.equal(pending.length, 3);
-  assert.equal(pending[2].orderId, "ORD-EMPTY-1");
-
-  pending[2].resolve(jsonResponse(payloads["ORD-EMPTY-1"]));
-  await settle(5);
-  assert.equal(pending.length, 4);
-  assert.equal(pending[3].orderId, "ORD-OK-1");
-
-  pending[3].resolve(jsonResponse(payloads["ORD-OK-1"]));
+  pending[0].resolve(lookupFixtureResponse(pending[0].body, payloads));
   await submit;
-  const lookupOrders = ui.requests
-    .filter((request) => request.endpoint === "/api/supplements/lookup")
-    .map((request) => request.body.order_id);
-  assert.deepEqual(lookupOrders, ["0001234567890123456789", "ORD-FAIL-1", "ORD-EMPTY-1", "ORD-OK-1"]);
+  const lookupRequests = ui.requests.filter((request) => request.endpoint === "/api/supplements/lookup");
+  assert.equal(lookupRequests.length, 1);
+  assert.deepEqual(lookupRequests[0].body, {
+    shop: "测试店",
+    order_ids: ["0001234567890123456789", "ORD-FAIL-1", "ORD-EMPTY-1", "ORD-OK-1"],
+  });
   assert.equal(ui.requests.filter((request) => (
     request.method === "POST" && ["/api/supplements", "/api/watched"].includes(request.endpoint)
   )).length, 0, "batch lookup must never auto-write");
@@ -1393,12 +1488,9 @@ test("multi-line batch lookup renders flat rows, trims and dedupes long numbers,
   retryMode = true;
   const retryBtn = rowByOrder(ui, "ORD-FAIL-1").querySelector('[data-supplement-retry="ORD-FAIL-1"]');
   await click(retryBtn);
-  const retriedLookups = ui.requests
-    .filter((request) => request.endpoint === "/api/supplements/lookup")
-    .map((request) => request.body.order_id);
-  assert.deepEqual(retriedLookups, [
-    "0001234567890123456789", "ORD-FAIL-1", "ORD-EMPTY-1", "ORD-OK-1", "ORD-FAIL-1",
-  ]);
+  const retriedLookups = ui.requests.filter((request) => request.endpoint === "/api/supplements/lookup");
+  assert.equal(retriedLookups.length, 2, "retry must send only the failed single order");
+  assert.deepEqual(retriedLookups[1].body, { shop: "测试店", order_id: "ORD-FAIL-1" });
   assert.equal(rowByOrder(ui, "ORD-FAIL-1").dataset.supplementRowState, "ready");
   assert.equal(preview(ui).querySelector("#supplementCountReady").textContent, "可登记 3");
   assert.equal(preview(ui).querySelector("#supplementCountFailed").textContent, "查询失败 0");
@@ -1446,12 +1538,28 @@ test("batch selection summary and confirm cover multiple orders with select-all 
     }],
     confirmHandler: () => { confirmCalls += 1; return allowConfirm; },
     fetchOverride: async ({ endpoint, body }) => (
-      endpoint === "/api/supplements/lookup" ? jsonResponse(payloads[body.order_id]) : null
+      endpoint === "/api/supplements/lookup" ? lookupFixtureResponse(body, payloads) : null
     ),
   });
   ui.state.shop = "测试店";
   await ui.renderWatchedSupplements();
   await submitLookup(ui, "ORD-A\nORD-B\nORD-C");
+  const lookupRequests = ui.requests.filter((request) => request.endpoint === "/api/supplements/lookup");
+  assert.equal(lookupRequests.length, 1);
+  assert.deepEqual(lookupRequests[0].body, { shop: "测试店", order_ids: ["ORD-B", "ORD-C"] });
+  const skippedOld = rowByOrder(ui, "ORD-A");
+  assert.equal(skippedOld.dataset.supplementRowState, "skipped");
+  assert.equal(skippedOld.dataset.supplementSkippedRegistered, "1");
+  assert.match(ui.previewHtml(), /已跳过千牛查询（不访问千牛）/);
+  assert.match(ui.previewHtml(), /已跳过 1 笔本店已登记原单/);
+  assert.ok(skippedOld.querySelector('[data-supplement-recheck="ORD-A"]'));
+  assert.equal(preview(ui).querySelector("#supplementCountSkipped").textContent, "已跳过 1");
+  assert.ok(preview(ui).querySelector("#supplementSkippedNotice"));
+
+  await click(skippedOld.querySelector('[data-supplement-recheck="ORD-A"]'));
+  await settle();
+  const recheckRequest = ui.requests.filter((request) => request.endpoint === "/api/supplements/lookup")[1];
+  assert.deepEqual(recheckRequest.body, { shop: "测试店", order_id: "ORD-A", recheck_registered: true });
 
   assert.equal(preview(ui).querySelector("#supplementCountReady").textContent, "可登记 3");
   assert.equal(preview(ui).querySelector("#supplementCountRegistered").textContent, "已登记 1");
@@ -1539,7 +1647,7 @@ test("batch selection summary and confirm cover multiple orders with select-all 
   assert.equal(ui.requests.filter((request) => (
     request.endpoint === "/api/supplements" && request.method === "POST" && request.body?.action === "add"
   )).length, 2, "confirm must skip already registered rows even if forced selected");
-  assert.match(preview(ui).querySelector("#supplementBatchConfirmError").textContent, /请先勾选要登记的补单商品/);
+  assert.match(preview(ui).querySelector("#supplementBatchConfirmError").textContent, /已登记.*请勿重复登记|已自动取消勾选/);
 });
 
 test("same order multi-product counts once in footer, dialog and toast while select-all stays per row and missing amount is not zero", async () => {
@@ -1992,12 +2100,18 @@ test("same buyer_tag across different orders shows a privacy-safe hint without a
       { item_id: "5005", title: "空标记商品" },
     ],
     fetchOverride: async ({ endpoint, body }) => (
-      endpoint === "/api/supplements/lookup" ? jsonResponse(payloads[body.order_id]) : null
+      endpoint === "/api/supplements/lookup" ? lookupFixtureResponse(body, payloads) : null
     ),
   });
   ui.state.shop = "测试店";
   await ui.renderWatchedSupplements();
   await submitLookup(ui, "ORD-TAG-1\nORD-TAG-2\nORD-TAG-3\nORD-TAG-4\nORD-TAG-5");
+  const tagLookupRequests = ui.requests.filter((request) => request.endpoint === "/api/supplements/lookup");
+  assert.equal(tagLookupRequests.length, 1);
+  assert.deepEqual(tagLookupRequests[0].body, {
+    shop: "测试店",
+    order_ids: ["ORD-TAG-1", "ORD-TAG-2", "ORD-TAG-3", "ORD-TAG-4", "ORD-TAG-5"],
+  });
 
   const previewHtml = ui.previewHtml();
   assert.match(previewHtml, /id="supplementSameBuyerNotice"/);
@@ -2532,7 +2646,7 @@ test("editing multi-line input stops the old batch and late responses cannot con
     watched: [{ item_id: "1001", title: "商品一" }],
     fetchOverride: async ({ endpoint, body }) => {
       if (endpoint !== "/api/supplements/lookup") return null;
-      return new Promise((resolve) => pending.set(body.order_id, { resolve }));
+      return new Promise((resolve) => pending.set(body, { resolve }));
     },
   });
   ui.state.shop = "测试店";
@@ -2542,7 +2656,9 @@ test("editing multi-line input stops the old batch and late responses cannot con
   const first = ui.node("supplementLookupForm").handlers.submit({ preventDefault() {} });
   await settle(2);
   assert.equal(ui.requests.filter((request) => request.endpoint === "/api/supplements/lookup").length, 1);
-  assert.ok(pending.has("ORD-OLD-A"));
+  const oldRequest = [...pending.keys()].find((body) => Array.isArray(body.order_ids));
+  assert.ok(oldRequest);
+  assert.deepEqual(oldRequest.order_ids, ["ORD-OLD-A", "ORD-OLD-B"]);
 
   input.value = "ORD-NEW-C";
   input.handlers.input();
@@ -2550,10 +2666,14 @@ test("editing multi-line input stops the old batch and late responses cannot con
   assert.equal(ui.node("supplementLookupOrderId").value, "ORD-NEW-C");
   assert.equal(ui.state.supplementsLookupInput, "ORD-NEW-C");
 
-  pending.get("ORD-OLD-A").resolve(jsonResponse({
+  pending.get(oldRequest).resolve(jsonResponse({
     shop: "测试店",
-    order_id: "ORD-OLD-A",
-    items: [{ item_id: "1001", title: "旧商品", sku: "SKU-OLD", paid_at: "2026-12-17T09:00", amount: 1, units: 1 }],
+    results: [{
+      shop: "测试店",
+      order_id: "ORD-OLD-A",
+      items: [{ item_id: "1001", title: "旧商品", sku: "SKU-OLD", paid_at: "2026-12-17T09:00", amount: 1, units: 1 }],
+    }],
+    halted: false,
   }));
   await first;
   assert.doesNotMatch(ui.previewHtml(), /旧商品/);
@@ -2561,8 +2681,9 @@ test("editing multi-line input stops the old batch and late responses cannot con
 
   const second = ui.node("supplementLookupForm").handlers.submit({ preventDefault() {} });
   await settle(2);
-  assert.ok(pending.has("ORD-NEW-C"));
-  pending.get("ORD-NEW-C").resolve(jsonResponse({
+  const newRequest = [...pending.keys()].find((body) => body.order_id === "ORD-NEW-C");
+  assert.ok(newRequest);
+  pending.get(newRequest).resolve(jsonResponse({
     shop: "测试店",
     order_id: "ORD-NEW-C",
     items: [{ item_id: "1001", title: "新商品", sku: "SKU-NEW", paid_at: "2026-12-17T10:00", amount: 2, units: 1 }],
@@ -2578,7 +2699,7 @@ test("switching shop stops the running batch and rejects stale confirmation", as
     watched: [{ item_id: "1001", title: "商品一" }],
     fetchOverride: async ({ endpoint, body }) => {
       if (endpoint !== "/api/supplements/lookup") return null;
-      return new Promise((resolve) => pending.push({ orderId: body.order_id, resolve }));
+      return new Promise((resolve) => pending.push({ body, resolve }));
     },
   });
   ui.state.shop = "测试店";
@@ -2587,12 +2708,17 @@ test("switching shop stops the running batch and rejects stale confirmation", as
   const submit = ui.node("supplementLookupForm").handlers.submit({ preventDefault() {} });
   await settle(2);
   assert.equal(pending.length, 1);
+  assert.deepEqual(pending[0].body, { shop: "测试店", order_ids: ["ORD-SHOP-1", "ORD-SHOP-2"] });
 
   ui.state.shop = "另一家店";
   pending[0].resolve(jsonResponse({
     shop: "测试店",
-    order_id: "ORD-SHOP-1",
-    items: [{ item_id: "1001", title: "旧店商品", sku: "SKU-OLD", paid_at: "2026-12-17T09:00", amount: 10, units: 1 }],
+    results: [{
+      shop: "测试店",
+      order_id: "ORD-SHOP-1",
+      items: [{ item_id: "1001", title: "旧店商品", sku: "SKU-OLD", paid_at: "2026-12-17T09:00", amount: 10, units: 1 }],
+    }],
+    halted: false,
   }));
   await submit;
   assert.equal(pending.length, 1, "switching shop must stop before the next order");
@@ -2630,7 +2756,7 @@ test("re-entering or leaving the supplement page stops the old batch and ignores
     watched: [{ item_id: "1001", title: "商品一" }],
     fetchOverride: async ({ endpoint, body }) => {
       if (endpoint !== "/api/supplements/lookup") return null;
-      return new Promise((resolve) => pending.push({ orderId: body.order_id, resolve }));
+      return new Promise((resolve) => pending.push({ body, resolve }));
     },
   });
   ui.state.shop = "测试店";
@@ -2639,12 +2765,17 @@ test("re-entering or leaving the supplement page stops the old batch and ignores
   const submit = ui.node("supplementLookupForm").handlers.submit({ preventDefault() {} });
   await settle(2);
   assert.equal(pending.length, 1);
+  assert.deepEqual(pending[0].body, { shop: "测试店", order_ids: ["ORD-LEAVE-1", "ORD-LEAVE-2"] });
 
   await ui.renderWatchedSupplements();
   pending[0].resolve(jsonResponse({
     shop: "测试店",
-    order_id: "ORD-LEAVE-1",
-    items: [{ item_id: "1001", title: "离页商品", sku: "SKU-L", paid_at: "2026-12-17T09:00", amount: 1, units: 1 }],
+    results: [{
+      shop: "测试店",
+      order_id: "ORD-LEAVE-1",
+      items: [{ item_id: "1001", title: "离页商品", sku: "SKU-L", paid_at: "2026-12-17T09:00", amount: 1, units: 1 }],
+    }],
+    halted: false,
   }));
   await submit;
   assert.equal(pending.length, 1, "old batch must not continue after leaving the page");
@@ -2660,25 +2791,31 @@ test("a mismatched order response in a batch fails only that order and never con
     watched: [{ item_id: "1001", title: "商品一" }, { item_id: "2002", title: "商品二" }],
     fetchOverride: async ({ endpoint, body }) => {
       if (endpoint !== "/api/supplements/lookup") return null;
-      if (body.order_id === "ORD-X") {
-        return jsonResponse({
-          shop: "测试店",
-          order_id: "ORD-Y",
-          items: [{ item_id: "1001", title: "串单商品", sku: "SKU-X", paid_at: "2026-12-17T09:00", amount: 1, units: 1 }],
-        });
-      }
       return jsonResponse({
         shop: "测试店",
-        order_id: "ORD-Y",
-        items: [{ item_id: "2002", title: "正常商品", sku: "SKU-Y", paid_at: "2026-12-17T09:05", amount: 2, units: 1 }],
+        results: [
+          {
+            shop: "测试店",
+            order_id: "ORD-OTHER",
+            items: [{ item_id: "1001", title: "串单商品", sku: "SKU-X", paid_at: "2026-12-17T09:00", amount: 1, units: 1 }],
+          },
+          {
+            shop: "测试店",
+            order_id: "ORD-Y",
+            items: [{ item_id: "2002", title: "正常商品", sku: "SKU-Y", paid_at: "2026-12-17T09:05", amount: 2, units: 1 }],
+          },
+        ],
+        halted: false,
       });
     },
   });
   ui.state.shop = "测试店";
   await ui.renderWatchedSupplements();
   await submitLookup(ui, "ORD-X\nORD-Y");
-  assert.equal(ui.requests.filter((request) => request.endpoint === "/api/supplements/lookup").length, 2);
-  assert.match(ui.previewHtml(), /订单号与查询不一致/);
+  const lookupRequests = ui.requests.filter((request) => request.endpoint === "/api/supplements/lookup");
+  assert.equal(lookupRequests.length, 1);
+  assert.deepEqual(lookupRequests[0].body, { shop: "测试店", order_ids: ["ORD-X", "ORD-Y"] });
+  assert.match(ui.previewHtml(), /千牛未返回该订单的查询结果/);
   assert.doesNotMatch(ui.previewHtml(), /串单商品/);
   assert.match(ui.previewHtml(), /查询完成 2\/2 单：成功 1 · 无结果 0 · 失败 1/);
   assert.equal(rowByOrder(ui, "ORD-X").dataset.supplementRowState, "error");
@@ -2787,6 +2924,18 @@ test("partial confirm failure keeps the failed row selected for retry while regi
   let allowConfirm = true;
   let confirmCalls = 0;
   let failFirst = true;
+  const partPayloads = {
+    "ORD-PART-1": {
+      shop: "测试店",
+      order_id: "ORD-PART-1",
+      items: [{ item_id: "1001", title: "商品一", sku: "SKU", paid_at: "2026-12-17T09:00", amount: 10, units: 1 }],
+    },
+    "ORD-PART-2": {
+      shop: "测试店",
+      order_id: "ORD-PART-2",
+      items: [{ item_id: "2002", title: "商品二", sku: "SKU", paid_at: "2026-12-17T09:00", amount: 20, units: 1 }],
+    },
+  };
   const ui = app({
     watched: [
       { item_id: "1001", title: "商品一" },
@@ -2795,18 +2944,7 @@ test("partial confirm failure keeps the failed row selected for retry while regi
     confirmHandler: () => { confirmCalls += 1; return allowConfirm; },
     fetchOverride: async ({ endpoint, method, body }) => {
       if (endpoint === "/api/supplements/lookup") {
-        return jsonResponse({
-          shop: "测试店",
-          order_id: body.order_id,
-          items: [{
-            item_id: body.order_id === "ORD-PART-1" ? "1001" : "2002",
-            title: body.order_id === "ORD-PART-1" ? "商品一" : "商品二",
-            sku: "SKU",
-            paid_at: "2026-12-17T09:00",
-            amount: body.order_id === "ORD-PART-1" ? 10 : 20,
-            units: 1,
-          }],
-        });
+        return lookupFixtureResponse(body, partPayloads);
       }
       if (endpoint === "/api/supplements" && method === "POST" && body?.action === "add"
         && body?.order_id === "ORD-PART-1" && failFirst) {
@@ -3079,7 +3217,7 @@ test("same buyer same item same Beijing date collapses into merged group rows wi
     ],
     fetchOverride: async ({ endpoint, method, body }) => (
       endpoint === "/api/supplements/lookup" && method === "POST"
-        ? jsonResponse(lookupPayloads[body.order_id])
+        ? lookupFixtureResponse(body, lookupPayloads)
         : null
     ),
   });
@@ -3195,7 +3333,7 @@ test("merged group confirm sends one add_group payload per group and history gro
     confirmHandler: (message) => { confirmMessages.push(String(message)); return true; },
     fetchOverride: async ({ endpoint, method, body }) => (
       endpoint === "/api/supplements/lookup" && method === "POST"
-        ? jsonResponse(lookupPayloads[body.order_id])
+        ? lookupFixtureResponse(body, lookupPayloads)
         : null
     ),
   });
@@ -3365,13 +3503,20 @@ test("mixed registered and new originals in a merged group only submit unregiste
     confirmHandler: (message) => { confirmMessages.push(String(message)); return true; },
     fetchOverride: async ({ endpoint, method, body }) => (
       endpoint === "/api/supplements/lookup" && method === "POST"
-        ? jsonResponse(lookupPayloads[body.order_id])
+        ? lookupFixtureResponse(body, lookupPayloads)
         : null
     ),
   });
   ui.state.shop = "测试店";
   await ui.renderWatchedSupplements();
   await submitLookup(ui, "ORD-OLD\nORD-NEW-1\nORD-NEW-2");
+  assert.equal(rowByOrder(ui, "ORD-OLD").dataset.supplementRowState, "skipped");
+  assert.deepEqual(
+    ui.requests.find((request) => request.endpoint === "/api/supplements/lookup").body,
+    { shop: "测试店", order_ids: ["ORD-NEW-1", "ORD-NEW-2"] },
+  );
+  await click(rowByOrder(ui, "ORD-OLD").querySelector('[data-supplement-recheck="ORD-OLD"]'));
+  await settle();
 
   assert.equal(preview(ui).querySelectorAll("tr.supplement-group-row").length, 1);
   const groupRow = rowOf(ui, "0-0");
@@ -3445,13 +3590,23 @@ test("mixed registered and new originals in a merged group only submit unregiste
     confirmHandler: (message) => { confirmMessages2.push(String(message)); return true; },
     fetchOverride: async ({ endpoint, method, body }) => (
       endpoint === "/api/supplements/lookup" && method === "POST"
-        ? jsonResponse(oneNewPayloads[body.order_id])
+        ? lookupFixtureResponse(body, oneNewPayloads)
         : null
     ),
   });
   ui2.state.shop = "测试店";
   await ui2.renderWatchedSupplements();
   await submitLookup(ui2, "ORD-OLD-A\nORD-OLD-B\nORD-NEW-ONLY");
+  assert.equal(rowByOrder(ui2, "ORD-OLD-A").dataset.supplementRowState, "skipped");
+  assert.equal(rowByOrder(ui2, "ORD-OLD-B").dataset.supplementRowState, "skipped");
+  assert.deepEqual(
+    ui2.requests.find((request) => request.endpoint === "/api/supplements/lookup").body,
+    { shop: "测试店", order_ids: ["ORD-NEW-ONLY"] },
+  );
+  await click(rowByOrder(ui2, "ORD-OLD-A").querySelector('[data-supplement-recheck="ORD-OLD-A"]'));
+  await settle();
+  await click(rowByOrder(ui2, "ORD-OLD-B").querySelector('[data-supplement-recheck="ORD-OLD-B"]'));
+  await settle();
   assert.equal(rowOf(ui2, "0-0").dataset.supplementRowState, "mixed");
   toggle(preview(ui2).querySelector("#supplementRowSelect-0-0"), true);
   assert.equal(preview(ui2).querySelector("#supplementSelectedSummary").textContent, "已选 1 个买家下单 / 1 个原单 / 1 个商品明细 / 1 件");
@@ -3501,14 +3656,18 @@ test("group merge preserves expanded drafts through retry, counts multi-item ord
     confirmHandler: (message) => { confirmMessages.push(String(message)); return true; },
     fetchOverride: async ({ endpoint, method, body }) => {
       if (endpoint === "/api/supplements/lookup" && method === "POST") {
-        if (body.order_id === "ORD-FAIL") {
-          if (failLookup) return jsonResponse({ error: "查询失败，请重试" }, 500);
-          return jsonResponse(lookupPayloads["ORD-GRP-1"] && {
-            shop: "测试店", order_id: "ORD-FAIL",
-            items: [{ item_id: "1001", title: "合并商品", sku: "SKU-1", paid_at: "2026-12-17T14:00", amount: 30, units: 1 }],
+        const failPayload = {
+          shop: "测试店", order_id: "ORD-FAIL",
+          items: [{ item_id: "1001", title: "合并商品", sku: "SKU-1", paid_at: "2026-12-17T14:00", amount: 30, units: 1 }],
+        };
+        if (Array.isArray(body.order_ids)) {
+          return lookupFixtureResponse(body, {
+            ...lookupPayloads,
+            "ORD-FAIL": failLookup ? { error: "查询失败，请重试" } : failPayload,
           });
         }
-        return jsonResponse(lookupPayloads[body.order_id]);
+        if (body.order_id === "ORD-FAIL") return jsonResponse(failPayload);
+        return lookupFixtureResponse(body, lookupPayloads);
       }
       if (endpoint === "/api/supplements" && method === "POST" && body?.action === "add_group" && failAddGroup) {
         return jsonResponse({ error: "合并登记失败", code: "db_error" }, 500);
@@ -3519,6 +3678,7 @@ test("group merge preserves expanded drafts through retry, counts multi-item ord
   ui.state.shop = "测试店";
   await ui.renderWatchedSupplements();
   await submitLookup(ui, "ORD-GRP-1\nORD-GRP-2\nORD-MULTI\nORD-FAIL");
+  assert.equal(ui.requests.filter((request) => request.endpoint === "/api/supplements/lookup").length, 1);
   assert.equal(preview(ui).querySelectorAll("tr.supplement-group-row").length, 1);
   assert.equal(rowByOrder(ui, "ORD-FAIL").dataset.supplementRowState, "error");
 
@@ -3609,7 +3769,7 @@ test("buyer-centric summary dedupes same buyer across items, separates original 
     confirmHandler: (message) => { confirmMessages.push(String(message)); return true; },
     fetchOverride: async ({ endpoint, method, body }) => (
       endpoint === "/api/supplements/lookup" && method === "POST"
-        ? jsonResponse(payloads[body.order_id])
+        ? lookupFixtureResponse(body, payloads)
         : null
     ),
   });
@@ -3682,13 +3842,20 @@ test("mixed registered group appends only new originals with inherited channel a
     supplements: [{ ...oldRecord }],
     fetchOverride: async ({ endpoint, method, body }) => (
       endpoint === "/api/supplements/lookup" && method === "POST"
-        ? jsonResponse(payloads[body.order_id])
+        ? lookupFixtureResponse(body, payloads)
         : null
     ),
   });
   ui.state.shop = "测试店";
   await ui.renderWatchedSupplements();
   await submitLookup(ui, "ORD-OLD\nORD-NEW");
+  assert.equal(rowByOrder(ui, "ORD-OLD").dataset.supplementRowState, "skipped");
+  assert.deepEqual(
+    ui.requests.find((request) => request.endpoint === "/api/supplements/lookup").body,
+    { shop: "测试店", order_ids: ["ORD-NEW"] },
+  );
+  await click(rowByOrder(ui, "ORD-OLD").querySelector('[data-supplement-recheck="ORD-OLD"]'));
+  await settle();
 
   const groupRow = rowOf(ui, "0-0");
   assert.equal(groupRow.dataset.supplementRowState, "mixed");
@@ -3769,13 +3936,18 @@ test("multiple independent existing groups for the same buyer/date/item conflict
     supplements: existing,
     fetchOverride: async ({ endpoint, method, body }) => (
       endpoint === "/api/supplements/lookup" && method === "POST"
-        ? jsonResponse(payloads[body.order_id])
+        ? lookupFixtureResponse(body, payloads)
         : null
     ),
   });
   ui.state.shop = "测试店";
   await ui.renderWatchedSupplements();
   await submitLookup(ui, lookupIds.join("\n"));
+  assert.equal(rowByOrder(ui, "ORD-A1").dataset.supplementRowState, "skipped");
+  for (const oldId of ["ORD-A1", "ORD-A2", "ORD-B1", "ORD-B2"]) {
+    await click(rowByOrder(ui, oldId).querySelector(`[data-supplement-recheck="${oldId}"]`));
+    await settle();
+  }
 
   const conflictRow = preview(ui).querySelector('tr[data-supplement-group-conflict="1"]');
   assert.ok(conflictRow);
@@ -3884,4 +4056,2592 @@ test("hourly report renders supplement_followup_count without increasing order c
   assert.match(both, /已扣补单 1 笔/);
   assert.match(both, /同买家追加购买已扣金额\/件数 2 笔，不额外增加下单数/);
   assert.equal(ui.renderSupplementDeductHint(0, 0), "");
+});
+
+test("supplement page shop login entry reuses role=shop flow and preserves input and drafts", async () => {
+  const ui = app({
+    watched: [{ item_id: "1001", title: "登录测试商品" }],
+    fetchOverride: async ({ endpoint, body }) => {
+      if (endpoint !== "/api/supplements/lookup") return null;
+      return jsonResponse({
+        shop: "测试店",
+        order_id: body.order_id,
+        items: [{
+          item_id: "1001", title: "登录测试商品", sku: "SKU-LOGIN",
+          paid_at: "2026-12-17T09:00", amount: 10, units: 1,
+        }],
+      });
+    },
+  });
+  ui.state.shop = "测试店";
+  ui.state.tab = "watched_supplements";
+  await ui.renderWatchedSupplements();
+
+  const page = ui.html();
+  assert.match(page, /id="supplementLookupBtn"[^>]*>查询千牛订单<\/button>\s*<div class="supplement-shop-login-box"[\s\S]*?id="supplementShopLoginBtn"[^>]*>打开店铺登录窗<\/button>/);
+  assert.match(page, /id="supplementShopLoginHint"/);
+  assert.equal(ui.node("supplementShopLoginBtn").disabled, false);
+  assert.equal(ui.requests.filter((request) => request.url.includes("role=buyer")).length, 0);
+
+  const rawInput = "ORD-LOGIN-1\n\nORD-LOGIN-1";
+  await submitLookup(ui, rawInput);
+  click(preview(ui).querySelector('[data-supplement-row-edit-toggle="0-0"]'));
+  const amount = preview(ui).querySelector("#supplementDetail-0-0-amount");
+  amount.value = "88.8";
+  amount.handlers.input();
+  click(channelButtonOf(ui, "0-0", "search"));
+  assert.equal(activeChannelOf(ui, "0-0"), "search");
+
+  const postsBefore = ui.requests.filter((request) => (
+    request.method === "POST" && ["/api/supplements", "/api/watched"].includes(request.endpoint)
+  )).length;
+  await click(ui.node("supplementShopLoginBtn"));
+
+  const actionRequest = ui.requests.find((request) => request.endpoint === "/api/browser/action");
+  assert.ok(actionRequest);
+  assert.deepEqual(actionRequest.body, { role: "shop", action: "login", purpose: "supplement" });
+  assert.equal(ui.requests.filter((request) => (
+    request.url.includes("role=buyer")
+    || request.endpoint === "/api/auth/competitor-buyer"
+    || request.body?.role === "buyer"
+  )).length, 0, "supplement login must never touch the buyer browser");
+  assert.equal(ui.requests.filter((request) => (
+    request.method === "POST" && ["/api/supplements", "/api/watched"].includes(request.endpoint)
+  )).length, postsBefore, "opening shop login must not register or rewrite anything");
+  assert.equal(ui.node("supplementLookupOrderId").value, rawInput);
+  assert.match(ui.previewHtml(), /ORD-LOGIN-1/);
+  assert.equal(preview(ui).querySelector("#supplementDetail-0-0-amount").value, "88.8");
+  assert.equal(activeChannelOf(ui, "0-0"), "search");
+  assert.match(ui.node("supplementShopLoginFeedback").textContent, /已打开店铺登录窗/);
+  assert.equal(ui.node("supplementShopLoginBtn").disabled, false);
+});
+
+test("batch auth error shows shop auth notice and halted notice, keeps drafts, and retries after shop login", async () => {
+  const needAuth = "千牛订单查询需要重新授权，请先在 Chrome 打开千牛卖家中心 → 已卖出宝贝确认登录或完成授权后重试";
+  let authFailure = true;
+  const okPayload = (orderId) => ({
+    shop: "测试店",
+    order_id: orderId,
+    items: [{
+      item_id: "1001", title: "授权测试商品", sku: "SKU-AUTH",
+      paid_at: "2026-12-17T10:00", amount: 20, units: 1,
+    }],
+  });
+  const ui = app({
+    watched: [{ item_id: "1001", title: "授权测试商品" }],
+    fetchOverride: async ({ endpoint, body }) => {
+      if (endpoint !== "/api/supplements/lookup") return null;
+      if (Array.isArray(body.order_ids)) {
+        const results = body.order_ids.map((orderId) => (
+          orderId === "ORD-AUTH-FAIL" && authFailure
+            ? { shop: "测试店", order_id: orderId, error: needAuth }
+            : okPayload(orderId)
+        ));
+        return jsonResponse({ shop: "测试店", results, halted: authFailure });
+      }
+      if (body.order_id === "ORD-AUTH-FAIL" && authFailure) {
+        return jsonResponse({ error: needAuth, code: "lookup_unavailable" }, 503);
+      }
+      return jsonResponse(okPayload(body.order_id));
+    },
+  });
+  ui.state.shop = "测试店";
+  ui.state.tab = "watched_supplements";
+  await ui.renderWatchedSupplements();
+  await submitLookup(ui, "ORD-OK-1\nORD-AUTH-FAIL");
+
+  const failRow = rowByOrder(ui, "ORD-AUTH-FAIL");
+  assert.ok(failRow);
+  assert.equal(failRow.dataset.supplementNeedsAuth, "1");
+  assert.equal(failRow.dataset.supplementRowState, "error");
+  let previewHtml = ui.previewHtml();
+  assert.match(previewHtml, /id="supplementBatchHaltedNotice"/);
+  assert.match(previewHtml, /查询已中止/);
+  assert.match(previewHtml, /id="supplementAuthNotice"/);
+  assert.match(previewHtml, /data-supplement-auth-shop="测试店"/);
+  assert.match(previewHtml, /店铺授权异常 · 请登录对应店铺后重试/);
+  assert.match(previewHtml, /data-supplement-auth-login="1"[^>]*>打开店铺登录窗<\/button>/);
+  assert.match(previewHtml, /重新查询/);
+  assert.match(previewHtml, /不会自动登记/);
+  assert.equal(previewHtml.split(needAuth).length - 1, 1, "backend 503 message stays visible once");
+
+  click(preview(ui).querySelector('[data-supplement-row-edit-toggle="0-0"]'));
+  const amount = preview(ui).querySelector("#supplementDetail-0-0-amount");
+  amount.value = "77.7";
+  amount.handlers.input();
+  const units = preview(ui).querySelector("#supplementDetail-0-0-units");
+  units.value = "2";
+  units.handlers.input();
+  click(channelButtonOf(ui, "0-0", "ztc"));
+  assert.equal(activeChannelOf(ui, "0-0"), "ztc");
+
+  const authLoginBtn = preview(ui).querySelector("[data-supplement-auth-login]");
+  assert.ok(authLoginBtn);
+  await click(authLoginBtn);
+  const actionRequest = ui.requests.find((request) => request.endpoint === "/api/browser/action");
+  assert.deepEqual(actionRequest.body, { role: "shop", action: "login", purpose: "supplement" });
+  assert.equal(ui.requests.filter((request) => (
+    request.url.includes("role=buyer") || request.body?.role === "buyer"
+  )).length, 0);
+  assert.equal(ui.requests.filter((request) => (
+    request.method === "POST" && request.endpoint === "/api/supplements"
+  )).length, 0);
+  assert.equal(ui.node("supplementLookupOrderId").value, "ORD-OK-1\nORD-AUTH-FAIL");
+  assert.match(ui.previewHtml(), /id="supplementAuthNotice"/);
+  assert.equal(preview(ui).querySelector("#supplementDetail-0-0-amount").value, "77.7");
+  assert.equal(activeChannelOf(ui, "0-0"), "ztc");
+
+  authFailure = false;
+  const retryBtn = rowByOrder(ui, "ORD-AUTH-FAIL").querySelector('[data-supplement-retry="ORD-AUTH-FAIL"]');
+  assert.ok(retryBtn);
+  await click(retryBtn);
+  await settle();
+
+  previewHtml = ui.previewHtml();
+  assert.doesNotMatch(previewHtml, /id="supplementAuthNotice"/);
+  assert.equal(previewHtml.split(needAuth).length - 1, 0);
+  const retriedRow = preview(ui).querySelectorAll("tr[data-supplement-row]")
+    .find((row) => row.dataset.supplementOrder === "ORD-AUTH-FAIL");
+  assert.ok(retriedRow);
+  assert.equal(retriedRow.dataset.supplementRowState, "ready");
+  assert.equal(ui.node("supplementLookupOrderId").value, "ORD-OK-1\nORD-AUTH-FAIL");
+  assert.equal(preview(ui).querySelector("#supplementDetail-0-0-amount").value, "77.7");
+  assert.equal(activeChannelOf(ui, "0-0"), "ztc");
+  assert.equal(ui.requests.filter((request) => (
+    request.method === "POST" && request.endpoint === "/api/supplements"
+  )).length, 0);
+});
+
+test("single-order lookup keeps the single-order request and 503 auth notice behavior", async () => {
+  const needAuth = "千牛订单查询需要重新授权，请先完成授权后重试";
+  let authFailure = true;
+  const ui = app({
+    watched: [{ item_id: "1001", title: "单笔授权商品" }],
+    fetchOverride: async ({ endpoint, body }) => {
+      if (endpoint !== "/api/supplements/lookup") return null;
+      if (authFailure) return jsonResponse({ error: needAuth, code: "lookup_unavailable" }, 503);
+      return jsonResponse({
+        shop: "测试店",
+        order_id: body.order_id,
+        items: [{
+          item_id: "1001", title: "单笔授权商品", sku: "SKU-1",
+          paid_at: "2026-12-17T10:00", amount: 20, units: 1,
+        }],
+      });
+    },
+  });
+  ui.state.shop = "测试店";
+  ui.state.tab = "watched_supplements";
+  await ui.renderWatchedSupplements();
+  await submitLookup(ui, "ORD-SINGLE-AUTH");
+
+  const lookupRequests = ui.requests.filter((request) => request.endpoint === "/api/supplements/lookup");
+  assert.equal(lookupRequests.length, 1);
+  assert.deepEqual(lookupRequests[0].body, { shop: "测试店", order_id: "ORD-SINGLE-AUTH" });
+  assert.equal(rowByOrder(ui, "ORD-SINGLE-AUTH").dataset.supplementNeedsAuth, "1");
+  let previewHtml = ui.previewHtml();
+  assert.match(previewHtml, /id="supplementAuthNotice"/);
+  assert.doesNotMatch(previewHtml, /id="supplementBatchHaltedNotice"/);
+  assert.match(previewHtml, /重新查询/);
+
+  authFailure = false;
+  await click(rowByOrder(ui, "ORD-SINGLE-AUTH").querySelector('[data-supplement-retry="ORD-SINGLE-AUTH"]'));
+  await settle();
+  const retryRequests = ui.requests.filter((request) => request.endpoint === "/api/supplements/lookup");
+  assert.equal(retryRequests.length, 2);
+  assert.deepEqual(retryRequests[1].body, { shop: "测试店", order_id: "ORD-SINGLE-AUTH" });
+  previewHtml = ui.previewHtml();
+  assert.doesNotMatch(previewHtml, /id="supplementAuthNotice"/);
+  const retriedRow = preview(ui).querySelectorAll("tr[data-supplement-row]")
+    .find((row) => row.dataset.supplementOrder === "ORD-SINGLE-AUTH");
+  assert.ok(retriedRow);
+  assert.equal(retriedRow.dataset.supplementRowState, "ready");
+});
+
+test("supplement shop login prepares the built-in browser and then auto-opens role=shop login", async () => {
+  const baseCft = {
+    installed: false, installing: false, stage: "idle", percent: 0,
+    downloaded_mb: 0, total_mb: 152, error: "", version: "",
+  };
+  let status = shopBrowserStatusFixture({ cft: { ...baseCft } });
+  const actions = [];
+  const actionBodies = [];
+  const ui = app({
+    watched: [{ item_id: "1001", title: "安装测试商品" }],
+    shopBrowserStatus: () => status,
+    onBrowserAction: async (body) => {
+      actions.push(body.action);
+      actionBodies.push(body);
+      if (body.action === "install_cft") {
+        status = shopBrowserStatusFixture({
+          cft: { ...baseCft, installing: true, stage: "download", percent: 40, downloaded_mb: 60.8 },
+        });
+        return jsonResponse({ ok: true, message: "正在准备内置浏览器", status });
+      }
+      status = shopBrowserStatusFixture({
+        cft: { ...baseCft, installed: true, stage: "done", percent: 100, downloaded_mb: 152 },
+      });
+      return jsonResponse({ ok: true, message: "已打开店铺登录窗", status });
+    },
+  });
+  ui.state.shop = "测试店";
+  ui.state.tab = "watched_supplements";
+  await ui.renderWatchedSupplements();
+
+  await click(ui.node("supplementShopLoginBtn"));
+  assert.deepEqual(actions, ["install_cft"]);
+  assert.equal(ui.node("supplementShopLoginHint").textContent, "");
+  assert.equal(ui.node("supplementShopLoginHint").hidden, true);
+  assert.match(ui.node("supplementShopLoginFeedback").textContent, /正在准备内置浏览器 40%/);
+  assert.equal(ui.node("supplementShopLoginBtn").disabled, true);
+  assert.ok(ui.pendingTimers.some((timer) => timer.ms === 1500));
+
+  status = shopBrowserStatusFixture({
+    cft: { ...baseCft, installed: true, stage: "done", percent: 100, downloaded_mb: 152 },
+  });
+  const timer = ui.pendingTimers.find((entry) => entry.ms === 1500);
+  ui.pendingTimers.splice(ui.pendingTimers.indexOf(timer), 1);
+  await timer.fn();
+  await settle();
+
+  assert.deepEqual(actions, ["install_cft", "login"]);
+  assert.deepEqual(actionBodies[1], { role: "shop", action: "login", purpose: "supplement" });
+  assert.match(ui.node("supplementShopLoginFeedback").textContent, /已打开店铺登录窗/);
+  assert.match(ui.node("supplementShopLoginHint").textContent, /登录店铺「测试店」后回到本页重新查询/);
+  assert.equal(ui.node("supplementShopLoginBtn").disabled, false);
+  assert.equal(ui.requests.filter((request) => (
+    request.endpoint === "/api/browser/status" && !request.url.includes("role=shop")
+  )).length, 0);
+  assert.equal(ui.requests.filter((request) => (
+    request.url.includes("role=buyer") || request.body?.role === "buyer"
+  )).length, 0);
+});
+
+test("supplement page degrades cleanly when the shop browser is unsupported or status fails", async () => {
+  const lookup = async ({ endpoint, body }) => {
+    if (endpoint !== "/api/supplements/lookup") return null;
+    return jsonResponse({
+      shop: "测试店",
+      order_id: body.order_id,
+      items: [{
+        item_id: "1001", title: "降级测试商品", sku: "SKU-FALLBACK",
+        paid_at: "2026-12-17T11:00", amount: 15, units: 1,
+      }],
+    });
+  };
+
+  const unsupported = app({
+    watched: [{ item_id: "1001", title: "降级测试商品" }],
+    shopBrowserStatus: shopBrowserStatusFixture({ supported: false, cft: null }),
+    fetchOverride: lookup,
+  });
+  unsupported.state.shop = "测试店";
+  unsupported.state.tab = "watched_supplements";
+  await unsupported.renderWatchedSupplements();
+  assert.match(unsupported.html(), /id="supplementShopLoginBtn"[^>]*>打开店铺登录窗<\/button>/);
+  assert.match(unsupported.node("supplementShopLoginHint").textContent, /当前环境未启用内置店铺浏览器/);
+  await submitLookup(unsupported, "ORD-UNSUPPORTED");
+  assert.ok(rowOf(unsupported, "0-0"));
+  await click(unsupported.node("supplementShopLoginBtn"));
+  assert.match(unsupported.node("supplementShopLoginFeedback").textContent, /当前环境未启用内置店铺浏览器/);
+  assert.equal(unsupported.requests.filter((request) => request.endpoint === "/api/browser/action").length, 0);
+  assert.equal(unsupported.requests.filter((request) => (
+    request.url.includes("role=buyer") || request.body?.role === "buyer"
+  )).length, 0);
+  assert.equal(unsupported.node("supplementLookupOrderId").value, "ORD-UNSUPPORTED");
+
+  const failed = app({
+    watched: [{ item_id: "1001", title: "降级测试商品" }],
+    fetchOverride: async (request) => {
+      if (request.endpoint === "/api/browser/status") {
+        return jsonResponse({ error: "浏览器状态接口不可用" }, 500);
+      }
+      return lookup(request);
+    },
+  });
+  failed.state.shop = "测试店";
+  failed.state.tab = "watched_supplements";
+  await failed.renderWatchedSupplements();
+  assert.match(failed.html(), /id="supplementShopLoginBtn"[^>]*>打开店铺登录窗<\/button>/);
+  await submitLookup(failed, "ORD-STATUS-FAIL");
+  assert.ok(rowOf(failed, "0-0"));
+  await click(failed.node("supplementShopLoginBtn"));
+  assert.match(failed.node("supplementShopLoginFeedback").textContent, /当前环境未启用内置店铺浏览器/);
+  assert.equal(failed.requests.filter((request) => request.endpoint === "/api/browser/action").length, 0);
+  assert.equal(failed.requests.filter((request) => (
+    request.url.includes("role=buyer") || request.body?.role === "buyer"
+  )).length, 0);
+  assert.equal(failed.node("supplementLookupOrderId").value, "ORD-STATUS-FAIL");
+});
+
+test("pending shop browser status settles on the supplement page via role=shop polling", async () => {
+  let polls = 0;
+  const ui = app({
+    watched: [{ item_id: "1001", title: "探测测试商品" }],
+    shopBrowserStatus: () => {
+      polls += 1;
+      if (polls === 1) {
+        return shopBrowserStatusFixture({ pending: true, supported: null, cft: null });
+      }
+      return shopBrowserStatusFixture();
+    },
+  });
+  ui.state.shop = "测试店";
+  ui.state.tab = "watched_supplements";
+  await ui.renderWatchedSupplements();
+  assert.match(ui.node("supplementShopLoginHint").textContent, /正在检测本机店铺浏览器能力/);
+  const timer = ui.pendingTimers.find((entry) => entry.ms === 500);
+  assert.ok(timer, "pending status should schedule short polling");
+  ui.pendingTimers.splice(ui.pendingTimers.indexOf(timer), 1);
+  await timer.fn();
+  await settle();
+
+  assert.match(ui.node("supplementShopLoginHint").textContent, /登录店铺「测试店」后回到本页重新查询/);
+  assert.equal(ui.requests.filter((request) => (
+    request.endpoint === "/api/browser/status" && !request.url.includes("role=shop")
+  )).length, 0);
+  assert.equal(ui.requests.filter((request) => (
+    request.url.includes("role=buyer") || request.body?.role === "buyer"
+  )).length, 0);
+});
+
+test("supplement lookup uses a longer finite timeout and shows clear retry guidance", async () => {
+  let mode = "hang";
+  const ui = app({
+    watched: [{ item_id: "1001", title: "超时测试商品" }],
+    fetchOverride: async ({ endpoint, body }) => {
+      if (endpoint !== "/api/supplements/lookup") return null;
+      if (mode === "hang") return new Promise(() => {});
+      return jsonResponse({
+        shop: "测试店",
+        order_id: body.order_id,
+        items: [{
+          item_id: "1001", title: "超时测试商品", sku: "SKU-TIMEOUT",
+          paid_at: "2026-12-17T12:00", amount: 30, units: 1,
+        }],
+      });
+    },
+  });
+  ui.state.shop = "测试店";
+  ui.state.tab = "watched_supplements";
+  await ui.renderWatchedSupplements();
+
+  const pending = submitLookup(ui, "ORD-TIMEOUT-1");
+  await settle();
+  assert.equal(ui.pendingTimers.filter((timer) => timer.ms <= 15000).length, 0);
+  const timeoutTimer = ui.pendingTimers.find((timer) => timer.ms > 15000 && timer.ms <= 120000);
+  assert.ok(timeoutTimer, "lookup should use a dedicated finite timeout above the 15s default");
+  assert.equal(timeoutTimer.ms, 60000);
+  ui.pendingTimers.splice(ui.pendingTimers.indexOf(timeoutTimer), 1);
+  timeoutTimer.fn();
+  await pending;
+  await settle();
+
+  const failRow = rowByOrder(ui, "ORD-TIMEOUT-1");
+  assert.ok(failRow);
+  assert.equal(failRow.dataset.supplementRowState, "error");
+  assert.equal(failRow.dataset.supplementNeedsAuth, undefined);
+  const previewHtml = ui.previewHtml();
+  assert.match(previewHtml, /查询千牛订单超时（60 秒）/);
+  assert.match(previewHtml, /请确认对应店铺已登录并完成授权后点击「重新查询」重试/);
+  assert.match(previewHtml, /已输入订单号与当前批量结果草稿会保留/);
+  assert.doesNotMatch(previewHtml, /id="supplementAuthNotice"/);
+  assert.equal(ui.node("supplementLookupOrderId").value, "ORD-TIMEOUT-1");
+  assert.ok(failRow.querySelector('[data-supplement-retry="ORD-TIMEOUT-1"]'));
+
+  mode = "ok";
+  await click(rowByOrder(ui, "ORD-TIMEOUT-1").querySelector('[data-supplement-retry="ORD-TIMEOUT-1"]'));
+  await settle();
+  assert.doesNotMatch(ui.previewHtml(), /查询千牛订单超时/);
+  const readyRow = preview(ui).querySelectorAll("tr[data-supplement-row]")
+    .find((row) => row.dataset.supplementOrder === "ORD-TIMEOUT-1");
+  assert.ok(readyRow);
+  assert.equal(readyRow.dataset.supplementRowState, "ready");
+});
+
+test("supplement lookup timeout still drops stale batches after the input changes", async () => {
+  const ui = app({
+    watched: [{ item_id: "1001", title: "失效保护测试商品" }],
+    fetchOverride: async ({ endpoint, body }) => {
+      if (endpoint !== "/api/supplements/lookup") return null;
+      if (body.order_id === "ORD-STALE-TIMEOUT") return new Promise(() => {});
+      return jsonResponse({
+        shop: "测试店",
+        order_id: body.order_id,
+        items: [{
+          item_id: "1001", title: "失效保护测试商品", sku: "SKU-NEW",
+          paid_at: "2026-12-17T12:30", amount: 40, units: 1,
+        }],
+      });
+    },
+  });
+  ui.state.shop = "测试店";
+  ui.state.tab = "watched_supplements";
+  await ui.renderWatchedSupplements();
+
+  const staleLookup = submitLookup(ui, "ORD-STALE-TIMEOUT");
+  await settle();
+  const oldTimer = ui.pendingTimers.find((timer) => timer.ms === 60000);
+  assert.ok(oldTimer);
+
+  await submitLookup(ui, "ORD-NEW-OK");
+  const newRow = preview(ui).querySelectorAll("tr[data-supplement-row]")
+    .find((row) => row.dataset.supplementOrder === "ORD-NEW-OK");
+  assert.ok(newRow);
+  assert.equal(newRow.dataset.supplementRowState, "ready");
+
+  ui.pendingTimers.splice(ui.pendingTimers.indexOf(oldTimer), 1);
+  oldTimer.fn();
+  await staleLookup;
+  await settle();
+
+  const previewHtml = ui.previewHtml();
+  assert.doesNotMatch(previewHtml, /查询千牛订单超时/);
+  assert.doesNotMatch(previewHtml, /ORD-STALE-TIMEOUT/);
+  assert.match(previewHtml, /ORD-NEW-OK/);
+  assert.equal(ui.node("supplementLookupOrderId").value, "ORD-NEW-OK");
+});
+
+test("supplement shop login feedback tone classes switch mutually exclusively", async () => {
+  const assertTone = (ui, expectedTone) => {
+    const nodes = [
+      ui.node("supplementShopLoginFeedback"),
+      ui.node("viewRoot").querySelector("#supplementShopLoginFeedback"),
+    ];
+    assert.ok(nodes[0]);
+    assert.ok(nodes[1]);
+    nodes.forEach((el) => {
+      assert.equal(el.classList.contains("supplement-shop-login-feedback"), true);
+      ["is-error", "is-success", "is-info"].forEach((cls) => {
+        assert.equal(
+          el.classList.contains(cls),
+          cls === expectedTone,
+          `${cls} should ${cls === expectedTone ? "be present" : "be absent"} for tone "${expectedTone}"`,
+        );
+      });
+      assert.equal(
+        String(el.attrs?.class || ""),
+        `supplement-shop-login-feedback${expectedTone ? ` ${expectedTone}` : ""}`,
+      );
+    });
+  };
+
+  let actionMode = "success";
+  const ui = app({
+    watched: [{ item_id: "1001", title: "状态测试商品" }],
+    onBrowserAction: async () => {
+      if (actionMode === "error") {
+        return jsonResponse({
+          ok: false, error: "打开登录窗失败", message: "打开登录窗失败", code: "browser_error",
+        }, 400);
+      }
+      return jsonResponse({
+        ok: true, message: "已打开店铺登录窗", status: shopBrowserStatusFixture(),
+      });
+    },
+  });
+  ui.state.shop = "测试店";
+  ui.state.tab = "watched_supplements";
+  await ui.renderWatchedSupplements();
+  assertTone(ui, "");
+
+  await click(ui.node("supplementShopLoginBtn"));
+  assertTone(ui, "is-success");
+
+  actionMode = "error";
+  await click(ui.node("supplementShopLoginBtn"));
+  assertTone(ui, "is-error");
+  assert.match(ui.node("supplementShopLoginFeedback").textContent, /打开登录窗失败/);
+
+  const baseCft = {
+    installed: false, installing: false, stage: "idle", percent: 0,
+    downloaded_mb: 0, total_mb: 152, error: "", version: "",
+  };
+  const infoUi = app({
+    watched: [{ item_id: "1001", title: "状态测试商品" }],
+    shopBrowserStatus: shopBrowserStatusFixture({ cft: { ...baseCft } }),
+    onBrowserAction: async (body) => {
+      if (body.action === "install_cft") {
+        const status = shopBrowserStatusFixture({
+          cft: { ...baseCft, installing: true, stage: "download", percent: 20, downloaded_mb: 30 },
+        });
+        return jsonResponse({ ok: true, message: "正在准备内置浏览器", status });
+      }
+      return jsonResponse({ ok: true, message: "已打开店铺登录窗" });
+    },
+  });
+  infoUi.state.shop = "测试店";
+  infoUi.state.tab = "watched_supplements";
+  await infoUi.renderWatchedSupplements();
+  await click(infoUi.node("supplementShopLoginBtn"));
+  assertTone(infoUi, "is-info");
+  assert.match(infoUi.node("supplementShopLoginFeedback").textContent, /正在准备内置浏览器 20%/);
+  assert.equal(infoUi.node("supplementShopLoginHint").textContent, "");
+  assert.equal(infoUi.node("supplementShopLoginHint").hidden, true);
+});
+
+test("supplement shop login shows CfT install progress only once", async () => {
+  const baseCft = {
+    installed: false, installing: false, stage: "idle", percent: 0,
+    downloaded_mb: 0, total_mb: 152, error: "", version: "",
+  };
+  let status = shopBrowserStatusFixture({ cft: { ...baseCft } });
+  const ui = app({
+    watched: [{ item_id: "1001", title: "安装去重测试商品" }],
+    shopBrowserStatus: () => status,
+    onBrowserAction: async (body) => {
+      if (body.action === "install_cft") {
+        status = shopBrowserStatusFixture({
+          cft: { ...baseCft, installing: true, stage: "download", percent: 20, downloaded_mb: 30 },
+        });
+        return jsonResponse({ ok: true, message: "正在准备内置浏览器", status });
+      }
+      return jsonResponse({ ok: true, message: "已打开店铺登录窗" });
+    },
+  });
+  ui.state.shop = "测试店";
+  ui.state.tab = "watched_supplements";
+  await ui.renderWatchedSupplements();
+  await click(ui.node("supplementShopLoginBtn"));
+
+  const assertInstallProgressOnce = (percentText) => {
+    const hintNodes = [
+      ui.node("supplementShopLoginHint"),
+      ui.node("viewRoot").querySelector("#supplementShopLoginHint"),
+    ];
+    const feedbackNodes = [
+      ui.node("supplementShopLoginFeedback"),
+      ui.node("viewRoot").querySelector("#supplementShopLoginFeedback"),
+    ];
+    hintNodes.forEach((el) => {
+      assert.equal(el.textContent, "");
+      assert.equal(el.hidden, true);
+    });
+    feedbackNodes.forEach((el) => {
+      assert.equal(el.hidden, false);
+      assert.match(el.textContent, new RegExp(`正在准备内置浏览器 ${percentText}%`));
+      assert.equal(el.classList.contains("is-info"), true);
+    });
+    const combined = hintNodes[0].textContent + feedbackNodes[0].textContent;
+    assert.equal(combined.split("正在准备内置浏览器").length - 1, 1);
+    assert.equal(combined.split("完成后将自动打开店铺登录窗").length - 1, 1);
+  };
+  assertInstallProgressOnce("20");
+
+  status = shopBrowserStatusFixture({
+    cft: { ...baseCft, installing: true, stage: "download", percent: 55, downloaded_mb: 80 },
+  });
+  const timer = ui.pendingTimers.find((entry) => entry.ms === 1500);
+  assert.ok(timer, "CfT polling timer is scheduled");
+  ui.pendingTimers.splice(ui.pendingTimers.indexOf(timer), 1);
+  await timer.fn();
+  await settle();
+  assertInstallProgressOnce("55");
+
+  await ui.renderWatchedSupplements();
+  const renderedHtml = ui.html();
+  assert.match(renderedHtml, /id="supplementShopLoginHint"[^>]*hidden/);
+  assert.match(
+    renderedHtml,
+    /class="supplement-shop-login-feedback is-info"[^>]*id="supplementShopLoginFeedback"[^>]*>正在准备内置浏览器 55%/,
+  );
+  assert.equal(renderedHtml.split("正在准备内置浏览器").length - 1, 1);
+});
+
+test("multi-order lookup splits into sequential batches of at most 30 and matches out-of-order results by order id", async () => {
+  const orderIds = Array.from({ length: 65 }, (_, i) => `ORD-B-${String(i + 1).padStart(2, "0")}`);
+  const pending = [];
+  const ui = app({
+    watched: [{ item_id: "1001", title: "批量商品" }],
+    fetchOverride: async ({ endpoint, body }) => {
+      if (endpoint !== "/api/supplements/lookup") return null;
+      return new Promise((resolve) => pending.push({ body, resolve }));
+    },
+  });
+  ui.state.shop = "测试店";
+  await ui.renderWatchedSupplements();
+  const submit = submitLookup(ui, orderIds.join("\n"));
+  await settle(2);
+  assert.equal(pending.length, 1, "only the first batch may be sent before it returns");
+  assert.deepEqual(pending[0].body, { shop: "测试店", order_ids: orderIds.slice(0, 30) });
+  const firstTimers = ui.pendingTimers.filter((timer) => timer.ms > 15000);
+  assert.equal(firstTimers.length, 1);
+  assert.ok(firstTimers[0].ms > 60000 && firstTimers[0].ms <= 120000, "batch timeout must be finite and bounded");
+  assert.match(ui.previewHtml(), /正在批量查询第 1-30 单（第 1\/3 批）/);
+
+  const okResult = (id) => ({
+    shop: "测试店",
+    order_id: id,
+    items: [{
+      item_id: "1001", title: `商品-${id}`, sku: "SKU-B",
+      paid_at: "2026-12-17T09:00", amount: 10, units: 1,
+    }],
+  });
+  const batchResponse = (ids, overrides = {}) => jsonResponse({
+    shop: "测试店",
+    results: ids.slice().reverse().map((id) => {
+      if (overrides[id]) return { shop: "测试店", order_id: id, ...overrides[id] };
+      return okResult(id);
+    }),
+    halted: false,
+  });
+
+  pending[0].resolve(batchResponse(pending[0].body.order_ids));
+  await settle(3);
+  assert.equal(pending.length, 2, "second batch is sent only after the first resolves");
+  assert.deepEqual(pending[1].body, { shop: "测试店", order_ids: orderIds.slice(30, 60) });
+  assert.equal(activeChannelOf(ui, "0-0"), "none");
+  click(channelButtonOf(ui, "0-0", "ztc"));
+  assert.equal(activeChannelOf(ui, "0-0"), "ztc");
+  const secondTimers = ui.pendingTimers.filter((timer) => timer.ms > 15000);
+  assert.equal(secondTimers.length, 1);
+  assert.ok(secondTimers[0].ms > 15000 && secondTimers[0].ms <= 120000);
+
+  pending[1].resolve(batchResponse(pending[1].body.order_ids, {
+    "ORD-B-31": { error: "千牛未找到该订单，请核对订单号" },
+    "ORD-B-32": { items: [] },
+  }));
+  await settle(3);
+  assert.equal(pending.length, 3, "per-order errors and empty results must not stop later batches");
+  assert.deepEqual(pending[2].body, { shop: "测试店", order_ids: orderIds.slice(60) });
+  pending[2].resolve(batchResponse(pending[2].body.order_ids));
+  await submit;
+  await settle();
+
+  const lookupRequests = ui.requests.filter((request) => request.endpoint === "/api/supplements/lookup");
+  assert.equal(lookupRequests.length, 3);
+  assert.deepEqual(lookupRequests.map((request) => request.body.order_ids.length), [30, 30, 5]);
+  assert.equal(lookupRequests.every((request) => (
+    Object.keys(request.body).sort().join(",") === "order_ids,shop"
+  )), true);
+  assert.equal(ui.state.supplementsBatch.entries.length, 65);
+  assert.equal(ui.state.supplementsBatch.entries.every((entry, index) => (
+    entry.orderId === orderIds[index]
+  )), true, "entries must stay in input order regardless of response order");
+  assert.equal(ui.state.supplementsBatch.entries[0].items[0].title, "商品-ORD-B-01");
+  assert.equal(ui.state.supplementsBatch.entries[64].items[0].title, "商品-ORD-B-65");
+  assert.equal(rowByOrder(ui, "ORD-B-31").dataset.supplementRowState, "error");
+  assert.equal(rowByOrder(ui, "ORD-B-32").dataset.supplementRowState, "empty");
+  assert.equal(activeChannelOf(ui, "0-0"), "ztc", "channel draft survives later batch repaints");
+  assert.equal(preview(ui).querySelector("#supplementCountReady").textContent, "可登记 63");
+  assert.equal(preview(ui).querySelector("#supplementCountFailed").textContent, "查询失败 1");
+  assert.equal(preview(ui).querySelector("#supplementCountEmpty").textContent, "无结果 1");
+  assert.match(ui.previewHtml(), /查询完成 65\/65 单：成功 63 · 无结果 1 · 失败 1/);
+  assert.equal(ui.requests.filter((request) => (
+    request.method === "POST" && ["/api/supplements", "/api/watched"].includes(request.endpoint)
+  )).length, 0);
+});
+
+test("batch lookup validates shop, matches strictly by order id, and rejects malformed responses", async () => {
+  let mode = "mixed";
+  const item = (title) => [{
+    item_id: "1001", title, sku: "SKU-V",
+    paid_at: "2026-12-17T09:00", amount: 10, units: 1,
+  }];
+  const ui = app({
+    watched: [{ item_id: "1001", title: "校验商品" }],
+    fetchOverride: async ({ endpoint }) => {
+      if (endpoint !== "/api/supplements/lookup") return null;
+      if (mode === "mixed") {
+        return jsonResponse({
+          shop: "测试店",
+          results: [
+            { shop: "测试店", order_id: "ORD-V1", items: item("正常一") },
+            { shop: "另一家店", order_id: "ORD-V2", items: item("串店商品") },
+            { shop: "测试店", order_id: "ORD-V3", items: item("重复一") },
+            { shop: "测试店", order_id: "ORD-V3", items: item("重复二") },
+            { shop: "测试店", order_id: "ORD-EXTRA", items: item("多余商品") },
+          ],
+          halted: false,
+        });
+      }
+      if (mode === "shop") {
+        return jsonResponse({
+          shop: "另一家店",
+          results: [{ shop: "另一家店", order_id: "ORD-V1", items: item("整批串店商品") }],
+          halted: false,
+        });
+      }
+      return jsonResponse({ shop: "测试店", results: [] });
+    },
+  });
+  ui.state.shop = "测试店";
+  await ui.renderWatchedSupplements();
+  await submitLookup(ui, "ORD-V1\nORD-V2\nORD-V3\nORD-V4");
+
+  assert.equal(rowByOrder(ui, "ORD-V1").dataset.supplementRowState, "ready");
+  assert.equal(rowByOrder(ui, "ORD-V2").dataset.supplementRowState, "error");
+  assert.equal(rowByOrder(ui, "ORD-V3").dataset.supplementRowState, "error");
+  assert.equal(rowByOrder(ui, "ORD-V4").dataset.supplementRowState, "error");
+  let previewHtml = ui.previewHtml();
+  assert.match(previewHtml, /正常一/);
+  assert.doesNotMatch(previewHtml, /串店商品|重复一|重复二|多余商品/);
+  assert.match(previewHtml, /千牛返回的店铺与当前店铺不一致，已忽略本次结果/);
+  assert.match(previewHtml, /千牛返回的订单结果重复，已忽略本次结果/);
+  assert.match(previewHtml, /千牛未返回该订单的查询结果/);
+  assert.equal(preview(ui).querySelector("#supplementCountReady").textContent, "可登记 1");
+  assert.equal(preview(ui).querySelector("#supplementCountFailed").textContent, "查询失败 3");
+  assert.match(previewHtml, /查询完成 4\/4 单：成功 1 · 无结果 0 · 失败 3/);
+
+  mode = "shop";
+  await submitLookup(ui, "ORD-V1\nORD-V2");
+  previewHtml = ui.previewHtml();
+  assert.doesNotMatch(previewHtml, /整批串店商品/);
+  assert.match(previewHtml, /id="supplementBatchErrorNotice"/);
+  assert.match(previewHtml, /店铺与当前店铺不一致/);
+  assert.match(previewHtml, /已停止后续批次/);
+  assert.match(previewHtml, /查询已停止/);
+  assert.equal(rowByOrder(ui, "ORD-V1").dataset.supplementRowState, "error");
+  assert.equal(rowByOrder(ui, "ORD-V2").dataset.supplementRowState, "error");
+  assert.equal(preview(ui).querySelector("#supplementCountFailed").textContent, "查询失败 2");
+
+  mode = "malformed";
+  await submitLookup(ui, "ORD-V1\nORD-V2");
+  previewHtml = ui.previewHtml();
+  assert.match(previewHtml, /id="supplementBatchErrorNotice"/);
+  assert.match(previewHtml, /千牛批量查询返回格式异常/);
+  assert.equal(preview(ui).querySelector("#supplementCountFailed").textContent, "查询失败 2");
+  const lookupRequests = ui.requests.filter((request) => request.endpoint === "/api/supplements/lookup");
+  assert.equal(lookupRequests.length, 3);
+  assert.equal(lookupRequests.every((request) => Array.isArray(request.body.order_ids)), true);
+  assert.equal(ui.requests.filter((request) => (
+    request.method === "POST" && ["/api/supplements", "/api/watched"].includes(request.endpoint)
+  )).length, 0);
+});
+
+test("halted batch stops later batches, keeps a clear notice, and allows explicit single-order retry", async () => {
+  const orderIds = Array.from({ length: 35 }, (_, i) => `ORD-H-${String(i + 1).padStart(2, "0")}`);
+  const okPayload = (id) => ({
+    shop: "测试店",
+    order_id: id,
+    items: [{
+      item_id: "1001", title: `商品-${id}`, sku: "SKU-H",
+      paid_at: "2026-12-17T10:00", amount: 20, units: 1,
+    }],
+  });
+  const needAuth = "千牛订单查询需要重新授权，请先完成授权后重试";
+  const ui = app({
+    watched: [{ item_id: "1001", title: "中止商品" }],
+    fetchOverride: async ({ endpoint, body }) => {
+      if (endpoint !== "/api/supplements/lookup") return null;
+      if (Array.isArray(body.order_ids)) {
+        return jsonResponse({
+          shop: "测试店",
+          results: [
+            okPayload("ORD-H-01"),
+            okPayload("ORD-H-02"),
+            { shop: "测试店", order_id: "ORD-H-03", error: needAuth },
+          ],
+          halted: true,
+        });
+      }
+      return jsonResponse(okPayload(body.order_id));
+    },
+  });
+  ui.state.shop = "测试店";
+  await ui.renderWatchedSupplements();
+  await submitLookup(ui, orderIds.join("\n"));
+
+  let lookupRequests = ui.requests.filter((request) => request.endpoint === "/api/supplements/lookup");
+  assert.equal(lookupRequests.length, 1, "halted must stop before the second batch");
+  assert.deepEqual(lookupRequests[0].body, { shop: "测试店", order_ids: orderIds.slice(0, 30) });
+  const entries = ui.state.supplementsBatch.entries;
+  assert.equal(entries[0].status, "ready");
+  assert.equal(entries[1].status, "ready");
+  assert.equal(entries[2].status, "error");
+  assert.equal(entries[2].needsAuth, true);
+  assert.equal(entries.slice(3).every((entry) => entry.status === "error" && entry.halted === true), true);
+  assert.equal(entries[3].error, "查询已因风控或授权校验中止，后续订单未继续查询；请处理后点击「重新查询」重试");
+
+  let previewHtml = ui.previewHtml();
+  assert.match(previewHtml, /id="supplementBatchHaltedNotice"/);
+  assert.match(previewHtml, /查询已中止/);
+  assert.match(previewHtml, /风控或授权校验/);
+  assert.match(previewHtml, /已停止后续批次/);
+  assert.match(previewHtml, /id="supplementAuthNotice"/);
+  assert.match(previewHtml, /已输入的订单号与当前草稿都会保留/);
+  assert.match(previewHtml, /查询已中止：已查询 3\/35 单：成功 2 · 无结果 0 · 失败 1；剩余 32 单未继续查询/);
+  assert.equal(rowByOrder(ui, "ORD-H-03").dataset.supplementNeedsAuth, "1");
+  assert.equal(rowByOrder(ui, "ORD-H-04").dataset.supplementHalted, "1");
+  assert.equal(rowByOrder(ui, "ORD-H-04").dataset.supplementRowState, "error");
+  assert.match(ui.previewHtml(), /已中止/);
+  assert.equal(preview(ui).querySelector("#supplementCountFailed").textContent, "查询失败 1");
+  assert.equal(preview(ui).querySelector("#supplementCountHalted").textContent, "已中止 32");
+  assert.equal(ui.requests.filter((request) => (
+    request.method === "POST" && ["/api/supplements", "/api/watched"].includes(request.endpoint)
+  )).length, 0);
+
+  click(channelButtonOf(ui, "0-0", "ztc"));
+  assert.equal(activeChannelOf(ui, "0-0"), "ztc");
+  await click(rowByOrder(ui, "ORD-H-03").querySelector('[data-supplement-retry="ORD-H-03"]'));
+  await settle();
+  lookupRequests = ui.requests.filter((request) => request.endpoint === "/api/supplements/lookup");
+  assert.equal(lookupRequests.length, 2, "manual retry is an explicit single-order request");
+  assert.deepEqual(lookupRequests[1].body, { shop: "测试店", order_id: "ORD-H-03" });
+  previewHtml = ui.previewHtml();
+  assert.doesNotMatch(previewHtml, /id="supplementAuthNotice"/);
+  assert.match(previewHtml, /id="supplementBatchHaltedNotice"/);
+  assert.match(previewHtml, /查询已中止：已查询 3\/35 单：成功 3 · 无结果 0 · 失败 0；剩余 32 单未继续查询/);
+  assert.equal(rowByOrder(ui, "ORD-H-03").dataset.supplementRowState, "ready");
+  assert.equal(activeChannelOf(ui, "0-0"), "ztc", "draft survives halted retry repaint");
+  assert.equal(ui.node("supplementLookupOrderId").value, orderIds.join("\n"));
+});
+
+test("batch HTTP failure stops later batches and shows auth guidance without auto-writing", async () => {
+  const orderIds = Array.from({ length: 35 }, (_, i) => `ORD-E-${String(i + 1).padStart(2, "0")}`);
+  const needAuth = "千牛订单查询需要重新授权，请先完成授权后重试";
+  let fail = true;
+  const ui = app({
+    watched: [{ item_id: "1001", title: "失败批次商品" }],
+    fetchOverride: async ({ endpoint, body }) => {
+      if (endpoint !== "/api/supplements/lookup") return null;
+      if (Array.isArray(body.order_ids) && fail) {
+        return jsonResponse({ error: needAuth, code: "lookup_unavailable" }, 503);
+      }
+      return jsonResponse({
+        shop: "测试店",
+        order_id: body.order_id,
+        items: [{
+          item_id: "1001", title: "失败批次商品", sku: "SKU-E",
+          paid_at: "2026-12-17T10:00", amount: 20, units: 1,
+        }],
+      });
+    },
+  });
+  ui.state.shop = "测试店";
+  await ui.renderWatchedSupplements();
+  await submitLookup(ui, orderIds.join("\n"));
+
+  const lookupRequests = ui.requests.filter((request) => request.endpoint === "/api/supplements/lookup");
+  assert.equal(lookupRequests.length, 1, "a failed batch must not send later batches");
+  assert.equal(ui.state.supplementsBatch.entries.length, 35);
+  assert.equal(ui.state.supplementsBatch.entries.every((entry) => entry.status === "error"), true);
+  assert.equal(ui.state.supplementsBatch.entries.slice(0, 30).every((entry) => entry.needsAuth === true), true);
+  assert.equal(ui.state.supplementsBatch.entries.slice(30).every((entry) => entry.needsAuth === false), true);
+  const previewHtml = ui.previewHtml();
+  assert.match(previewHtml, /id="supplementBatchErrorNotice"/);
+  assert.match(previewHtml, /第 1\/2 批查询失败/);
+  assert.match(previewHtml, /已停止后续批次/);
+  assert.match(previewHtml, /id="supplementAuthNotice"/);
+  assert.match(previewHtml, /重新查询/);
+  assert.equal(preview(ui).querySelector("#supplementCountFailed").textContent, "查询失败 35");
+  assert.equal(ui.requests.filter((request) => (
+    request.method === "POST" && ["/api/supplements", "/api/watched"].includes(request.endpoint)
+  )).length, 0);
+
+  fail = false;
+  await click(rowByOrder(ui, "ORD-E-01").querySelector('[data-supplement-retry="ORD-E-01"]'));
+  await settle();
+  const retryRequests = ui.requests.filter((request) => request.endpoint === "/api/supplements/lookup");
+  assert.equal(retryRequests.length, 2);
+  assert.deepEqual(retryRequests[1].body, { shop: "测试店", order_id: "ORD-E-01" });
+  assert.equal(rowByOrder(ui, "ORD-E-01").dataset.supplementRowState, "ready");
+});
+
+test("changing input during the first batch stops later batches and ignores late responses", async () => {
+  const orderIds = Array.from({ length: 35 }, (_, i) => `ORD-S-${String(i + 1).padStart(2, "0")}`);
+  const pending = [];
+  const ui = app({
+    watched: [{ item_id: "1001", title: "失效保护商品" }],
+    fetchOverride: async ({ endpoint, body }) => {
+      if (endpoint !== "/api/supplements/lookup") return null;
+      return new Promise((resolve) => pending.push({ body, resolve }));
+    },
+  });
+  ui.state.shop = "测试店";
+  await ui.renderWatchedSupplements();
+  const first = submitLookup(ui, orderIds.join("\n"));
+  await settle(2);
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0].body.order_ids.length, 30);
+
+  const input = ui.node("supplementLookupOrderId");
+  input.value = "ORD-NEW-ONLY";
+  input.handlers.input();
+  pending[0].resolve(jsonResponse({
+    shop: "测试店",
+    results: [{
+      shop: "测试店",
+      order_id: orderIds[0],
+      items: [{
+        item_id: "1001", title: "旧批次商品", sku: "SKU-OLD",
+        paid_at: "2026-12-17T09:00", amount: 1, units: 1,
+      }],
+    }],
+    halted: false,
+  }));
+  await first;
+  await settle();
+  assert.equal(pending.length, 1, "no later batch may be sent after the input changes");
+  assert.doesNotMatch(ui.previewHtml(), /旧批次商品|ORD-S-01/);
+
+  const second = submitLookup(ui, "ORD-NEW-ONLY");
+  await settle(2);
+  assert.equal(pending.length, 2);
+  assert.deepEqual(pending[1].body, { shop: "测试店", order_id: "ORD-NEW-ONLY" });
+  pending[1].resolve(jsonResponse({
+    shop: "测试店",
+    order_id: "ORD-NEW-ONLY",
+    items: [{
+      item_id: "1001", title: "新单商品", sku: "SKU-NEW",
+      paid_at: "2026-12-17T11:00", amount: 2, units: 1,
+    }],
+  }));
+  await second;
+  await settle();
+  assert.match(ui.previewHtml(), /新单商品/);
+  assert.doesNotMatch(ui.previewHtml(), /旧批次商品/);
+  assert.equal(ui.state.supplementsBatch.entries.length, 1);
+  assert.equal(ui.node("supplementLookupOrderId").value, "ORD-NEW-ONLY");
+});
+
+test("halted batch with per-order error results still stops later batches and shows risk notice without auth prompt", async () => {
+  const orderIds = Array.from({ length: 35 }, (_, i) => `ORD-R-${String(i + 1).padStart(2, "0")}`);
+  const riskError = "触发千牛风控校验，已停止继续查询，请稍后重试";
+  const ui = app({
+    watched: [{ item_id: "1001", title: "风控商品" }],
+    fetchOverride: async ({ endpoint, body }) => {
+      if (endpoint !== "/api/supplements/lookup") return null;
+      if (Array.isArray(body.order_ids)) {
+        const results = body.order_ids.map((id, index) => (
+          index === body.order_ids.length - 1
+            ? { shop: "测试店", order_id: id, error: riskError }
+            : {
+              shop: "测试店",
+              order_id: id,
+              items: [{
+                item_id: "1001", title: `风控商品-${id}`, sku: "SKU-R",
+                paid_at: "2026-12-17T10:00", amount: 20, units: 1,
+              }],
+            }
+        ));
+        return jsonResponse({ shop: "测试店", results, halted: true });
+      }
+      return jsonResponse({ shop: "测试店", order_id: body.order_id, items: [] });
+    },
+  });
+  ui.state.shop = "测试店";
+  await ui.renderWatchedSupplements();
+  await submitLookup(ui, orderIds.join("\n"));
+
+  const lookupRequests = ui.requests.filter((request) => request.endpoint === "/api/supplements/lookup");
+  assert.equal(lookupRequests.length, 1);
+  assert.equal(ui.state.supplementsBatch.entries.slice(0, 29).every((entry) => entry.status === "ready"), true);
+  assert.equal(ui.state.supplementsBatch.entries[29].status, "error");
+  assert.equal(ui.state.supplementsBatch.entries[29].needsAuth, false);
+  assert.equal(ui.state.supplementsBatch.entries.slice(30).every((entry) => entry.status === "error" && entry.halted === true), true);
+  const previewHtml = ui.previewHtml();
+  assert.match(previewHtml, /id="supplementBatchHaltedNotice"/);
+  assert.doesNotMatch(previewHtml, /id="supplementAuthNotice"/);
+  assert.match(previewHtml, /触发千牛风控校验/);
+  assert.match(previewHtml, /查询已中止：已查询 30\/35 单：成功 29 · 无结果 0 · 失败 1；剩余 5 单未继续查询/);
+  assert.equal(preview(ui).querySelector("#supplementCountHalted").textContent, "已中止 5");
+  assert.equal(preview(ui).querySelector("#supplementCountFailed").textContent, "查询失败 1");
+  assert.equal(ui.requests.filter((request) => (
+    request.method === "POST" && ["/api/supplements", "/api/watched"].includes(request.endpoint)
+  )).length, 0);
+});
+
+test("multi-sku supplement items merge into one flat row showing each spec times units without false missing hints", async () => {
+  const orderId = "5127978385018000637";
+  const itemId = "1103152902343";
+  const lookupData = {
+    shop: "测试店",
+    order_id: orderId,
+    buyer_tag: "BUYER-MULTI-SKU",
+    items: [{
+      item_id: itemId,
+      title: "模拟商品 1103152902343",
+      sku: null,
+      sku_details: [
+        { sku: "皓月白", units: 1 },
+        { sku: "介绍", units: 1 },
+      ],
+      paid_at: "2026-12-17T09:00",
+      amount: 328.54,
+      units: 2,
+    }],
+  };
+  const ui = app({
+    watched: [{ item_id: itemId, title: "模拟商品 1103152902343" }],
+    fetchOverride: async ({ endpoint }) => (
+      endpoint === "/api/supplements/lookup" ? jsonResponse(lookupData) : null
+    ),
+  });
+  ui.state.shop = "测试店";
+  await ui.renderWatchedSupplements();
+  await submitLookup(ui, orderId);
+
+  assert.equal(rowsOf(ui).length, 1, "same item multi-sku must stay one product row");
+  const row = rowOf(ui, "0-0");
+  const lines = row.querySelectorAll(".supplement-sku-line");
+  assert.equal(lines.length, 2);
+  assert.equal(lines[0].dataset.supplementSku, "皓月白");
+  assert.equal(lines[0].dataset.supplementUnits, "1");
+  assert.equal(lines[0].dataset.supplementSkuMissing, "0");
+  assert.equal(lines[0].dataset.supplementUnitsMissing, "0");
+  assert.equal(lines[1].dataset.supplementSku, "介绍");
+  assert.equal(lines[1].dataset.supplementUnits, "1");
+  assert.equal(lines[1].dataset.supplementSkuMissing, "0");
+  assert.equal(lines[1].dataset.supplementUnitsMissing, "0");
+
+  const previewHtml = ui.previewHtml();
+  assert.match(previewHtml, /data-supplement-sku="皓月白"[\s\S]*?<span class="supplement-sku-name">皓月白<\/span><span class="supplement-sku-sep" aria-hidden="true">×<\/span><span class="supplement-sku-units">1 件<\/span>/);
+  assert.match(previewHtml, /data-supplement-sku="介绍"[\s\S]*?<span class="supplement-sku-name">介绍<\/span><span class="supplement-sku-sep" aria-hidden="true">×<\/span><span class="supplement-sku-units">1 件<\/span>/);
+  assert.match(previewHtml, /class="supplement-amount">¥328\.54</);
+  assert.match(previewHtml, /class="supplement-units">2 件</);
+  assert.doesNotMatch(previewHtml, /SKU 缺失|规格缺失|件数缺失/);
+  assert.equal(row.querySelector(".supplement-row-missing-hint"), null);
+
+  toggle(preview(ui).querySelector("#supplementRowSelect-0-0"), true);
+  await click(preview(ui).querySelector("#supplementBatchConfirmBtn"));
+  const addRequest = ui.requests.find((request) => (
+    request.method === "POST" && request.body?.action === "add" && request.body?.order_id === orderId
+  ));
+  assert.ok(addRequest);
+  assert.equal(addRequest.body.item_id, itemId);
+  assert.equal(addRequest.body.amount, 328.54);
+  assert.equal(addRequest.body.units, 2);
+  assert.equal(addRequest.body.buyers, 1);
+  assert.equal(addRequest.body.uv, 1);
+  assert.equal(addRequest.body.channel, "none");
+  assert.equal(Object.hasOwn(addRequest.body, "sku_details"), false);
+  assert.equal(Object.hasOwn(addRequest.body, "skuDetails"), false);
+});
+
+test("partial sku details mark only the affected spec lines, aggregate duplicate specs, and never guess missing values", async () => {
+  const lookupData = {
+    shop: "测试店",
+    order_id: "ORD-SKU-PARTIAL",
+    items: [{
+      item_id: "1001",
+      title: "部分缺失规格商品",
+      sku: "不应回填的旧SKU",
+      sku_details: [
+        { sku: "皓月白", units: 1 },
+        { sku: "皓月白", units: 2 },
+        { sku: null, units: 1 },
+        { sku: "介绍", units: null },
+      ],
+      paid_at: "2026-12-17T09:00",
+      amount: 328.54,
+      units: 4,
+    }],
+  };
+  const ui = app({
+    watched: [{ item_id: "1001", title: "部分缺失规格商品" }],
+    fetchOverride: async ({ endpoint }) => (
+      endpoint === "/api/supplements/lookup" ? jsonResponse(lookupData) : null
+    ),
+  });
+  ui.state.shop = "测试店";
+  await ui.renderWatchedSupplements();
+  await submitLookup(ui, "ORD-SKU-PARTIAL");
+
+  const row = rowOf(ui, "0-0");
+  const lines = row.querySelectorAll(".supplement-sku-line");
+  assert.equal(lines.length, 3, "same spec units are summed into one line");
+  assert.equal(lines[0].dataset.supplementSku, "皓月白");
+  assert.equal(lines[0].dataset.supplementUnits, "3");
+  assert.equal(lines[0].dataset.supplementSkuMissing, "0");
+  assert.equal(lines[0].dataset.supplementUnitsMissing, "0");
+  assert.equal(lines[1].dataset.supplementSku, undefined);
+  assert.equal(lines[1].dataset.supplementUnits, "1");
+  assert.equal(lines[1].dataset.supplementSkuMissing, "1");
+  assert.equal(lines[1].dataset.supplementUnitsMissing, "0");
+  assert.equal(lines[2].dataset.supplementSku, "介绍");
+  assert.equal(lines[2].dataset.supplementUnits, undefined);
+  assert.equal(lines[2].dataset.supplementSkuMissing, "0");
+  assert.equal(lines[2].dataset.supplementUnitsMissing, "1");
+
+  const previewHtml = ui.previewHtml();
+  assert.doesNotMatch(previewHtml, /不应回填的旧SKU/);
+  assert.doesNotMatch(previewHtml, /SKU 缺失/);
+  assert.equal(row.querySelector(".supplement-row-missing-hint"), null);
+  assert.match(previewHtml, /data-supplement-sku="皓月白"[\s\S]*?<span class="supplement-sku-name">皓月白<\/span>[\s\S]*?<span class="supplement-sku-units">3 件<\/span>/);
+  assert.match(previewHtml, /data-supplement-sku-missing="1" data-supplement-units-missing="0"[^>]*><span class="supplement-sku-name">（规格缺失）<\/span><span class="supplement-sku-sep" aria-hidden="true">×<\/span><span class="supplement-sku-units">1 件<\/span>/);
+  assert.match(previewHtml, /data-supplement-sku-missing="0" data-supplement-units-missing="1" data-supplement-sku="介绍"><span class="supplement-sku-name">介绍<\/span><span class="supplement-sku-sep" aria-hidden="true">×<\/span><span class="supplement-sku-units">（件数缺失）<\/span>/);
+});
+
+test("legacy single-spec items without sku_details keep the original sku display and missing hint", async () => {
+  const lookupData = {
+    shop: "测试店",
+    order_id: "ORD-LEGACY-SKU",
+    items: [
+      {
+        item_id: "1001",
+        title: "旧数据单规格商品",
+        sku: "SKU-OLD",
+        paid_at: "2026-12-17T09:00",
+        amount: 10,
+        units: 2,
+      },
+      {
+        item_id: "2002",
+        title: "旧数据缺规格商品",
+        sku: null,
+        paid_at: "2026-12-17T09:01",
+        amount: 20,
+        units: 1,
+      },
+      {
+        item_id: "3003",
+        title: "旧数据坏 sku_details 商品",
+        sku: "SKU-BAD-DETAILS",
+        sku_details: "not-an-array",
+        paid_at: "2026-12-17T09:02",
+        amount: 30,
+        units: 1,
+      },
+    ],
+  };
+  const ui = app({
+    watched: [{ item_id: "1001", title: "旧数据单规格商品" }],
+    fetchOverride: async ({ endpoint }) => (
+      endpoint === "/api/supplements/lookup" ? jsonResponse(lookupData) : null
+    ),
+  });
+  ui.state.shop = "测试店";
+  await ui.renderWatchedSupplements();
+  await submitLookup(ui, "ORD-LEGACY-SKU");
+
+  assert.equal(rowsOf(ui).length, 3);
+  assert.equal(rowOf(ui, "0-0").querySelectorAll(".supplement-sku-line").length, 0);
+  assert.equal(rowOf(ui, "0-1").querySelectorAll(".supplement-sku-line").length, 0);
+  assert.equal(rowOf(ui, "0-2").querySelectorAll(".supplement-sku-line").length, 0);
+  const previewHtml = ui.previewHtml();
+  assert.match(previewHtml, /<div class="supplement-product-sku">SKU-OLD<\/div>/);
+  assert.match(previewHtml, /<div class="supplement-product-sku">（SKU 缺失）<\/div>/);
+  assert.match(previewHtml, /<div class="supplement-product-sku">SKU-BAD-DETAILS<\/div>/);
+  assert.match(previewHtml, /<div class="supplement-row-missing-hint">SKU 缺失<\/div>/);
+  assert.doesNotMatch(previewHtml, /×/);
+});
+
+test("same buyer multi-order groups aggregate sku details and keep each original order's specs expandable", async () => {
+  const itemId = "1103152902343";
+  const lookupPayloads = {
+    "ORD-SKU-A": {
+      shop: "测试店", order_id: "ORD-SKU-A", buyer_tag: "BUYER-GROUP-SKU",
+      items: [{
+        item_id: itemId, title: "合并多规格商品", sku: null,
+        sku_details: [
+          { sku: "皓月白", units: 1 },
+          { sku: "介绍", units: 1 },
+        ],
+        paid_at: "2026-12-17T09:00", amount: 164.27, units: 2,
+      }],
+    },
+    "ORD-SKU-B": {
+      shop: "测试店", order_id: "ORD-SKU-B", buyer_tag: "BUYER-GROUP-SKU",
+      items: [{
+        item_id: itemId, title: "合并多规格商品", sku: null,
+        sku_details: [
+          { sku: "皓月白", units: 2 },
+          { sku: "介绍", units: 1 },
+        ],
+        paid_at: "2026-12-17T10:00", amount: 164.27, units: 3,
+      }],
+    },
+  };
+  const ui = app({
+    watched: [{ item_id: itemId, title: "合并多规格商品" }],
+    fetchOverride: async ({ endpoint, method, body }) => (
+      endpoint === "/api/supplements/lookup" && method === "POST"
+        ? lookupFixtureResponse(body, lookupPayloads)
+        : null
+    ),
+  });
+  ui.state.shop = "测试店";
+  await ui.renderWatchedSupplements();
+  await submitLookup(ui, "ORD-SKU-A\nORD-SKU-B");
+
+  assert.equal(rowsOf(ui).length, 1);
+  const groupRow = rowOf(ui, "0-0");
+  assert.equal(groupRow.dataset.supplementGroupRow, "1");
+  assert.equal(groupRow.dataset.supplementGroupAmount, "328.54");
+  assert.equal(groupRow.dataset.supplementGroupUnits, "5");
+  const summary = groupRow.querySelector(".supplement-group-sku-summary");
+  assert.ok(summary);
+  assert.equal(summary.dataset.supplementGroupSkuSummary, "1");
+  const summaryLines = summary.querySelectorAll(".supplement-sku-line");
+  assert.equal(summaryLines.length, 2);
+  assert.equal(summaryLines[0].dataset.supplementSku, "皓月白");
+  assert.equal(summaryLines[0].dataset.supplementUnits, "3");
+  assert.equal(summaryLines[0].dataset.supplementSkuOrders, "ORD-SKU-A,ORD-SKU-B");
+  assert.equal(summaryLines[1].dataset.supplementSku, "介绍");
+  assert.equal(summaryLines[1].dataset.supplementUnits, "2");
+  assert.equal(summaryLines[1].dataset.supplementSkuOrders, "ORD-SKU-A,ORD-SKU-B");
+  assert.match(ui.previewHtml(), /规格合计/);
+  assert.doesNotMatch(ui.previewHtml(), /SKU 缺失|规格缺失|件数缺失/);
+
+  click(preview(ui).querySelector('[data-supplement-row-edit-toggle="0-0"]'));
+  const memberA = preview(ui).querySelector('[data-supplement-group-member="0-0"]');
+  const memberB = preview(ui).querySelector('[data-supplement-group-member="1-0"]');
+  assert.ok(memberA);
+  assert.ok(memberB);
+  assert.equal(memberA.dataset.supplementGroupMemberOrder, "ORD-SKU-A");
+  assert.equal(memberB.dataset.supplementGroupMemberOrder, "ORD-SKU-B");
+  const linesA = memberA.querySelectorAll(".supplement-sku-line");
+  const linesB = memberB.querySelectorAll(".supplement-sku-line");
+  assert.equal(linesA.length, 2);
+  assert.equal(linesB.length, 2);
+  assert.equal(linesA[0].dataset.supplementSku, "皓月白");
+  assert.equal(linesA[0].dataset.supplementUnits, "1");
+  assert.equal(linesA[0].dataset.supplementSkuOrders, "ORD-SKU-A");
+  assert.equal(linesA[1].dataset.supplementSku, "介绍");
+  assert.equal(linesA[1].dataset.supplementUnits, "1");
+  assert.equal(linesB[0].dataset.supplementSku, "皓月白");
+  assert.equal(linesB[0].dataset.supplementUnits, "2");
+  assert.equal(linesB[0].dataset.supplementSkuOrders, "ORD-SKU-B");
+  assert.equal(linesB[1].dataset.supplementSku, "介绍");
+  assert.equal(linesB[1].dataset.supplementUnits, "1");
+});
+
+test("group sku aggregation keeps missing units or specs missing instead of guessing across original orders", async () => {
+  const itemId = "1001";
+  const lookupPayloads = {
+    "ORD-SKU-MISS-1": {
+      shop: "测试店", order_id: "ORD-SKU-MISS-1", buyer_tag: "BUYER-GROUP-MISS",
+      items: [{
+        item_id: itemId, title: "跨原单缺规格商品", sku: null,
+        sku_details: [{ sku: "皓月白", units: 1 }],
+        paid_at: "2026-12-17T09:00", amount: 10, units: 1,
+      }],
+    },
+    "ORD-SKU-MISS-2": {
+      shop: "测试店", order_id: "ORD-SKU-MISS-2", buyer_tag: "BUYER-GROUP-MISS",
+      items: [{
+        item_id: itemId, title: "跨原单缺规格商品", sku: null,
+        sku_details: [
+          { sku: "皓月白", units: null },
+          { sku: null, units: 1 },
+        ],
+        paid_at: "2026-12-17T10:00", amount: 10, units: 1,
+      }],
+    },
+  };
+  const ui = app({
+    watched: [{ item_id: itemId, title: "跨原单缺规格商品" }],
+    fetchOverride: async ({ endpoint, method, body }) => (
+      endpoint === "/api/supplements/lookup" && method === "POST"
+        ? lookupFixtureResponse(body, lookupPayloads)
+        : null
+    ),
+  });
+  ui.state.shop = "测试店";
+  await ui.renderWatchedSupplements();
+  await submitLookup(ui, "ORD-SKU-MISS-1\nORD-SKU-MISS-2");
+
+  const groupRow = rowOf(ui, "0-0");
+  const summaryLines = groupRow.querySelectorAll(".supplement-group-sku-summary .supplement-sku-line");
+  assert.equal(summaryLines.length, 2, "unknown specs must not be merged with a real spec");
+  assert.equal(summaryLines[0].dataset.supplementSku, "皓月白");
+  assert.equal(summaryLines[0].dataset.supplementUnits, undefined);
+  assert.equal(summaryLines[0].dataset.supplementUnitsMissing, "1");
+  assert.equal(summaryLines[1].dataset.supplementSku, undefined);
+  assert.equal(summaryLines[1].dataset.supplementSkuMissing, "1");
+  assert.equal(summaryLines[1].dataset.supplementUnits, "1");
+  const previewHtml = ui.previewHtml();
+  assert.match(previewHtml, /<span class="supplement-sku-name">皓月白<\/span>[\s\S]*?<span class="supplement-sku-units">（件数缺失）<\/span>/);
+  assert.match(previewHtml, /<span class="supplement-sku-name">（规格缺失）<\/span>[\s\S]*?<span class="supplement-sku-units">1 件<\/span>/);
+  assert.doesNotMatch(previewHtml, /data-supplement-sku="皓月白" data-supplement-units="2"/);
+  assert.doesNotMatch(previewHtml, /<span class="supplement-sku-name">皓月白<\/span>[\s\S]*?<span class="supplement-sku-units">2 件<\/span>/);
+
+  click(preview(ui).querySelector('[data-supplement-row-edit-toggle="0-0"]'));
+  const memberA = preview(ui).querySelector('[data-supplement-group-member="0-0"]');
+  const memberB = preview(ui).querySelector('[data-supplement-group-member="1-0"]');
+  const linesA = memberA.querySelectorAll(".supplement-sku-line");
+  const linesB = memberB.querySelectorAll(".supplement-sku-line");
+  assert.equal(linesA.length, 1);
+  assert.equal(linesA[0].dataset.supplementUnits, "1");
+  assert.equal(linesA[0].dataset.supplementUnitsMissing, "0");
+  assert.equal(linesB.length, 2);
+  assert.equal(linesB[0].dataset.supplementUnitsMissing, "1");
+  assert.equal(linesB[1].dataset.supplementSkuMissing, "1");
+});
+
+test("sku detail text is escaped and long specs wrap safely at narrow widths including 390px", async () => {
+  const block = (head) => {
+    const at = styles.indexOf(head);
+    assert.ok(at >= 0, head);
+    let depth = 0;
+    for (let i = styles.indexOf("{", at); i < styles.length; i += 1) {
+      if (styles[i] === "{") depth += 1;
+      else if (styles[i] === "}" && --depth === 0) return styles.slice(at, i + 1);
+    }
+    assert.fail("unbalanced block " + head);
+  };
+  const lineBlock = block(".supplement-sku-line {");
+  assert.match(lineBlock, /display:\s*flex/);
+  assert.match(lineBlock, /flex-wrap:\s*wrap/);
+  assert.match(lineBlock, /min-width:\s*0/);
+  assert.match(lineBlock, /overflow-wrap:\s*anywhere/);
+  assert.match(lineBlock, /word-break:\s*break-word/);
+  assert.doesNotMatch(lineBlock, /text-overflow:\s*ellipsis|overflow:\s*hidden|white-space:\s*nowrap/);
+  const nameBlock = block(".supplement-sku-name {");
+  assert.match(nameBlock, /min-width:\s*0/);
+  assert.match(nameBlock, /overflow-wrap:\s*anywhere/);
+  assert.match(nameBlock, /word-break:\s*break-word/);
+  const listBlock = block(".supplement-product-sku-list,\n.supplement-sku-lines {");
+  assert.match(listBlock, /min-width:\s*0/);
+  const narrowAt = styles.lastIndexOf("@media (max-width: 640px)", styles.lastIndexOf(".supplement-results-table"));
+  assert.ok(narrowAt > 0);
+  const narrow = styles.slice(narrowAt);
+  assert.match(narrow, /\.supplement-results-table \.supplement-sku-line\s*\{[^}]*font-size:\s*11\.5px/);
+  assert.match(narrow, /\.supplement-results-table \.supplement-group-sku-summary,\s*\.supplement-results-table \.supplement-group-member-skus/);
+
+  const longSku = `${"超长规格名称".repeat(24)}<img src=x onerror="alert(1)"> & "quoted"`;
+  const lookupData = {
+    shop: "测试店",
+    order_id: "ORD-SKU-ESC",
+    items: [{
+      item_id: "1001",
+      title: "转义商品",
+      sku: null,
+      sku_details: [{ sku: longSku, units: 12 }],
+      paid_at: "2026-12-17T09:00",
+      amount: 10,
+      units: 12,
+    }],
+  };
+  const ui = app({
+    watched: [{ item_id: "1001", title: "转义商品" }],
+    fetchOverride: async ({ endpoint }) => (
+      endpoint === "/api/supplements/lookup" ? jsonResponse(lookupData) : null
+    ),
+  });
+  ui.state.shop = "测试店";
+  await ui.renderWatchedSupplements();
+  await submitLookup(ui, "ORD-SKU-ESC");
+
+  const previewHtml = ui.previewHtml();
+  assert.doesNotMatch(previewHtml, /<img src=x/);
+  assert.match(previewHtml, /&lt;img src=x onerror=&quot;alert\(1\)&quot;&gt; &amp; &quot;quoted&quot;/);
+  assert.match(previewHtml, /超长规格名称超长规格名称/);
+  assert.match(previewHtml, /<span class="supplement-sku-units">12 件<\/span>/);
+  assert.equal(rowOf(ui, "0-0").querySelectorAll(".supplement-sku-line").length, 1);
+});
+
+
+test("merged groups keep footer selection and confirm payloads aligned when leaders are not first, across dates, after registered rows repaint", async () => {
+  const lookupPayloads = {};
+  const buyers = ["TAG-GROUP-A", "TAG-GROUP-B", "TAG-GROUP-C", "TAG-GROUP-D"];
+  const dates = ["2026-12-17", "2026-12-17", "2026-12-18", "2026-12-18"];
+  const inputOrders = [];
+  buyers.forEach((tag, i) => {
+    const firstOrder = `ORD-G${i + 1}-1`;
+    const secondOrder = `ORD-G${i + 1}-2`;
+    lookupPayloads[firstOrder] = {
+      shop: "测试店",
+      order_id: firstOrder,
+      buyer_tag: tag,
+      items: [{
+        item_id: "1001",
+        title: "合并商品",
+        sku: "SKU-1",
+        paid_at: `${dates[i]}T09:${String(10 + i * 2).padStart(2, "0")}`,
+        amount: 164.27,
+        units: 1,
+      }],
+    };
+    lookupPayloads[secondOrder] = {
+      shop: "测试店",
+      order_id: secondOrder,
+      buyer_tag: tag,
+      items: [{
+        item_id: "1001",
+        title: "合并商品",
+        sku: "SKU-1",
+        paid_at: `${dates[i]}T10:${String(10 + i * 2).padStart(2, "0")}`,
+        amount: 164.27,
+        units: 1,
+      }],
+    };
+    // 后付款的订单先出现，合并组 leader 不在 entries 的首个成员位置。
+    inputOrders.push(secondOrder, firstOrder);
+  });
+  lookupPayloads["ORD-REG-1"] = {
+    shop: "测试店",
+    order_id: "ORD-REG-1",
+    buyer_tag: "TAG-REGISTERED",
+    items: [{ item_id: "2002", title: "待登记商品", sku: "SKU-R", paid_at: "2026-12-17T09:00", amount: 10, units: 1 }],
+  };
+  lookupPayloads["ORD-REG-2"] = {
+    shop: "测试店",
+    order_id: "ORD-REG-2",
+    buyer_tag: "TAG-REGISTERED",
+    items: [{ item_id: "2002", title: "待登记商品", sku: "SKU-R", paid_at: "2026-12-18T09:00", amount: 10, units: 1 }],
+  };
+  inputOrders.push("ORD-REG-2", "ORD-REG-1");
+
+  const confirmMessages = [];
+  const ui = app({
+    watched: [
+      { item_id: "1001", title: "合并商品" },
+      { item_id: "2002", title: "待登记商品" },
+    ],
+    confirmHandler: (message) => { confirmMessages.push(String(message)); return true; },
+    fetchOverride: async ({ endpoint, method, body }) => (
+      endpoint === "/api/supplements/lookup" && method === "POST"
+        ? lookupFixtureResponse(body, lookupPayloads)
+        : null
+    ),
+  });
+  ui.state.shop = "测试店";
+  await ui.renderWatchedSupplements();
+  await submitLookup(ui, inputOrders.join("\n"));
+
+  assert.equal(preview(ui).querySelectorAll("tr.supplement-group-row").length, 4);
+  const groupRows = preview(ui).querySelectorAll("tr.supplement-group-row");
+  assert.deepEqual(groupRows.map((row) => row.dataset.supplementRow), ["1-0", "3-0", "5-0", "7-0"]);
+  assert.deepEqual(groupRows.map((row) => row.dataset.supplementGroupOrders), [
+    "ORD-G1-1,ORD-G1-2",
+    "ORD-G2-1,ORD-G2-2",
+    "ORD-G3-1,ORD-G3-2",
+    "ORD-G4-1,ORD-G4-2",
+  ]);
+  assert.deepEqual(groupRows.map((row) => row.dataset.supplementGroupDate), [
+    "2026-12-17", "2026-12-17", "2026-12-18", "2026-12-18",
+  ]);
+
+  // 先在真实 DOM 勾选并登记两个普通行，触发已有登记后的重绘。
+  for (const orderId of ["ORD-REG-1", "ORD-REG-2"]) {
+    const row = rowByOrder(ui, orderId);
+    assert.ok(row, `missing registered-row fixture ${orderId}`);
+    toggle(preview(ui).querySelector(`#supplementRowSelect-${row.dataset.supplementRow}`), true);
+  }
+  assert.equal(preview(ui).querySelector("#supplementSelectedSummary").textContent, "已选 1 个买家下单 / 2 个原单 / 2 个商品明细 / 2 件");
+  await click(preview(ui).querySelector("#supplementBatchConfirmBtn"));
+  await settle(20);
+  assert.equal(ui.supplements.length, 2);
+  assert.equal(confirmMessages.length, 1);
+  assert.equal(rowByOrder(ui, "ORD-REG-1").dataset.supplementRowState, "registered");
+  assert.equal(rowByOrder(ui, "ORD-REG-2").dataset.supplementRowState, "registered");
+  assert.equal(preview(ui).querySelector("#supplementSelectedSummary").textContent, "已选 0 个买家下单 / 0 个原单 / 0 个商品明细 / 0 件");
+  assert.equal(preview(ui).querySelectorAll("tr.supplement-group-row").length, 4);
+
+  // 重绘后只选择合并组：全选只应选中 4 个可登记合并组，两个已登记行保持未选。
+  toggle(preview(ui).querySelector("#supplementSelectAll"), true);
+  assert.equal(preview(ui).querySelector("#supplementSelectedSummary").textContent, "已选 4 个买家下单 / 8 个原单 / 4 个商品明细 / 8 件");
+  assert.equal(preview(ui).querySelector("#supplementSelectedAmount").textContent, "¥1,314.16");
+  assert.equal(preview(ui).querySelector("#supplementSelectedChannels").textContent, "未指定 4 个商品明细");
+  assert.equal(preview(ui).querySelector("#supplementBatchConfirmBtn").textContent, "确认登记所选 4 个买家下单");
+  assert.equal(preview(ui).querySelector("#supplementBatchConfirmBtn").disabled, false);
+  const groupBoxes = groupRows.map((row) => preview(ui).querySelector(`#supplementRowSelect-${row.dataset.supplementRow}`));
+  assert.deepEqual(groupBoxes.map((box) => box.checked), [true, true, true, true]);
+  for (const orderId of ["ORD-REG-1", "ORD-REG-2"]) {
+    const box = preview(ui).querySelector(`#supplementRowSelect-${rowByOrder(ui, orderId).dataset.supplementRow}`);
+    assert.equal(box.checked, false);
+    assert.equal(box.disabled, true);
+  }
+
+  // 逐个取消再勾选一个合并组，确认真实 DOM change 后底部计数与提交数据一致。
+  toggle(groupBoxes[0], false);
+  assert.equal(preview(ui).querySelector("#supplementSelectedSummary").textContent, "已选 3 个买家下单 / 6 个原单 / 3 个商品明细 / 6 件");
+  toggle(preview(ui).querySelector("#supplementRowSelect-1-0"), true);
+  assert.equal(preview(ui).querySelector("#supplementSelectedSummary").textContent, "已选 4 个买家下单 / 8 个原单 / 4 个商品明细 / 8 件");
+  assert.equal(preview(ui).querySelector("#supplementSelectedAmount").textContent, "¥1,314.16");
+
+  await click(preview(ui).querySelector("#supplementBatchConfirmBtn"));
+  await settle(30);
+  assert.equal(confirmMessages.length, 2);
+  assert.match(confirmMessages[1], /确认登记所选 4 个买家下单（8 个原单 \/ 4 个商品明细）/);
+  for (let i = 1; i <= 4; i += 1) {
+    assert.match(confirmMessages[1], new RegExp(`合并订单 ORD-G${i}-1、ORD-G${i}-2`));
+  }
+  const groupRequests = ui.requests.filter((request) => (
+    request.endpoint === "/api/supplements"
+    && request.method === "POST"
+    && request.body?.action === "add_group"
+  ));
+  assert.equal(groupRequests.length, 4);
+  assert.equal(groupRequests.reduce((sum, request) => (
+    sum + request.body.orders.reduce((total, order) => total + order.amount, 0)
+  ), 0).toFixed(2), "1314.16");
+  assert.equal(groupRequests.reduce((sum, request) => (
+    sum + request.body.orders.reduce((total, order) => total + order.units, 0)
+  ), 0), 8);
+  for (const request of groupRequests) {
+    assert.equal(request.body.shop, "测试店");
+    assert.equal(request.body.item_id, "1001");
+    assert.equal(request.body.channel, "none");
+    assert.equal(request.body.buyers, 1);
+    assert.equal(request.body.uv, 1);
+    assert.equal(request.body.orders.length, 2);
+    assert.ok(request.body.orders[0].paid_at < request.body.orders[1].paid_at);
+  }
+  assert.equal(JSON.stringify(ui.requests).includes("buyer_tag"), false);
+  assert.equal(JSON.stringify(ui.requests).includes("TAG-GROUP-"), false);
+
+  assert.equal(ui.supplements.length, 10);
+  assert.equal(preview(ui).querySelector("#supplementSelectedSummary").textContent, "已选 0 个买家下单 / 0 个原单 / 0 个商品明细 / 0 件");
+  assert.equal(preview(ui).querySelector("#supplementBatchConfirmBtn").disabled, true);
+  assert.equal(preview(ui).querySelectorAll("tr.supplement-group-row").length, 4);
+  assert.deepEqual(preview(ui).querySelectorAll("tr.supplement-group-row").map((row) => row.dataset.supplementRowState), [
+    "registered", "registered", "registered", "registered",
+  ]);
+});
+
+test("merged group leader tie-break by order id and mixed partial selection submit only selected rows", async () => {
+  const lookupPayloads = {
+    // 同分钟：单号更大的 ORD-A2 先出现，leader 应为按单号升序的 ORD-A1。
+    "ORD-A2": {
+      shop: "测试店", order_id: "ORD-A2", buyer_tag: "TAG-A",
+      items: [{ item_id: "1001", title: "合并商品", sku: "SKU-1", paid_at: "2026-12-17T09:00", amount: 10, units: 1 }],
+    },
+    "ORD-A1": {
+      shop: "测试店", order_id: "ORD-A1", buyer_tag: "TAG-A",
+      items: [{ item_id: "1001", title: "合并商品", sku: "SKU-1", paid_at: "2026-12-17T09:00", amount: 10, units: 1 }],
+    },
+    // 晚单先出现：leader 应为更早付款的 ORD-B1。
+    "ORD-B2": {
+      shop: "测试店", order_id: "ORD-B2", buyer_tag: "TAG-B",
+      items: [{ item_id: "1001", title: "合并商品", sku: "SKU-1", paid_at: "2026-12-17T10:00", amount: 20, units: 1 }],
+    },
+    "ORD-B1": {
+      shop: "测试店", order_id: "ORD-B1", buyer_tag: "TAG-B",
+      items: [{ item_id: "1001", title: "合并商品", sku: "SKU-1", paid_at: "2026-12-17T09:30", amount: 20, units: 1 }],
+    },
+    "ORD-C2": {
+      shop: "测试店", order_id: "ORD-C2", buyer_tag: "TAG-C",
+      items: [{ item_id: "1001", title: "合并商品", sku: "SKU-1", paid_at: "2026-12-18T10:00", amount: 30, units: 1 }],
+    },
+    "ORD-C1": {
+      shop: "测试店", order_id: "ORD-C1", buyer_tag: "TAG-C",
+      items: [{ item_id: "1001", title: "合并商品", sku: "SKU-1", paid_at: "2026-12-18T09:00", amount: 30, units: 1 }],
+    },
+    "ORD-FLAT": {
+      shop: "测试店", order_id: "ORD-FLAT", buyer_tag: "TAG-FLAT",
+      items: [{ item_id: "2002", title: "普通商品", sku: "SKU-2", paid_at: "2026-12-17T11:00", amount: 5, units: 1 }],
+    },
+  };
+  // 非 leader 与 leader 混排，且包含普通行；每组晚单/较大单号在前。
+  const inputOrders = ["ORD-A2", "ORD-B2", "ORD-FLAT", "ORD-A1", "ORD-C2", "ORD-B1", "ORD-C1"];
+  const confirmMessages = [];
+  const ui = app({
+    watched: [
+      { item_id: "1001", title: "合并商品" },
+      { item_id: "2002", title: "普通商品" },
+    ],
+    confirmHandler: (message) => { confirmMessages.push(String(message)); return true; },
+    fetchOverride: async ({ endpoint, method, body }) => (
+      endpoint === "/api/supplements/lookup" && method === "POST"
+        ? lookupFixtureResponse(body, lookupPayloads)
+        : null
+    ),
+  });
+  ui.state.shop = "测试店";
+  await ui.renderWatchedSupplements();
+  await submitLookup(ui, inputOrders.join("\n"));
+
+  assert.equal(preview(ui).querySelectorAll("tr.supplement-group-row").length, 3);
+  assert.deepEqual(preview(ui).querySelectorAll("tr.supplement-group-row").map((row) => row.dataset.supplementRow), ["3-0", "5-0", "6-0"]);
+  assert.deepEqual(preview(ui).querySelectorAll("tr.supplement-group-row").map((row) => row.dataset.supplementGroupOrders), [
+    "ORD-A1,ORD-A2",
+    "ORD-B1,ORD-B2",
+    "ORD-C1,ORD-C2",
+  ]);
+  assert.equal(rowOf(ui, "2-0").dataset.supplementRowState, "ready");
+
+  // 只选择 A、C 两组和普通行，B 组保持未选。
+  toggle(preview(ui).querySelector("#supplementRowSelect-3-0"), true);
+  toggle(preview(ui).querySelector("#supplementRowSelect-6-0"), true);
+  toggle(preview(ui).querySelector("#supplementRowSelect-2-0"), true);
+  assert.equal(preview(ui).querySelector("#supplementRowSelect-5-0").checked, false);
+  assert.equal(preview(ui).querySelector("#supplementSelectedSummary").textContent, "已选 3 个买家下单 / 5 个原单 / 3 个商品明细 / 5 件");
+  assert.equal(preview(ui).querySelector("#supplementSelectedAmount").textContent, "¥85.00");
+  assert.equal(preview(ui).querySelector("#supplementSelectedChannels").textContent, "未指定 3 个商品明细");
+  assert.equal(preview(ui).querySelector("#supplementBatchConfirmBtn").textContent, "确认登记所选 3 个买家下单");
+
+  await click(preview(ui).querySelector("#supplementBatchConfirmBtn"));
+  await settle(30);
+  assert.equal(confirmMessages.length, 1);
+  assert.match(confirmMessages[0], /确认登记所选 3 个买家下单（5 个原单 \/ 3 个商品明细）/);
+  assert.match(confirmMessages[0], /合并订单 ORD-A1、ORD-A2/);
+  assert.match(confirmMessages[0], /合并订单 ORD-C1、ORD-C2/);
+  assert.doesNotMatch(confirmMessages[0], /ORD-B1|ORD-B2/);
+
+  const addGroupRequests = ui.requests.filter((request) => (
+    request.endpoint === "/api/supplements" && request.method === "POST" && request.body?.action === "add_group"
+  ));
+  const addRequests = ui.requests.filter((request) => (
+    request.endpoint === "/api/supplements" && request.method === "POST" && request.body?.action === "add"
+  ));
+  assert.equal(addGroupRequests.length, 2);
+  assert.equal(addRequests.length, 1);
+  assert.equal(addRequests[0].body.order_id, "ORD-FLAT");
+  const submittedOrderIds = addGroupRequests.flatMap((request) => request.body.orders.map((order) => order.order_id));
+  assert.deepEqual([...submittedOrderIds].sort(), ["ORD-A1", "ORD-A2", "ORD-C1", "ORD-C2"]);
+  assert.equal(submittedOrderIds.includes("ORD-B1") || submittedOrderIds.includes("ORD-B2"), false);
+  assert.deepEqual(
+    addGroupRequests.map((request) => request.body.orders.map((order) => order.order_id)).sort((a, b) => a[0].localeCompare(b[0])),
+    [["ORD-A1", "ORD-A2"], ["ORD-C1", "ORD-C2"]],
+  );
+  assert.equal(rowOf(ui, "5-0").dataset.supplementRowState, "ready");
+  assert.equal(rowOf(ui, "5-0").querySelector(".supplement-row-check").checked, false);
+  assert.equal(preview(ui).querySelector("#supplementSelectedSummary").textContent, "已选 0 个买家下单 / 0 个原单 / 0 个商品明细 / 0 件");
+});
+
+test("pre-lookup skips registered originals including group members, isolates shops, and queries only new orders", async () => {
+  const records = [
+    {
+      shop: "测试店", item_id: "1001", order_id: "ORD-REG", paid_at: "2026-12-17T09:00",
+      amount: 10, units: 1, buyers: 1, uv: 1, channel: "none",
+    },
+    {
+      shop: "测试店", item_id: "2002", order_id: "ORD-GRP2", paid_at: "2026-12-17T09:05",
+      amount: 20, units: 1, buyers: 0, uv: 0, channel: "none", group_id: "GRP-1",
+    },
+    {
+      shop: "其他店", item_id: "1001", order_id: "ORD-OTHER", paid_at: "2026-12-17T09:10",
+      amount: 30, units: 1, buyers: 1, uv: 1, channel: "none",
+    },
+  ];
+  const payloads = {
+    "ORD-OTHER": {
+      shop: "测试店", order_id: "ORD-OTHER",
+      items: [{
+        item_id: "1001", title: "跨店隔离商品", sku: "SKU-O",
+        paid_at: "2026-12-17T10:00", amount: 30, units: 1,
+      }],
+      registered_items: [{
+        shop: "其他店", item_id: "1001", order_id: "ORD-OTHER", paid_at: "2026-12-17T09:10",
+        amount: 30, units: 1, buyers: 1, uv: 1, channel: "none",
+      }],
+    },
+    "ORD-NEW": {
+      shop: "测试店", order_id: "ORD-NEW",
+      items: [{
+        item_id: "3003", title: "新商品", sku: "SKU-N",
+        paid_at: "2026-12-17T10:05", amount: 40, units: 2,
+      }],
+    },
+  };
+  const ui = app({
+    watched: [
+      { item_id: "1001", title: "商品一" },
+      { item_id: "2002", title: "商品二" },
+      { item_id: "3003", title: "商品三" },
+    ],
+    supplements: records.map((record) => ({ ...record })),
+    fetchOverride: async ({ endpoint, method, body }) => (
+      endpoint === "/api/supplements/lookup" && method === "POST"
+        ? lookupFixtureResponse(body, payloads)
+        : null
+    ),
+  });
+  ui.state.shop = "测试店";
+  await ui.renderWatchedSupplements();
+  await submitLookup(ui, "ORD-REG\nORD-GRP2\nORD-OTHER\nORD-NEW");
+
+  const lookupRequests = ui.requests.filter((request) => (
+    request.endpoint === "/api/supplements/lookup" && request.method === "POST"
+  ));
+  assert.equal(lookupRequests.length, 1);
+  assert.deepEqual(lookupRequests[0].body, { shop: "测试店", order_ids: ["ORD-OTHER", "ORD-NEW"] });
+
+  const skippedReg = rowByOrder(ui, "ORD-REG");
+  const skippedGroup = rowByOrder(ui, "ORD-GRP2");
+  assert.equal(skippedReg.dataset.supplementRowState, "skipped");
+  assert.equal(skippedGroup.dataset.supplementRowState, "skipped");
+  assert.equal(skippedGroup.dataset.supplementSkippedRegistered, "1");
+  assert.equal(skippedReg.querySelector("input").disabled, true);
+  assert.equal(skippedGroup.querySelector("input").disabled, true);
+  assert.ok(skippedReg.querySelector('[data-supplement-recheck="ORD-REG"]'));
+  assert.ok(skippedGroup.querySelector('[data-supplement-skipped-item="2002"]'));
+  assert.match(ui.previewHtml(), /已跳过千牛查询（不访问千牛）/);
+  assert.match(ui.previewHtml(), /核对其他商品/);
+
+  const crossShopRow = rowByOrder(ui, "ORD-OTHER");
+  assert.equal(crossShopRow.dataset.supplementRowState, "ready");
+  assert.equal(rowByOrder(ui, "ORD-NEW").dataset.supplementRowState, "ready");
+  assert.equal(preview(ui).querySelector("#supplementCountSkipped").textContent, "已跳过 2");
+  assert.equal(preview(ui).querySelector("#supplementCountReady").textContent, "可登记 2");
+  assert.equal(ui.state.supplementsItems.every((record) => record.shop === "测试店"), true);
+  assert.equal(ui.requests.filter((request) => (
+    request.endpoint === "/api/supplements" && request.method === "POST"
+  )).length, 0);
+});
+
+test("skipped rows stay compact with product info, aggregate total amount/units, and one top explanation", async () => {
+  const records = [
+    {
+      shop: "测试店", item_id: "1001", order_id: "ORD-COMPACT", paid_at: "2026-12-17T09:00",
+      amount: 10, units: 1, buyers: 1, uv: 1, channel: "ztc",
+    },
+    {
+      shop: "测试店", item_id: "2002", order_id: "ORD-COMPACT", paid_at: "2026-12-17T09:05",
+      amount: 20.5, units: 2, buyers: 0, uv: 0, channel: "search",
+    },
+  ];
+  let lookupPosts = 0;
+  const ui = app({
+    watched: [
+      { item_id: "1001", title: "商品一" },
+      { item_id: "2002", title: "商品二" },
+    ],
+    supplements: records.map((record) => ({ ...record })),
+    fetchOverride: async ({ endpoint, method }) => {
+      if (endpoint === "/api/supplements/lookup" && method === "POST") lookupPosts += 1;
+      return null;
+    },
+  });
+  ui.state.shop = "测试店";
+  await ui.renderWatchedSupplements();
+  await submitLookup(ui, "ORD-COMPACT");
+
+  const row = rowByOrder(ui, "ORD-COMPACT");
+  assert.equal(row.dataset.supplementRowState, "skipped");
+  assert.equal(row.querySelector(".supplement-skipped-label").textContent, "已登记 · 已跳过查询");
+  assert.equal(row.querySelector(".supplement-skipped-hint"), null);
+  assert.equal(row.querySelector(".supplement-skipped-summary"), null);
+  assert.equal(row.querySelector(".supplement-skipped-total-label").textContent, "合计金额");
+  assert.equal(row.querySelector(".supplement-skipped-total .supplement-amount").textContent, "¥30.50");
+  assert.equal(row.querySelector(".supplement-skipped-total .supplement-units").textContent, "3 件");
+  assert.equal(row.querySelector(".supplement-recheck-btn").textContent, "核对其他商品");
+  assert.ok(row.querySelector('[data-supplement-skipped-item="1001"]'));
+  assert.ok(row.querySelector('[data-supplement-skipped-item="2002"]'));
+  assert.equal(row.querySelector('[data-supplement-skipped-item="1001"] .supplement-skipped-item-name').textContent, "商品一");
+  assert.equal(row.querySelector('[data-supplement-skipped-item="1001"] .supplement-skipped-item-channel').textContent, "直通车");
+  assert.doesNotMatch(row.querySelector('[data-supplement-skipped-item="1001"] .supplement-skipped-item-name').textContent, /×/);
+  assert.equal(lookupPosts, 0, "all-registered input must not hit Qianniu");
+
+  const html = ui.previewHtml();
+  assert.match(html, /data-supplement-skipped-item="1001"[\s\S]*?<strong[^>]*>商品一<\/strong>/);
+  assert.match(html, /data-supplement-skipped-item="2002"[\s\S]*?<strong[^>]*>商品二<\/strong>/);
+  assert.doesNotMatch(html, /×\s*\d+\s*件/);
+  assert.equal((html.match(/该原单在本店已登记/g) || []).length, 0);
+  assert.equal((html.match(/本单已有本地登记记录/g) || []).length, 0);
+  assert.equal((html.match(/已跳过千牛查询（不访问千牛）/g) || []).length, 1);
+  assert.equal((html.match(/默认不可登记；如需核对同一订单的其他商品/g) || []).length, 1);
+});
+
+test("recheck registered order sends explicit single lookup, preserves items, and submits only unregistered item", async () => {
+  const record = {
+    shop: "测试店", item_id: "1001", order_id: "ORD-R", paid_at: "2026-12-17T09:00",
+    amount: 10, units: 1, buyers: 1, uv: 1, channel: "none",
+  };
+  const payloads = {
+    "ORD-R": {
+      shop: "测试店", order_id: "ORD-R",
+      items: [
+        { item_id: "1001", title: "已登记商品", sku: "SKU-1", paid_at: "2026-12-17T09:00", amount: 10, units: 1 },
+        { item_id: "2002", title: "本单其他商品", sku: "SKU-2", paid_at: "2026-12-17T09:01", amount: 20, units: 1 },
+      ],
+      registered_items: [record],
+    },
+  };
+  const confirmMessages = [];
+  const ui = app({
+    watched: [
+      { item_id: "1001", title: "已登记商品" },
+      { item_id: "2002", title: "本单其他商品" },
+    ],
+    supplements: [{ ...record }],
+    confirmHandler: (message) => { confirmMessages.push(String(message)); return true; },
+    fetchOverride: async ({ endpoint, method, body }) => (
+      endpoint === "/api/supplements/lookup" && method === "POST"
+        ? lookupFixtureResponse(body, payloads)
+        : null
+    ),
+  });
+  ui.state.shop = "测试店";
+  await ui.renderWatchedSupplements();
+  await submitLookup(ui, "ORD-R");
+  assert.equal(ui.requests.filter((request) => request.endpoint === "/api/supplements/lookup").length, 0);
+  const skipped = rowByOrder(ui, "ORD-R");
+  assert.equal(skipped.dataset.supplementRowState, "skipped");
+
+  await click(skipped.querySelector('[data-supplement-recheck="ORD-R"]'));
+  await settle();
+  const lookupRequests = ui.requests.filter((request) => (
+    request.endpoint === "/api/supplements/lookup" && request.method === "POST"
+  ));
+  assert.equal(lookupRequests.length, 1);
+  assert.deepEqual(lookupRequests[0].body, { shop: "测试店", order_id: "ORD-R", recheck_registered: true });
+  assert.equal(rowOf(ui, "0-0").dataset.supplementRowState, "registered");
+  assert.equal(rowOf(ui, "0-1").dataset.supplementRowState, "ready");
+  assert.equal(preview(ui).querySelector("#supplementRowSelect-0-0").disabled, true);
+
+  toggle(preview(ui).querySelector("#supplementSelectAll"), true);
+  assert.equal(preview(ui).querySelector("#supplementRowSelect-0-0").checked, false);
+  assert.equal(preview(ui).querySelector("#supplementRowSelect-0-1").checked, true);
+  await click(preview(ui).querySelector("#supplementBatchConfirmBtn"));
+  await settle(20);
+  assert.equal(confirmMessages.length, 1);
+  const addRequests = ui.requests.filter((request) => (
+    request.endpoint === "/api/supplements" && request.method === "POST" && request.body?.action === "add"
+  ));
+  assert.equal(addRequests.length, 1);
+  assert.equal(addRequests[0].body.item_id, "2002");
+  assert.equal(addRequests[0].body.order_id, "ORD-R");
+});
+
+test("lookup post-marks newly registered items and converts skipped_registered responses to skipped rows", async () => {
+  const record = {
+    shop: "测试店", item_id: "1001", order_id: "ORD-RACE", paid_at: "2026-12-17T09:00",
+    amount: 10, units: 1, buyers: 1, uv: 1, channel: "none",
+  };
+  const serverRecords = [];
+  const payloads = {
+    "ORD-RACE": {
+      shop: "测试店", order_id: "ORD-RACE",
+      items: [
+        { item_id: "1001", title: "已登记商品", sku: "SKU-1", paid_at: "2026-12-17T09:00", amount: 10, units: 1 },
+        { item_id: "2002", title: "新商品", sku: "SKU-2", paid_at: "2026-12-17T09:01", amount: 20, units: 1 },
+      ],
+      registered_items: [record],
+    },
+  };
+  const ui = app({
+    watched: [
+      { item_id: "1001", title: "已登记商品" },
+      { item_id: "2002", title: "新商品" },
+    ],
+    supplements: serverRecords,
+    fetchOverride: async ({ endpoint, method, body }) => {
+      if (endpoint === "/api/supplements/lookup" && method === "POST") {
+        serverRecords.push({ ...record });
+        return lookupFixtureResponse(body, payloads);
+      }
+      return null;
+    },
+  });
+  ui.state.shop = "测试店";
+  await ui.renderWatchedSupplements();
+  await submitLookup(ui, "ORD-RACE");
+  assert.equal(rowOf(ui, "0-0").dataset.supplementRowState, "registered");
+  assert.equal(rowOf(ui, "0-1").dataset.supplementRowState, "ready");
+  toggle(preview(ui).querySelector("#supplementSelectAll"), true);
+  assert.equal(preview(ui).querySelector("#supplementRowSelect-0-0").checked, false);
+  assert.equal(preview(ui).querySelector("#supplementRowSelect-0-1").checked, true);
+  await click(preview(ui).querySelector("#supplementBatchConfirmBtn"));
+  await settle(20);
+  const addRequests = ui.requests.filter((request) => (
+    request.endpoint === "/api/supplements" && request.method === "POST" && request.body?.action === "add"
+  ));
+  assert.equal(addRequests.length, 1);
+  assert.equal(addRequests[0].body.item_id, "2002");
+
+  const raceRecord = {
+    shop: "测试店", item_id: "3003", order_id: "ORD-SKIPRACE", paid_at: "2026-12-17T09:30",
+    amount: 30, units: 1, buyers: 1, uv: 1, channel: "none",
+  };
+  const ui2 = app({
+    watched: [{ item_id: "3003", title: "竞争登记商品" }],
+    supplements: [],
+    fetchOverride: async ({ endpoint, method, body }) => {
+      if (endpoint === "/api/supplements/lookup" && method === "POST") {
+        return jsonResponse({
+          shop: "测试店",
+          order_id: body.order_id,
+          items: [],
+          skipped_registered: true,
+          registered_items: [raceRecord],
+        });
+      }
+      return null;
+    },
+  });
+  ui2.state.shop = "测试店";
+  await ui2.renderWatchedSupplements();
+  await submitLookup(ui2, "ORD-SKIPRACE");
+  const skipped = rowByOrder(ui2, "ORD-SKIPRACE");
+  assert.equal(skipped.dataset.supplementRowState, "skipped");
+  assert.equal(skipped.dataset.supplementSkippedRegistered, "1");
+  assert.ok(skipped.querySelector('[data-supplement-recheck="ORD-SKIPRACE"]'));
+  assert.equal(ui2.requests.filter((request) => (
+    request.endpoint === "/api/supplements" && request.method === "POST"
+  )).length, 0);
+});
+
+test("registration while lookup is in flight marks the duplicate and preserves other selections and drafts", async () => {
+  const serverRecords = [];
+  let releaseLookup;
+  const lookupGate = new Promise((resolve) => { releaseLookup = resolve; });
+  let lookupStarted = false;
+  const raceRecord = {
+    shop: "测试店", item_id: "1001", order_id: "ORD-RACE-A", paid_at: "2026-12-17T09:00",
+    amount: 10, units: 1, buyers: 1, uv: 1, channel: "none",
+  };
+  const ui = app({
+    watched: [
+      { item_id: "1001", title: "查询期间被登记商品" },
+      { item_id: "2002", title: "同单新商品" },
+      { item_id: "3003", title: "另一新商品" },
+    ],
+    supplements: serverRecords,
+    confirmHandler: () => true,
+    fetchOverride: async ({ endpoint, method }) => {
+      if (endpoint === "/api/supplements/lookup" && method === "POST") {
+        lookupStarted = true;
+        await lookupGate;
+        return jsonResponse({
+          shop: "测试店",
+          results: [
+            {
+              shop: "测试店", order_id: "ORD-RACE-A",
+              items: [
+                { item_id: "1001", title: "查询期间被登记商品", sku: "SKU-RA1", paid_at: "2026-12-17T09:00", amount: 10, units: 1 },
+                { item_id: "2002", title: "同单新商品", sku: "SKU-RA2", paid_at: "2026-12-17T09:01", amount: 20, units: 2 },
+              ],
+              registered_items: [raceRecord],
+            },
+            {
+              shop: "测试店", order_id: "ORD-RACE-B",
+              items: [
+                { item_id: "3003", title: "另一新商品", sku: "SKU-RB", paid_at: "2026-12-17T09:10", amount: 30, units: 1 },
+              ],
+            },
+          ],
+          halted: false,
+        });
+      }
+      return null;
+    },
+  });
+  ui.state.shop = "测试店";
+  await ui.renderWatchedSupplements();
+  const lookupPromise = submitLookup(ui, "ORD-RACE-A\nORD-RACE-B");
+  await settle(2);
+  assert.equal(lookupStarted, true);
+  serverRecords.push({ ...raceRecord });
+  releaseLookup();
+  await lookupPromise;
+  await settle(10);
+
+  assert.equal(rowOf(ui, "0-0").dataset.supplementRowState, "registered");
+  assert.equal(rowOf(ui, "0-1").dataset.supplementRowState, "ready");
+  assert.equal(rowOf(ui, "1-0").dataset.supplementRowState, "ready");
+  toggle(preview(ui).querySelector("#supplementSelectAll"), true);
+  assert.equal(preview(ui).querySelector("#supplementRowSelect-0-0").checked, false);
+  assert.equal(preview(ui).querySelector("#supplementRowSelect-0-1").checked, true);
+  assert.equal(preview(ui).querySelector("#supplementRowSelect-1-0").checked, true);
+
+  click(preview(ui).querySelector('[data-supplement-row-edit-toggle="0-1"]'));
+  click(preview(ui).querySelector('[data-supplement-row-edit-toggle="1-0"]'));
+  const setDetail = (key, field, value) => {
+    const input = preview(ui).querySelector(`#supplementDetail-${key}-${field}`);
+    assert.ok(input, `detail input ${key} ${field}`);
+    input.value = value;
+    input.handlers.input();
+  };
+  setDetail("0-1", "paid_at", "2026-12-17T12:10");
+  setDetail("0-1", "amount", "55.5");
+  setDetail("0-1", "units", "4");
+  setDetail("0-1", "buyers", "0");
+  setDetail("0-1", "uv", "0");
+  click(channelButtonOf(ui, "0-1", "search"));
+  setDetail("1-0", "amount", "66.6");
+  setDetail("1-0", "units", "2");
+  click(channelButtonOf(ui, "1-0", "ztc"));
+  assert.equal(activeChannelOf(ui, "0-1"), "search");
+  assert.equal(activeChannelOf(ui, "1-0"), "ztc");
+  assert.equal(preview(ui).querySelector("#supplementDetail-0-1-amount").value, "55.5");
+  assert.equal(preview(ui).querySelector("#supplementDetail-1-0-amount").value, "66.6");
+  assert.match(ui.previewHtml(), /<div class="supplement-amount">¥55\.50<\/div>/);
+  assert.match(ui.previewHtml(), /<div class="supplement-units">2 件<\/div>/);
+
+  await click(preview(ui).querySelector("#supplementBatchConfirmBtn"));
+  await settle(30);
+  const adds = ui.requests.filter((request) => (
+    request.endpoint === "/api/supplements" && request.method === "POST" && request.body?.action === "add"
+  ));
+  assert.equal(adds.length, 2);
+  assert.equal(adds.some((request) => request.body.item_id === "1001"), false);
+  const addA = adds.find((request) => request.body.order_id === "ORD-RACE-A");
+  assert.ok(addA);
+  assert.equal(addA.body.item_id, "2002");
+  assert.equal(addA.body.amount, 55.5);
+  assert.equal(addA.body.units, 4);
+  assert.equal(addA.body.paid_at, "2026-12-17T12:10");
+  assert.equal(addA.body.buyers, 0);
+  assert.equal(addA.body.uv, 0);
+  assert.equal(addA.body.channel, "search");
+  const addB = adds.find((request) => request.body.order_id === "ORD-RACE-B");
+  assert.ok(addB);
+  assert.equal(addB.body.item_id, "3003");
+  assert.equal(addB.body.amount, 66.6);
+  assert.equal(addB.body.units, 2);
+  assert.equal(addB.body.channel, "ztc");
+  assert.equal(rowOf(ui, "0-0").dataset.supplementRowState, "registered");
+});
+
+test("confirm pre-submit re-read unchecks newly registered duplicates, preserves other drafts, and blocks all-duplicate writes", async () => {
+  const record = {
+    shop: "测试店", item_id: "1001", order_id: "ORD-PRE", paid_at: "2026-12-17T09:00",
+    amount: 10, units: 1, buyers: 1, uv: 1, channel: "none",
+  };
+  const serverRecords = [];
+  const payloads = {
+    "ORD-PRE": {
+      shop: "测试店", order_id: "ORD-PRE",
+      items: [
+        { item_id: "1001", title: "即将登记商品", sku: "SKU-1", paid_at: "2026-12-17T09:00", amount: 10, units: 1 },
+        { item_id: "2002", title: "仍可登记商品", sku: "SKU-2", paid_at: "2026-12-17T09:01", amount: 20, units: 1 },
+      ],
+    },
+  };
+  const confirmMessages = [];
+  const ui = app({
+    watched: [
+      { item_id: "1001", title: "即将登记商品" },
+      { item_id: "2002", title: "仍可登记商品" },
+    ],
+    supplements: serverRecords,
+    confirmHandler: (message) => { confirmMessages.push(String(message)); return true; },
+    fetchOverride: async ({ endpoint, method, body }) => (
+      endpoint === "/api/supplements/lookup" && method === "POST"
+        ? lookupFixtureResponse(body, payloads)
+        : null
+    ),
+  });
+  ui.state.shop = "测试店";
+  await ui.renderWatchedSupplements();
+  await submitLookup(ui, "ORD-PRE");
+  toggle(preview(ui).querySelector("#supplementSelectAll"), true);
+  click(channelButtonOf(ui, "0-1", "search"));
+
+  // 模拟提交前另一处已登记了 1001；提交前重新读取最新记录后只取消 1001 的勾选。
+  serverRecords.push({ ...record });
+  await click(preview(ui).querySelector("#supplementBatchConfirmBtn"));
+  await settle(30);
+  assert.equal(confirmMessages.length, 1);
+  assert.doesNotMatch(confirmMessages[0], /商品 1001/);
+  assert.match(confirmMessages[0], /商品 2002/);
+  const addRequests = ui.requests.filter((request) => (
+    request.endpoint === "/api/supplements" && request.method === "POST" && request.body?.action === "add"
+  ));
+  assert.equal(addRequests.length, 1);
+  assert.equal(addRequests[0].body.item_id, "2002");
+  assert.equal(addRequests[0].body.channel, "search");
+  assert.match(ui.previewHtml(), /检测到 1 项已登记，已自动取消勾选，不会重复提交/);
+  assert.equal(rowOf(ui, "0-0").dataset.supplementRowState, "registered");
+
+  const allRecord = {
+    shop: "测试店", item_id: "1001", order_id: "ORD-ALL", paid_at: "2026-12-17T09:00",
+    amount: 10, units: 1, buyers: 1, uv: 1, channel: "none",
+  };
+  const allServerRecords = [];
+  const allConfirmMessages = [];
+  const uiAll = app({
+    watched: [{ item_id: "1001", title: "全部已登记商品" }],
+    supplements: allServerRecords,
+    confirmHandler: (message) => { allConfirmMessages.push(String(message)); return true; },
+    fetchOverride: async ({ endpoint, method, body }) => (
+      endpoint === "/api/supplements/lookup" && method === "POST"
+        ? lookupFixtureResponse(body, {
+          "ORD-ALL": {
+            shop: "测试店", order_id: "ORD-ALL",
+            items: [{ item_id: "1001", title: "全部已登记商品", sku: "SKU-A", paid_at: "2026-12-17T09:00", amount: 10, units: 1 }],
+          },
+        })
+        : null
+    ),
+  });
+  uiAll.state.shop = "测试店";
+  await uiAll.renderWatchedSupplements();
+  await submitLookup(uiAll, "ORD-ALL");
+  toggle(preview(uiAll).querySelector("#supplementSelectAll"), true);
+  allServerRecords.push({ ...allRecord });
+  await uiAll.confirmSupplementLookup();
+  await settle(20);
+  assert.equal(allConfirmMessages.length, 0);
+  assert.equal(uiAll.requests.filter((request) => (
+    request.endpoint === "/api/supplements" && request.method === "POST"
+  )).length, 0);
+  assert.match(preview(uiAll).querySelector("#supplementBatchConfirmError").textContent, /已登记.*请勿重复登记/);
+  assert.equal(preview(uiAll).querySelector("#supplementBatchConfirmNotice").textContent, "");
+  assert.equal((preview(uiAll).querySelector("#supplementBatchConfirmError").textContent.match(/请勿重复登记/g) || []).length, 1);
+  await uiAll.confirmSupplementLookup();
+  await settle(20);
+  assert.equal(uiAll.requests.filter((request) => (
+    request.endpoint === "/api/supplements" && request.method === "POST"
+  )).length, 0);
+});
+
+test("manual and confirm duplicate 409 responses show friendly messages, mark registered, and block resubmission", async () => {
+  const serverRecords = [];
+  let manualPosts = 0;
+  const manualUi = app({
+    watched: [{ item_id: "1001", title: "手工商品" }],
+    supplements: serverRecords,
+    fetchOverride: async ({ endpoint, method, body }) => {
+      if (endpoint === "/api/supplements" && method === "POST" && body?.action === "add") {
+        manualPosts += 1;
+        serverRecords.push({
+          shop: "测试店", item_id: "1001", order_id: "ORD-MANUAL-1",
+          paid_at: "2026-12-17T12:00", amount: 10, units: 1, buyers: 1, uv: 1, channel: "none",
+        });
+        return jsonResponse({ error: "该商品订单已登记，请勿重复登记", code: "supplement_duplicate" }, 409);
+      }
+      return null;
+    },
+  });
+  manualUi.state.shop = "测试店";
+  await manualUi.renderWatchedSupplements();
+  await addManualRecord(manualUi, { supplementOrderId: "ORD-MANUAL-1" });
+  assert.equal(manualPosts, 1);
+  assert.match(manualUi.node("supplementFormError").textContent, /该商品订单已登记，请勿重复登记/);
+  assert.equal(manualUi.toasts.length, 0, "manual 409 inline error must not be duplicated as a toast");
+  assert.match(manualUi.html(), /ORD-MANUAL-1/);
+  await addManualRecord(manualUi, { supplementOrderId: "ORD-MANUAL-1" });
+  assert.equal(manualPosts, 1, "second manual submit must be blocked by the pre-check");
+  assert.match(manualUi.node("supplementFormError").textContent, /该商品订单已登记，请勿重复登记/);
+  assert.equal(manualUi.toasts.length, 0, "manual pre-check duplicate must not add a toast");
+
+  const confirmRecord = {
+    shop: "测试店", item_id: "1001", order_id: "ORD-DUP409", paid_at: "2026-12-17T09:00",
+    amount: 10, units: 1, buyers: 1, uv: 1, channel: "none",
+  };
+  const confirmServerRecords = [];
+  let confirmConflict = false;
+  let confirmPosts = 0;
+  const confirmMessages = [];
+  const confirmUi = app({
+    watched: [{ item_id: "1001", title: "并发登记商品" }],
+    supplements: confirmServerRecords,
+    confirmHandler: (message) => { confirmMessages.push(String(message)); return true; },
+    fetchOverride: async ({ endpoint, method, body }) => {
+      if (endpoint === "/api/supplements" && method === "POST" && body?.action === "add") {
+        confirmPosts += 1;
+        confirmConflict = true;
+        return jsonResponse({ error: "该商品订单已登记，请勿重复登记", code: "supplement_duplicate" }, 409);
+      }
+      if (endpoint === "/api/supplements" && method === "GET") {
+        return jsonResponse({ items: confirmConflict ? [{ ...confirmRecord }] : [] });
+      }
+      if (endpoint === "/api/supplements/lookup" && method === "POST") {
+        return lookupFixtureResponse(body, {
+          "ORD-DUP409": {
+            shop: "测试店", order_id: "ORD-DUP409",
+            items: [{ item_id: "1001", title: "并发登记商品", sku: "SKU-D", paid_at: "2026-12-17T09:00", amount: 10, units: 1 }],
+          },
+        });
+      }
+      return null;
+    },
+  });
+  confirmUi.state.shop = "测试店";
+  await confirmUi.renderWatchedSupplements();
+  await submitLookup(confirmUi, "ORD-DUP409");
+  toggle(preview(confirmUi).querySelector("#supplementSelectAll"), true);
+  await click(preview(confirmUi).querySelector("#supplementBatchConfirmBtn"));
+  await settle(30);
+  assert.equal(confirmMessages.length, 1);
+  assert.equal(confirmPosts, 1);
+  assert.equal(confirmUi.toasts.length, 0, "confirm 409 must not add a duplicate toast over the inline notice");
+  const confirmPreview = confirmUi.previewHtml();
+  assert.equal((confirmPreview.match(/该商品订单已登记，请勿重复登记/g) || []).length, 1);
+  assert.match(confirmPreview, /检测到已登记重复项（1 笔），已自动取消勾选并跳过重复提交：订单 ORD-DUP409 商品 1001/);
+  assert.equal(preview(confirmUi).querySelector("#supplementBatchConfirmNotice").textContent, "");
+  assert.equal(rowOf(confirmUi, "0-0").dataset.supplementRowState, "registered");
+  await confirmUi.confirmSupplementLookup();
+  await settle(20);
+  assert.equal(confirmPosts, 1, "second confirm must not resubmit the duplicate");
+});
+
+test("light mode footer duplicate notice has high contrast and 409 keeps one inline prompt without a toast overlay at 390px", async () => {
+  const footerNotice = styles.match(/\.supplement-batch-footer #supplementBatchConfirmNotice\s*\{([^}]*)\}/);
+  assert.ok(footerNotice, "footer duplicate notice rule must exist");
+  assert.match(footerNotice[1], /color:\s*#fef3c7/i);
+  assert.match(footerNotice[1], /background:\s*rgba\(251,\s*191,\s*36,\s*0\.18\)/);
+  assert.match(footerNotice[1], /border-color:\s*rgba\(253,\s*224,\s*71,\s*0\.58\)/);
+  assert.match(footerNotice[1], /flex:\s*1 0 100%/);
+  assert.doesNotMatch(footerNotice[1], /var\(--text\)/);
+
+  const serverRecords = [];
+  const recordA = {
+    shop: "测试店", item_id: "1001", order_id: "ORD-409", paid_at: "2026-12-17T09:00",
+    amount: 10, units: 1, buyers: 1, uv: 1, channel: "none",
+  };
+  const ui = app({
+    watched: [
+      { item_id: "1001", title: "重复商品" },
+      { item_id: "2002", title: "成功商品" },
+    ],
+    supplements: serverRecords,
+    confirmHandler: () => true,
+    fetchOverride: async ({ endpoint, method, body }) => {
+      if (endpoint === "/api/supplements" && method === "POST" && body?.action === "add") {
+        if (body.order_id === "ORD-409") {
+          if (!serverRecords.some((rec) => rec.order_id === "ORD-409")) serverRecords.push({ ...recordA });
+          return jsonResponse({ error: "该商品订单已登记，请勿重复登记", code: "supplement_duplicate" }, 409);
+        }
+        serverRecords.push({
+          ...body,
+          buyers: 1,
+          uv: 1,
+        });
+        return jsonResponse({ items: serverRecords });
+      }
+      if (endpoint === "/api/supplements" && method === "GET") {
+        return jsonResponse({ items: serverRecords });
+      }
+      if (endpoint === "/api/supplements/lookup" && method === "POST") {
+        return lookupFixtureResponse(body, {
+          "ORD-409": {
+            shop: "测试店", order_id: "ORD-409", buyer_tag: "TAG-409",
+            items: [{ item_id: "1001", title: "重复商品", sku: "SKU-409", paid_at: "2026-12-17T09:00", amount: 10, units: 1 }],
+          },
+          "ORD-OK": {
+            shop: "测试店", order_id: "ORD-OK", buyer_tag: "TAG-OK",
+            items: [{ item_id: "2002", title: "成功商品", sku: "SKU-OK", paid_at: "2026-12-17T09:00", amount: 20, units: 1 }],
+          },
+        });
+      }
+      return null;
+    },
+  });
+  ui.state.shop = "测试店";
+  await ui.renderWatchedSupplements();
+  await submitLookup(ui, "ORD-409\nORD-OK");
+  toggle(preview(ui).querySelector("#supplementSelectAll"), true);
+  await click(preview(ui).querySelector("#supplementBatchConfirmBtn"));
+  await settle(30);
+  const html = ui.previewHtml();
+  assert.equal((html.match(/该商品订单已登记，请勿重复登记/g) || []).length, 1);
+  assert.match(html, /检测到已登记重复项（1 笔），已自动取消勾选并跳过重复提交：订单 ORD-409 商品 1001/);
+  const confirmError = preview(ui).querySelector("#supplementBatchConfirmError").textContent;
+  assert.match(confirmError, /已登记 1 个买家下单 \/ 1 个原单 \/ 1 个商品明细，1 笔失败/);
+  assert.equal(preview(ui).querySelector("#supplementBatchConfirmNotice").textContent, "");
+  assert.equal(ui.toasts.length, 0, "409 duplicate path must not show a toast that covers the footer at 390px");
+  assert.equal(rowOf(ui, "0-0").dataset.supplementRowState, "registered");
+  assert.equal(rowOf(ui, "1-0").dataset.supplementRowState, "registered");
+});
+
+test("concurrent 409 during confirm submit clears only the duplicate and preserves other selections and drafts", async () => {
+  const serverRecords = [];
+  let postsA = 0;
+  let postsB = 0;
+  const recordA = {
+    shop: "测试店", item_id: "1001", order_id: "ORD-CONCUR-A", paid_at: "2026-12-17T09:00",
+    amount: 10, units: 1, buyers: 1, uv: 1, channel: "none",
+  };
+  const payloads = {
+    "ORD-CONCUR-A": {
+      shop: "测试店", order_id: "ORD-CONCUR-A",
+      items: [{ item_id: "1001", title: "并发重复商品", sku: "SKU-CA", paid_at: "2026-12-17T09:00", amount: 10, units: 1 }],
+    },
+    "ORD-CONCUR-B": {
+      shop: "测试店", order_id: "ORD-CONCUR-B",
+      items: [{ item_id: "2002", title: "其他待登记商品", sku: "SKU-CB", paid_at: "2026-12-17T09:10", amount: 20, units: 1 }],
+    },
+  };
+  const ui = app({
+    watched: [
+      { item_id: "1001", title: "并发重复商品" },
+      { item_id: "2002", title: "其他待登记商品" },
+    ],
+    supplements: serverRecords,
+    confirmHandler: () => true,
+    fetchOverride: async ({ endpoint, method, body }) => {
+      if (endpoint === "/api/supplements/lookup" && method === "POST") {
+        return lookupFixtureResponse(body, payloads);
+      }
+      if (endpoint === "/api/supplements" && method === "POST" && body?.action === "add") {
+        if (body.order_id === "ORD-CONCUR-A") {
+          postsA += 1;
+          serverRecords.push({ ...recordA });
+          return jsonResponse({ error: "该商品订单已登记，请勿重复登记", code: "supplement_duplicate" }, 409);
+        }
+        if (body.order_id === "ORD-CONCUR-B") {
+          postsB += 1;
+          return jsonResponse({ error: "服务器暂时不可用" }, 500);
+        }
+      }
+      return null;
+    },
+  });
+  ui.state.shop = "测试店";
+  await ui.renderWatchedSupplements();
+  await submitLookup(ui, "ORD-CONCUR-A\nORD-CONCUR-B");
+  toggle(preview(ui).querySelector("#supplementSelectAll"), true);
+  click(preview(ui).querySelector('[data-supplement-row-edit-toggle="1-0"]'));
+  const setDetail = (key, field, value) => {
+    const input = preview(ui).querySelector(`#supplementDetail-${key}-${field}`);
+    assert.ok(input, `detail input ${key} ${field}`);
+    input.value = value;
+    input.handlers.input();
+  };
+  setDetail("1-0", "paid_at", "2026-12-17T12:45");
+  setDetail("1-0", "amount", "88.8");
+  setDetail("1-0", "units", "3");
+  setDetail("1-0", "buyers", "0");
+  setDetail("1-0", "uv", "0");
+  click(channelButtonOf(ui, "1-0", "search"));
+
+  await click(preview(ui).querySelector("#supplementBatchConfirmBtn"));
+  await settle(30);
+  assert.equal(postsA, 1);
+  assert.equal(postsB, 1);
+  const bPost = ui.requests.filter((request) => (
+    request.endpoint === "/api/supplements" && request.method === "POST"
+    && request.body?.action === "add" && request.body?.order_id === "ORD-CONCUR-B"
+  ))[0];
+  assert.ok(bPost);
+  assert.equal(bPost.body.amount, 88.8);
+  assert.equal(bPost.body.units, 3);
+  assert.equal(bPost.body.paid_at, "2026-12-17T12:45");
+  assert.equal(bPost.body.buyers, 0);
+  assert.equal(bPost.body.uv, 0);
+  assert.equal(bPost.body.channel, "search");
+
+  assert.equal(rowOf(ui, "0-0").dataset.supplementRowState, "registered");
+  assert.equal(rowOf(ui, "0-0").querySelector(".supplement-row-check").checked, false);
+  const rowB = rowOf(ui, "1-0");
+  assert.equal(rowB.dataset.supplementRowState, "ready");
+  assert.equal(rowB.querySelector(".supplement-row-check").checked, true);
+  assert.match(ui.previewHtml(), /<div class="supplement-amount">¥88\.80<\/div>/);
+  assert.match(ui.previewHtml(), /<div class="supplement-units">3 件<\/div>/);
+  assert.equal(activeChannelOf(ui, "1-0"), "search");
+  assert.equal(preview(ui).querySelector("#supplementDetail-1-0-amount").value, "88.8");
+  assert.equal(preview(ui).querySelector("#supplementDetail-1-0-units").value, "3");
+  assert.equal(preview(ui).querySelector("#supplementDetail-1-0-paid_at").value, "2026-12-17T12:45");
+  assert.equal(preview(ui).querySelector("#supplementDetail-1-0-buyers").value, "0");
+  assert.equal(preview(ui).querySelector("#supplementDetail-1-0-uv").value, "0");
+  assert.match(ui.previewHtml(), /检测到已登记重复项/);
+  assert.match(ui.previewHtml(), /该商品订单已登记，请勿重复登记/);
+
+  await ui.confirmSupplementLookup();
+  await settle(20);
+  assert.equal(postsA, 1, "the 409 duplicate must never be resubmitted");
+  assert.equal(postsB, 2, "the other selected row remains selected and can be retried");
+});
+
+test("partial merged group 409 keeps unregistered member selected and explains that only the duplicate was skipped", async () => {
+  const serverRecords = [];
+  let addGroupPosts = 0;
+  const record = {
+    shop: "测试店", item_id: "1001", order_id: "ORD-PG-1", paid_at: "2026-12-17T09:00",
+    amount: 10, units: 1, buyers: 1, uv: 1, channel: "none", group_id: "PG-EXISTING",
+  };
+  const ui = app({
+    watched: [{ item_id: "1001", title: "部分合并商品" }],
+    supplements: serverRecords,
+    confirmHandler: () => true,
+    fetchOverride: async ({ endpoint, method, body }) => {
+      if (endpoint === "/api/supplements" && method === "POST" && body?.action === "add_group") {
+        addGroupPosts += 1;
+        if (!serverRecords.some((rec) => rec.order_id === "ORD-PG-1")) serverRecords.push({ ...record });
+        return jsonResponse({ error: "该商品订单已登记，请勿重复登记", code: "supplement_duplicate" }, 409);
+      }
+      if (endpoint === "/api/supplements" && method === "GET") {
+        return jsonResponse({ items: serverRecords });
+      }
+      if (endpoint === "/api/supplements/lookup" && method === "POST") {
+        return lookupFixtureResponse(body, {
+          "ORD-PG-1": {
+            shop: "测试店", order_id: "ORD-PG-1", buyer_tag: "PG-TAG",
+            items: [{ item_id: "1001", title: "部分合并商品", sku: "SKU-PG", paid_at: "2026-12-17T09:00", amount: 10, units: 1 }],
+          },
+          "ORD-PG-2": {
+            shop: "测试店", order_id: "ORD-PG-2", buyer_tag: "PG-TAG",
+            items: [{ item_id: "1001", title: "部分合并商品", sku: "SKU-PG", paid_at: "2026-12-17T10:00", amount: 20, units: 2 }],
+          },
+        });
+      }
+      return null;
+    },
+  });
+  ui.state.shop = "测试店";
+  await ui.renderWatchedSupplements();
+  await submitLookup(ui, "ORD-PG-1\nORD-PG-2");
+  assert.equal(preview(ui).querySelectorAll("tr.supplement-group-row").length, 1);
+  toggle(preview(ui).querySelector("#supplementRowSelect-0-0"), true);
+  await click(preview(ui).querySelector("#supplementBatchConfirmBtn"));
+  await settle(30);
+  assert.equal(addGroupPosts, 1);
+  const error = preview(ui).querySelector("#supplementBatchConfirmError").textContent;
+  assert.match(error, /已跳过重复项，未登记项保留勾选，请核对后再提交/);
+  assert.doesNotMatch(error, /已自动取消勾选/);
+  assert.equal(preview(ui).querySelector("#supplementBatchConfirmNotice").textContent, "");
+  assert.equal(ui.toasts.length, 0);
+  assert.equal(rowOf(ui, "0-0").dataset.supplementRowState, "mixed");
+  assert.equal(preview(ui).querySelector("#supplementRowSelect-0-0").checked, true);
+  assert.equal(preview(ui).querySelector("#supplementSelectedSummary").textContent, "已选 1 个买家下单 / 1 个原单 / 1 个商品明细 / 2 件");
+});
+
+test("retry pre-read skips orders that became registered instead of querying Qianniu again", async () => {
+  const serverRecords = [];
+  let lookupPosts = 0;
+  const ui = app({
+    watched: [{ item_id: "1001", title: "重试商品" }],
+    supplements: serverRecords,
+    fetchOverride: async ({ endpoint, method }) => {
+      if (endpoint === "/api/supplements/lookup" && method === "POST") {
+        lookupPosts += 1;
+        throw new Error("查询失败");
+      }
+      return null;
+    },
+  });
+  ui.state.shop = "测试店";
+  await ui.renderWatchedSupplements();
+  await submitLookup(ui, "ORD-RETRY");
+  assert.equal(rowByOrder(ui, "ORD-RETRY").dataset.supplementRowState, "error");
+  serverRecords.push({
+    shop: "测试店", item_id: "1001", order_id: "ORD-RETRY", paid_at: "2026-12-17T12:00",
+    amount: 10, units: 1, buyers: 1, uv: 1, channel: "none",
+  });
+  const retryBtn = rowByOrder(ui, "ORD-RETRY").querySelector('[data-supplement-retry="ORD-RETRY"]');
+  assert.ok(retryBtn);
+  await click(retryBtn);
+  await settle();
+  assert.equal(lookupPosts, 1, "retry must not query Qianniu once the order is registered");
+  const row = rowByOrder(ui, "ORD-RETRY");
+  assert.equal(row.dataset.supplementRowState, "skipped");
+  assert.ok(row.querySelector('[data-supplement-recheck="ORD-RETRY"]'));
+});
+
+test("snapshot preview post-marks registered_items, disables duplicates, and confirm submits only the new item", async () => {
+  const snapshot = {
+    schema: "miao.qianniu_order_page.v1",
+    captured_at: "2026-12-17T10:00:00.000Z",
+    order_id: "ORD-SNAP-DUP",
+    shop: "测试店",
+    order: { id: "ORD-SNAP-DUP" },
+    detail: { mainOrder: {} },
+    snapshots: {},
+  };
+  const record = {
+    shop: "测试店", item_id: "1001", order_id: "ORD-SNAP-DUP", paid_at: "2026-12-17T09:30",
+    amount: 66.5, units: 2, buyers: 1, uv: 1, channel: "none",
+  };
+  const serverRecords = [];
+  const items = [
+    { item_id: "1001", title: "已登记快照商品", sku: "SKU-D", paid_at: "2026-12-17T09:30", amount: 66.5, units: 2 },
+    { item_id: "2002", title: "快照新商品", sku: "SKU-N", paid_at: "2026-12-17T09:31", amount: 10, units: 1 },
+  ];
+  const ui = app({
+    watched: [
+      { item_id: "1001", title: "已登记快照商品" },
+      { item_id: "2002", title: "快照新商品" },
+    ],
+    supplements: serverRecords,
+    fetchOverride: async ({ endpoint, method, body }) => {
+      if (endpoint === "/api/supplements/preview" && method === "POST") {
+        serverRecords.push({ ...record });
+        return jsonResponse({
+          shop: body.shop, order_id: body.order_id, items, registered_items: [record],
+        });
+      }
+      return null;
+    },
+  });
+  ui.state.shop = "测试店";
+  await ui.renderWatchedSupplements();
+  const orderInput = ui.node("supplementImportOrderId");
+  orderInput.value = "ORD-SNAP-DUP";
+  orderInput.handlers.input?.();
+  const fileInput = ui.node("supplementImportFile");
+  fileInput.files = [{
+    name: "qianniu-order-ORD-SNAP-DUP.json",
+    size: 512,
+    text: async () => JSON.stringify(snapshot),
+  }];
+  fileInput.handlers.change?.();
+  await ui.node("supplementImportForm").handlers.submit({ preventDefault() {} });
+
+  assert.equal(rowOf(ui, "0-0").dataset.supplementRowState, "registered");
+  assert.equal(rowOf(ui, "0-1").dataset.supplementRowState, "ready");
+  assert.equal(preview(ui).querySelector("#supplementRowSelect-0-0").disabled, true);
+  toggle(preview(ui).querySelector("#supplementRowSelect-0-1"), true);
+  await click(preview(ui).querySelector("#supplementBatchConfirmBtn"));
+  await settle(20);
+  const addRequests = ui.requests.filter((request) => (
+    request.endpoint === "/api/supplements" && request.method === "POST" && request.body?.action === "add"
+  ));
+  assert.equal(addRequests.length, 1);
+  assert.equal(addRequests[0].body.item_id, "2002");
+  assert.equal(addRequests[0].body.order_id, "ORD-SNAP-DUP");
+});
+
+test("confirm pre-read converts a mixed group to append_group and blocks all-registered groups from becoming new groups", async () => {
+  const payloads = {
+    "ORD-M1": {
+      shop: "测试店", order_id: "ORD-M1", buyer_tag: "MIX-TAG",
+      items: [{ item_id: "1001", title: "合并商品", sku: "SKU-M", paid_at: "2026-12-17T09:00", amount: 10, units: 1 }],
+    },
+    "ORD-M2": {
+      shop: "测试店", order_id: "ORD-M2", buyer_tag: "MIX-TAG",
+      items: [{ item_id: "1001", title: "合并商品", sku: "SKU-M", paid_at: "2026-12-17T10:00", amount: 20, units: 1 }],
+    },
+  };
+  const serverRecords = [];
+  const confirmMessages = [];
+  const ui = app({
+    watched: [{ item_id: "1001", title: "合并商品" }],
+    supplements: serverRecords,
+    confirmHandler: (message) => { confirmMessages.push(String(message)); return true; },
+    fetchOverride: async ({ endpoint, method, body }) => (
+      endpoint === "/api/supplements/lookup" && method === "POST"
+        ? lookupFixtureResponse(body, payloads)
+        : null
+    ),
+  });
+  ui.state.shop = "测试店";
+  await ui.renderWatchedSupplements();
+  await submitLookup(ui, "ORD-M1\nORD-M2");
+  assert.equal(preview(ui).querySelectorAll("tr.supplement-group-row").length, 1);
+  toggle(preview(ui).querySelector("#supplementRowSelect-0-0"), true);
+
+  serverRecords.push({
+    shop: "测试店", item_id: "1001", order_id: "ORD-M2", paid_at: "2026-12-17T10:00",
+    amount: 20, units: 1, buyers: 1, uv: 1, channel: "none", group_id: "GRP-EXIST",
+  });
+  await click(preview(ui).querySelector("#supplementBatchConfirmBtn"));
+  await settle(30);
+  assert.equal(confirmMessages.length, 1);
+  assert.match(confirmMessages[0], /仅登记未登记原单 1 个/);
+  const postRequests = ui.requests.filter((request) => (
+    request.endpoint === "/api/supplements" && request.method === "POST"
+  ));
+  assert.equal(postRequests.length, 1);
+  assert.equal(postRequests[0].body.action, "append_group");
+  assert.equal(postRequests[0].body.anchor_order_id, "ORD-M2");
+  assert.deepEqual(postRequests[0].body.orders.map((order) => order.order_id), ["ORD-M1"]);
+
+  const allServerRecords = [];
+  const allConfirmMessages = [];
+  const uiAll = app({
+    watched: [{ item_id: "1001", title: "合并商品" }],
+    supplements: allServerRecords,
+    confirmHandler: (message) => { allConfirmMessages.push(String(message)); return true; },
+    fetchOverride: async ({ endpoint, method, body }) => (
+      endpoint === "/api/supplements/lookup" && method === "POST"
+        ? lookupFixtureResponse(body, {
+          "ORD-N1": {
+            shop: "测试店", order_id: "ORD-N1", buyer_tag: "ALL-TAG",
+            items: [{ item_id: "1001", title: "合并商品", sku: "SKU-M", paid_at: "2026-12-17T09:00", amount: 10, units: 1 }],
+          },
+          "ORD-N2": {
+            shop: "测试店", order_id: "ORD-N2", buyer_tag: "ALL-TAG",
+            items: [{ item_id: "1001", title: "合并商品", sku: "SKU-M", paid_at: "2026-12-17T10:00", amount: 20, units: 1 }],
+          },
+        })
+        : null
+    ),
+  });
+  uiAll.state.shop = "测试店";
+  await uiAll.renderWatchedSupplements();
+  await submitLookup(uiAll, "ORD-N1\nORD-N2");
+  toggle(preview(uiAll).querySelector("#supplementRowSelect-0-0"), true);
+  allServerRecords.push(
+    {
+      shop: "测试店", item_id: "1001", order_id: "ORD-N1", paid_at: "2026-12-17T09:00",
+      amount: 10, units: 1, buyers: 1, uv: 1, channel: "none", group_id: "GRP-ALL",
+    },
+    {
+      shop: "测试店", item_id: "1001", order_id: "ORD-N2", paid_at: "2026-12-17T10:00",
+      amount: 20, units: 1, buyers: 0, uv: 0, channel: "none", group_id: "GRP-ALL",
+    },
+  );
+  await click(preview(uiAll).querySelector("#supplementBatchConfirmBtn"));
+  await settle(30);
+  assert.equal(allConfirmMessages.length, 0);
+  assert.equal(uiAll.requests.filter((request) => (
+    request.endpoint === "/api/supplements" && request.method === "POST"
+  )).length, 0);
+  assert.match(preview(uiAll).querySelector("#supplementBatchConfirmError").textContent, /已登记.*请勿重复登记|已自动取消勾选/);
 });

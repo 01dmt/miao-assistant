@@ -2226,7 +2226,7 @@ def make_handler(
                             HTTPStatus.BAD_REQUEST,
                         )
                         return
-                    self._send_json(supplements.preview_order(body))
+                    self._send_json(supplements.preview_order(body, db_path=db_path))
                     return
                 body = self._read_json()
                 if path == "/api/review_assets":
@@ -2246,7 +2246,10 @@ def make_handler(
                     if not isinstance(body, dict):
                         self._send_json({"error": "查单请求必须为 JSON 对象"}, HTTPStatus.BAD_REQUEST)
                         return
-                    self._send_json(supplements.lookup_order(db_path, body))
+                    if "order_ids" in body:
+                        self._send_json(supplements.lookup_orders(db_path, body))
+                    else:
+                        self._send_json(supplements.lookup_order(db_path, body))
                     return
                 if path == "/api/supplements":
                     if not isinstance(body, dict):
@@ -2493,6 +2496,35 @@ def make_handler(
                                         HTTPStatus.BAD_REQUEST)
                         return
                     action = str(body.get("action") or "").strip().lower()
+                    purpose = str(body.get("purpose") or "").strip().lower()
+                    if purpose:
+                        if purpose != "supplement":
+                            self._send_json(
+                                {"ok": False, "error": "不支持的登录用途", "code": "invalid_request",
+                                 "message": "不支持的登录用途"},
+                                HTTPStatus.BAD_REQUEST,
+                            )
+                            return
+                        if role != "shop" or action != "login":
+                            self._send_json(
+                                {"ok": False,
+                                 "error": "补单登录窗仅支持 role=shop、action=login",
+                                 "code": "invalid_request",
+                                 "message": "补单登录窗仅支持 role=shop、action=login"},
+                                HTTPStatus.BAD_REQUEST,
+                            )
+                            return
+                        if any(key in body for key in (
+                            "url", "urls", "target_url", "open_url", "page_url",
+                        )):
+                            self._send_json(
+                                {"ok": False,
+                                 "error": "补单登录窗仅打开固定千牛已卖出订单页，不接受自定义 URL",
+                                 "code": "invalid_request",
+                                 "message": "补单登录窗仅打开固定千牛已卖出订单页，不接受自定义 URL"},
+                                HTTPStatus.BAD_REQUEST,
+                            )
+                            return
                     if action == "install_cft":
                         # 仅触发浏览器安装包异步下载，不占用 collection_lock，也不碰取数桥与采集。
                         mgr = _browser_manager(role)
@@ -2566,7 +2598,12 @@ def make_handler(
                         if action == "setup":
                             res = mgr.open_setup_or_login(db_path, force_setup=True)
                         elif action in ("show", "login"):
-                            res = mgr.open_setup_or_login(db_path, force_setup=False)
+                            if purpose == "supplement":
+                                res = mgr.open_setup_or_login(
+                                    db_path, force_setup=False, purpose="supplement"
+                                )
+                            else:
+                                res = mgr.open_setup_or_login(db_path, force_setup=False)
                         elif action == "start_hidden":
                             res = mgr.start(db_path, visible=False)
                         elif action == "sync_from_bridge":
@@ -2783,6 +2820,14 @@ def make_handler(
                 self._send_json({"code": exc.code, "error": str(exc)}, HTTPStatus.CONFLICT)
             except CollectionBusy as exc:
                 self._send_json({"error": str(exc), "code": "collection_busy"}, HTTPStatus.CONFLICT)
+            except supplements.SupplementDuplicate as exc:
+                self._send_json(
+                    {
+                        "error": str(exc) or "该商品订单已登记，请勿重复登记",
+                        "code": "supplement_duplicate",
+                    },
+                    HTTPStatus.CONFLICT,
+                )
             except supplements.LookupShopMismatch as exc:
                 self._send_json(
                     {

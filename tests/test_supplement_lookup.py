@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import copy
 import http.client
 import json
@@ -20,6 +21,8 @@ from miao.config import CN
 SHOP = "测试店"
 OTHER_SHOP = "其他店"
 ORDER = "ORDER-20261126-001"
+ORDER_2 = "ORDER-20261126-002"
+ORDER_3 = "ORDER-20261126-003"
 ITEM = "300000000001"
 OTHER_ITEM = "300000000002"
 CREATE_TIME = "2026-12-17 09:40:00"
@@ -125,6 +128,22 @@ def real_same_item_snapshot():
     return snapshot
 
 
+def supplement_record(order_id=ORDER, item_id=ITEM, **overrides):
+    base = {
+        "shop": SHOP,
+        "item_id": item_id,
+        "order_id": order_id,
+        "paid_at": "2026-11-26T10:30",
+        "amount": 10,
+        "units": 1,
+        "buyers": 1,
+        "uv": 1,
+        "channel": "none",
+    }
+    base.update(overrides)
+    return base
+
+
 class FakeAdapter:
     def __init__(self, result=None, error=None):
         self.result = result
@@ -149,6 +168,17 @@ class FakePreviewAdapter:
         if self.error is not None:
             raise self.error
         return self.result
+
+
+class FakeBatchAdapter:
+    def __init__(self, mapping=None, halted=False):
+        self.mapping = mapping if mapping is not None else {}
+        self.halted = halted
+        self.calls = []
+
+    def lookup_orders(self, db_path, shop, order_ids):
+        self.calls.append((db_path, shop, list(order_ids)))
+        return self.mapping, self.halted
 
 
 class LookupHttpTests(unittest.TestCase):
@@ -684,6 +714,10 @@ class LookupHttpTests(unittest.TestCase):
             "paid_at": None,
             "amount": None,
             "units": 3,
+            "sku_details": [
+                {"sku": "红/L", "units": 1},
+                {"sku": "蓝/M", "units": 2},
+            ],
         })
         self.assertEqual(data["items"][1], {
             "item_id": OTHER_ITEM,
@@ -738,6 +772,331 @@ class LookupHttpTests(unittest.TestCase):
         encoded = json.dumps(data, ensure_ascii=False)
         for secret in ("secret", "token", "张三"):
             self.assertNotIn(secret, encoded)
+
+    def test_lookup_skips_registered_order_and_returns_full_local_records(self):
+        first = supplements.add_order(self.db_path, supplement_record())
+        second = supplements.add_order(self.db_path, supplement_record(
+            item_id=OTHER_ITEM, amount=5, units=2,
+        ))
+        group = supplements.add_group(self.db_path, {
+            "shop": SHOP, "item_id": "300000000003", "channel": "search",
+            "buyers": 1, "uv": 1,
+            "orders": [
+                {"order_id": "GROUP-A", "paid_at": "2026-11-26T11:00",
+                 "amount": 1, "units": 1},
+                {"order_id": "GROUP-B", "paid_at": "2026-11-26T12:00",
+                 "amount": 2, "units": 1},
+            ],
+        })
+
+        adapter = FakeAdapter(error=AssertionError("查前命中不得访问千牛"))
+        with patch.object(supplements, "qianniu_orders", adapter):
+            status, data = self.lookup({"shop": SHOP, "order_id": ORDER})
+        self.assertEqual(status, 200)
+        self.assertEqual((data["shop"], data["order_id"]), (SHOP, ORDER))
+        self.assertEqual(data["items"], [])
+        self.assertIs(data["skipped_registered"], True)
+        self.assertEqual(data["registered_items"], [first, second])
+        self.assertEqual(adapter.calls, [])
+
+        # 合并组成员也按原始订单号命中跳过，并返回该单完整的本地记录（含 group_id）。
+        adapter = FakeAdapter(error=AssertionError("查前命中不得访问千牛"))
+        with patch.object(supplements, "qianniu_orders", adapter):
+            status, data = self.lookup({"shop": SHOP, "order_id": "GROUP-B"})
+        self.assertEqual(status, 200)
+        self.assertEqual(data["items"], [])
+        self.assertIs(data["skipped_registered"], True)
+        self.assertEqual(data["registered_items"], [
+            row for row in group["items"] if row["order_id"] == "GROUP-B"
+        ])
+        self.assertIn("group_id", data["registered_items"][0])
+        self.assertEqual(adapter.calls, [])
+
+    def test_lookup_precheck_is_shop_isolated(self):
+        supplements.add_order(self.db_path, supplement_record(shop=OTHER_SHOP))
+        adapter = FakeAdapter({
+            "shop": SHOP,
+            "order_id": ORDER,
+            "items": [{
+                "item_id": ITEM, "title": "商品", "sku": "S",
+                "paid_at": "2026-11-26T10:30", "amount": 10, "units": 1,
+            }],
+        })
+        with patch.object(supplements, "qianniu_orders", adapter):
+            status, data = self.lookup({"shop": SHOP, "order_id": ORDER})
+        self.assertEqual(status, 200)
+        self.assertEqual(data["items"][0]["item_id"], ITEM)
+        self.assertNotIn("registered_items", data)
+        self.assertNotIn("skipped_registered", data)
+        self.assertEqual(len(adapter.calls), 1)
+
+        adapter = FakeAdapter(error=AssertionError("查前命中不得访问千牛"))
+        with patch.object(supplements, "qianniu_orders", adapter):
+            status, data = self.lookup({"shop": OTHER_SHOP, "order_id": ORDER})
+        self.assertEqual(status, 200)
+        self.assertIs(data["skipped_registered"], True)
+        self.assertEqual(data["registered_items"][0]["shop"], OTHER_SHOP)
+        self.assertEqual(adapter.calls, [])
+
+    def test_single_recheck_keeps_items_and_marks_registered(self):
+        registered = supplements.add_order(self.db_path, supplement_record())
+        adapter = FakeAdapter({
+            "shop": SHOP,
+            "order_id": ORDER,
+            "items": [
+                {"item_id": ITEM, "title": "商品A", "sku": "S",
+                 "paid_at": "2026-11-26T10:30", "amount": 10, "units": 1},
+                {"item_id": OTHER_ITEM, "title": "商品B", "sku": None,
+                 "paid_at": "2026-11-26T10:30", "amount": 5, "units": 2},
+            ],
+        })
+        with patch.object(supplements, "qianniu_orders", adapter):
+            status, data = self.lookup({
+                "shop": SHOP, "order_id": ORDER, "recheck_registered": True,
+            })
+        self.assertEqual(status, 200)
+        self.assertEqual([item["item_id"] for item in data["items"]], [ITEM, OTHER_ITEM])
+        self.assertEqual(data["registered_items"], [registered])
+        self.assertNotIn("skipped_registered", data)
+        self.assertEqual(len(adapter.calls), 1)
+
+        # 显式 recheck 只在单查支持；非法值或批量传参直接 400。
+        adapter = FakeAdapter({"shop": SHOP, "order_id": ORDER, "items": []})
+        with patch.object(supplements, "qianniu_orders", adapter):
+            for bad in (1, "true", None, [], {}):
+                with self.subTest(recheck_registered=bad):
+                    status, data = self.lookup({
+                        "shop": SHOP, "order_id": ORDER, "recheck_registered": bad,
+                    })
+                    self.assertEqual(status, 400)
+                    self.assertIn("error", data)
+            self.assertEqual(adapter.calls, [])
+
+            status, data = self.lookup({
+                "shop": SHOP, "order_ids": [ORDER], "recheck_registered": True,
+            })
+        self.assertEqual(status, 400)
+        self.assertIn("error", data)
+        self.assertEqual(adapter.calls, [])
+
+    def test_batch_all_registered_skips_adapter_resolution(self):
+        first = supplements.add_order(self.db_path, supplement_record(order_id=ORDER))
+        second = supplements.add_order(self.db_path, supplement_record(order_id=ORDER_2))
+        with patch.object(
+            supplements, "_batch_lookup_adapter",
+            side_effect=AssertionError("批次全部命中不得解析或调用适配器"),
+        ):
+            status, data = self.lookup({
+                "shop": SHOP, "order_ids": [ORDER, ORDER_2],
+            })
+        self.assertEqual(status, 200)
+        self.assertEqual(data["shop"], SHOP)
+        self.assertIs(data["halted"], False)
+        self.assertEqual([entry["order_id"] for entry in data["results"]], [ORDER, ORDER_2])
+        for entry, record in zip(data["results"], (first, second)):
+            self.assertEqual(entry["items"], [])
+            self.assertIs(entry["skipped_registered"], True)
+            self.assertEqual(entry["registered_items"], [record])
+
+    def test_batch_mixed_skips_registered_and_filters_adapter_input_in_order(self):
+        registered = supplements.add_order(
+            self.db_path, supplement_record(order_id=ORDER_2),
+        )
+        adapter = FakeBatchAdapter({
+            ORDER: {
+                "shop": SHOP, "order_id": ORDER,
+                "items": [{"item_id": ITEM, "title": "商品A", "sku": "S",
+                           "paid_at": "2026-11-26T10:30", "amount": 10, "units": 1}],
+            },
+            ORDER_3: {
+                "shop": SHOP, "order_id": ORDER_3,
+                "items": [{"item_id": OTHER_ITEM, "title": "商品B", "sku": None,
+                           "paid_at": "2026-11-26T10:30", "amount": 5, "units": 2}],
+            },
+        })
+        with patch.object(supplements, "qianniu_orders", adapter):
+            status, data = self.lookup({
+                "shop": SHOP,
+                "order_ids": [
+                    f" {ORDER} ", ORDER_2, ORDER, ORDER_3, f" {ORDER_2} ",
+                ],
+            })
+        self.assertEqual(status, 200)
+        self.assertEqual(adapter.calls, [(self.db_path, SHOP, [ORDER, ORDER_3])])
+        self.assertEqual(
+            [entry["order_id"] for entry in data["results"]],
+            [ORDER, ORDER_2, ORDER_3],
+        )
+        self.assertEqual(data["results"][0]["items"][0]["item_id"], ITEM)
+        self.assertNotIn("registered_items", data["results"][0])
+        self.assertIs(data["results"][1]["skipped_registered"], True)
+        self.assertEqual(data["results"][1]["registered_items"], [registered])
+        self.assertEqual(data["results"][2]["items"][0]["item_id"], OTHER_ITEM)
+
+    def test_single_lookup_marks_registration_added_during_lookup(self):
+        holder = {}
+
+        class RegisteringAdapter:
+            def __init__(self):
+                self.calls = []
+
+            def lookup_order(self, db_path, shop, order_id):
+                self.calls.append((db_path, shop, order_id))
+                # 查询期间另一请求登记同单商品：写库必须能成功（查单不持锁）。
+                holder["record"] = supplements.add_order(
+                    db_path, supplement_record(),
+                )
+                return {
+                    "shop": shop,
+                    "order_id": order_id,
+                    "items": [{
+                        "item_id": ITEM, "title": "商品", "sku": "S",
+                        "paid_at": "2026-11-26T10:30", "amount": 10, "units": 1,
+                    }],
+                }
+
+        adapter = RegisteringAdapter()
+        with patch.object(supplements, "qianniu_orders", adapter):
+            status, data = self.lookup({"shop": SHOP, "order_id": ORDER})
+        self.assertEqual(status, 200)
+        self.assertEqual(len(adapter.calls), 1)
+        self.assertEqual(data["items"][0]["item_id"], ITEM)
+        self.assertEqual(data["registered_items"], [holder["record"]])
+        self.assertNotIn("skipped_registered", data)
+
+    def test_batch_lookup_marks_registration_added_during_lookup(self):
+        holder = {}
+
+        class RegisteringBatchAdapter:
+            def __init__(self):
+                self.calls = []
+
+            def lookup_orders(self, db_path, shop, order_ids):
+                self.calls.append((db_path, shop, list(order_ids)))
+                holder["record"] = supplements.add_order(
+                    db_path, supplement_record(order_id=ORDER),
+                )
+                return {
+                    ORDER: {
+                        "shop": shop, "order_id": ORDER,
+                        "items": [{"item_id": ITEM, "title": "商品", "sku": "S",
+                                   "paid_at": "2026-11-26T10:30", "amount": 10, "units": 1}],
+                    },
+                }, False
+
+        adapter = RegisteringBatchAdapter()
+        with patch.object(supplements, "qianniu_orders", adapter):
+            status, data = self.lookup({
+                "shop": SHOP, "order_ids": [ORDER, ORDER_2],
+            })
+        self.assertEqual(status, 200)
+        self.assertEqual(adapter.calls, [(self.db_path, SHOP, [ORDER, ORDER_2])])
+        self.assertEqual(data["results"][0]["items"][0]["item_id"], ITEM)
+        self.assertEqual(data["results"][0]["registered_items"], [holder["record"]])
+        self.assertEqual(data["results"][1], {
+            "shop": SHOP, "order_id": ORDER_2, "items": [],
+        })
+
+    def test_preview_keeps_items_and_marks_registered_items_after_parsing(self):
+        registered = supplements.add_order(self.db_path, supplement_record())
+        adapter = FakePreviewAdapter({
+            "shop": SHOP,
+            "order_id": ORDER,
+            "items": [{
+                "item_id": ITEM, "title": "测试商品标题", "sku": "测试规格A",
+                "paid_at": "2026-12-17T09:42", "amount": 164.27, "units": 1,
+            }],
+        })
+        snapshot = page_snapshot()
+        with patch.object(supplements, "qianniu_orders", adapter):
+            status, data = self.post_preview({
+                "shop": SHOP, "order_id": ORDER, "snapshot": snapshot,
+            })
+        self.assertEqual(status, 200)
+        self.assertEqual(data["items"][0]["item_id"], ITEM)
+        self.assertEqual(data["registered_items"], [registered])
+        self.assertNotIn("skipped_registered", data)
+        self.assertEqual(len(adapter.calls), 1)
+
+        holder = {}
+        db_path = self.db_path
+
+        class RegisteringPreviewAdapter(FakePreviewAdapter):
+            def preview_snapshot(self, shop, order_id, snapshot):
+                self.calls.append((shop, order_id, snapshot))
+                holder["record"] = supplements.add_order(
+                    db_path, supplement_record(order_id=ORDER_3),
+                )
+                return {
+                    "shop": shop,
+                    "order_id": order_id,
+                    "items": [{
+                        "item_id": OTHER_ITEM, "title": "测试商品标题", "sku": "测试规格A",
+                        "paid_at": "2026-12-17T09:42", "amount": 164.27, "units": 1,
+                    }],
+                }
+
+        registering = RegisteringPreviewAdapter()
+        with patch.object(supplements, "qianniu_orders", registering):
+            status, data = self.post_preview({
+                "shop": SHOP, "order_id": ORDER_3, "snapshot": snapshot,
+            })
+        self.assertEqual(status, 200)
+        self.assertEqual(data["items"][0]["item_id"], OTHER_ITEM)
+        self.assertEqual(data["registered_items"], [holder["record"]])
+
+    def test_lookup_db_check_errors_are_not_silently_ignored(self):
+        adapter = FakeAdapter({"shop": SHOP, "order_id": ORDER, "items": []})
+        with patch.object(
+            supplements, "read_connection",
+            side_effect=sqlite3.OperationalError("disk I/O error"),
+        ), patch.object(supplements, "qianniu_orders", adapter):
+            status, data = self.lookup({"shop": SHOP, "order_id": ORDER})
+        self.assertEqual(status, 503)
+        self.assertEqual(data.get("code"), "lookup_unavailable")
+        self.assertEqual(adapter.calls, [])
+
+        # 查后重读失败同样必须报错，不得把上游结果静默当成无重复返回。
+        real_read = supplements.read_connection
+        calls = {"count": 0}
+
+        @contextlib.contextmanager
+        def flaky_read(path, **kwargs):
+            calls["count"] += 1
+            if calls["count"] >= 2:
+                raise sqlite3.OperationalError("disk I/O error")
+            with real_read(path, **kwargs) as conn:
+                yield conn
+
+        adapter = FakeAdapter({
+            "shop": SHOP,
+            "order_id": ORDER,
+            "items": [{"item_id": ITEM, "title": "商品", "sku": "S",
+                       "paid_at": "2026-11-26T10:30", "amount": 10, "units": 1}],
+        })
+        with patch.object(supplements, "read_connection", side_effect=flaky_read), \
+                patch.object(supplements, "qianniu_orders", adapter):
+            status, data = self.lookup({"shop": SHOP, "order_id": ORDER})
+        self.assertEqual(status, 503)
+        self.assertEqual(data.get("code"), "lookup_unavailable")
+        self.assertEqual(len(adapter.calls), 1)
+
+        preview_adapter = FakePreviewAdapter({
+            "shop": SHOP,
+            "order_id": ORDER,
+            "items": [{"item_id": ITEM, "title": "商品", "sku": "S",
+                       "paid_at": "2026-12-17T09:42", "amount": 10, "units": 1}],
+        })
+        with patch.object(
+            supplements, "read_connection",
+            side_effect=sqlite3.OperationalError("disk I/O error"),
+        ), patch.object(supplements, "qianniu_orders", preview_adapter):
+            status, data = self.post_preview({
+                "shop": SHOP, "order_id": ORDER, "snapshot": page_snapshot(),
+            })
+        self.assertEqual(status, 503)
+        self.assertEqual(data.get("code"), "lookup_unavailable")
+        self.assertEqual(len(preview_adapter.calls), 1)
 
     def test_lookup_without_auth_requires_loopback_and_local_host(self):
         body = json.dumps({"shop": SHOP, "order_id": ORDER}).encode("utf-8")
@@ -1039,6 +1398,10 @@ class LookupHttpTests(unittest.TestCase):
             "paid_at": "2026-12-17T09:42",
             "amount": 100,
             "units": 3,
+            "sku_details": [
+                {"sku": "红/L", "units": 2},
+                {"sku": "蓝/M", "units": 1},
+            ],
         }])
         self.assertNotIn("PRIVATE", json.dumps(data, ensure_ascii=False))
 
@@ -1278,6 +1641,70 @@ class LookupHttpTests(unittest.TestCase):
 
 
 class LookupUnitTests(unittest.TestCase):
+    def test_legacy_database_without_supplement_table_reads_as_unregistered(self):
+        with TemporaryDirectory() as tmp:
+            legacy_path = Path(tmp) / "legacy.sqlite3"
+            conn = sqlite3.connect(legacy_path)
+            conn.execute("CREATE TABLE unrelated (id INTEGER)")
+            conn.commit()
+            conn.close()
+            before = legacy_path.read_bytes()
+
+            adapter = FakeAdapter({
+                "shop": SHOP,
+                "order_id": ORDER,
+                "items": [{"item_id": ITEM, "title": "商品", "sku": "S",
+                           "paid_at": "2026-11-26T10:30", "amount": 10, "units": 1}],
+            })
+            with patch.object(supplements, "qianniu_orders", adapter):
+                single = supplements.lookup_order(
+                    legacy_path, {"shop": SHOP, "order_id": ORDER},
+                )
+            self.assertEqual(single["items"][0]["item_id"], ITEM)
+            self.assertNotIn("registered_items", single)
+
+            batch_adapter = FakeBatchAdapter({
+                ORDER: {
+                    "shop": SHOP, "order_id": ORDER,
+                    "items": [{"item_id": ITEM, "title": "商品", "sku": "S",
+                               "paid_at": "2026-11-26T10:30", "amount": 10, "units": 1}],
+                },
+            })
+            with patch.object(supplements, "qianniu_orders", batch_adapter):
+                batch = supplements.lookup_orders(
+                    legacy_path, {"shop": SHOP, "order_ids": [ORDER]},
+                )
+            self.assertEqual(batch["results"][0]["items"][0]["item_id"], ITEM)
+            self.assertNotIn("registered_items", batch["results"][0])
+
+            preview_adapter = FakePreviewAdapter({
+                "shop": SHOP,
+                "order_id": ORDER,
+                "items": [{"item_id": ITEM, "title": "商品", "sku": "S",
+                           "paid_at": "2026-12-17T09:42", "amount": 10, "units": 1}],
+            })
+            with patch.object(supplements, "qianniu_orders", preview_adapter):
+                preview = supplements.preview_order(legacy_path, {
+                    "shop": SHOP, "order_id": ORDER, "snapshot": page_snapshot(),
+                })
+            self.assertEqual(preview["items"][0]["item_id"], ITEM)
+            self.assertNotIn("registered_items", preview)
+            self.assertEqual(legacy_path.read_bytes(), before)
+
+    def test_corrupt_database_raises_instead_of_reading_as_unregistered(self):
+        with TemporaryDirectory() as tmp:
+            broken_path = Path(tmp) / "broken.sqlite3"
+            broken_path.write_bytes(b"not a sqlite database")
+            adapter = FakeAdapter({
+                "shop": SHOP, "order_id": ORDER, "items": [],
+            })
+            with patch.object(supplements, "qianniu_orders", adapter):
+                with self.assertRaises(sqlite3.DatabaseError):
+                    supplements.lookup_order(
+                        broken_path, {"shop": SHOP, "order_id": ORDER},
+                    )
+            self.assertEqual(adapter.calls, [])
+
     def test_direct_lookup_accepts_shop_and_order_arguments(self):
         adapter = FakeAdapter({
             "shop": SHOP,

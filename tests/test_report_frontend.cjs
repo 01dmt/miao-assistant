@@ -6592,3 +6592,321 @@ test("connection overview separates defaults, shared login, individual failures 
   assert.doesNotMatch(ui.html(), /data-platform-check=/);
   assert.ok(ui.requests.every(request => request.method === "GET"));
 });
+
+test("daily report shows specific reasons for empty fee ratio and ROI", async () => {
+  const dailyData = {
+    link_daily_board: [link("100000000001", [
+      {
+        date: "2026-11-25",
+        ad_channel_status: { ztc: "mapping_unknown", crowd: "inactive", site: "inactive" },
+        metrics: { pay_amt: 1000, ztc_active: true, crowd_active: false, site_active: false },
+      },
+      {
+        date: "2026-11-26",
+        ad_channel_status: { ztc: "unallocated", crowd: "inactive", site: "inactive" },
+        metrics: { pay_amt: 1000, ztc_active: true, crowd_active: false, site_active: false },
+      },
+    ])],
+    date_range: { max_date: "2026-11-26" },
+    daily_ad_totals: {
+      "2026-11-25": { coverage: "complete", unmapped_plan_count: 1, unmapped_channels: ["ztc"] },
+      "2026-11-26": { coverage: "complete", unallocated_plan_count: 1 },
+    },
+  };
+  const ui = app({
+    fetchOverride: ({ endpoint }) => endpoint === "/api/watched_daily"
+      ? { ok: true, status: 200, json: async () => dailyData } : null,
+  });
+  ui.state.dailyRangeDays = "7";
+  await ui.renderWatchedDaily();
+  const html = ui.html();
+  const row = (date) => html.match(new RegExp(`<tr>\\s*<td[^>]*><strong>${date}<\\/strong>[\\s\\S]+?<\\/tr>`))?.[0];
+
+  const mappingRow = row("2026-11-25");
+  assert.ok(mappingRow);
+  assert.match(mappingRow, /data-daily-reason="mapping_unknown"/);
+  assert.match(mappingRow, /直通车缺映射/);
+  assert.match(mappingRow, /mapping_unknown：推广计划未映射到当前商品/);
+  assert.match(mappingRow, /<strong>—<\/strong><\/td>\s*<td class="num"><strong>—<\/strong><\/td>\s*<\/tr>/);
+
+  const unallocatedRow = row("2026-11-26");
+  assert.ok(unallocatedRow);
+  assert.match(unallocatedRow, /data-daily-reason="unallocated"/);
+  assert.match(unallocatedRow, /直通车未分配/);
+
+  const missingRow = row("2026-11-24");
+  assert.ok(missingRow);
+  assert.match(missingRow, /data-daily-reason="missing"/);
+  assert.match(missingRow, /日结未出/);
+
+  assert.match(html, /<div class="card" data-daily-state="partial">/);
+  assert.match(html, /data-daily-state="partial"[^>]*>部分日结/);
+  assert.match(html, /付费统计 · 2026-11-26 <span class="badge amber" data-daily-state="partial"/);
+  assert.match(html, /总费比<\/div>\s*<div class="mini-kpi-val">—<\/div>\s*<div class="mini-kpi-reason" data-daily-reason="unallocated"/);
+  assert.match(html, /综合 ROI<\/div>\s*<div class="mini-kpi-val">—<\/div>\s*<div class="mini-kpi-reason" data-daily-reason="unallocated"/);
+  assert.match(
+    html,
+    /data-daily-paid-date="2026-11-26"[\s\S]*?<td class="num" title="unallocated：推广计划跨商品无法分配"><strong>—<\/strong><span class="daily-reason" data-daily-reason="unallocated">未分配<\/span><\/td>/,
+  );
+});
+
+test("daily report distinguishes coverage gaps, missing pay amount and no-spend rows", async () => {
+  const dailyData = {
+    link_daily_board: [link("100000000001", [
+      { date: "2026-11-24", metrics: { pay_amt: 1000 } },
+      {
+        date: "2026-11-25",
+        ad_channel_status: { ztc: "available", crowd: "inactive", site: "inactive" },
+        metrics: { pay_amt: null, ztc_spend: 100, ztc_gmv: 250, crowd_active: false, site_active: false },
+      },
+      {
+        date: "2026-11-26",
+        ad_channel_status: { ztc: "inactive", crowd: "inactive", site: "inactive" },
+        metrics: { pay_amt: 1000, ztc_active: false, crowd_active: false, site_active: false },
+      },
+    ])],
+    date_range: { max_date: "2026-11-26" },
+    daily_ad_totals: {
+      "2026-11-24": { coverage: "truncated" },
+      "2026-11-25": { coverage: "complete" },
+      "2026-11-26": { coverage: "complete" },
+    },
+  };
+  const ui = app({
+    fetchOverride: ({ endpoint }) => endpoint === "/api/watched_daily"
+      ? { ok: true, status: 200, json: async () => dailyData } : null,
+  });
+  ui.state.dailyRangeDays = "7";
+  await ui.renderWatchedDaily();
+  const html = ui.html();
+  const row = (date) => html.match(new RegExp(`<tr>\\s*<td[^>]*><strong>${date}<\\/strong>[\\s\\S]+?<\\/tr>`))?.[0];
+
+  const coverageRow = row("2026-11-24");
+  assert.ok(coverageRow);
+  assert.match(coverageRow, /data-daily-reason="truncated"/);
+  assert.match(coverageRow, /日结不全/);
+
+  const payMissingRow = row("2026-11-25");
+  assert.ok(payMissingRow);
+  assert.match(payMissingRow, /data-daily-reason="missing_pay"/);
+  assert.match(payMissingRow, /费比 成交缺失/);
+  assert.doesNotMatch(payMissingRow, /ROI /);
+  assert.match(payMissingRow, /<strong>2\.50x<\/strong>/);
+
+  const noSpendRow = row("2026-11-26");
+  assert.ok(noSpendRow);
+  assert.match(noSpendRow, /data-daily-reason="inactive"/);
+  assert.match(noSpendRow, />无投放<\/span>/);
+
+  assert.match(html, /总费比<\/div>\s*<div class="mini-kpi-val">—<\/div>\s*<div class="mini-kpi-reason" data-daily-reason="inactive"/);
+  assert.match(html, /综合 ROI<\/div>\s*<div class="mini-kpi-val">—<\/div>\s*<div class="mini-kpi-reason" data-daily-reason="inactive"/);
+});
+
+test("daily backfill covers mapping-unknown dates and shows real partial state", async () => {
+  const completeMetrics = { pay_amt: 1000, ztc_spend: 100, ztc_gmv: 250, crowd_active: false, site_active: false };
+  const dailyData = {
+    link_daily_board: [link("100000000001", [
+      {
+        date: "2026-11-24",
+        ad_channel_status: { ztc: "available", crowd: "inactive", site: "inactive" },
+        metrics: completeMetrics,
+      },
+      {
+        date: "2026-11-25",
+        ad_channel_status: { ztc: "mapping_unknown", crowd: "inactive", site: "inactive" },
+        metrics: { pay_amt: 1000, ztc_active: true, crowd_active: false, site_active: false },
+      },
+      {
+        date: "2026-11-26",
+        ad_channel_status: { ztc: "available", crowd: "inactive", site: "inactive" },
+        metrics: completeMetrics,
+      },
+    ])],
+    date_range: { max_date: "2026-11-26" },
+    missing_daily_dates: ["2026-11-24"],
+    daily_ad_totals: {
+      "2026-11-23": { coverage: "truncated" },
+      "2026-11-24": { coverage: "complete" },
+      "2026-11-25": { coverage: "complete", unmapped_plan_count: 1 },
+      "2026-11-26": { coverage: "complete" },
+    },
+  };
+  const ui = app({
+    fetchOverride: ({ endpoint, method }) => {
+      if (endpoint === "/api/watched_daily") {
+        return { ok: true, status: 200, json: async () => dailyData };
+      }
+      if (endpoint === "/api/sync/backfill_daily" && method === "POST") {
+        return { ok: true, status: 200, json: async () => ({ accepted: true, task_id: "daily-backfill" }) };
+      }
+      return null;
+    },
+  });
+  ui.state.shop = "测试店";
+  ui.state.dailyRangeDays = "7";
+  await ui.renderWatchedDaily();
+  const html = ui.html();
+  assert.match(html, /id="backfillDailyBtn"[^>]*data-daily-repair-count="3"/);
+  assert.match(html, /补全往日日结 \(3 天待补\)/);
+  assert.match(html, /data-daily-state="partial"/);
+  assert.match(html, /部分日结/);
+
+  await ui.node("backfillDailyBtn").handlers.click();
+  const request = ui.requests.find((r) => r.endpoint === "/api/sync/backfill_daily");
+  assert.ok(request);
+  assert.deepEqual(request.body.dates, ["2026-11-23", "2026-11-24", "2026-11-25"]);
+  assert.equal(request.body.lookback_days, 30);
+  assert.equal(request.body.shop, "测试店");
+});
+
+test("daily backfill keeps lookback-only payload when all displayed dates are complete", async () => {
+  const rows = Array.from({ length: 7 }, (_, index) => ({
+    date: `2026-11-${String(20 + index).padStart(2, "0")}`,
+    ad_channel_status: { ztc: "available", crowd: "inactive", site: "inactive" },
+    metrics: { pay_amt: 1000, ztc_spend: 100, ztc_gmv: 250, crowd_active: false, site_active: false },
+  }));
+  const totals = Object.fromEntries(rows.map((row) => [row.date, { coverage: "complete" }]));
+  const dailyData = {
+    link_daily_board: [link("100000000001", rows)],
+    date_range: { max_date: "2026-11-26" },
+    missing_daily_dates: [],
+    daily_ad_totals: totals,
+  };
+  const ui = app({
+    fetchOverride: ({ endpoint, method }) => {
+      if (endpoint === "/api/watched_daily") {
+        return { ok: true, status: 200, json: async () => dailyData };
+      }
+      if (endpoint === "/api/sync/backfill_daily" && method === "POST") {
+        return { ok: true, status: 200, json: async () => ({ accepted: true, task_id: "daily-backfill" }) };
+      }
+      return null;
+    },
+  });
+  ui.state.shop = "测试店";
+  ui.state.dailyRangeDays = "7";
+  await ui.renderWatchedDaily();
+  const html = ui.html();
+  assert.match(html, /<div class="card" data-daily-state="complete">/);
+  assert.doesNotMatch(html, /部分日结/);
+  assert.match(html, /id="backfillDailyBtn"[^>]*data-daily-repair-count="0"/);
+  assert.match(html, /检查\/补全往日日结/);
+
+  await ui.node("backfillDailyBtn").handlers.click();
+  const request = ui.requests.find((r) => r.endpoint === "/api/sync/backfill_daily");
+  assert.ok(request);
+  assert.deepEqual(request.body, { lookback_days: 30, shop: "测试店" });
+});
+
+test("daily report treats missing_daily_dates empty rows as pending settlement, not no-delivery", async () => {
+  const completeDays = ["2026-11-20", "2026-11-21", "2026-11-22", "2026-11-23", "2026-11-24"];
+  const completeRows = completeDays.map((date) => ({
+    date,
+    ad_channel_status: { ztc: "available", crowd: "inactive", site: "inactive" },
+    metrics: {
+      pay_amt: 1000, uv: 100, ztc_spend: 100, ztc_gmv: 250,
+      ztc_active: true, crowd_active: false, site_active: false,
+    },
+  }));
+  const completeTotals = Object.fromEntries(completeDays.map((date) => [date, { coverage: "complete" }]));
+  const dailyData = {
+    link_daily_board: [link("100000000001", [
+      ...completeRows,
+      {
+        date: "2026-11-25",
+        ad_channel_status: { ztc: "mapping_unknown", crowd: "inactive", site: "inactive" },
+        metrics: { pay_amt: 1860, uv: 220, ztc_active: true, crowd_active: false, site_active: false },
+      },
+      {
+        date: "2026-11-26",
+        ad_channel_status: { ztc: "inactive", crowd: "inactive", site: "inactive" },
+        metrics: {
+          pay_amt: null, uv: null, search_item_uv: 0, search_item_pay_buyers: 0,
+          ztc_active: false, crowd_active: false, site_active: false,
+        },
+      },
+    ])],
+    date_range: { max_date: "2026-11-26" },
+    missing_daily_dates: ["2026-11-25", "2026-11-26"],
+    daily_ad_totals: {
+      ...completeTotals,
+      "2026-11-25": { coverage: "complete", unmapped_plan_count: 1, unmapped_channels: ["ztc"] },
+      "2026-11-26": { coverage: "empty" },
+    },
+  };
+  const ui = app({
+    fetchOverride: ({ endpoint }) => endpoint === "/api/watched_daily"
+      ? { ok: true, status: 200, json: async () => dailyData } : null,
+  });
+  ui.state.dailyRangeDays = "7";
+  await ui.renderWatchedDaily();
+  const html = ui.html();
+  const row = (date) => html.match(new RegExp(`<tr>\\s*<td[^>]*><strong>${date}<\\/strong>[\\s\\S]+?<\\/tr>`))?.[0];
+
+  const pendingRow = row("2026-11-26");
+  assert.ok(pendingRow);
+  assert.match(pendingRow, /data-daily-reason="missing"/);
+  assert.match(pendingRow, /日结未出/);
+  assert.doesNotMatch(pendingRow, /无投放/);
+
+  const mappingRow = row("2026-11-25");
+  assert.ok(mappingRow);
+  assert.match(mappingRow, /data-daily-reason="mapping_unknown"/);
+  assert.match(mappingRow, /直通车缺映射/);
+  assert.doesNotMatch(mappingRow, /日结未出/);
+
+  assert.match(html, /<div class="card" data-daily-state="partial">/);
+  assert.match(html, /data-daily-state="partial"[^>]*data-daily-repair-count="2"[^>]*data-daily-pending-count="1"[^>]*>部分日结 · 待补 2 天 · 日结待出 1 天/);
+  assert.match(html, /id="backfillDailyBtn"[^>]*data-daily-repair-count="2"[^>]*data-daily-pending-count="1"/);
+  assert.match(html, /补全往日日结 \(2 天待补\)/);
+  assert.match(html, /class="card-sub daily-pending-note" data-daily-pending-count="1">日结待出 1 天：2026-11-26（等待官方日结出数，非无投放）/);
+  assert.match(html, /付费统计 · 2026-11-26 <span class="badge amber" data-daily-state="partial"[^>]*>部分日结 · 待补 2 天 · 日结待出 1 天/);
+  assert.doesNotMatch(html, /付费统计 · 2026-11-26 <span class="badge blue"/);
+  assert.match(html, /总费比<\/div>\s*<div class="mini-kpi-val">—<\/div>\s*<div class="mini-kpi-reason" data-daily-reason="missing"[^>]*>日结未出<\/div>/);
+  assert.match(html, /综合 ROI<\/div>\s*<div class="mini-kpi-val">—<\/div>\s*<div class="mini-kpi-reason" data-daily-reason="missing"[^>]*>日结未出<\/div>/);
+
+  const paidPendingRow = html.match(/<tr class="clickable" data-daily-paid-date="2026-11-26"[\s\S]*?<\/tr>/)?.[0];
+  assert.ok(paidPendingRow);
+  assert.equal((paidPendingRow.match(/data-daily-reason="missing">日结未出/g) || []).length, 3);
+  assert.doesNotMatch(paidPendingRow, /无投放/);
+
+  const csv = await ui.dailyCsv();
+  const pendingCsvRow = csv.rows.find((item) => item["日期"] === "2026-11-26");
+  assert.ok(pendingCsvRow);
+  assert.match(pendingCsvRow["数据来源"], /推广 日结未出/);
+  assert.doesNotMatch(pendingCsvRow["数据来源"], /推广 无投放/);
+});
+
+test("daily report keeps real no-delivery rows distinct from pending settlement", async () => {
+  const dailyData = {
+    link_daily_board: [link("100000000001", [
+      {
+        date: "2026-11-26",
+        ad_channel_status: { ztc: "inactive", crowd: "inactive", site: "inactive" },
+        metrics: {
+          pay_amt: 1000, uv: 100,
+          ztc_active: false, crowd_active: false, site_active: false,
+        },
+      },
+    ])],
+    date_range: { max_date: "2026-11-26" },
+    missing_daily_dates: [],
+    daily_ad_totals: { "2026-11-26": { coverage: "empty" } },
+  };
+  const ui = app({
+    fetchOverride: ({ endpoint }) => endpoint === "/api/watched_daily"
+      ? { ok: true, status: 200, json: async () => dailyData } : null,
+  });
+  ui.state.dailyRangeDays = "1";
+  await ui.renderWatchedDaily();
+  const html = ui.html();
+  const row = html.match(/<tr>\s*<td[^>]*><strong>2026-11-26<\/strong>[\s\S]+?<\/tr>/)?.[0];
+  assert.ok(row);
+  assert.match(row, /data-daily-reason="inactive"[^>]*>无投放<\/span>/);
+  assert.doesNotMatch(row, /日结未出|日结待出/);
+  assert.match(html, /<div class="card" data-daily-state="complete">/);
+  assert.match(html, /付费统计 · 2026-11-26 <span class="badge blue" data-daily-state="complete">正式日结<\/span>/);
+  assert.match(html, /总费比<\/div>\s*<div class="mini-kpi-val">—<\/div>\s*<div class="mini-kpi-reason" data-daily-reason="inactive"[^>]*>无投放<\/div>/);
+  assert.match(html, /id="backfillDailyBtn"[^>]*data-daily-repair-count="0"[^>]*data-daily-pending-count="0"/);
+  assert.doesNotMatch(html, /部分日结|日结待出|日结未出/);
+});

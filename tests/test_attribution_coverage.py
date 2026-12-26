@@ -98,7 +98,9 @@ class AttributionCoverageTest(unittest.TestCase):
         return call
 
     def test_backfill_page_boundaries_and_empty_batches(self):
-        for sycm_total, ad_total in ((49, 99), (50, 100), (51, 101), (0, 0)):
+        # Confirmed empty is verified on a fresh day; later refreshes with real rows
+        # must not be blocked, while an empty refresh cannot replace existing rows.
+        for sycm_total, ad_total in ((0, 0), (49, 99), (50, 100), (51, 101)):
             with self.subTest(sycm=sycm_total, ad=ad_total):
                 requests = {"sycm": [], "alimama": []}
                 result = self.backfill(self.fake_page({"sycm": sycm_total, "alimama": ad_total}, requests))
@@ -113,6 +115,18 @@ class AttributionCoverageTest(unittest.TestCase):
                     ("sycm.daily_items", sycm_total, sycm_total, "matched_count" if sycm_total else "empty"),
                 ])
                 self.assertEqual(collector.find_missing_daily_dates(self.db, SHOP, 1), [])
+
+        # A later empty refresh cannot replace those real rows nor claim completion.
+        empty = self.backfill(self.fake_page({"sycm": 0, "alimama": 0}, {"sycm": [], "alimama": []}))
+        self.assertNotEqual(empty["status"], "ok")
+        self.assertEqual(empty["filled_dates"], [])
+        rows = self.conn.execute(
+            "SELECT dataset, row_count, source_count, status FROM warehouse_batch ORDER BY dataset"
+        )
+        self.assertEqual([tuple(r) for r in rows], [
+            ("alimama.campaigns", 101, 101, "matched_count"),
+            ("sycm.daily_items", 51, 51, "matched_count"),
+        ])
 
     def test_duplicate_page_stops_and_failures_remain_eligible(self):
         calls = []
@@ -397,7 +411,7 @@ class AttributionCoverageTest(unittest.TestCase):
             },
         }
         with patch.object(collector, "_call_json_cli", return_value=fake_report):
-            res = collector.backfill_historical_promo_units(self.db, DAY, NEXT_DAY, shop=SHOP, delay=0)
+            res = collector.backfill_historical_promo_units(self.db, DAY, DAY, shop=SHOP, delay=0)
         self.assertEqual(res["row_count"], 1)
         after = query.get_watched_daily(self.conn, SHOP, DAY, DAY)["link_daily_board"][0]["rows"][0]
         self.assertEqual(after["ad_channel_status"]["ztc"], "available")

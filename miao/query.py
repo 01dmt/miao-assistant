@@ -1313,8 +1313,11 @@ def get_watched_daily(
     yesterday = datetime.now(CN).date() - timedelta(days=1)
     recent_30 = [(yesterday - timedelta(days=i)).isoformat() for i in range(29, -1, -1)]
     settled_sycm: set[str] = set()
+    empty_sycm: set[str] = set()
     settled_ad: set[str] = set()
+    empty_ad: set[str] = set()
     settled_flow: set[tuple[str, str]] = set()
+    empty_flow: set[tuple[str, str]] = set()
     try:
         for r in conn.execute(
             """
@@ -1325,23 +1328,54 @@ def get_watched_daily(
             (active_shop,),
         ):
             ds = str(r["dataset"])
-            if ds == "sycm.daily_items" and r["scope"] == "rank" and daily_batch_coverage(ds, r["status"], r["row_count"], r["source_count"], r["note"]) in ("complete", "empty"):
-                settled_sycm.add(str(r["report_date"]))
-            elif ds == "alimama.campaigns" and r["scope"] == _bq.DAILY_CAMPAIGN_SCOPE and daily_batch_coverage(ds, r["status"], r["row_count"], r["source_count"], r["note"]) in ("complete", "empty"):
-                settled_ad.add(str(r["report_date"]))
+            report_day = str(r["report_date"])
+            if ds == "sycm.daily_items" and r["scope"] == "rank":
+                cov = daily_batch_coverage(ds, r["status"], r["row_count"], r["source_count"], r["note"])
+                if cov in ("complete", "empty"):
+                    settled_sycm.add(report_day)
+                    if cov == "empty":
+                        empty_sycm.add(report_day)
+            elif ds == "alimama.campaigns" and r["scope"] == _bq.DAILY_CAMPAIGN_SCOPE:
+                cov = daily_batch_coverage(ds, r["status"], r["row_count"], r["source_count"], r["note"])
+                if cov in ("complete", "empty"):
+                    settled_ad.add(report_day)
+                    if cov == "empty":
+                        empty_ad.add(report_day)
             elif ds == "sycm.daily_item_flow" and r["status"] in ("matched_count", "returned", "empty"):
                 parts = str(r["scope"] or "").split(":")
                 if len(parts) >= 3 and parts[0] == "day":
-                    settled_flow.add((parts[2], str(r["report_date"])))
+                    key = (parts[2], report_day)
+                    settled_flow.add(key)
+                    if r["status"] == "empty" and int(r["row_count"] or 0) == 0:
+                        empty_flow.add(key)
     except sqlite3.OperationalError:
         pass
     watched_iids_list = list(watched_order.keys())
-    missing_daily_dates = [
+    missing_set = {
         d for d in recent_30
         if (d not in settled_sycm)
         or (d not in settled_ad)
         or any((iid, d) not in settled_flow for iid in watched_iids_list)
-    ]
+    }
+    # Settled day whose tracked non-zero campaigns still lack an item mapping:
+    # daily attribution is incomplete until the official mapping backfill runs.
+    if watched_iids_list:
+        for d in recent_30:
+            totals = ad_totals_by_day.get(d)
+            if totals and int(totals.get("unmapped_plan_count") or 0) > 0:
+                missing_set.add(d)
+    # Yesterday settled as "empty" across sycm, alimama and every watched item's
+    # flow is almost certainly a collection miss, not a confirmed no-delivery day.
+    # Older empty days stay settled so historical no-delivery days are not retried.
+    yesterday_iso = yesterday.isoformat()
+    if (
+        watched_iids_list
+        and yesterday_iso in empty_sycm
+        and yesterday_iso in empty_ad
+        and all((iid, yesterday_iso) in empty_flow for iid in watched_iids_list)
+    ):
+        missing_set.add(yesterday_iso)
+    missing_daily_dates = [d for d in recent_30 if d in missing_set]
     _apply_daily_supplements(conn, active_shop, board, records=supplement_records)
 
     return {
@@ -2138,7 +2172,7 @@ def get_watched_campaigns(
     ambiguous = _bq._ambiguous_campaign_ids(all_known_cids)
     if promo_index is None and (status_map or live_map or any(hourly_snap_data.values())):
         get_promo_index()
-    latest_mapping = promo_index.mapping_for("9999-12-31") if promo_index is not None else {}
+    latest_mapping = promo_index.latest_mapping() if promo_index is not None else {}
     effective_mappings: dict[tuple[str, str | None], dict] = {}
 
     def effective_items(day, key, at, ambiguous_ids):

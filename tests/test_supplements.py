@@ -88,14 +88,61 @@ class SupplementStorageTests(unittest.TestCase):
         self.assertIsInstance(items[1]["amount"], (int, float))
         self.assertEqual(items[1]["amount"], 199.5)
 
-        # 同一店铺、商品、单号唯一：再次添加更新原记录而不是新增。
-        supplements.add_order(self.db_path, record(amount=300, units=3, buyers=0, uv=0))
+        # 同一店铺、商品、单号已登记：再次添加必须拒绝，禁止覆盖原记录。
+        with self.assertRaises(supplements.SupplementDuplicate) as ctx:
+            supplements.add_order(self.db_path, record(amount=300, units=3, buyers=0, uv=0))
+        self.assertEqual(str(ctx.exception), "该商品订单已登记，请勿重复登记")
         with db.read_connection(self.db_path) as conn:
             items = supplements.list_orders(conn, SHOP)
         self.assertEqual(len(items), 2)
-        updated = next(r for r in items if r["order_id"] == "ORDER-1")
-        self.assertEqual((updated["amount"], updated["units"], updated["buyers"], updated["uv"]),
-                         (300, 3, 0, 0))
+        original = next(r for r in items if r["order_id"] == "ORDER-1")
+        self.assertEqual((original["amount"], original["units"],
+                          original["buyers"], original["uv"]),
+                         (199.5, 2, 1, 1))
+
+    def test_same_order_other_item_and_other_shop_are_independent(self):
+        supplements.add_order(self.db_path, record())
+        supplements.add_order(self.db_path, record(item_id="202", amount=50, units=1))
+        supplements.add_order(self.db_path, record(shop=OTHER_SHOP, item_id="303"))
+        with db.read_connection(self.db_path) as conn:
+            same_shop = supplements.list_orders(conn, SHOP)
+            other_shop = supplements.list_orders(conn, OTHER_SHOP)
+        self.assertEqual(
+            [(r["item_id"], r["order_id"]) for r in same_shop],
+            [("101", "ORDER-1"), ("202", "ORDER-1")],
+        )
+        self.assertEqual([r["item_id"] for r in other_shop], ["303"])
+        with self.assertRaises(supplements.SupplementDuplicate):
+            supplements.add_order(self.db_path, record(item_id="202"))
+
+    def test_concurrent_add_order_allows_exactly_one_insert(self):
+        barrier = threading.Barrier(2)
+        outcomes = []
+        lock = threading.Lock()
+
+        def worker(amount):
+            barrier.wait()
+            try:
+                supplements.add_order(self.db_path, record(amount=amount, units=1))
+                outcome = "ok"
+            except supplements.SupplementDuplicate:
+                outcome = "duplicate"
+            with lock:
+                outcomes.append(outcome)
+
+        threads = [
+            threading.Thread(target=worker, args=(amount,))
+            for amount in (10, 20)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(sorted(outcomes), ["duplicate", "ok"])
+        with db.read_connection(self.db_path) as conn:
+            items = supplements.list_orders(conn, SHOP)
+        self.assertEqual(len(items), 1)
+        self.assertIn(items[0]["amount"], (10, 20))
 
     def test_remove_by_key_and_missing_is_idempotent(self):
         supplements.add_order(self.db_path, record())
@@ -307,6 +354,31 @@ class SupplementHttpTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(data["items"][0]["amount"], supplements.MAX_AMOUNT)
         self.assertEqual(data["items"][0]["units"], supplements.MAX_UNITS)
+
+    def test_http_duplicate_add_returns_conflict_contract(self):
+        status, data = self.post({"action": "add", **record()})
+        self.assertEqual(status, 200)
+        before = data["items"]
+
+        status, data = self.post({"action": "add", **record(
+            paid_at="2026-11-27T09:00", amount=300, units=3, buyers=0, uv=0, channel="search",
+        )})
+        self.assertEqual(status, 409)
+        self.assertEqual(data, {
+            "error": "该商品订单已登记，请勿重复登记",
+            "code": "supplement_duplicate",
+        })
+        status, data = self.get("/api/supplements?shop=" + quote(SHOP))
+        self.assertEqual(status, 200)
+        self.assertEqual(data["items"], before)
+
+        # 同店同单号不同商品、跨店同单号均允许分别登记。
+        status, data = self.post({"action": "add", **record(item_id="202")})
+        self.assertEqual(status, 200)
+        self.assertEqual(len(data["items"]), 2)
+        status, data = self.post({"action": "add", **record(shop=OTHER_SHOP)})
+        self.assertEqual(status, 200)
+        self.assertEqual([row["shop"] for row in data["items"]], [OTHER_SHOP])
 
 
 if __name__ == "__main__":

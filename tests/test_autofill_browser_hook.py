@@ -48,6 +48,14 @@ class TestAutofillBrowserHook(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
+    def _set_owned_debug_port(
+        self, manager: browser.ManagedBrowserManager, port: int, pid: int = 424242
+    ) -> None:
+        manager._tracked_pid = pid
+        manager._tracked_profile = browser.get_profile_dir(self.db)
+        manager._debug_port = port
+        manager._debug_port_pid = pid
+
     # ---- 1. auto_relogin 配置默认值与布尔校验 ----
 
     def test_auto_relogin_config_default_and_bool_validation(self) -> None:
@@ -100,7 +108,7 @@ class TestAutofillBrowserHook(unittest.TestCase):
             {"enabled": True, "browser": "cft", "auto_relogin": True},
         )
         manager = browser.ManagedBrowserManager(role="shop")
-        manager._debug_port = 9222
+        self._set_owned_debug_port(manager, 9222)
         manager._last_error = "旧错误"
         fake = FakeAutofillRecovery({"ok": True, "reason": "recovered"})
         with (
@@ -109,6 +117,7 @@ class TestAutofillBrowserHook(unittest.TestCase):
                 browser, "resolve_browser_binary", return_value=("cft", "/fake/cft")
             ),
             mock.patch.object(manager, "is_running", return_value=True),
+            mock.patch.object(manager, "_active_pids", return_value=[424242]),
             mock.patch.object(manager, "_running_pid", return_value=424242),
             mock.patch.object(
                 manager, "save_vault_snapshot", return_value={"ok": True}
@@ -134,7 +143,7 @@ class TestAutofillBrowserHook(unittest.TestCase):
             {"enabled": True, "browser": "cft", "auto_relogin": True},
         )
         manager = browser.ManagedBrowserManager(role="shop")
-        manager._debug_port = 9333
+        self._set_owned_debug_port(manager, 9333)
         fake = FakeAutofillRecovery(
             {"ok": False, "reason": "challenge", "message": "请完成滑块验证"}
         )
@@ -144,6 +153,7 @@ class TestAutofillBrowserHook(unittest.TestCase):
                 browser, "resolve_browser_binary", return_value=("cft", "/fake/cft")
             ),
             mock.patch.object(manager, "is_running", return_value=True),
+            mock.patch.object(manager, "_active_pids", return_value=[424242]),
             mock.patch.object(manager, "save_vault_snapshot") as mock_save,
         ):
             res = manager.attempt_autofill_relogin(self.db)
@@ -163,6 +173,7 @@ class TestAutofillBrowserHook(unittest.TestCase):
                 browser, "resolve_browser_binary", return_value=("cft", "/fake/cft")
             ),
             mock.patch.object(manager, "is_running", return_value=True),
+            mock.patch.object(manager, "_active_pids", return_value=[424242]),
             mock.patch.object(manager, "save_vault_snapshot") as mock_save2,
         ):
             res_default = manager.attempt_autofill_relogin(self.db)
@@ -270,6 +281,7 @@ class TestAutofillBrowserHook(unittest.TestCase):
         manager._tracked_pid = 424242
         manager._tracked_profile = browser.get_profile_dir(self.db)
         manager._debug_port = 9222
+        manager._debug_port_pid = 424242
         return manager
 
     def _patch_running_env(
