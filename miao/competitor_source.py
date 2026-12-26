@@ -742,10 +742,15 @@ def _probe_image_ratio(url: str) -> str | None:
     return _ratio_from_dims(dims[0], dims[1])
 
 
+_REAL_IMAGE_PROBE = _probe_image_ratio
+
+
 def _cached_image_ratio(url: str, image_probe, probe_cache: dict) -> str | None:
     if url in probe_cache:
         return probe_cache[url]
-    use_global = image_probe is _probe_image_ratio
+    # Only the real network probe shares the process-wide cache; an injected
+    # probe (for example an offline test double) stays isolated per parse.
+    use_global = image_probe is _REAL_IMAGE_PROBE
     if use_global:
         with _IMAGE_RATIO_CACHE_LOCK:
             cached = _IMAGE_RATIO_CACHE.get(url)
@@ -2006,6 +2011,50 @@ def _validate_item_id(item: dict | None, detail: dict | None, item_id: str) -> N
         raise CompetitorSourceError("parse_failed")
 
 
+_CATEGORY_ID_KEYS = ("categoryId", "catId", "cateId", "leafCatId", "category_id")
+_CATEGORY_ID_RE = re.compile(r"[0-9]{1,20}")
+
+
+def _category_id_text(value) -> str | None:
+    """Return a clean ASCII positive category ID string, or ``None``."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        text = str(value)
+    elif isinstance(value, str):
+        text = value.strip()
+    else:
+        return None
+    if not _CATEGORY_ID_RE.fullmatch(text):
+        return None
+    if int(text) <= 0:
+        return None
+    return text
+
+
+def _extract_category_id(item, detail) -> str | None:
+    """Extract the leaf Taobao/Tmall category ID from item/detail JSON nodes."""
+    nodes = []
+    seen = set()
+    for root in (item, detail):
+        if not isinstance(root, dict) or id(root) in seen:
+            continue
+        seen.add(id(root))
+        nodes.append(root)
+        nested = root.get("item")
+        if isinstance(nested, dict) and id(nested) not in seen:
+            seen.add(id(nested))
+            nodes.append(nested)
+    for node in nodes:
+        for key in _CATEGORY_ID_KEYS:
+            if key not in node:
+                continue
+            category_id = _category_id_text(node.get(key))
+            if category_id is not None:
+                return category_id
+    return None
+
+
 def _build_result(item: dict | None, detail: dict | None, item_id: str, *,
                   image_probe=None, coverage=None,
                   known_image_ratios: dict[str, str] | None = None) -> dict:
@@ -2088,6 +2137,7 @@ def _build_result(item: dict | None, detail: dict | None, item_id: str, *,
         "main_images_3x4": three,
         "main_video_url": video,
         "skus": skus,
+        "category_id": _extract_category_id(item, detail),
         "missing": missing,
     }
 
@@ -3368,6 +3418,10 @@ def _merge_html_probe_prices(result: dict, html_result: dict) -> None:
     unknown/missing HTML SKUs are simply ignored.
     """
     html_skus = {sku["sku_id"]: sku for sku in _result_skus(html_result)}
+    if not result.get("category_id"):
+        category_id = _category_id_text(html_result.get("category_id"))
+        if category_id is not None:
+            result["category_id"] = category_id
     if not html_skus:
         return
     changed = False

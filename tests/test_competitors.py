@@ -417,6 +417,7 @@ class ServiceTests(CompetitorBase):
             "skus": self.source.result["skus"],
             "missing": ["main_video_url"],
             "detail_images": None,
+            "market_rank": None,
             "changes": {"baseline_at": None, "events": [], "unavailable": [], "detail_status": "not_requested"},
         })
         self.assertEqual(item["history"], [row["latest"]])
