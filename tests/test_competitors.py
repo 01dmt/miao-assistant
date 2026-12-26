@@ -2025,7 +2025,7 @@ class ApiTests(CompetitorBase):
         self.assertEqual(set(listing["items"][0]), {
             "item_id", "url", "label", "enabled", "interval_minutes",
             "last_checked_at", "last_success_at", "next_run_at", "last_error", "latest",
-            "featured_sku_id", "last_change",
+            "featured_sku_id", "last_change", "cate_id", "cate_name", "market_rank",
         })
         status, accepted = self.request("POST", "/api/competitors/fetch", {"item_id": ITEM})
         self.assertEqual(status, 202)

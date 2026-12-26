@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from collections.abc import Mapping
 from contextlib import ExitStack, contextmanager
 import csv
 from datetime import datetime, timedelta
@@ -1995,7 +1996,8 @@ def make_handler(
                     result = queue.control(action, self._task_control_body(parsed))
                     self._send_json(result, 202 if action in {"cancel", "skip", "retry"} else 200)
                     return
-                if path in ("/api/competitors/item", "/api/competitors/config", "/api/competitors/fetch"):
+                if path in ("/api/competitors/item", "/api/competitors/config",
+                            "/api/competitors/fetch", "/api/competitors/rank"):
                     if not _same_origin_write(self.headers):
                         self._send_json({"error": "跨源写请求被拒绝", "code": "forbidden",
                                          "message": "跨源写请求被拒绝"}, HTTPStatus.FORBIDDEN)
@@ -2019,6 +2021,50 @@ def make_handler(
                         elif path == "/api/competitors/config":
                             self._send_json(competitors.save_config(
                                 db_path, body, service=competitor_service))
+                        elif path == "/api/competitors/rank":
+                            if set(body) != {"item_id"}:
+                                raise competitors.CompetitorError("invalid_request")
+                            item_id = body["item_id"]
+                            if not isinstance(item_id, str) or not item_id.strip():
+                                raise competitors.CompetitorError("invalid_item_id")
+                            try:
+                                result = competitor_service.refresh_market_rank(item_id)
+                            except competitors.CompetitorError as exc:
+                                if exc.code == "rank_timeout":
+                                    rank = getattr(exc, "market_rank", None)
+                                    message = exc.message or "生意参谋榜单排名查询超时"
+                                    self._send_json({
+                                        "ok": False,
+                                        "code": "rank_timeout",
+                                        "error": message,
+                                        "message": message,
+                                        "item_id": item_id,
+                                        "market_rank": rank,
+                                    }, exc.status)
+                                    return
+                                raise
+                            rank = (result.get("market_rank")
+                                    if isinstance(result, Mapping) else None)
+                            item_view = None
+                            try:
+                                listing = competitor_service.list_competitors()
+                                items = (listing.get("items")
+                                         if isinstance(listing, Mapping) else None)
+                                if isinstance(items, list):
+                                    item_view = next(
+                                        (entry for entry in items
+                                         if isinstance(entry, Mapping)
+                                         and entry.get("item_id") == item_id),
+                                        None,
+                                    )
+                            except competitors.CompetitorError:
+                                item_view = None
+                            self._send_json({
+                                "ok": True,
+                                "item_id": item_id,
+                                "market_rank": rank,
+                                "item": item_view,
+                            })
                         else:
                             if (set(body) - {"item_id", "rendered"} or "item_id" not in body
                                     or not isinstance(body.get("rendered", False), bool)):
