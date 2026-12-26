@@ -2726,11 +2726,12 @@ def _find_missing_daily_rank_dates(
     caller's ``plan_dates``) are considered.  A date is returned when its
     ``sycm.daily_market_rank`` batch is absent/invalid (``partial`` / ``error``)
     or when any enabled watched item is missing or has a retryable failed
-    status.  Dates with no rank batch at all are only included when at least
-    one watched item already has a known category (from local
-    ``sycm.daily_items`` attrs or the ``item_cate:{shop}:{iid}`` cache), which
-    keeps legacy fixtures without category evidence untouched while letting
-    upgraded databases receive their first rank backfill.
+    status.  A persisted ``no_category`` row is also retried once that item
+    now has a known local category.  Dates with no rank batch at all are only
+    included when at least one watched item already has a known category (from
+    local ``sycm.daily_items`` attrs or the ``item_cate:{shop}:{iid}`` cache),
+    which keeps legacy fixtures without category evidence untouched while
+    letting upgraded databases receive their first rank backfill.
     """
     if not db_path.is_file():
         return {}
@@ -2816,7 +2817,9 @@ def _find_missing_daily_rank_dates(
                 rows = rank_row_status.get(day, {})
                 missing = [
                     iid for iid in watched_iids
-                    if iid not in rows or rows[iid] in _DAILY_RANK_RETRY_STATUSES
+                    if iid not in rows
+                    or rows[iid] in _DAILY_RANK_RETRY_STATUSES
+                    or (rows[iid] == "no_category" and iid in known_cate_items)
                 ]
                 if missing:
                     out[day] = missing

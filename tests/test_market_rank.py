@@ -243,10 +243,30 @@ class RankParsingTests(unittest.TestCase):
         self.assertEqual(ctx.exception.category, "timeout")
 
         for payload in (
+            {"code": 0, "data": {"data": {"code": 504}}},
+            {"code": 0, "data": {"data": {"code": "408"}}},
+        ):
+            with self.subTest(payload=payload):
+                with self.assertRaises(market_rank.MarketRankApiError) as ctx:
+                    market_rank.parse_rank_rows(payload)
+                self.assertEqual(ctx.exception.category, "timeout")
+
+        for payload in (
             {"code": 0, "data": {"updateTime": "t"}},
             {"code": 0, "data": {"data": {"recordCount": 0}}},
             {"code": 0},
             {"code": 0, "data": None},
+        ):
+            with self.subTest(payload=payload):
+                with self.assertRaises(market_rank.MarketRankApiError) as ctx:
+                    market_rank.parse_rank_rows(payload)
+                self.assertEqual(ctx.exception.category, "response")
+
+    def test_parse_malformed_rows_raise_response_error(self):
+        for payload in (
+            {"code": 0, "data": [None]},
+            {"code": 0, "data": [{}]},
+            {"code": 0, "data": {"data": [{"itemId": ITEM}, None]}},
         ):
             with self.subTest(payload=payload):
                 with self.assertRaises(market_rank.MarketRankApiError) as ctx:
@@ -452,7 +472,7 @@ class LookupWatchedTests(unittest.TestCase):
         self.assertEqual(entry["update_time"], "2026-12-27 04:11:43")
         self.assertEqual(entry["error"], "")
 
-    def test_shop_keyword_optimization_marks_remaining_unranked(self):
+    def test_shop_probe_miss_falls_through_to_exact_id_search(self):
         calls: list[dict] = []
 
         def fake(path, params):
@@ -462,19 +482,20 @@ class LookupWatchedTests(unittest.TestCase):
                     rank_row(ITEM, 5, is_self=True, shop=SHOP),
                     rank_row("999", 9, is_self=False, shop=SHOP),
                 ], record_count=2)
+            if params["keyWord"] == OTHER:
+                return nested_payload([])
             raise AssertionError(f"unexpected per-item query: {params}")
 
         result = market_rank.lookup_watched_ranks(
             self.db, SHOP, [(ITEM, CATE, "电吹风"), (OTHER, CATE, "电吹风")],
             delay=0, api_caller=fake,
         )
-        self.assertEqual(len(calls), 1)
+        self.assertEqual([call["keyWord"] for call in calls], [SHOP, OTHER])
         self.assertEqual(calls[0]["keyWord"], SHOP)
         self.assertEqual(result[ITEM]["status"], "ranked")
         self.assertEqual(result[ITEM]["rank"], 5)
         self.assertEqual(result[OTHER]["status"], "unranked")
         self.assertIsNone(result[OTHER]["rank"])
-        self.assertEqual(result[OTHER]["update_time"], "2026-12-27 04:11:43")
 
     def test_shop_keyword_zero_records_falls_back_to_items(self):
         calls: list[dict] = []
@@ -503,7 +524,6 @@ class LookupWatchedTests(unittest.TestCase):
         def fake(path, params):
             calls.append(dict(params))
             if params["keyWord"] == SHOP:
-                # More than one page of shop results: cannot prove other items are unranked.
                 return nested_payload([rank_row(ITEM, 5, is_self=True)], record_count=25)
             return flat_payload([])
 
@@ -511,8 +531,9 @@ class LookupWatchedTests(unittest.TestCase):
             self.db, SHOP, [(ITEM, CATE, "电吹风"), (OTHER, CATE, "电吹风")],
             delay=0, api_caller=fake,
         )
-        self.assertEqual([call["keyWord"] for call in calls], [SHOP, ITEM, OTHER])
-        self.assertEqual(result[ITEM]["status"], "unranked")
+        self.assertEqual([call["keyWord"] for call in calls], [SHOP, OTHER])
+        self.assertEqual(result[ITEM]["status"], "ranked")
+        self.assertEqual(result[ITEM]["rank"], 5)
         self.assertEqual(result[OTHER]["status"], "unranked")
 
     def test_shop_probe_without_record_count_falls_back_to_items(self):
@@ -531,19 +552,24 @@ class LookupWatchedTests(unittest.TestCase):
             self.db, SHOP, [(ITEM, CATE, "电吹风"), (OTHER, CATE, "电吹风")],
             delay=0, api_caller=fake,
         )
-        self.assertEqual(calls, [SHOP, ITEM, OTHER])
+        self.assertEqual(calls, [SHOP, OTHER])
         self.assertEqual(result[ITEM]["status"], "ranked")
+        self.assertEqual(result[ITEM]["rank"], 5)
         self.assertEqual(result[OTHER]["status"], "ranked")
 
     def test_nested_envelope_timeout_code_marks_status_timeout(self):
-        result = market_rank.lookup_watched_ranks(
-            self.db, SHOP, [(ITEM, CATE, "电吹风")], delay=0,
-            api_caller=lambda path, params: {
-                "code": 0, "data": {"data": {"code": 504, "message": "timeout"}},
-            },
-        )
-        self.assertEqual(result[ITEM]["status"], "timeout")
-        self.assertEqual(result[ITEM]["error"], market_rank.TIMEOUT_ERROR)
+        for payload in (
+            {"code": 0, "data": {"data": {"code": 504, "message": "timeout"}}},
+            {"code": 0, "data": {"data": {"code": 504}}},
+            {"code": 0, "data": {"data": {"code": "408"}}},
+        ):
+            with self.subTest(payload=payload):
+                result = market_rank.lookup_watched_ranks(
+                    self.db, SHOP, [(ITEM, CATE, "电吹风")], delay=0,
+                    api_caller=lambda path, params, p=payload: p,
+                )
+                self.assertEqual(result[ITEM]["status"], "timeout")
+                self.assertEqual(result[ITEM]["error"], market_rank.TIMEOUT_ERROR)
 
     def test_missing_row_list_container_is_error_not_unranked(self):
         for payload in (
@@ -581,13 +607,30 @@ class LookupWatchedTests(unittest.TestCase):
         def fake(path, params):
             page = int(params["page"])
             pages.append(page)
-            rows = [rank_row(str(9000 + idx), idx + 1) for idx in range(20)]
+            base = 9000 + (page - 1) * 20
+            rows = [rank_row(str(base + idx), idx + 1) for idx in range(20)]
             return nested_payload(rows, record_count=150)
 
         result = market_rank.lookup_watched_ranks(
             self.db, SHOP, [(ITEM, CATE, "电吹风")], delay=0, api_caller=fake,
         )
         self.assertEqual(pages, [1, 2, 3, 4, 5])
+        self.assertEqual(result[ITEM]["status"], "error")
+        self.assertIsNone(result[ITEM]["rank"])
+        self.assertEqual(result[ITEM]["error"], market_rank.INCOMPLETE_SEARCH_ERROR)
+
+    def test_exact_item_search_repeated_page_marks_incomplete(self):
+        pages: list[int] = []
+
+        def fake(path, params):
+            page = int(params["page"])
+            pages.append(page)
+            return nested_payload([rank_row(OTHER, 3)], record_count=2)
+
+        result = market_rank.lookup_watched_ranks(
+            self.db, SHOP, [(ITEM, CATE, "电吹风")], delay=0, api_caller=fake,
+        )
+        self.assertEqual(pages, [1, 2])
         self.assertEqual(result[ITEM]["status"], "error")
         self.assertIsNone(result[ITEM]["rank"])
         self.assertEqual(result[ITEM]["error"], market_rank.INCOMPLETE_SEARCH_ERROR)
@@ -847,7 +890,8 @@ class LookupCompetitorTests(unittest.TestCase):
         def fake(path, params):
             page = int(params["page"])
             pages.append(page)
-            rows = [rank_row(str(9000 + idx), idx + 1) for idx in range(20)]
+            base = 9000 + (page - 1) * 20
+            rows = [rank_row(str(base + idx), idx + 1) for idx in range(20)]
             return nested_payload(rows, record_count=150)
 
         result = market_rank.lookup_competitor_live_rank(
@@ -917,6 +961,10 @@ class SchemaTests(unittest.TestCase):
                         ensure_ascii=False,
                     ),),
                 )
+                conn.execute(
+                    "DELETE FROM schema_migrations WHERE key=?",
+                    (schema.WATCHED_HOURLY_MIGRATION_KEY,),
+                )
                 conn.execute("DELETE FROM dataset_catalog WHERE dataset LIKE 'sycm.%market_rank'")
                 conn.execute(
                     "INSERT INTO competitor_monitors(item_id, url, created_at, updated_at) "
@@ -961,6 +1009,10 @@ class SchemaTests(unittest.TestCase):
                         ensure_ascii=False,
                     ),),
                 )
+                conn.execute(
+                    "DELETE FROM schema_migrations WHERE key=?",
+                    (schema.WATCHED_HOURLY_MIGRATION_KEY,),
+                )
                 conn.execute("PRAGMA user_version=7")
         with write_connection(self.db) as conn:
             ensure_miao_schema(conn)
@@ -995,6 +1047,54 @@ class SchemaTests(unittest.TestCase):
                 "SELECT capabilities_json FROM sync_jobs WHERE job_id='watched_hourly'"
             ).fetchone()[0])
             self.assertEqual(caps, ["sycm.item_overview"])
+
+    def test_additive_custom_watched_hourly_job_is_never_modified(self):
+        additive = [
+            "sycm.item_overview", "sycm.item_flow", "alimama.live_campaigns",
+            "sycm.item_trend",
+        ]
+        with write_connection(self.db) as conn:
+            ensure_miao_schema(conn)
+            with immediate_transaction(conn):
+                conn.execute(
+                    "DELETE FROM schema_migrations WHERE key=?",
+                    (schema.WATCHED_HOURLY_MIGRATION_KEY,),
+                )
+                conn.execute(
+                    "UPDATE sync_jobs SET capabilities_json=? WHERE job_id='watched_hourly'",
+                    (json.dumps(additive, ensure_ascii=False),),
+                )
+        with write_connection(self.db) as conn:
+            ensure_miao_schema(conn)
+            caps = json.loads(conn.execute(
+                "SELECT capabilities_json FROM sync_jobs WHERE job_id='watched_hourly'"
+            ).fetchone()[0])
+            self.assertEqual(caps, additive)
+
+    def test_watched_hourly_is_not_reupgraded_after_one_time_migration(self):
+        legacy_trio = [
+            "sycm.item_overview", "sycm.item_flow", "alimama.live_campaigns",
+        ]
+        with write_connection(self.db) as conn:
+            ensure_miao_schema(conn)
+            marker = conn.execute(
+                "SELECT value_json FROM schema_migrations WHERE key=?",
+                (schema.WATCHED_HOURLY_MIGRATION_KEY,),
+            ).fetchone()
+            self.assertIsNotNone(marker)
+            self.assertEqual(json.loads(marker[0]), "1")
+            with immediate_transaction(conn):
+                conn.execute(
+                    "UPDATE sync_jobs SET capabilities_json=? WHERE job_id='watched_hourly'",
+                    (json.dumps(legacy_trio, ensure_ascii=False),),
+                )
+        with write_connection(self.db) as conn:
+            ensure_miao_schema(conn)
+            ensure_miao_schema(conn)
+            caps = json.loads(conn.execute(
+                "SELECT capabilities_json FROM sync_jobs WHERE job_id='watched_hourly'"
+            ).fetchone()[0])
+            self.assertEqual(caps, legacy_trio)
 
 
 if __name__ == "__main__":

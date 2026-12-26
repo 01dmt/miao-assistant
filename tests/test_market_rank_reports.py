@@ -646,6 +646,61 @@ class MarketRankDailyBackfillTests(_MarketRankBase):
         self.assertEqual(attrs["status"], "ranked")
         self.assertEqual(self.metrics_of("sycm.daily_market_rank", ITEM_A)["cateRankId"], 12.0)
 
+    def test_daily_no_category_row_is_retried_after_local_category_appears(self):
+        self.watch(ITEM_A)
+        with patch.object(collector, "_call_json_cli", side_effect=self.daily_cli(
+            items=self.daily_items((ITEM_A, None)),
+            cate_rows=[],
+            rank_rows=[],
+        )):
+            first = collector.backfill_daily_settled(
+                self.db, shop=SHOP, dates=[DAY], delay=0,
+            )
+        self.assertEqual(first["status"], "ok")
+        self.assertEqual(first["filled_dates"], [DAY])
+        row = self.conn.execute(
+            "SELECT attrs FROM warehouse_row WHERE shop = ? "
+            "AND dataset = 'sycm.daily_market_rank' AND entity_id = ? AND report_date = ?",
+            (SHOP, ITEM_A, DAY),
+        ).fetchone()
+        self.assertEqual(json.loads(row["attrs"])["status"], "no_category")
+
+        # Category becomes available locally after the failed no_category pass.
+        self.save_item_cates({ITEM_A: 5001}, day=DAY)
+        calls: list[list[str]] = []
+        with patch.object(collector, "_call_json_cli", side_effect=self.daily_cli(
+            items=self.daily_items((ITEM_A, 5001)),
+            cate_rows=[{"cateId": "5001", "cateName": "连衣裙"}],
+            rank_rows=[{
+                "itemId": ITEM_A, "cateRankId": 12, "cycleCqc": 3,
+                "isSelfItem": True, "shopTitle": SHOP,
+            }],
+            calls=calls,
+        )):
+            second = collector.backfill_daily_settled(
+                self.db, shop=SHOP, lookback_days=1, delay=0,
+            )
+
+        self.assertEqual(second["status"], "ok")
+        self.assertEqual(second["filled_dates"], [DAY])
+        self.assertFalse(any(argv and argv[0] == "item-list" for argv in calls))
+        self.assertFalse(any(argv and argv[0] == "report-campaign" for argv in calls))
+        self.assertFalse(any(
+            argv and argv[0] == "api" and "/flow/" in argv[1] for argv in calls
+        ))
+        self.assertTrue(any(
+            argv and argv[0] == "api" and argv[1] == market_rank.DAILY_RANK_PATH
+            for argv in calls
+        ))
+        row = self.conn.execute(
+            "SELECT attrs FROM warehouse_row WHERE shop = ? "
+            "AND dataset = 'sycm.daily_market_rank' AND entity_id = ? AND report_date = ?",
+            (SHOP, ITEM_A, DAY),
+        ).fetchone()
+        attrs = json.loads(row["attrs"])
+        self.assertEqual(attrs["status"], "ranked")
+        self.assertEqual(self.metrics_of("sycm.daily_market_rank", ITEM_A)["cateRankId"], 12.0)
+
 
 class MarketRankReportQueryTests(_MarketRankBase):
     def test_hourly_live_board_exposes_market_rank_fields_and_delta(self):
@@ -741,8 +796,21 @@ class MarketRankReportQueryTests(_MarketRankBase):
 
     def test_hourly_board_does_not_fallback_market_rank_by_hour_label(self):
         self.watch(ITEM_A)
-        overview_scope = f"{DAY}T09:01:00+08:00"
-        rank_scope = f"{DAY}T09:03:00+08:00"
+        legacy_scope = f"{DAY}T09:01:00+08:00"
+        overview_scope = f"{DAY}T09:03:00+08:00"
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO live_item_batch VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("shop-id", SHOP, legacy_scope, legacy_scope, DAY, 1, 1),
+            )
+            self.conn.execute(
+                "INSERT INTO live_item VALUES (?, ?, ?, ?, ?)",
+                ("shop-id", legacy_scope, ITEM_A, f"商品-{ITEM_A}", 1),
+            )
+            self.conn.execute(
+                "INSERT INTO live_item_metric VALUES (?, ?, ?, ?, ?, ?)",
+                ("shop-id", legacy_scope, ITEM_A, "payAmt", 100.0, None),
+            )
         self.save_batch(
             "sycm.live_item_overview", overview_scope,
             [(ITEM_A, f"商品-{ITEM_A}", {"observed_at": overview_scope},
@@ -750,18 +818,22 @@ class MarketRankReportQueryTests(_MarketRankBase):
             observed_at=overview_scope,
         )
         self.save_batch(
-            "sycm.live_market_rank", rank_scope,
+            "sycm.live_market_rank", legacy_scope,
             [(ITEM_A, f"商品-{ITEM_A}", {
                 "item_id": ITEM_A, "cate_id": "5001", "cate_name": "连衣裙",
-                "status": "ranked", "updateTime": "2026-12-20 09:03:00",
-                "observed_at": rank_scope, "pay_byr_cnt": "50", "uv": "1000", "error": "",
+                "status": "ranked", "updateTime": "2026-12-20 09:01:00",
+                "observed_at": legacy_scope, "pay_byr_cnt": "50", "uv": "1000", "error": "",
             }, {"cateRankId": 12.0})],
-            observed_at=rank_scope,
+            observed_at=legacy_scope,
         )
 
         data = query.get_hourly_live(self.conn, SHOP, DAY)
         board = {b["item_id"]: b for b in data["link_hourly_board"]}
         rows_a = {row["hour"]: row for row in board[ITEM_A]["rows"]}
+        self.assertEqual(
+            rows_a["09:00"]["source_observations"]["rank"]["logical_slot"],
+            overview_scope,
+        )
         self.assertIsNone(rows_a["09:00"]["market_rank"])
         self.assertEqual(rows_a["09:00"]["market_rank_status"], "missing")
 
@@ -806,6 +878,69 @@ class MarketRankReportQueryTests(_MarketRankBase):
         self.assertIsNone(single[0]["rows"][0]["metrics"]["market_rank_cqc"])
         wide_day = {r["date"]: r for r in wide[0]["rows"]}[DAY]["metrics"]
         self.assertIsNone(wide_day["market_rank_cqc"])
+
+    def test_daily_board_cqc_fallback_never_jumps_across_missing_day(self):
+        self.watch(ITEM_A)
+        day1 = "2026-12-18"
+        day3 = DAY
+        for day, rank in ((day1, 15), (day3, 12)):
+            self.save_item_cates({ITEM_A: 5001}, day=day)
+            self.save_batch(
+                "sycm.daily_market_rank", "rank",
+                [(ITEM_A, f"商品-{ITEM_A}", {
+                    "item_id": ITEM_A, "cate_id": "5001", "cate_name": "连衣裙",
+                    "status": "ranked", "observed_at": f"{day}T09:00:00+08:00",
+                    "pay_byr_cnt": "50", "uv": "1000", "error": "",
+                }, {"cateRankId": float(rank)})],
+                day=day, status="matched_count", expected_count=1,
+            )
+
+        single = query.get_watched_daily(self.conn, SHOP, day3, day3)["link_daily_board"]
+        wide = query.get_watched_daily(self.conn, SHOP, day1, day3)["link_daily_board"]
+        single_metrics = single[0]["rows"][0]["metrics"]
+        wide_day = {r["date"]: r for r in wide[0]["rows"]}[day3]["metrics"]
+        self.assertIsNone(single_metrics["market_rank_cqc"])
+        self.assertIsNone(wide_day["market_rank_cqc"])
+
+    def test_daily_board_cqc_fallback_requires_both_cate_ids(self):
+        self.watch(ITEM_A)
+        for day, rank in ((PREV_DAY, 15), (DAY, 12)):
+            self.save_item_cates({ITEM_A: 5001}, day=day)
+            self.save_batch(
+                "sycm.daily_market_rank", "rank",
+                [(ITEM_A, f"商品-{ITEM_A}", {
+                    "item_id": ITEM_A, "cate_id": "5001", "cate_name": "连衣裙",
+                    "status": "ranked", "observed_at": f"{day}T09:00:00+08:00",
+                    "pay_byr_cnt": "50", "uv": "1000", "error": "",
+                }, {"cateRankId": float(rank)})],
+                day=day, status="matched_count", expected_count=1,
+            )
+
+        def cqc_for(day, prev_cate, curr_cate):
+            for target_day, cate in ((PREV_DAY, prev_cate), (DAY, curr_cate)):
+                attrs = {
+                    "item_id": ITEM_A, "cate_id": cate,
+                    "cate_name": "连衣裙" if cate else "",
+                    "status": "ranked", "observed_at": f"{target_day}T09:00:00+08:00",
+                    "pay_byr_cnt": "50", "uv": "1000", "error": "",
+                }
+                with self.conn:
+                    self.conn.execute(
+                        "UPDATE warehouse_row SET attrs = ? WHERE shop = ? "
+                        "AND dataset = 'sycm.daily_market_rank' AND scope = 'rank' "
+                        "AND report_date = ? AND entity_id = ?",
+                        (json.dumps(attrs, ensure_ascii=False), SHOP, target_day, ITEM_A),
+                    )
+            single = query.get_watched_daily(self.conn, SHOP, day, day)["link_daily_board"]
+            wide = query.get_watched_daily(self.conn, SHOP, PREV_DAY, day)["link_daily_board"]
+            wide_day = {r["date"]: r for r in wide[0]["rows"]}[day]["metrics"]
+            return (
+                single[0]["rows"][0]["metrics"]["market_rank_cqc"],
+                wide_day["market_rank_cqc"],
+            )
+
+        self.assertEqual(cqc_for(DAY, "5001", ""), (None, None))
+        self.assertEqual(cqc_for(DAY, "", "5001"), (None, None))
 
 
 class MarketRankNotifyTests(_MarketRankBase):

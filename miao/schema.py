@@ -212,6 +212,12 @@ CREATE TABLE IF NOT EXISTS miao_settings (
     updated_at TEXT NOT NULL
 ) WITHOUT ROWID;
 
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL CHECK(json_valid(value_json)),
+    updated_at TEXT NOT NULL
+) WITHOUT ROWID;
+
 CREATE TABLE IF NOT EXISTS notification_delivery (
     shop TEXT NOT NULL,
     business_date TEXT NOT NULL,
@@ -350,6 +356,14 @@ CREATE TABLE review_shop_bindings (
 INSERT INTO review_shop_bindings (shop, tenant_id, instance_id)
 SELECT shop, tenant_id, instance_id FROM review_shop_bindings_v2;
 DROP TABLE review_shop_bindings_v2;
+"""
+
+SCHEMA_MIGRATIONS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL CHECK(json_valid(value_json)),
+    updated_at TEXT NOT NULL
+) WITHOUT ROWID;
 """
 
 REVIEW_SENTIMENT_SCHEMA = """
@@ -845,45 +859,75 @@ WATCHED_HOURLY_REQUIRED_CAPS = (
     "sycm.market_rank_live",
 )
 
-# A built-in default watched_hourly job always contains this trio.  Custom jobs
-# (for example a user-configured job that only runs item_overview) must never be
+# Exact legacy capability sets of the built-in watched_hourly job.  Custom jobs
+# (for example a user-configured job with an added capability) must never be
 # rewritten by schema repairs.
-WATCHED_HOURLY_DEFAULT_CAPS = (
-    "sycm.item_overview",
-    "sycm.item_flow",
-    "alimama.live_campaigns",
+WATCHED_HOURLY_LEGACY_DEFAULT_CAP_SETS = (
+    frozenset({"sycm.item_overview", "sycm.item_flow", "alimama.live_campaigns"}),
+    frozenset({
+        "sycm.item_overview", "sycm.item_flow", "alimama.live_campaigns",
+        "alimama.campaign_status", "alimama.promo_units",
+    }),
 )
+WATCHED_HOURLY_MIGRATION_KEY = "schema_upgrade:watched_hourly_market_rank"
 
 MARKET_RANK_DATASETS = ("sycm.live_market_rank", "sycm.daily_market_rank")
 
 
 def _is_default_watched_hourly_caps(caps: Any) -> bool:
-    return isinstance(caps, list) and set(WATCHED_HOURLY_DEFAULT_CAPS).issubset(set(caps))
+    return isinstance(caps, list) and set(caps) in WATCHED_HOURLY_LEGACY_DEFAULT_CAP_SETS
+
+
+def _watched_hourly_migration_done(conn: sqlite3.Connection) -> bool:
+    try:
+        row = conn.execute(
+            "SELECT value_json FROM schema_migrations WHERE key = ?",
+            (WATCHED_HOURLY_MIGRATION_KEY,),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return False
+    if not row or row[0] is None:
+        return False
+    try:
+        return json.loads(row[0]) == "1"
+    except (TypeError, ValueError):
+        return str(row[0]).strip() == '"1"'
+
+
+def _mark_watched_hourly_migration(conn: sqlite3.Connection, now: str) -> None:
+    conn.execute(
+        "INSERT INTO schema_migrations(key, value_json, updated_at) VALUES(?, ?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, "
+        "updated_at=excluded.updated_at",
+        (WATCHED_HOURLY_MIGRATION_KEY, json.dumps("1"), now),
+    )
 
 
 def _upgrade_watched_hourly_job(conn: sqlite3.Connection, now: str) -> None:
-    """Add newly introduced hourly capabilities to an existing watched_hourly job."""
+    """One-time upgrade of the built-in watched_hourly job's capabilities."""
+    if _watched_hourly_migration_done(conn):
+        return
     wh_row = conn.execute(
         "SELECT capabilities_json FROM sync_jobs WHERE job_id = 'watched_hourly'"
     ).fetchone()
-    if not wh_row:
-        return
-    try:
-        cur_caps = json.loads(wh_row[0])
-    except (TypeError, ValueError):
-        cur_caps = []
-    if not _is_default_watched_hourly_caps(cur_caps):
-        return
-    changed = False
-    for req_cap in WATCHED_HOURLY_REQUIRED_CAPS:
-        if req_cap not in cur_caps:
-            cur_caps.append(req_cap)
-            changed = True
-    if changed:
-        conn.execute(
-            "UPDATE sync_jobs SET capabilities_json = ?, updated_at = ? WHERE job_id = 'watched_hourly'",
-            (json.dumps(cur_caps, ensure_ascii=False), now),
-        )
+    if wh_row:
+        try:
+            cur_caps = json.loads(wh_row[0])
+        except (TypeError, ValueError):
+            cur_caps = []
+        if _is_default_watched_hourly_caps(cur_caps):
+            changed = False
+            for req_cap in WATCHED_HOURLY_REQUIRED_CAPS:
+                if req_cap not in cur_caps:
+                    cur_caps.append(req_cap)
+                    changed = True
+            if changed:
+                conn.execute(
+                    "UPDATE sync_jobs SET capabilities_json = ?, updated_at = ? "
+                    "WHERE job_id = 'watched_hourly'",
+                    (json.dumps(cur_caps, ensure_ascii=False), now),
+                )
+    _mark_watched_hourly_migration(conn, now)
 
 
 def _ensure_device_state(conn: sqlite3.Connection) -> None:
@@ -943,6 +987,7 @@ def ensure_miao_schema(conn: sqlite3.Connection) -> None:
         device_missing = "platform" not in _columns(conn, "review_shop_bindings")
         product_context_missing = not _table_exists(conn, "review_product_context")
         asset_missing = not _columns(conn, "review_assets")
+        migrations_table_missing = not _table_exists(conn, "schema_migrations")
         market_catalog_missing = any(
             conn.execute("SELECT 1 FROM dataset_catalog WHERE dataset = ?", (dataset,)).fetchone() is None
             for dataset in MARKET_RANK_DATASETS
@@ -950,8 +995,9 @@ def ensure_miao_schema(conn: sqlite3.Connection) -> None:
         wh_row = conn.execute(
             "SELECT capabilities_json FROM sync_jobs WHERE job_id = 'watched_hourly'"
         ).fetchone()
+        watched_hourly_migration_missing = not _watched_hourly_migration_done(conn)
         watched_hourly_missing = False
-        if wh_row:
+        if wh_row and watched_hourly_migration_missing:
             try:
                 wh_caps = json.loads(wh_row[0])
             except (TypeError, ValueError):
@@ -987,11 +1033,14 @@ def ensure_miao_schema(conn: sqlite3.Connection) -> None:
         )
         if (missing or device_missing or review_missing or exclusions_missing or product_context_missing
                 or competitor_incomplete or asset_missing or market_catalog_missing
-                or watched_hourly_missing
+                or migrations_table_missing
+                or watched_hourly_missing or watched_hourly_migration_missing
                 or not {"group_id","channel"} <= _columns(conn, "supplement_orders")):
             now = datetime.now(CN).isoformat(timespec="seconds")
             with immediate_transaction(conn):
                 _run_schema(conn, SUPPLEMENTS_SCHEMA)
+                if migrations_table_missing:
+                    _run_schema(conn, SCHEMA_MIGRATIONS_SCHEMA)
                 _migrate_supplement_channel(conn)
                 _migrate_supplement_group(conn)
                 _ensure_review_columns(conn)
@@ -1011,7 +1060,7 @@ def ensure_miao_schema(conn: sqlite3.Connection) -> None:
                     conn.executemany(
                         "INSERT OR IGNORE INTO dataset_catalog VALUES(?,?,?,?)", EXTRA_DATASETS
                     )
-                if watched_hourly_missing:
+                if watched_hourly_missing or watched_hourly_migration_missing:
                     _upgrade_watched_hourly_job(conn, now)
         return
     with immediate_transaction(conn):
@@ -1065,6 +1114,7 @@ def ensure_miao_schema(conn: sqlite3.Connection) -> None:
         _ensure_device_state(conn)
         now = datetime.now(CN).isoformat(timespec="seconds")
         conn.executemany("INSERT OR IGNORE INTO dataset_catalog VALUES(?,?,?,?)", EXTRA_DATASETS)
+        _run_schema(conn, SCHEMA_MIGRATIONS_SCHEMA)
         _upgrade_watched_hourly_job(conn, now)
 
 
