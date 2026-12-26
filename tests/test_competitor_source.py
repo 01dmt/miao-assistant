@@ -418,7 +418,8 @@ class ParsingTests(unittest.TestCase):
         self.assertIn("sku_price", result["missing"])
         self.assertIn("sku_sale_price", result["missing"])
         self.assertEqual(set(result), {
-            "title", "main_images_1x1", "main_images_3x4", "main_video_url", "skus", "missing",
+            "title", "main_images_1x1", "main_images_3x4", "main_video_url", "skus",
+            "category_id", "missing",
         })
         blob = json.dumps(result, ensure_ascii=False)
         for secret in ("spm=", "token=", "buyer-uid", "cookie", "raw"):

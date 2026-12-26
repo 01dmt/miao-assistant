@@ -12,11 +12,54 @@ SKU_FIELDS = {
     "price": "sku_price", "sale_price": "sku_sale_price",
 }
 
+# ``competitor_snapshots.market_rank_json`` stores one dict per snapshot:
+# {"status": "ranked" | "unranked" | "timeout" | "not_authorized" |
+#  "no_category" | "unavailable" | "error",
+#  "rank": int | None, "cate_id": str, "cate_name": str, "update_time": str,
+#  "pay_byr_cnt": str, "uv": str, "error": str, "checked_at": str}
+
+
+def _row_field(row, column):
+    keys = getattr(row, "keys", None)
+    if callable(keys):
+        try:
+            if column not in keys():
+                return None
+        except (TypeError, ValueError):
+            pass
+    try:
+        return row[column]
+    except (KeyError, IndexError, TypeError):
+        getter = getattr(row, "get", None)
+        if callable(getter):
+            try:
+                return getter(column)
+            except (TypeError, ValueError):
+                return None
+        return None
+
+
+def _market_rank_value(value) -> dict | None:
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, (bytes, bytearray)):
+        try:
+            value = value.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = json.loads(value)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
 
 def snapshot_values(row) -> dict:
     def read_list(column):
         try:
-            value = json.loads(row[column])
+            value = json.loads(_row_field(row, column))
         except (TypeError, ValueError):
             return []
         return value if isinstance(value, list) else []
@@ -27,6 +70,7 @@ def snapshot_values(row) -> dict:
         "main_video_url": row["main_video_url"],
         "skus": read_list("skus_json"), "missing": read_list("missing_json"),
         "detail_images": read_list("detail_images_json") or None,
+        "market_rank": _market_rank_value(_row_field(row, "market_rank_json")),
     }
 
 
@@ -98,6 +142,24 @@ def _possibly_truncated_portraits(left, right) -> bool:
             and all(_amount(sku.get("sale_price")) is None for sku in new.values()))
 
 
+def _comparable_rank(snapshot) -> tuple[bool, str | None, int | None]:
+    """Return ``(comparable, label, rank)`` for a snapshot's market rank."""
+    if not isinstance(snapshot, dict):
+        return False, None, None
+    market_rank = snapshot.get("market_rank")
+    if not isinstance(market_rank, dict):
+        return False, None, None
+    status = market_rank.get("status")
+    if status == "ranked":
+        rank = market_rank.get("rank")
+        if isinstance(rank, int) and not isinstance(rank, bool) and rank > 0:
+            return True, f"#{rank}", rank
+        return False, None, None
+    if status == "unranked":
+        return True, "-", None
+    return False, None, None
+
+
 def compare_snapshots(previous, current) -> dict:
     events = []
     unavailable = set()
@@ -147,6 +209,23 @@ def compare_snapshots(previous, current) -> dict:
                     events.append({"field": field, "kind": "updated", "sku_id": sku_id,
                                    "sku_name": _text(sku.get("name")),
                                    "before": str(before), "after": str(after)})
+
+    previous_rank = previous.get("market_rank") if isinstance(previous, dict) else None
+    current_rank = current.get("market_rank") if isinstance(current, dict) else None
+    if isinstance(previous_rank, dict) or isinstance(current_rank, dict):
+        prev_ok, prev_label, prev_value = _comparable_rank(previous)
+        curr_ok, curr_label, curr_value = _comparable_rank(current)
+        if not prev_ok or not curr_ok:
+            unavailable.add("market_rank")
+        elif prev_label != curr_label:
+            events.append({
+                "field": "market_rank",
+                "kind": "updated",
+                "before": prev_label,
+                "after": curr_label,
+                "before_rank": prev_value,
+                "after_rank": curr_value,
+            })
 
     comparison["unavailable"] = sorted(unavailable)
     return comparison
