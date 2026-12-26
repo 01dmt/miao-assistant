@@ -373,6 +373,7 @@
     if (!raw || typeof raw !== "object") throw new Error("监控对象格式异常");
     const id = asText(raw.item_id);
     if (!id) throw new Error("监控对象缺少编号");
+    const hasOwn = (key) => Object.prototype.hasOwnProperty.call(raw, key);
     return {
       item_id: id,
       url: asText(raw.url),
@@ -388,6 +389,12 @@
       cate_id: asText(raw.cate_id),
       cate_name: asText(raw.cate_name),
       market_rank: normalizeMarketRank(raw.market_rank),
+      // Whether the backend answered for the current category. An explicit
+      // market_rank: null (category cleared/changed, not yet queried) is a real
+      // answer and must not fall back to a previous snapshot's rank.
+      market_rank_provided: hasOwn("market_rank"),
+      cate_id_provided: hasOwn("cate_id"),
+      cate_name_provided: hasOwn("cate_name"),
       latest: raw.latest && typeof raw.latest === "object" ? normalizeSnapshot(raw.latest) : null,
       last_change: raw.last_change && Array.isArray(raw.last_change.events) ? {
         snapshot_id: asText(raw.last_change.snapshot_id), captured_at: asText(raw.last_change.captured_at),
@@ -463,12 +470,17 @@
   function normalizeLoadedItem(item) {
     const current = findItem(item.item_id);
     if (!current) return item;
+    const hasOwn = (key) => Object.prototype.hasOwnProperty.call(item, key);
+    const provided = (flag, key) => item[flag] === true || (item[flag] === undefined && hasOwn(key));
+    const cateIdProvided = provided("cate_id_provided", "cate_id");
+    const cateNameProvided = provided("cate_name_provided", "cate_name");
+    const rankProvided = provided("market_rank_provided", "market_rank");
     return {
       ...item,
       url: item.url || current.url,
-      cate_id: item.cate_id || current.cate_id || "",
-      cate_name: item.cate_name || current.cate_name || "",
-      market_rank: item.market_rank || current.market_rank || null,
+      cate_id: cateIdProvided ? item.cate_id : (item.cate_id || current.cate_id || ""),
+      cate_name: cateNameProvided ? item.cate_name : (item.cate_name || current.cate_name || ""),
+      market_rank: rankProvided ? item.market_rank : (item.market_rank || current.market_rank || null),
     };
   }
 
@@ -1017,15 +1029,33 @@
   }
 
   function itemMarketRank(item) {
-    if (item?.market_rank && typeof item.market_rank === "object") return item.market_rank;
+    if (!item || typeof item !== "object") return null;
+    if (item.market_rank && typeof item.market_rank === "object") return item.market_rank;
+    // The backend already answered for the current category: an explicit null
+    // (category cleared or edited, not yet queried) must not resurrect the
+    // previous category's rank from the latest snapshot.
+    if (item.market_rank_provided === true) return null;
+    if (item.market_rank_provided === undefined
+      && Object.prototype.hasOwnProperty.call(item, "market_rank")) return null;
     const latest = item?.latest?.market_rank;
-    return latest && typeof latest === "object" ? latest : null;
+    if (!latest || typeof latest !== "object") return null;
+    // Legacy items without a top-level market_rank may fall back only when the
+    // snapshot rank belongs to the monitor's current, non-empty category.
+    const cateId = asText(item.cate_id);
+    if (!cateId) return null;
+    if (asText(latest.cate_id) !== cateId) return null;
+    return latest;
   }
 
   function marketRankPill(item) {
     const mr = itemMarketRank(item);
     const status = asText(mr?.status);
-    if (!mr || !status || status === "missing") return "";
+    if (!mr || !status || status === "missing") {
+      const cateId = asText(item?.cate_id);
+      const title = asText(mr?.error)
+        || (cateId ? "当前类目尚未查询榜单排名" : "尚未识别类目，暂无榜单排名");
+      return `<span class="comp-rank-pill is-unranked" title="${esc(title)}">榜单 -</span>`;
+    }
     if (status === "ranked") {
       const rank = marketRankNumber(mr);
       if (rank === null) {
@@ -1033,7 +1063,9 @@
       }
       const meta = [
         mr.cate_name ? `类目 ${mr.cate_name}` : "",
-        mr.update_time ? `更新 ${mr.update_time}` : "",
+        mr.update_time
+          ? `更新 ${mr.update_time}`
+          : (mr.checked_at ? `检测 ${mr.checked_at}` : ""),
       ].filter(Boolean).join(" · ");
       const title = `生意参谋类目交易总量榜（实时 Top 300）${meta ? ` · ${meta}` : ""}`;
       return `<span class="comp-rank-pill is-ranked" title="${esc(title)}">榜单 #${rank}</span>`;
@@ -1060,7 +1092,10 @@
     const rank = marketRankNumber(mr);
     const cateName = asText(mr?.cate_name) || asText(item.cate_name);
     const cateId = asText(mr?.cate_id) || asText(item.cate_id);
-    const updateTime = asText(mr?.update_time) || asText(mr?.checked_at);
+    const updateRaw = asText(mr?.update_time);
+    const checkedRaw = asText(mr?.checked_at);
+    const updateTime = updateRaw || checkedRaw;
+    const updatePrefix = updateRaw ? "更新" : "检测";
     const payByr = asText(mr?.pay_byr_cnt);
     const uv = asText(mr?.uv);
     const busy = state.busy[id] || {};
@@ -1078,12 +1113,12 @@
       : status === "timeout"
         ? `<span class="badge red comp-rank-timeout">超时</span>`
         : status === "missing"
-          ? `<span class="comp-rank-missing" title="尚未采集市场榜单排名">—</span>`
+          ? `<span class="comp-rank-missing" title="${cateId ? "当前类目尚未查询榜单排名" : "尚未识别类目，填写类目 ID 后可查询榜单排名"}">-</span>`
           : `<span class="comp-rank-unranked" title="${esc(mrError || marketRankReason(status) || "暂未上榜")}">-</span>`;
     const metaParts = [
       cateName ? `<span>类目 ${esc(cateName)}</span>` : "",
       cateId ? `<span>类目 ID <span class="comp-rank-cate-id">${esc(cateId)}</span></span>` : "",
-      updateTime ? `<span>更新 ${esc(formatTime(updateTime) || updateTime)}</span>` : "",
+      updateTime ? `<span>${updatePrefix} ${esc(formatTime(updateTime) || updateTime)}</span>` : "",
       payByr ? `<span>支付买家 ${esc(payByr)}</span>` : "",
       uv ? `<span>访客 ${esc(uv)}</span>` : "",
     ].filter(Boolean);
@@ -1091,7 +1126,7 @@
     return `<section class="comp-panel comp-rank-panel" aria-label="市场榜单排名" data-comp-rank-panel="${esc(id)}">
       <header class="comp-section-head">
         <h3>市场榜单排名</h3>
-        <span class="badge ${tone} comp-rank-status">${esc(marketRankStatusLabel(status))}</span>
+        <span class="badge${tone ? ` ${tone}` : ""} comp-rank-status">${esc(marketRankStatusLabel(status))}</span>
         <button type="button" class="btn comp-rank-refresh" data-comp-refresh-rank="${esc(id)}" data-comp-focus="refresh-rank:${esc(id)}" ${rankBusy ? "disabled" : ""}>${rankBusy ? "刷新中..." : "刷新排名"}</button>
       </header>
       ${errorAlert ? `<div class="comp-alert is-error comp-rank-alert" role="alert"><span>${esc(errorAlert)}</span></div>` : ""}
@@ -2245,9 +2280,34 @@
       state.listLoadedAt = 0;
       state.detailLoadedAt = 0;
       const returned = extractItemResponse(res, item.url);
-      if (!returned) mergeItem({ ...item, cate_id: cateId });
-      else if (!returned.cate_id) mergeItem({ ...returned, cate_id: cateId });
+      const cateChanged = cateId !== asText(item.cate_id);
+      if (!returned) {
+        mergeItem({
+          ...item,
+          cate_id: cateId,
+          cate_id_provided: true,
+          ...(cateChanged ? {
+            cate_name: "",
+            cate_name_provided: true,
+            market_rank: null,
+            market_rank_provided: true,
+          } : {}),
+        });
+      } else if (asText(returned.cate_id) !== cateId) {
+        mergeItem({
+          ...returned,
+          cate_id: cateId,
+          cate_id_provided: true,
+          ...(cateChanged ? {
+            cate_name: "",
+            cate_name_provided: true,
+            market_rank: null,
+            market_rank_provided: true,
+          } : {}),
+        });
+      }
       delete state.cateDrafts[key];
+      delete state.rankErrors[key];
       state.busy[key] = { ...(state.busy[key] || {}), cate: false };
       paint();
       showToast(`类目 ID 已保存：${cateId}`, "success");
@@ -2858,6 +2918,6 @@
     state, setRoot, paint, buildView, buildItemCard, buildDetail, buildSnapshot,
     buildMarketRankPanel, buildCollectionDetails, changeTiles, changeDetails,
     comparisonCard, normalizeItem, normalizeSnapshot, normalizeMarketRank,
-    marketRankPill, refreshMarketRank, saveCateId,
+    marketRankPill, itemMarketRank, mergeItem, refreshMarketRank, saveCateId,
   };
 })();
