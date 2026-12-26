@@ -849,10 +849,9 @@ def _snapshot_rank_matches_category(snapshot_rank: object, monitor_cate_id: obje
         return False
     monitor = (monitor_cate_id.strip() if isinstance(monitor_cate_id, str)
                else str(monitor_cate_id or "").strip())
-    if not monitor:
-        return True
     cate = snapshot_rank.get("cate_id")
-    return isinstance(cate, str) and cate.strip() == monitor
+    snapshot_cate = cate.strip() if isinstance(cate, str) else ""
+    return snapshot_cate == monitor
 
 
 def _item_view(conn: sqlite3.Connection, row: sqlite3.Row, latest: sqlite3.Row | None,

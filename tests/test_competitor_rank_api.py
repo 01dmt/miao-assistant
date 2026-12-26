@@ -845,6 +845,28 @@ class RankApiTests(RankBase):
         # The historical snapshot still belongs to the old category.
         self.assertEqual(item["latest"]["market_rank"]["cate_id"], "50002889")
 
+    def test_clearing_category_does_not_revive_old_snapshot_rank(self):
+        self.save({"url": RAW, "cate_id": "50002889", "cate_name": "旧类目"})
+        self.configure()
+        self.source.result["category_id"] = "50002889"
+        self.rank_fetcher.result = _rank(
+            rank=8, cate_id="50002889", cate_name="旧类目")
+        self.assertEqual(self.fetch()["status"], "ok")
+        status, payload = self.request("POST", "/api/competitors/item", {
+            "url": RAW, "cate_id": "",
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["cate_id"], "")
+        self.assertIsNone(payload["market_rank"])
+        status, listing = self.request("GET", f"/api/competitors?item_id={ITEM}")
+        self.assertEqual(status, 200)
+        item = listing["items"][0]
+        self.assertEqual(item["cate_id"], "")
+        self.assertIsNone(item["market_rank"])
+        # The historical snapshot keeps its rank for history views.
+        self.assertEqual(item["latest"]["market_rank"]["rank"], 8)
+        self.assertEqual(item["latest"]["market_rank"]["cate_id"], "50002889")
+
     def test_post_rank_timeout_with_concurrent_cate_edit_returns_504(self):
         self.save({"url": RAW, "cate_id": "50002889", "cate_name": "旧类目"})
         self.configure()
