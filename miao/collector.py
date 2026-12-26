@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import wraps
 import json
@@ -23,6 +24,7 @@ from .collection_lock import CollectionBusy, INTERRUPTED_RUN, collection_lock, r
 from .db import immediate_transaction, read_connection, write_connection
 from . import auth
 from . import browser as managed_browser, login_recovery
+from . import market_rank
 from ._base_query import _ambiguous_campaign_ids, _campaign_channel, _mapped_campaign_items, _promo_item_map
 from .auth import build_tb_env, build_tb_subprocess_spec, decode_subprocess_output, record_collection_auth
 from .config import ALIMAMA_ROOT, CN, DEFAULT_DB, DEFAULT_EXTENSION_ID, SYCM_ROOT
@@ -71,6 +73,9 @@ FAILURE_LABELS = {
 }
 PLATFORM_LABELS = {"sycm": "生意参谋", "alimama": "万相台"}
 _collection = threading.local()
+# 日结市场排行补全时只读取本地已缓存的类目，避免在历史补全里为无类目商品额外发请求。
+_CATE_API_FALLBACK: ContextVar[bool] = ContextVar("miao_cate_api_fallback", default=True)
+_MARKET_RANK_FAILURE_STATUSES = ("timeout", "error", "unavailable")
 
 
 class CollectionError(RuntimeError):
@@ -624,6 +629,9 @@ def _record_collection_failure(
         raise exc
     if isinstance(exc, CollectionError):
         category, endpoint, detail = exc.category, exc.endpoint, exc.detail
+    elif isinstance(exc, (market_rank.MarketRankTimeoutError, TimeoutError, subprocess.TimeoutExpired)) \
+            or market_rank.is_timeout_error(exc):
+        category, endpoint, detail = "timeout", "", _safe_diagnostic(str(exc) or "采集超时")
     else:
         category = "response" if DATA_ERROR_RE.search(str(exc)) else "unknown"
         endpoint, detail = "", _safe_diagnostic(str(exc))
@@ -710,6 +718,18 @@ CAPABILITIES: dict[str, dict[str, Any]] = {
         "fields": "计划 ID ↔ 单元 ID ↔ 商品 ID 关联关系（支持直通车/人群/全站新开计划自动归属到单条链接）",
         "boundary": "随小时报自动刷新，新开计划当小时即可归属到对应关注商品。",
     },
+    "sycm.market_rank_live": {
+        "id": "sycm.market_rank_live",
+        "name": "市场排行（实时）",
+        "platform": "sycm",
+        "channel": "纯 API 直调",
+        "scope": "per_item",
+        "est_seconds": 2.0,
+        "dataset": "sycm.live_market_rank",
+        "description": "生意参谋「市场 → 市场排行」实时类目交易总量榜 Top 300 中的商品排名（cateRankId）、支付买家数、UV、更新时间",
+        "fields": "商品所属叶子类目实时交易总量榜 Top 300 的排名(cateRankId)、支付买家数(payByrCnt)、访客(uv)、榜单更新时间",
+        "boundary": "市场普惠版实时类目交易总量榜（不限价格·全部店铺·Top 300）；按商品所属叶子类目查询，类目未授权标记 not_authorized，超时明确标记 timeout。",
+    },
 }
 
 
@@ -771,7 +791,7 @@ def _previous_batch_state(dataset: str, previous: tuple) -> tuple[int, bool, boo
         strong = coverage in ("complete", "empty", "legacy")
         rows_valid = row_count > 0 and prev_status in ("matched_count", "returned")
         return row_count, strong or rows_valid, strong and (row_count > 0 or coverage == "empty")
-    if dataset in ("sycm.daily_item_flow", "alimama.promo_units"):
+    if dataset in ("sycm.daily_item_flow", "alimama.promo_units", "sycm.daily_market_rank"):
         strong = prev_status in ("matched_count", "returned", "empty")
         return row_count, strong or row_count > 0, strong and (row_count > 0 or prev_status == "empty")
     return row_count, False, False
@@ -781,6 +801,7 @@ def _should_preserve_batch(dataset: str, status: str, row_count: int, previous: 
     """Never replace already valid rows with an empty or degraded refresh."""
     if previous is None or dataset not in (
         "sycm.daily_items", "alimama.campaigns", "sycm.daily_item_flow", "alimama.promo_units",
+        "sycm.daily_market_rank",
     ):
         return False
     previous_rows, resists_degraded, resists_empty = _previous_batch_state(dataset, previous)
@@ -857,7 +878,8 @@ def _save_wh_batch(
                 metric_records.append((*key, metric, numeric, _num(cycle), None, None))
     check_cancel()
     with _batch_transaction(conn):
-        if (dataset in ("sycm.daily_items", "alimama.campaigns", "sycm.daily_item_flow", "alimama.promo_units")
+        if (dataset in ("sycm.daily_items", "alimama.campaigns", "sycm.daily_item_flow", "alimama.promo_units",
+                        "sycm.daily_market_rank")
                 and (status in ("partial", "missing", "error") or row_count == 0)):
             previous = conn.execute(
                 "SELECT status, row_count, source_count, note FROM warehouse_batch "
@@ -1739,7 +1761,12 @@ def run_sync_job(
         caps = json.loads(jrow["capabilities_json"])
         targets = _resolve_targets(conn, active_shop, jrow["target_mode"], jrow["custom_items"])
         per_item_caps = [c for c in ("sycm.item_overview", "sycm.item_flow", "sycm.item_trend", "sycm.item_sku_live") if c in caps]
-        shop_caps = [c for c in ("alimama.live_campaigns", "alimama.campaign_status", "alimama.promo_units") if c in caps]
+        shop_caps = [
+            c for c in (
+                "alimama.live_campaigns", "alimama.campaign_status", "alimama.promo_units",
+                "sycm.market_rank_live",
+            ) if c in caps
+        ]
         prog["step_total"] = len(per_item_caps) * len(targets) + len(shop_caps)
         if not dry_run:
             _collection.session.run_id = run_id
@@ -1938,6 +1965,79 @@ def run_sync_job(
                                  stamp, sku_rows, targets, sku_failed, note=live_note, unit="SKU")
                 if len(sku_failed) < len(targets):
                     ok_parts.append(f"SKU实时 {len(sku_rows)}行")
+
+            # 4b. sycm.market_rank_live（生意参谋「市场 → 市场排行」实时类目交易总量榜 Top 300）
+            if "sycm.market_rank_live" in caps:
+                if not targets:
+                    emit(done_delta=1)
+                else:
+                    check_cancel()
+                    emit("正在采集：[市场排行实时]")
+                    rank_rows: list[tuple[str, str, dict[str, Any], dict[str, Any]]] = []
+                    rank_failed: list[str] = []
+                    rank_titles = {iid: title for iid, title in targets}
+                    items_with_cates: list[tuple[str, str, str]] = []
+                    rank_results: dict[str, dict[str, Any]] = {}
+                    rank_hard_failure: BaseException | None = None
+                    try:
+                        for iid, _title in targets:
+                            check_cancel()
+                            cate_id, cate_name = _resolve_item_cate(db_path, active_shop, iid)
+                            items_with_cates.append((iid, cate_id, cate_name))
+                        market_api_caller = _market_rank_api_caller(
+                            db_path, default_on_retry=make_retry_cb("[市场排行实时]"),
+                        )
+                        cates_map = None
+                        if any(cate_id for _, cate_id, _ in items_with_cates):
+                            cates_map = market_rank.get_authorized_cates(
+                                db_path, active_shop, api_caller=market_api_caller,
+                            )
+                        rank_results = market_rank.lookup_watched_ranks(
+                            db_path, active_shop, items_with_cates,
+                            mode="live", day=day, delay=max(0.3, delay * 0.5),
+                            api_caller=market_api_caller, cates_map=cates_map,
+                            on_retry=make_retry_cb("[市场排行实时]"), cancel_check=check_cancel,
+                        )
+                    except (TaskCancelled, login_recovery.Paused):
+                        raise
+                    except Exception as exc:
+                        rank_hard_failure = exc
+                        rank_results = {}
+                        resolved = {iid: (cid, cname) for iid, cid, cname in items_with_cates}
+                        for iid, _title in targets:
+                            cid, cname = resolved.get(iid, ("", ""))
+                            rank_results[iid] = _market_rank_failure_result(exc, iid, cid, cname)
+                    rank_observed_at = datetime.now(CN).isoformat(timespec="seconds")
+                    for iid, title in targets:
+                        res = rank_results.get(iid)
+                        if not isinstance(res, dict):
+                            res = _market_rank_failure_result(
+                                RuntimeError("市场排行查询无结果"), iid,
+                            )
+                        status, attrs, metrics = _market_rank_row_payload(
+                            iid, res, rank_observed_at,
+                        )
+                        rank_rows.append((iid, rank_titles.get(iid, title), attrs, metrics))
+                        if status in _MARKET_RANK_FAILURE_STATUSES or rank_hard_failure is not None:
+                            rank_failed.append(iid)
+                            err_parts.append(f"market_rank:{iid}")
+                            _record_collection_failure(
+                                log, failures, "sycm", f"[市场排行实时] {iid}",
+                                market_rank.MarketRankTimeoutError(
+                                    attrs["error"] or market_rank.TIMEOUT_ERROR
+                                ) if status == "timeout" else RuntimeError(
+                                    attrs["error"] or "市场排行查询失败"
+                                ),
+                            )
+                    _save_item_batch(
+                        conn, active_shop, "sycm.live_market_rank", day, live_scope,
+                        rank_observed_at, rank_rows, targets, rank_failed,
+                        note=live_note, unit="商品",
+                    )
+                    if len(rank_failed) < len(targets):
+                        ok_parts.append(f"市场排行 {len(rank_rows)}条")
+                    log(f"[市场排行实时] 完成：{len(rank_rows)} 条，失败 {len(rank_failed)} 条")
+                    emit(done_delta=1)
 
             # 5. alimama.live_campaigns (universalBP: 关键词+人群 + onebpSite: 货品全站推广)
             seen_cids_this_run: set[tuple[str, str]] = set()
@@ -2901,6 +3001,89 @@ def backfill_daily_settled(
                         _record_collection_failure(log, failures, "sycm", f"[日结流量来源] {d} {iid}", exc)
                     interruptible_wait(max(0.4, delay * 0.5))
 
+                # 日结市场排行（生意参谋「市场 → 市场排行」离线类目交易总量日榜）
+                if watched_titles and (dates or not _daily_market_rank_settled(conn, active_shop, d)):
+                    check_cancel()
+                    emit(f"正在补全 {d} 日结市场排行...")
+                    rank_rows: list[tuple[str, str, dict[str, Any], dict[str, Any]]] = []
+                    rank_failed: list[str] = []
+                    watched_iids = list(watched_titles.keys())
+                    items_with_cates: list[tuple[str, str, str]] = []
+                    rank_results: dict[str, dict[str, Any]] = {}
+                    rank_hard_failure: BaseException | None = None
+                    try:
+                        token = _CATE_API_FALLBACK.set(False)
+                        try:
+                            for iid in watched_iids:
+                                check_cancel()
+                                cate_id, cate_name = _resolve_item_cate(db_path, active_shop, iid)
+                                items_with_cates.append((iid, cate_id, cate_name))
+                        finally:
+                            _CATE_API_FALLBACK.reset(token)
+                        market_api_caller = _market_rank_api_caller(
+                            db_path, default_on_retry=make_retry_cb(f"[日结市场排行] {d}"),
+                        )
+                        cates_map = None
+                        if any(cate_id for _, cate_id, _ in items_with_cates):
+                            cates_map = market_rank.get_authorized_cates(
+                                db_path, active_shop, api_caller=market_api_caller,
+                            )
+                        rank_results = market_rank.lookup_watched_ranks(
+                            db_path, active_shop, items_with_cates,
+                            mode="daily", day=d, delay=max(0.3, delay * 0.5),
+                            api_caller=market_api_caller, cates_map=cates_map,
+                            on_retry=make_retry_cb(f"[日结市场排行] {d}"),
+                            cancel_check=check_cancel,
+                        )
+                    except (TaskCancelled, login_recovery.Paused):
+                        raise
+                    except Exception as exc:
+                        rank_hard_failure = exc
+                        rank_results = {}
+                        resolved = {iid: (cid, cname) for iid, cid, cname in items_with_cates}
+                        for iid in watched_iids:
+                            cid, cname = resolved.get(iid, ("", ""))
+                            rank_results[iid] = _market_rank_failure_result(exc, iid, cid, cname)
+                    rank_stamp = datetime.now(CN).isoformat(timespec="seconds")
+                    for iid in watched_iids:
+                        res = rank_results.get(iid)
+                        if not isinstance(res, dict):
+                            res = _market_rank_failure_result(
+                                RuntimeError("市场排行查询无结果"), iid,
+                            )
+                        status, attrs, metrics = _market_rank_row_payload(
+                            iid, res, rank_stamp, daily=True,
+                        )
+                        rank_rows.append((iid, watched_titles.get(iid, iid), attrs, metrics))
+                        if status in _MARKET_RANK_FAILURE_STATUSES or rank_hard_failure is not None:
+                            rank_failed.append(iid)
+                            day_ok = False
+                            err_parts.append(f"market_rank:{d}:{iid}")
+                            _record_collection_failure(
+                                log, failures, "sycm", f"[日结市场排行] {d} {iid}",
+                                market_rank.MarketRankTimeoutError(
+                                    attrs["error"] or market_rank.TIMEOUT_ERROR
+                                ) if status == "timeout" else RuntimeError(
+                                    attrs["error"] or "市场排行查询失败"
+                                ),
+                            )
+                    if not rank_failed:
+                        rank_status = "matched_count" if rank_rows else "empty"
+                    elif len(rank_failed) == len(watched_iids) and not rank_rows:
+                        rank_status = "error"
+                    else:
+                        rank_status = "partial"
+                    written = _save_wh_batch(
+                        conn, active_shop, "sycm.daily_market_rank", d, "rank", rank_stamp, rank_rows,
+                        status=rank_status, expected_count=len(watched_iids),
+                        failed_items=rank_failed,
+                        note="日结市场排行（预期数单位：商品；行数单位：商品）",
+                    )
+                    if written and rank_rows and not rank_failed:
+                        log(f"[日结市场排行] {d} 成功 ({len(rank_rows)} 条)")
+                    elif not written and rank_failed:
+                        log(f"[日结市场排行] {d} 本次失败结果未覆盖已有有效榜单数据")
+
                 if (
                     day_ok and d == report_date and watched_titles
                     and day_sycm_empty is True and day_ad_empty is True
@@ -3702,6 +3885,115 @@ def _parse_title_word_list(payload: dict) -> list[dict[str, Any]]:
     return out
 
 
+def _market_rank_api_caller(db_path: Path, *, default_on_retry=None):
+    """Build a market_rank api_caller that delegates to collector._call_json_cli.
+
+    Reusing the collector transport keeps retry callbacks, task cancellation and
+    collection-session validation identical to every other capability (and lets
+    tests mock ``_call_json_cli`` uniformly).
+    """
+    fallback_db = db_path
+
+    def _caller(path, params, *, db_path=None, referer="", timeout=60, on_retry=None):
+        argv = ["api", str(path), "--referer", str(referer or market_rank.PAGE_REFERER)]
+        for key, value in (params or {}).items():
+            argv.extend(["--param", f"{key}={value}"])
+        kwargs: dict[str, Any] = {
+            "db_path": db_path or fallback_db,
+            "on_retry": on_retry if on_retry is not None else default_on_retry,
+        }
+        if timeout and int(timeout) != market_rank.RANK_TIMEOUT_SECONDS:
+            kwargs["timeout"] = int(timeout)
+        return _call_json_cli("sycm", argv, **kwargs)
+
+    return _caller
+
+
+def _market_rank_failure_result(
+    exc: BaseException,
+    item_id: str,
+    cate_id: str = "",
+    cate_name: str = "",
+) -> dict[str, Any]:
+    """Translate an exception escaping market_rank into a RankResult-like dict."""
+    if market_rank.is_timeout_error(exc):
+        status, error = "timeout", market_rank.TIMEOUT_ERROR
+    else:
+        category = str(getattr(exc, "category", "") or "").lower()
+        if category == "permission":
+            status, error = "not_authorized", market_rank.NOT_AUTHORIZED_ERROR
+        elif category in ("login", "bridge"):
+            status, error = "unavailable", market_rank.UNAVAILABLE_ERROR
+        elif category == "unavailable":
+            status, error = "unavailable", str(exc) or market_rank.GENERIC_ERROR
+        else:
+            status, error = "error", str(exc) or market_rank.GENERIC_ERROR
+    return {
+        "item_id": str(item_id or ""),
+        "status": status,
+        "rank": None,
+        "cycle_cqc": None,
+        "cate_id": str(cate_id or ""),
+        "cate_name": str(cate_name or ""),
+        "update_time": "",
+        "pay_byr_cnt": "",
+        "uv": "",
+        "error": error,
+        "checked_at": "",
+    }
+
+
+def _market_rank_row_payload(
+    item_id: str,
+    result: dict[str, Any],
+    observed_at: str,
+    *,
+    daily: bool = False,
+) -> tuple[str, dict[str, Any], dict[str, Any]]:
+    """Build (status, attrs, metrics) for a market rank warehouse row."""
+    status = str(result.get("status") or "error").strip().lower() or "error"
+    attrs: dict[str, Any] = {
+        "item_id": str(item_id),
+        "cate_id": str(result.get("cate_id") or ""),
+        "cate_name": str(result.get("cate_name") or ""),
+        "status": status,
+    }
+    if not daily:
+        attrs["updateTime"] = str(result.get("update_time") or "")
+    attrs.update({
+        "observed_at": observed_at,
+        "pay_byr_cnt": result.get("pay_byr_cnt", ""),
+        "uv": result.get("uv", ""),
+        "error": str(result.get("error") or ""),
+    })
+    metrics: dict[str, Any] = {}
+    if status == "ranked" and result.get("rank") is not None:
+        try:
+            metrics["cateRankId"] = float(result["rank"])
+        except (TypeError, ValueError):
+            pass
+        if daily:
+            cycle = result.get("cycle_cqc")
+            if cycle is not None:
+                try:
+                    metrics["cateRankCycleCqc"] = float(cycle)
+                except (TypeError, ValueError):
+                    pass
+    return status, attrs, metrics
+
+
+def _daily_market_rank_settled(conn: sqlite3.Connection, shop: str, day: str) -> bool:
+    """Whether `sycm.daily_market_rank` already has a usable batch for this day."""
+    row = conn.execute(
+        "SELECT status FROM warehouse_batch "
+        "WHERE shop = ? AND dataset = 'sycm.daily_market_rank' AND scope = 'rank' AND report_date = ?",
+        (shop, day),
+    ).fetchone()
+    if not row:
+        return False
+    return str(row[0]) in ("matched_count", "returned", "empty")
+
+
 def _resolve_item_cate(
     db_path: Path,
     active_shop: str,
@@ -3730,7 +4022,7 @@ def _resolve_item_cate(
         except (sqlite3.OperationalError, ValueError, TypeError):
             pass
 
-    if not cate_id and iid:
+    if not cate_id and iid and _CATE_API_FALLBACK.get():
         try:
             now_d = datetime.now(CN).date()
             end_d = (now_d - timedelta(days=1)).isoformat()
