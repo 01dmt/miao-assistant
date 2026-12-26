@@ -64,6 +64,8 @@ _MESSAGES = {
     "invalid_interval": f"采集间隔须为 {MIN_INTERVAL_MINUTES} 至 {MAX_INTERVAL_MINUTES} 分钟的整数",
     "invalid_item_id": "无效的商品 ID",
     "invalid_featured_sku": "请选择当前快照中的 SKU",
+    "invalid_cate_id": "无效的类目 ID",
+    "invalid_cate_name": "无效的类目名称",
     "invalid_buyer_instance": "请显式填写有效的浏览器实例编号",
     "buyer_instance_required": "请先设置竞品采集使用的浏览器实例",
     "buyer_identity_required": "请重新保存浏览器实例以完成买家身份核验",
@@ -85,6 +87,9 @@ _MESSAGES = {
     "fetch_failed": "竞品采集失败",
 }
 _SAFE_CODE = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,47}")
+_CATE_ID_RE = re.compile(r"[0-9]{1,20}")
+MAX_CATE_NAME_LENGTH = 200
+NO_CATEGORY_MESSAGE = "暂未识别该商品所属叶子类目，请先抓取商品页或填写类目 ID"
 
 
 class CompetitorError(Exception):
@@ -445,6 +450,78 @@ def _clean_label(value: object) -> str:
     return text
 
 
+def _category_id_text(value: object) -> str | None:
+    """Return a clean ASCII positive category id string, or ``None``."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        text = str(value)
+    elif isinstance(value, str):
+        text = value.strip()
+    else:
+        return None
+    if not _CATE_ID_RE.fullmatch(text) or int(text) <= 0:
+        return None
+    return text
+
+
+def _clean_cate_id_input(value: object) -> str:
+    """Validate an explicit cate_id edit: "" clears, 1..20 ASCII digits sets."""
+    if not isinstance(value, str):
+        raise CompetitorError("invalid_cate_id")
+    text = value.strip()
+    if text == "":
+        return ""
+    if not _CATE_ID_RE.fullmatch(text) or int(text) <= 0:
+        raise CompetitorError("invalid_cate_id")
+    return text
+
+
+def _clean_cate_name_input(value: object) -> str:
+    if not isinstance(value, str):
+        raise CompetitorError("invalid_cate_name")
+    text = value.strip()
+    if len(text) > MAX_CATE_NAME_LENGTH:
+        raise CompetitorError("invalid_cate_name")
+    if any(ch.isprintable() is False for ch in text):
+        raise CompetitorError("invalid_cate_name")
+    return text
+
+
+def _json_dict_value(value: object) -> dict | None:
+    if isinstance(value, dict):
+        return value
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = json.loads(value)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _row_value(row: object, column: str, default=None):
+    """Read a column from a sqlite3.Row or legacy mapping without raising."""
+    keys = getattr(row, "keys", None)
+    if callable(keys):
+        try:
+            if column not in keys():
+                return default
+        except (TypeError, ValueError):
+            pass
+    try:
+        value = row[column]  # type: ignore[index]
+    except (KeyError, IndexError, TypeError):
+        getter = getattr(row, "get", None)
+        if callable(getter):
+            try:
+                return getter(column, default)
+            except (TypeError, ValueError):
+                return default
+        return default
+    return default if value is None else value
+
+
 def _is_subaccount_nick(value: object) -> bool:
     return isinstance(value, str) and (":" in value or "：" in value)
 
@@ -592,6 +669,7 @@ def _normalize_snapshot(payload: Mapping) -> dict:
         for image in detail_images
     )):
         detail_images = None
+    market_rank = payload.get("market_rank")
     return {
         "title": title if isinstance(title, str) else "",
         "main_images_1x1": _normalize_media_list(payload.get("main_images_1x1")),
@@ -600,7 +678,92 @@ def _normalize_snapshot(payload: Mapping) -> dict:
         "skus": _normalize_skus(payload.get("skus")),
         "missing": _normalize_missing(payload.get("missing")),
         "detail_images": detail_images,
+        "category_id": _category_id_text(payload.get("category_id")),
+        "market_rank": dict(market_rank) if isinstance(market_rank, Mapping) else None,
     }
+
+
+def _rank_result(
+    item_id: object,
+    cate_id: object = "",
+    cate_name: object = "",
+    *,
+    status: str = "unranked",
+    rank: int | None = None,
+    cycle_cqc: int | None = None,
+    update_time: str = "",
+    pay_byr_cnt: str = "",
+    uv: str = "",
+    error: str = "",
+    checked_at: str = "",
+) -> dict:
+    """Build the fixed market-rank payload stored in latest_rank_json."""
+    return {
+        "item_id": item_id if isinstance(item_id, str) else str(item_id or ""),
+        "status": status,
+        "rank": rank,
+        "cycle_cqc": cycle_cqc,
+        "cate_id": cate_id if isinstance(cate_id, str) else str(cate_id or ""),
+        "cate_name": cate_name if isinstance(cate_name, str) else str(cate_name or ""),
+        "update_time": update_time if isinstance(update_time, str) else str(update_time or ""),
+        "pay_byr_cnt": pay_byr_cnt if isinstance(pay_byr_cnt, str) else str(pay_byr_cnt or ""),
+        "uv": uv if isinstance(uv, str) else str(uv or ""),
+        "error": error if isinstance(error, str) else str(error or ""),
+        "checked_at": checked_at if isinstance(checked_at, str) and checked_at else stamp(),
+    }
+
+
+def _rank_timeout_text() -> str:
+    try:
+        from . import market_rank
+        return market_rank.TIMEOUT_ERROR
+    except Exception:
+        return "生意参谋榜单排名查询超时"
+
+
+def _is_rank_timeout(exc: BaseException) -> bool:
+    if isinstance(exc, TimeoutError):
+        return True
+    try:
+        from . import market_rank
+        return market_rank.is_timeout_error(exc)
+    except Exception:
+        return False
+
+
+def _default_market_rank_fetcher(
+    db_path: Path | str,
+    item_id: str,
+    cate_id: str,
+    *,
+    cate_name: str = "",
+) -> dict:
+    """Default live SYCM rank lookup for a single competitor item."""
+    from . import market_rank
+
+    shop = "默认店铺"
+    try:
+        from . import auth
+        configured = auth.get_auth_config(db_path).get("shop")
+        if isinstance(configured, str) and configured.strip():
+            shop = configured.strip()
+    except Exception:
+        LOG.debug("读取店铺名称失败，使用默认类目缓存键", exc_info=True)
+    cates = None
+    if cate_id:
+        try:
+            cates = market_rank.get_authorized_cates(db_path, shop)
+        except TaskCancelled:
+            raise
+        except Exception as exc:
+            if market_rank.is_timeout_error(exc):
+                return _rank_result(
+                    item_id, cate_id, cate_name, status="timeout",
+                    error=market_rank.TIMEOUT_ERROR)
+            LOG.warning("读取生意参谋授权类目失败：%s", exc.__class__.__name__)
+            cates = None
+    return market_rank.lookup_competitor_live_rank(
+        db_path, item_id, cate_id, cate_name=cate_name, cates_map=cates)
 
 
 def competitor_scheduler_enabled(env: Mapping[str, str] | None = None, *, platform: str | None = None) -> bool:
@@ -681,10 +844,17 @@ def _item_view(conn: sqlite3.Connection, row: sqlite3.Row, latest: sqlite3.Row |
             "AND buyer_fingerprint=? ORDER BY snapshot_id DESC LIMIT 1",
             (row["item_id"], state["buyer_fingerprint"])).fetchone()
         last_success = retained["captured_at"] if retained else None
+    latest_view = _snapshot_view(latest) if latest is not None else None
+    market_rank = _json_dict_value(_row_value(row, "latest_rank_json"))
+    if market_rank is None and latest_view is not None:
+        market_rank = latest_view.get("market_rank")
     return {
         "item_id": row["item_id"],
         "url": row["url"],
         "label": row["label"] or "",
+        "cate_id": _row_value(row, "cate_id", "") or "",
+        "cate_name": _row_value(row, "cate_name", "") or "",
+        "market_rank": market_rank,
         "featured_sku_id": row["featured_sku_id"],
         "enabled": bool(row["enabled"]),
         "interval_minutes": int(row["interval_minutes"]),
@@ -694,7 +864,7 @@ def _item_view(conn: sqlite3.Connection, row: sqlite3.Row, latest: sqlite3.Row |
         "last_error": _state_value(state, "last_error"),
         **({"risk_stage": state["risk_stage"]} if state is not None
            and state["last_error"] == "risk" and state["risk_stage"] in _RISK_STAGES else {}),
-        "latest": _snapshot_view(latest) if latest is not None else None,
+        "latest": latest_view,
         "last_change": ({"snapshot_id": last_change["snapshot_id"], "captured_at": last_change["captured_at"],
                          "events": json.loads(last_change["changes_json"])["events"]}
                         if last_change is not None else None),
@@ -858,10 +1028,12 @@ class CompetitorService:
 
     def __init__(self, db_path: Path | str, *, source=None,
                  clock: Callable[[], datetime] | None = None,
-                 scheduler_enabled: bool | None = None):
+                 scheduler_enabled: bool | None = None,
+                 market_rank_fetcher: Callable[..., dict] | None = None):
         self.db_path = Path(db_path).expanduser().resolve()
         self.source = source
         self.clock = clock
+        self.market_rank_fetcher = market_rank_fetcher
         self._scheduler_enabled_override = scheduler_enabled
         self._inflight: dict[str, object] = {}
         self._inflight_lock = threading.Lock()
@@ -883,6 +1055,86 @@ class CompetitorService:
         if self.source is not None:
             return self.source
         return _load_competitor_source()
+
+    def _rank_fetcher(self):
+        """Return the SYCM rank fetcher, or ``None`` when it must stay offline.
+
+        Mirrors ``reviews.ReviewService._taobao_scanner``: an injected
+        ``market_rank_fetcher`` always wins; otherwise the live SYCM lookup is
+        only used with the real source (``source is None``), so offline tests
+        that inject a fake ``source`` never shell out to a live browser.
+        """
+        if self.market_rank_fetcher is not None:
+            return self.market_rank_fetcher
+        if self.source is None:
+            return _default_market_rank_fetcher
+        return None
+
+    def _call_rank_fetcher(self, fetcher, item_id: str, cate_id: str,
+                           cate_name: str) -> object:
+        try:
+            params = inspect.signature(fetcher).parameters
+        except (TypeError, ValueError):
+            return fetcher(self.db_path, item_id, cate_id, cate_name=cate_name)
+        accepts_name = "cate_name" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if accepts_name:
+            return fetcher(self.db_path, item_id, cate_id, cate_name=cate_name)
+        return fetcher(self.db_path, item_id, cate_id)
+
+    def _lookup_rank(self, fetcher, item_id: str, cate_id: str,
+                     cate_name: str) -> dict:
+        """Run the rank lookup and always return a normalized rank dict."""
+        try:
+            result = self._call_rank_fetcher(fetcher, item_id, cate_id, cate_name)
+        except TaskCancelled:
+            raise
+        except Exception as exc:
+            if _is_rank_timeout(exc):
+                LOG.warning("竞品 %s 生意参谋榜单排名查询超时", item_id)
+                return _rank_result(
+                    item_id, cate_id, cate_name, status="timeout",
+                    error=_rank_timeout_text())
+            LOG.warning("竞品 %s 生意参谋榜单排名查询失败：%s", item_id, exc.__class__.__name__)
+            return _rank_result(
+                item_id, cate_id, cate_name, status="error",
+                error="生意参谋榜单排名查询失败")
+        if not isinstance(result, Mapping):
+            return _rank_result(
+                item_id, cate_id, cate_name, status="error",
+                error="生意参谋榜单排名查询失败")
+        normalized = dict(result)
+        normalized.setdefault("item_id", item_id)
+        normalized.setdefault("status", "error")
+        normalized.setdefault("rank", None)
+        normalized.setdefault("cate_id", cate_id)
+        normalized.setdefault("cate_name", cate_name)
+        normalized.setdefault("error", "")
+        normalized.setdefault("checked_at", stamp())
+        if normalized.get("status") == "timeout":
+            normalized["rank"] = None
+            if not normalized.get("error"):
+                normalized["error"] = _rank_timeout_text()
+        return normalized
+
+    def _resolve_rank_category(self, item_id: str, snapshot: Mapping) -> tuple[str, str]:
+        """Prefer the freshly captured category, else the stored monitor category."""
+        snapshot_cate_id = snapshot.get("category_id") or ""
+        stored_cate_id = ""
+        stored_cate_name = ""
+        with read_connection(self.db_path, row_factory=sqlite3.Row) as conn:
+            conn.execute("BEGIN")
+            row = conn.execute(
+                "SELECT cate_id, cate_name FROM competitor_monitors WHERE item_id=?",
+                (item_id,),
+            ).fetchone()
+        if row is not None:
+            stored_cate_id = row["cate_id"] or ""
+            stored_cate_name = row["cate_name"] or ""
+        if snapshot_cate_id:
+            cate_name = stored_cate_name if stored_cate_id == snapshot_cate_id else ""
+            return snapshot_cate_id, cate_name
+        return stored_cate_id, stored_cate_name
 
     def _normalize_url(self, raw: object) -> tuple[str, str]:
         if not (isinstance(raw, str) and 0 < len(raw) <= MAX_URL_LENGTH and raw.strip() == raw
@@ -1202,7 +1454,8 @@ class CompetitorService:
     def save_item(self, body: object) -> dict:
         if not isinstance(body, dict):
             raise CompetitorError("invalid_request")
-        allowed = {"url", "label", "enabled", "interval_minutes", "featured_sku_id"}
+        allowed = {"url", "label", "enabled", "interval_minutes", "featured_sku_id",
+                   "cate_id", "cate_name"}
         if not set(body) <= allowed:
             raise CompetitorError("invalid_request")
         if "url" not in body:
@@ -1219,6 +1472,10 @@ class CompetitorService:
         featured = body.get("featured_sku_id", "")
         if not isinstance(featured, str) or len(featured) > MAX_ITEM_ID_LENGTH:
             raise CompetitorError("invalid_featured_sku")
+        cate_id_given = "cate_id" in body
+        cate_id = _clean_cate_id_input(body["cate_id"]) if cate_id_given else None
+        cate_name_given = "cate_name" in body
+        cate_name = _clean_cate_name_input(body["cate_name"]) if cate_name_given else None
         now = self.current_time()
         now_text = stamp(now)
         with write_connection(self.db_path, row_factory=sqlite3.Row) as conn, immediate_transaction(conn):
@@ -1235,17 +1492,19 @@ class CompetitorService:
                 new_enabled = bool(enabled) if enabled_given else False
                 new_interval = interval if interval_given else DEFAULT_INTERVAL_MINUTES
                 new_label = label if label_given else ""
+                new_cate_id = cate_id if cate_id_given else ""
+                new_cate_name = cate_name if cate_name_given else ""
                 enabled_at = now_text if new_enabled else None
                 next_run = _next_run(now, new_interval) if new_enabled else None
                 conn.execute(
                     """
                     INSERT INTO competitor_monitors(
                         item_id, url, label, enabled, interval_minutes, config_generation,
-                        enabled_at, created_at, updated_at, next_run_at
-                    ) VALUES(?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
+                        enabled_at, created_at, updated_at, next_run_at, cate_id, cate_name
+                    ) VALUES(?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)
                     """,
                     (item_id, canonical_url, new_label, int(new_enabled), new_interval,
-                     enabled_at, now_text, now_text, next_run),
+                     enabled_at, now_text, now_text, next_run, new_cate_id, new_cate_name),
                 )
                 conn.execute(
                     "INSERT OR REPLACE INTO competitor_states("
@@ -1257,9 +1516,18 @@ class CompetitorService:
                 old_interval = int(row["interval_minutes"])
                 old_label = row["label"] or ""
                 old_url = row["url"]
+                old_cate_id = _row_value(row, "cate_id", "") or ""
+                old_cate_name = _row_value(row, "cate_name", "") or ""
                 new_enabled = enabled if enabled_given else old_enabled
                 new_interval = interval if interval_given else old_interval
                 new_label = label if label_given else old_label
+                new_cate_id = cate_id if cate_id_given else old_cate_id
+                if cate_name_given:
+                    new_cate_name = cate_name
+                elif cate_id_given and new_cate_id != old_cate_id:
+                    new_cate_name = ""
+                else:
+                    new_cate_name = old_cate_name
                 changed = (new_enabled != old_enabled or new_interval != old_interval
                            or new_label != old_label or canonical_url != old_url)
                 generation = int(row["config_generation"]) + (1 if changed else 0)
@@ -1280,11 +1548,11 @@ class CompetitorService:
                     """
                     UPDATE competitor_monitors SET
                         url=?, label=?, enabled=?, interval_minutes=?, config_generation=?,
-                        enabled_at=?, updated_at=?, next_run_at=?
+                        enabled_at=?, updated_at=?, next_run_at=?, cate_id=?, cate_name=?
                     WHERE item_id=?
                     """,
                     (canonical_url, new_label, int(new_enabled), new_interval, generation,
-                     enabled_at, now_text, next_run, item_id),
+                     enabled_at, now_text, next_run, new_cate_id, new_cate_name, item_id),
                 )
                 state = _read_state(conn, item_id, fingerprint)
                 state_next_run = (
@@ -1957,13 +2225,19 @@ class CompetitorService:
             else:
                 add_description_changes(changes, snapshot_values(baseline) if baseline else None,
                                         snapshot["detail_images"])
+            market_rank = snapshot.get("market_rank")
+            market_rank_json = (
+                json.dumps(dict(market_rank), ensure_ascii=False)
+                if isinstance(market_rank, Mapping) else None
+            )
             conn.execute(
                 """
                 INSERT INTO competitor_snapshots(
                     item_id, captured_at, config_generation, buyer_fingerprint, title,
                     main_images_1x1_json, main_images_3x4_json, main_video_url,
-                    skus_json, missing_json, changes_json, detail_images_json
-                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    skus_json, missing_json, changes_json, detail_images_json,
+                    market_rank_json
+                ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     token["item_id"], captured_at, int(token["config_generation"]),
@@ -1976,9 +2250,43 @@ class CompetitorService:
                     json.dumps(snapshot["missing"], ensure_ascii=False),
                     json.dumps(changes, ensure_ascii=False),
                     json.dumps(snapshot["detail_images"], ensure_ascii=False) if snapshot["detail_images"] else None,
+                    market_rank_json,
                 ),
             )
             self._prune(conn, token["item_id"], fingerprint)
+            category_id = snapshot.get("category_id")
+            old_cate_id = _row_value(row, "cate_id", "") or ""
+            rank_cate_name = ""
+            if isinstance(market_rank, Mapping):
+                raw_name = market_rank.get("cate_name")
+                if isinstance(raw_name, str) and raw_name.strip():
+                    rank_cate_name = raw_name.strip()
+            if category_id:
+                if rank_cate_name:
+                    conn.execute(
+                        "UPDATE competitor_monitors SET cate_id=?, cate_name=? WHERE item_id=?",
+                        (category_id, rank_cate_name, token["item_id"]),
+                    )
+                elif category_id != old_cate_id:
+                    conn.execute(
+                        "UPDATE competitor_monitors SET cate_id=?, cate_name='' WHERE item_id=?",
+                        (category_id, token["item_id"]),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE competitor_monitors SET cate_id=? WHERE item_id=?",
+                        (category_id, token["item_id"]),
+                    )
+            elif rank_cate_name:
+                conn.execute(
+                    "UPDATE competitor_monitors SET cate_name=? WHERE item_id=?",
+                    (rank_cate_name, token["item_id"]),
+                )
+            if market_rank_json is not None:
+                conn.execute(
+                    "UPDATE competitor_monitors SET latest_rank_json=? WHERE item_id=?",
+                    (market_rank_json, token["item_id"]),
+                )
             next_run = (_next_run(now, int(row["interval_minutes"]))
                         if row["enabled"] else None)
             conn.execute(
@@ -2082,8 +2390,112 @@ class CompetitorService:
         if not isinstance(payload, Mapping):
             return self._commit_failure(token, "fetch_failed", trigger, self.current_time())
         snapshot = _normalize_snapshot(payload)
-        return self._commit_success(token, snapshot, trigger, self.current_time(),
-                                    cancel_check=cancel_check)
+        # The buyer capture is already complete and _buyer_browser_guard has
+        # been released above, so the shop SYCM rank lookup never holds the
+        # buyer browser lease.
+        market_rank = None
+        rank_fetcher = self._rank_fetcher()
+        if rank_fetcher is not None:
+            cate_id, cate_name = self._resolve_rank_category(token["item_id"], snapshot)
+            market_rank = self._lookup_rank(
+                rank_fetcher, token["item_id"], cate_id, cate_name)
+            snapshot["market_rank"] = market_rank
+        result = self._commit_success(token, snapshot, trigger, self.current_time(),
+                                      cancel_check=cancel_check)
+        if isinstance(market_rank, Mapping):
+            result = {
+                **result,
+                "market_rank": market_rank,
+                "market_rank_status": market_rank.get("status"),
+            }
+            if market_rank.get("status") == "timeout":
+                error = market_rank.get("error") or _rank_timeout_text()
+                LOG.warning(
+                    "竞品 %s 生意参谋榜单排名查询超时，已保留本次商品快照：%s",
+                    token["item_id"], error,
+                )
+                result["rank_error"] = error
+        return result
+
+    def _persist_rank_result(self, item_id: str, result: Mapping) -> None:
+        """Persist a manual rank refresh without touching changes_json."""
+        rank_json = json.dumps(dict(result), ensure_ascii=False)
+        raw_name = result.get("cate_name")
+        cate_name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else ""
+        status = result.get("status")
+        with self._snapshot_lock, write_connection(
+                self.db_path, row_factory=sqlite3.Row) as conn, immediate_transaction(conn):
+            if cate_name:
+                conn.execute(
+                    "UPDATE competitor_monitors SET latest_rank_json=?, cate_name=? "
+                    "WHERE item_id=?",
+                    (rank_json, cate_name, item_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE competitor_monitors SET latest_rank_json=? WHERE item_id=?",
+                    (rank_json, item_id),
+                )
+            if status not in {"ranked", "unranked"}:
+                return
+            latest = conn.execute(
+                "SELECT snapshot_id, market_rank_json FROM competitor_snapshots "
+                "WHERE item_id=? ORDER BY snapshot_id DESC LIMIT 1",
+                (item_id,),
+            ).fetchone()
+            if latest is None:
+                return
+            existing_raw = latest["market_rank_json"]
+            existing = _json_dict_value(existing_raw)
+            replaceable = (
+                existing_raw is None
+                or (isinstance(existing_raw, str) and not existing_raw.strip())
+                or existing is None
+                or existing.get("status") == "timeout"
+            )
+            if not replaceable:
+                return
+            conn.execute(
+                "UPDATE competitor_snapshots SET market_rank_json=? WHERE snapshot_id=?",
+                (rank_json, latest["snapshot_id"]),
+            )
+
+    def refresh_market_rank(self, item_id: object) -> dict:
+        """Manually refresh one competitor item's SYCM live market rank."""
+        item_id = _clean_item_id(item_id, code="invalid_item_id")
+        with read_connection(self.db_path, row_factory=sqlite3.Row) as conn:
+            conn.execute("BEGIN")
+            row = conn.execute(
+                "SELECT cate_id, cate_name FROM competitor_monitors WHERE item_id=?",
+                (item_id,),
+            ).fetchone()
+        if row is None:
+            raise CompetitorError("not_found", status=404)
+        cate_id = row["cate_id"] or ""
+        cate_name = row["cate_name"] or ""
+        if not cate_id:
+            result = _rank_result(
+                item_id, "", cate_name, status="no_category",
+                error=NO_CATEGORY_MESSAGE,
+            )
+            self._persist_rank_result(item_id, result)
+            return {"ok": True, "item_id": item_id, "market_rank": result}
+        fetcher = self._rank_fetcher()
+        if fetcher is None:
+            result = _rank_result(
+                item_id, cate_id, cate_name, status="unavailable",
+                error="店铺生意参谋未登录或取数桥未连接",
+            )
+            self._persist_rank_result(item_id, result)
+            return {"ok": True, "item_id": item_id, "market_rank": result}
+        result = self._lookup_rank(fetcher, item_id, cate_id, cate_name)
+        self._persist_rank_result(item_id, result)
+        if result.get("status") == "timeout":
+            error = result.get("error") or _rank_timeout_text()
+            exc = CompetitorError("rank_timeout", error, status=504)
+            exc.market_rank = result  # type: ignore[attr-defined]
+            raise exc
+        return {"ok": True, "item_id": item_id, "market_rank": result}
 
     # --- in-flight / scheduling ------------------------------------------
     def _clear_inflight(self, item_id: str, task_id: str | None = None) -> None:
@@ -2319,6 +2731,11 @@ def list_competitors(db_path: Path | str, args: Mapping | None = None, *,
 def save_item(db_path: Path | str, body: object, *,
               service: CompetitorService | None = None) -> dict:
     return (service or _default_service(db_path)).save_item(body)
+
+
+def refresh_market_rank(db_path: Path | str, item_id: object, *,
+                        service: CompetitorService | None = None) -> dict:
+    return (service or _default_service(db_path)).refresh_market_rank(item_id)
 
 
 def save_config(db_path: Path | str, body: object, *,
