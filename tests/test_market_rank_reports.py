@@ -942,6 +942,30 @@ class MarketRankReportQueryTests(_MarketRankBase):
         self.assertEqual(cqc_for(DAY, "5001", ""), (None, None))
         self.assertEqual(cqc_for(DAY, "", "5001"), (None, None))
 
+    def test_daily_board_internal_calendar_predecessor_rank_is_visible(self):
+        self.watch(ITEM_A)
+        day1 = "2026-12-18"
+        for day in (day1, DAY):
+            self.save_item_cates({ITEM_A: 5001}, day=day)
+        for day, rank in ((PREV_DAY, 15), (DAY, 12)):
+            self.save_batch(
+                "sycm.daily_market_rank", "rank",
+                [(ITEM_A, f"商品-{ITEM_A}", {
+                    "item_id": ITEM_A, "cate_id": "5001", "cate_name": "连衣裙",
+                    "status": "ranked", "observed_at": f"{day}T09:00:00+08:00",
+                    "pay_byr_cnt": "50", "uv": "1000", "error": "",
+                }, {"cateRankId": float(rank)})],
+                day=day, status="matched_count", expected_count=1,
+            )
+
+        single = query.get_watched_daily(self.conn, SHOP, DAY, DAY)["link_daily_board"]
+        wide = query.get_watched_daily(self.conn, SHOP, day1, DAY)["link_daily_board"]
+        single_metrics = single[0]["rows"][0]["metrics"]
+        wide_rows = {r["date"]: r["metrics"] for r in wide[0]["rows"]}
+        self.assertEqual(single_metrics["market_rank_cqc"], 3)
+        self.assertEqual(wide_rows[DAY]["market_rank_cqc"], 3)
+        self.assertEqual(sorted(wide_rows), [day1, DAY])
+
 
 class MarketRankNotifyTests(_MarketRankBase):
     def test_frank_variants(self):

@@ -944,7 +944,9 @@ def _search_item_with_pagination(
 
     Returns ``(row, update_time, incomplete)``. ``incomplete`` is True when the
     declared ``recordCount`` exceeds what was actually fetched within the page
-    cap, meaning "not found" cannot prove the item is unranked.
+    cap, or when a flat-list response without ``recordCount`` keeps returning
+    full pages up to the cap, meaning "not found" cannot prove the item is
+    unranked.
     """
     rows, record_count, update_time = fetch_page(1)
     row = _find_rank_row(rows, item_id)
@@ -957,11 +959,12 @@ def _search_item_with_pagination(
     }
     total_rows = len(seen_ids)
     page = 1
-    while (
-        record_count is not None
-        and total_rows < record_count
-        and page < RANK_MAX_PAGES
-    ):
+    while page < RANK_MAX_PAGES:
+        if record_count is not None:
+            if total_rows >= record_count:
+                break
+        elif len(rows) < RANK_PAGE_SIZE:
+            break
         page += 1
         page_rows, page_count, page_update = fetch_page(page)
         if page_count is not None:
@@ -971,6 +974,7 @@ def _search_item_with_pagination(
         if row is not None:
             return row, update_time, False
         if not page_rows:
+            rows = page_rows
             break
         page_ids = {
             str(r.get("item_id") or "")
@@ -984,7 +988,11 @@ def _search_item_with_pagination(
             return None, update_time, True
         seen_ids.update(new_ids)
         total_rows = len(seen_ids)
-    incomplete = record_count is not None and total_rows < record_count
+        rows = page_rows
+    if record_count is not None:
+        incomplete = total_rows < record_count
+    else:
+        incomplete = len(rows) >= RANK_PAGE_SIZE
     return None, update_time, incomplete
 
 

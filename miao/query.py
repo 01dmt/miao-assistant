@@ -1160,29 +1160,19 @@ def get_watched_daily(
     # 2. Load settled daily dates from sycm.daily_items + alimama.campaigns
     if settled_dates:
         placeholders = ",".join("?" for _ in settled_dates)
-        # The earliest selected date may need its immediately preceding calendar
-        # day's rank to compute fallback CQC.  Load only that single day (when a
-        # rank batch exists) for the fallback calculation, never as a board row.
-        rank_dates = list(settled_dates)
-        try:
-            calendar_prev = (
-                date.fromisoformat(settled_dates[0]) - timedelta(days=1)
-            ).isoformat()
-        except ValueError:
-            calendar_prev = ""
-        if calendar_prev:
+        # Every settled date may need its immediately preceding calendar day's
+        # rank to compute fallback CQC, even when that predecessor has no
+        # settled daily metrics of its own.  Load these dates only for the
+        # fallback calculation; visible board rows stay strictly settled_dates.
+        rank_query_dates = set(settled_dates)
+        for day in settled_dates:
             try:
-                prev_row = conn.execute(
-                    "SELECT 1 FROM warehouse_batch "
-                    "WHERE shop = ? AND dataset = 'sycm.daily_market_rank' AND scope = 'rank' "
-                    "AND report_date = ? "
-                    "AND status IN ('matched_count', 'returned', 'empty', 'partial', 'error')",
-                    (active_shop, calendar_prev),
-                ).fetchone()
-                if prev_row is not None:
-                    rank_dates.insert(0, calendar_prev)
-            except sqlite3.OperationalError:
-                pass
+                rank_query_dates.add(
+                    (date.fromisoformat(day) - timedelta(days=1)).isoformat()
+                )
+            except ValueError:
+                continue
+        rank_dates = sorted(rank_query_dates)
         rank_placeholders = ",".join("?" for _ in rank_dates)
         # 2a. sycm.daily_items
         item_metrics_by_day: dict[tuple[str, str], dict[str, float]] = {}
