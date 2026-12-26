@@ -635,6 +635,44 @@ class LookupWatchedTests(unittest.TestCase):
         self.assertIsNone(result[ITEM]["rank"])
         self.assertEqual(result[ITEM]["error"], market_rank.INCOMPLETE_SEARCH_ERROR)
 
+    def test_flat_list_full_first_page_continues_to_find_item(self):
+        pages: list[int] = []
+        page_size = market_rank.RANK_PAGE_SIZE
+
+        def fake(path, params):
+            page = int(params["page"])
+            pages.append(page)
+            if page == 1:
+                rows = [rank_row(str(9000 + idx), idx + 1) for idx in range(page_size)]
+                return flat_payload(rows)
+            return flat_payload([rank_row(ITEM, 7)])
+
+        result = market_rank.lookup_watched_ranks(
+            self.db, SHOP, [(ITEM, CATE, "电吹风")], delay=0, api_caller=fake,
+        )
+        self.assertEqual(pages, [1, 2])
+        self.assertEqual(result[ITEM]["status"], "ranked")
+        self.assertEqual(result[ITEM]["rank"], 7)
+
+    def test_flat_list_full_pages_until_cap_marks_incomplete(self):
+        pages: list[int] = []
+        page_size = market_rank.RANK_PAGE_SIZE
+
+        def fake(path, params):
+            page = int(params["page"])
+            pages.append(page)
+            base = 9000 + (page - 1) * page_size
+            rows = [rank_row(str(base + idx), idx + 1) for idx in range(page_size)]
+            return flat_payload(rows)
+
+        result = market_rank.lookup_watched_ranks(
+            self.db, SHOP, [(ITEM, CATE, "电吹风")], delay=0, api_caller=fake,
+        )
+        self.assertEqual(pages, list(range(1, market_rank.RANK_MAX_PAGES + 1)))
+        self.assertEqual(result[ITEM]["status"], "error")
+        self.assertIsNone(result[ITEM]["rank"])
+        self.assertEqual(result[ITEM]["error"], market_rank.INCOMPLETE_SEARCH_ERROR)
+
     def test_shop_keyword_without_own_match_falls_back(self):
         calls: list[dict] = []
 
