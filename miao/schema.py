@@ -166,6 +166,8 @@ EXTRA_DATASETS = (
     ("sycm.live_item_flow", "生意参谋 / 单品实时流量来源", "店铺 × 采集时点 × 商品 × 流量来源", "无线端当日累计三级流量来源树（含手淘搜索-商品及其他、短视频等）"),
     ("sycm.live_item_trend", "生意参谋 / 单品官方分时趋势", "店铺 × 日期 × 商品 × 小时", "官方 24 小时真分时数据（含每小时去重 UV 与昨日同小时对比）"),
     ("sycm.live_item_sku", "生意参谋 / 单品 SKU 实时快照", "店铺 × 采集时点 × 商品 × SKU", "SKU 实时加购、支付与当前库存快照"),
+    ("sycm.live_market_rank", "生意参谋 / 市场排行（实时）", "店铺 × 日期 × 时槽 × 商品", "市场普惠版实时类目交易总量榜（不限价格·全部店铺·Top 300）"),
+    ("sycm.daily_market_rank", "生意参谋 / 市场排行（日榜）", "店铺 × 日期 × 商品", "市场普惠版离线类目交易总量日榜（不限价格·全部店铺·Top 300）"),
 )
 
 MIAO_SCHEMA = """
@@ -248,7 +250,7 @@ DEFAULT_JOBS = [
         "watched_hourly",
         "关注商品-小时报（含投流）",
         "每整点自动抓取关注商品的单品总览、实时流量来源，以及万相台计划实时表现、开关状态与商品映射",
-        ["sycm.item_overview", "sycm.item_flow", "alimama.live_campaigns", "alimama.campaign_status", "alimama.promo_units"],
+        ["sycm.item_overview", "sycm.item_flow", "sycm.market_rank_live", "alimama.live_campaigns", "alimama.campaign_status", "alimama.promo_units"],
         "watched",
         "",
         1,
@@ -558,6 +560,9 @@ CREATE TABLE IF NOT EXISTS competitor_monitors (
     enabled_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
+    cate_id TEXT NOT NULL DEFAULT '',
+    cate_name TEXT NOT NULL DEFAULT '',
+    latest_rank_json TEXT CHECK(json_valid(latest_rank_json)),
     last_checked_at TEXT,
     last_success_at TEXT,
     next_run_at TEXT,
@@ -578,7 +583,8 @@ CREATE TABLE IF NOT EXISTS competitor_snapshots (
     skus_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(skus_json)),
     missing_json TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(missing_json)),
     changes_json TEXT CHECK(json_valid(changes_json)),
-    detail_images_json TEXT CHECK(json_valid(detail_images_json))
+    detail_images_json TEXT CHECK(json_valid(detail_images_json)),
+    market_rank_json TEXT CHECK(json_valid(market_rank_json))
 );
 CREATE INDEX IF NOT EXISTS competitor_snapshots_item_latest
     ON competitor_snapshots(item_id, snapshot_id DESC);
@@ -732,8 +738,21 @@ def _ensure_competitor_schema(conn: sqlite3.Connection) -> None:
     _run_schema(conn, COMPETITOR_SCHEMA)
     if "risk_stage" not in _columns(conn, "competitor_states"):
         conn.execute("ALTER TABLE competitor_states ADD COLUMN risk_stage TEXT")
-    if "featured_sku_id" not in _columns(conn, "competitor_monitors"):
+    monitor_cols = _columns(conn, "competitor_monitors")
+    if "featured_sku_id" not in monitor_cols:
         conn.execute("ALTER TABLE competitor_monitors ADD COLUMN featured_sku_id TEXT NOT NULL DEFAULT ''")
+        monitor_cols.add("featured_sku_id")
+    if "cate_id" not in monitor_cols:
+        conn.execute("ALTER TABLE competitor_monitors ADD COLUMN cate_id TEXT NOT NULL DEFAULT ''")
+        monitor_cols.add("cate_id")
+    if "cate_name" not in monitor_cols:
+        conn.execute("ALTER TABLE competitor_monitors ADD COLUMN cate_name TEXT NOT NULL DEFAULT ''")
+        monitor_cols.add("cate_name")
+    if "latest_rank_json" not in monitor_cols:
+        conn.execute(
+            "ALTER TABLE competitor_monitors ADD COLUMN latest_rank_json TEXT CHECK(json_valid(latest_rank_json))"
+        )
+        monitor_cols.add("latest_rank_json")
     config_cols = _columns(conn, "competitor_config")
     if "buyer_fingerprint" not in config_cols:
         conn.execute(
@@ -768,8 +787,15 @@ def _ensure_competitor_schema(conn: sqlite3.Connection) -> None:
         conn.execute(
             "ALTER TABLE competitor_snapshots ADD COLUMN buyer_fingerprint TEXT NOT NULL DEFAULT ''"
         )
+        snapshot_cols.add("buyer_fingerprint")
     if "detail_images_json" not in snapshot_cols:
         conn.execute("ALTER TABLE competitor_snapshots ADD COLUMN detail_images_json TEXT CHECK(json_valid(detail_images_json))")
+        snapshot_cols.add("detail_images_json")
+    if "market_rank_json" not in snapshot_cols:
+        conn.execute(
+            "ALTER TABLE competitor_snapshots ADD COLUMN market_rank_json TEXT CHECK(json_valid(market_rank_json))"
+        )
+        snapshot_cols.add("market_rank_json")
     if "changes_json" not in snapshot_cols:
         from .competitor_changes import compare_snapshots, snapshot_values
 
@@ -810,6 +836,40 @@ def _ensure_competitor_schema(conn: sqlite3.Connection) -> None:
            OR next_run_at IS NOT NULL OR last_error IS NOT NULL
         """
     )
+
+
+WATCHED_HOURLY_REQUIRED_CAPS = (
+    "alimama.campaign_status",
+    "alimama.promo_units",
+    "sycm.market_rank_live",
+)
+
+MARKET_RANK_DATASETS = ("sycm.live_market_rank", "sycm.daily_market_rank")
+
+
+def _upgrade_watched_hourly_job(conn: sqlite3.Connection, now: str) -> None:
+    """Add newly introduced hourly capabilities to an existing watched_hourly job."""
+    wh_row = conn.execute(
+        "SELECT capabilities_json FROM sync_jobs WHERE job_id = 'watched_hourly'"
+    ).fetchone()
+    if not wh_row:
+        return
+    try:
+        cur_caps = json.loads(wh_row[0])
+    except (TypeError, ValueError):
+        cur_caps = []
+    if not isinstance(cur_caps, list):
+        return
+    changed = False
+    for req_cap in WATCHED_HOURLY_REQUIRED_CAPS:
+        if req_cap not in cur_caps:
+            cur_caps.append(req_cap)
+            changed = True
+    if changed:
+        conn.execute(
+            "UPDATE sync_jobs SET capabilities_json = ?, updated_at = ? WHERE job_id = 'watched_hourly'",
+            (json.dumps(cur_caps, ensure_ascii=False), now),
+        )
 
 
 def _ensure_device_state(conn: sqlite3.Connection) -> None:
@@ -869,14 +929,36 @@ def ensure_miao_schema(conn: sqlite3.Connection) -> None:
         device_missing = "platform" not in _columns(conn, "review_shop_bindings")
         product_context_missing = not _table_exists(conn, "review_product_context")
         asset_missing = not _columns(conn, "review_assets")
+        market_catalog_missing = any(
+            conn.execute("SELECT 1 FROM dataset_catalog WHERE dataset = ?", (dataset,)).fetchone() is None
+            for dataset in MARKET_RANK_DATASETS
+        )
+        wh_row = conn.execute(
+            "SELECT capabilities_json FROM sync_jobs WHERE job_id = 'watched_hourly'"
+        ).fetchone()
+        watched_hourly_missing = False
+        if wh_row:
+            try:
+                wh_caps = json.loads(wh_row[0])
+            except (TypeError, ValueError):
+                wh_caps = []
+            if isinstance(wh_caps, list):
+                watched_hourly_missing = any(
+                    cap not in wh_caps for cap in WATCHED_HOURLY_REQUIRED_CAPS
+                )
         competitor_missing = not (
             _table_exists(conn, "competitor_monitors")
             and _table_exists(conn, "competitor_snapshots")
             and _table_exists(conn, "competitor_config")
         )
+        monitor_cols = _columns(conn, "competitor_monitors")
+        snapshot_cols = _columns(conn, "competitor_snapshots")
         competitor_incomplete = (
             competitor_missing
-            or "featured_sku_id" not in _columns(conn, "competitor_monitors")
+            or "featured_sku_id" not in monitor_cols
+            or "cate_id" not in monitor_cols
+            or "cate_name" not in monitor_cols
+            or "latest_rank_json" not in monitor_cols
             or "risk_stage" not in _columns(conn, "competitor_states")
             or "buyer_fingerprint" not in _columns(conn, "competitor_config")
             or "paused_reason" not in _columns(conn, "competitor_config")
@@ -887,9 +969,13 @@ def ensure_miao_schema(conn: sqlite3.Connection) -> None:
             or "buyer_fingerprint" not in _columns(conn, "competitor_snapshots")
             or "changes_json" not in _columns(conn, "competitor_snapshots")
             or "detail_images_json" not in _columns(conn, "competitor_snapshots")
+            or "market_rank_json" not in snapshot_cols
         )
         if (missing or device_missing or review_missing or exclusions_missing or product_context_missing
-                or competitor_incomplete or asset_missing or not {"group_id","channel"} <= _columns(conn, "supplement_orders")):
+                or competitor_incomplete or asset_missing or market_catalog_missing
+                or watched_hourly_missing
+                or not {"group_id","channel"} <= _columns(conn, "supplement_orders")):
+            now = datetime.now(CN).isoformat(timespec="seconds")
             with immediate_transaction(conn):
                 _run_schema(conn, SUPPLEMENTS_SCHEMA)
                 _migrate_supplement_channel(conn)
@@ -905,10 +991,14 @@ def ensure_miao_schema(conn: sqlite3.Connection) -> None:
                 if asset_missing:
                     _run_schema(conn, REVIEW_ASSET_SCHEMA)
                     _seed_review_display_forms(conn)
-
-
                 if competitor_incomplete:
                     _ensure_competitor_schema(conn)
+                if market_catalog_missing:
+                    conn.executemany(
+                        "INSERT OR IGNORE INTO dataset_catalog VALUES(?,?,?,?)", EXTRA_DATASETS
+                    )
+                if watched_hourly_missing:
+                    _upgrade_watched_hourly_job(conn, now)
         return
     with immediate_transaction(conn):
         version = conn.execute("PRAGMA user_version").fetchone()[0]
@@ -959,6 +1049,9 @@ def ensure_miao_schema(conn: sqlite3.Connection) -> None:
         _ensure_review_product_context(conn)
         _ensure_competitor_schema(conn)
         _ensure_device_state(conn)
+        now = datetime.now(CN).isoformat(timespec="seconds")
+        conn.executemany("INSERT OR IGNORE INTO dataset_catalog VALUES(?,?,?,?)", EXTRA_DATASETS)
+        _upgrade_watched_hourly_job(conn, now)
 
 
 def _migrate_initial(conn: sqlite3.Connection) -> None:
@@ -996,21 +1089,5 @@ def _migrate_initial(conn: sqlite3.Connection) -> None:
             """,
             (job_id, name, desc, json.dumps(caps, ensure_ascii=False), tmode, citems, sched, enabled, now),
         )
-    # Upgrade existing watched_hourly job to also refresh campaign status & promo unit mapping every hour
-    wh_row = conn.execute("SELECT capabilities_json FROM sync_jobs WHERE job_id = 'watched_hourly'").fetchone()
-    if wh_row:
-        try:
-            cur_caps = json.loads(wh_row[0])
-        except ValueError:
-            cur_caps = []
-        if isinstance(cur_caps, list):
-            changed = False
-            for req_cap in ("alimama.campaign_status", "alimama.promo_units"):
-                if req_cap not in cur_caps:
-                    cur_caps.append(req_cap)
-                    changed = True
-            if changed:
-                conn.execute(
-                    "UPDATE sync_jobs SET capabilities_json = ?, updated_at = ? WHERE job_id = 'watched_hourly'",
-                    (json.dumps(cur_caps, ensure_ascii=False), now),
-                )
+    # Upgrade existing watched_hourly job to also refresh market rank / campaign status & promo unit mapping every hour
+    _upgrade_watched_hourly_job(conn, now)
