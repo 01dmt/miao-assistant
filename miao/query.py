@@ -1253,6 +1253,65 @@ def get_watched_daily(
         except sqlite3.OperationalError:
             pass
 
+        # 2d. sycm.daily_market_rank -> 市场排行（日榜）排名与环比
+        market_rank_by_item_day: dict[tuple[str, str], dict[str, Any]] = {}
+        try:
+            for r in conn.execute(
+                f"""
+                SELECT r.report_date, r.entity_id, r.attrs,
+                       MAX(CASE WHEN m.metric = 'cateRankId' THEN m.value END) AS cate_rank_id,
+                       MAX(CASE WHEN m.metric = 'cateRankCycleCqc' THEN m.value END) AS cate_rank_cqc
+                FROM warehouse_row r
+                JOIN warehouse_batch b USING (shop, dataset, report_date, scope)
+                LEFT JOIN warehouse_metric m
+                  ON m.shop = r.shop AND m.dataset = r.dataset
+                 AND m.report_date = r.report_date AND m.scope = r.scope
+                 AND m.entity_id = r.entity_id
+                 AND m.metric IN ('cateRankId', 'cateRankCycleCqc')
+                WHERE r.shop = ? AND r.dataset = 'sycm.daily_market_rank'
+                  AND r.scope = 'rank' AND r.report_date IN ({placeholders})
+                  AND b.status IN ('matched_count', 'returned', 'empty', 'partial', 'error')
+                GROUP BY r.report_date, r.entity_id, r.attrs
+                """,
+                (active_shop, *settled_dates),
+            ):
+                iid = str(r["entity_id"] or "").strip()
+                if not iid:
+                    continue
+                if watched_order and iid not in watched_order:
+                    continue
+                try:
+                    attrs = json.loads(r["attrs"] or "{}")
+                except (TypeError, ValueError):
+                    attrs = {}
+                if not isinstance(attrs, dict):
+                    attrs = {}
+                rank_value = r["cate_rank_id"]
+                status = str(
+                    attrs.get("status") or ("ranked" if rank_value is not None else "missing")
+                ).strip().lower() or "missing"
+                rank_int = None
+                if status == "ranked" and rank_value is not None:
+                    try:
+                        rank_int = int(round(float(rank_value)))
+                    except (TypeError, ValueError):
+                        rank_int = None
+                cqc = None
+                if r["cate_rank_cqc"] is not None:
+                    try:
+                        cqc = int(round(float(r["cate_rank_cqc"])))
+                    except (TypeError, ValueError):
+                        cqc = None
+                market_rank_by_item_day[(iid, str(r["report_date"]))] = {
+                    "status": status,
+                    "rank": rank_int,
+                    "cqc": cqc,
+                    "cate_name": str(attrs.get("cate_name") or ""),
+                    "error": str(attrs.get("error") or ""),
+                }
+        except sqlite3.OperationalError:
+            pass
+
         for iid in candidate_iids:
             for dt in settled_dates:
                 im = item_metrics_by_day.get((iid, dt))
@@ -1271,6 +1330,24 @@ def get_watched_daily(
                 confirmed_empty = (iid, dt) in flow_empty and fm is None
                 search_uv = 0.0 if confirmed_empty else (fm or {}).get("uv")
                 search_pay = 0.0 if confirmed_empty else (fm or {}).get("payByrCnt")
+                market_rank = market_rank_by_item_day.get((iid, dt)) or {
+                    "status": "missing", "rank": None, "cqc": None, "cate_name": "", "error": "",
+                }
+                market_rank_cqc = market_rank.get("cqc")
+                if market_rank_cqc is None and market_rank.get("status") == "ranked":
+                    try:
+                        prev_day = (date.fromisoformat(dt) - timedelta(days=1)).isoformat()
+                    except ValueError:
+                        prev_day = ""
+                    prev_market_rank = market_rank_by_item_day.get((iid, prev_day)) or {}
+                    prev_rank_value = prev_market_rank.get("rank")
+                    curr_rank_value = market_rank.get("rank")
+                    if (
+                        prev_market_rank.get("status") == "ranked"
+                        and prev_rank_value is not None
+                        and curr_rank_value is not None
+                    ):
+                        market_rank_cqc = int(prev_rank_value) - int(curr_rank_value)
                 per_item_days.setdefault(iid, {})[dt] = {
                     "date": dt,
                     "source": "daily",
@@ -1288,6 +1365,11 @@ def get_watched_daily(
                         "collect_cnt": im.get("itemCltByrCnt"),
                         "search_item_uv": search_uv,
                         "search_item_pay_buyers": search_pay,
+                        "market_rank": market_rank.get("rank") if market_rank.get("status") == "ranked" else None,
+                        "market_rank_status": market_rank.get("status") or "missing",
+                        "market_rank_cqc": market_rank_cqc,
+                        "market_rank_cate_name": market_rank.get("cate_name") or "",
+                        "market_rank_error": market_rank.get("error") or "",
                         **ad_metrics,
                     },
                 }

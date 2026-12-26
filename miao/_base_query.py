@@ -2434,7 +2434,8 @@ def get_hourly_live(
     dates_set: set[str] = set()
     for r in conn.execute(
         """SELECT DISTINCT report_date FROM warehouse_batch
-           WHERE shop = ? AND dataset IN ('alimama.live_campaigns', 'sycm.live_item_flow', 'sycm.live_item_overview')
+           WHERE shop = ? AND dataset IN ('alimama.live_campaigns', 'sycm.live_item_flow', 'sycm.live_item_overview',
+                                          'sycm.live_market_rank')
              AND status IN ('matched_count', 'returned', 'empty', 'partial')""",
         (active_shop,),
     ):
@@ -2603,6 +2604,18 @@ def get_hourly_live(
     overview_data = _read_live_entities(
         conn, active_shop, target_date, "sycm.live_item_overview", overview_slots, {**item_fields, **item_rates},
     )
+    # 市场排行（实时）与单品实时总览同任务同时槽写入；无数据时所有行默认 missing。
+    market_rank_scopes = _warehouse_snapshots(
+        conn, active_shop, "sycm.live_market_rank", target_date, all_snapshots=all_snapshots,
+    )
+    market_rank_slots = _pick_hourly_slots(
+        list(market_rank_scopes), all_snapshots=all_snapshots, max_delay_minutes=max_delay_minutes,
+    )
+    market_rank_data = _read_live_entities(
+        conn, active_shop, target_date, "sycm.live_market_rank", market_rank_slots,
+        {"cate_rank": ("cateRankId", 0)},
+    )
+    market_rank_scope_by_hour = {hour: scope for hour, scope in market_rank_slots}
 
     def item_stream(slots, scopes, data, source):
         stream = []
@@ -2925,7 +2938,47 @@ def get_hourly_live(
     ad_keys = {"attributed": "gmv", "orders": "ad_orders"}
     for iid in ordered_links:
         rows_out = []
+        market_rank_by_hour: dict[str, dict[str, Any]] = {}
         for hr in all_hours:
+            slot = grouped.get(hr, (None, None, None))[0]
+            record = None
+            candidates: list[str] = []
+            if slot:
+                candidates.append(str(slot.get("logical_slot") or ""))
+                candidates.extend(str(scope) for scope in slot.get("related_slots") or [])
+            mr_scope = market_rank_scope_by_hour.get(hr)
+            if mr_scope:
+                candidates.append(str(mr_scope))
+            for scope in candidates:
+                if scope and scope in market_rank_data:
+                    record = market_rank_data[scope].get(iid)
+                    if record is not None:
+                        break
+            if record is None:
+                market_rank_by_hour[hr] = {
+                    "status": "missing", "rank": None, "cate_name": "",
+                    "update_time": "", "error": "",
+                }
+                continue
+            attrs = record.get("attrs") or {}
+            rank_value = record.get("cate_rank")
+            mr_status = str(
+                attrs.get("status") or ("ranked" if rank_value is not None else "missing")
+            ).strip().lower() or "missing"
+            mr_rank = None
+            if mr_status == "ranked" and rank_value is not None:
+                try:
+                    mr_rank = int(round(float(rank_value)))
+                except (TypeError, ValueError):
+                    mr_rank = None
+            market_rank_by_hour[hr] = {
+                "status": mr_status,
+                "rank": mr_rank,
+                "cate_name": str(attrs.get("cate_name") or ""),
+                "update_time": str(attrs.get("updateTime") or attrs.get("update_time") or ""),
+                "error": str(attrs.get("error") or ""),
+            }
+        for hour_index, hr in enumerate(all_hours):
             it_slot, ad_slot, fl_slot = grouped.get(hr, (None, None, None))
             it_rec = next((it for it in it_slot["items"] if it["item_id"] == iid), None) if it_slot else None
             fl_rec = fl_slot["items"].get(iid) if fl_slot else None
@@ -2994,6 +3047,25 @@ def get_hourly_live(
                     for name, mode in (("cumulative", "cum"), ("delta", "delta"))
                 },
             }
+            mr = market_rank_by_hour.get(hr) or {
+                "status": "missing", "rank": None, "cate_name": "",
+                "update_time": "", "error": "",
+            }
+            mr_rank = mr["rank"] if mr["status"] == "ranked" else None
+            prev_mr = market_rank_by_hour.get(all_hours[hour_index - 1]) if hour_index > 0 else None
+            prev_rank = None
+            if prev_mr and prev_mr.get("status") == "ranked" and prev_mr.get("rank") is not None:
+                prev_rank = int(prev_mr["rank"])
+            row.update({
+                "market_rank": mr_rank,
+                "market_rank_status": mr["status"],
+                "market_rank_delta": (
+                    prev_rank - mr_rank if prev_rank is not None and mr_rank is not None else None
+                ),
+                "market_rank_cate_name": mr["cate_name"],
+                "market_rank_update_time": mr["update_time"],
+                "market_rank_error": mr["error"],
+            })
             if ad_channel_windows and all(window is not None for window in ad_channel_windows.values()):
                 windows = list(ad_channel_windows.values())
                 row["ad_window"] = " / ".join(dict.fromkeys(window["window"] for window in windows if window["window"])) or None
