@@ -724,7 +724,199 @@ test("competitor list card renders rank pills for ranked, unranked, timeout and 
   assert.match(noAuth, /<span class="comp-rank-pill is-unranked" title="类目无市场排行权限">榜单 -<\/span>/);
 
   const missing = api.buildItemCard(api.normalizeItem({ ...baseCompetitor, market_rank: null }));
-  assert.doesNotMatch(missing, /comp-rank-pill/);
+  assert.match(missing, /<span class="comp-rank-pill is-unranked" title="尚未识别类目，暂无榜单排名">榜单 -<\/span>/);
+  assert.doesNotMatch(missing, /comp-rank-pill is-ranked/);
+});
+
+test("cleared or changed category honors item.market_rank null and never shows the old snapshot rank as current", () => {
+  const staleSnapshotRank = {
+    status: "ranked",
+    rank: 8,
+    cate_id: "50002889",
+    cate_name: "连衣裙",
+    update_time: "2026-12-27 10:00",
+  };
+  const cases = [
+    { cate_id: "", cate_name: "" },
+    { cate_id: "350213", cate_name: "女装/衬衫" },
+  ];
+  for (const { cate_id, cate_name } of cases) {
+    const { api, root } = loadCompetitors();
+    const item = api.normalizeItem({
+      ...baseCompetitor,
+      cate_id,
+      cate_name,
+      market_rank: null,
+      latest: { ...baseCompetitor.latest, market_rank: staleSnapshotRank },
+    });
+
+    assert.equal(item.market_rank, null);
+    assert.equal(item.market_rank_provided, true);
+    assert.equal(item.latest.market_rank.rank, 8);
+    assert.equal(api.itemMarketRank(item), null);
+
+    const pill = api.marketRankPill(item);
+    assert.doesNotMatch(pill, /#8/);
+    assert.match(pill, /榜单 -/);
+    assert.match(
+      pill,
+      cate_id
+        ? /title="当前类目尚未查询榜单排名"/
+        : /title="尚未识别类目，暂无榜单排名"/,
+    );
+
+    const card = api.buildItemCard(item);
+    assert.doesNotMatch(card, /#8/);
+    assert.match(card, /<span class="comp-rank-pill is-unranked"[^>]*>榜单 -<\/span>/);
+
+    mountDetail(api, item);
+    const detail = root.innerHTML;
+    assert.doesNotMatch(detail, /#8/);
+    assert.match(detail, /<span class="badge comp-rank-status">未获取<\/span>/);
+    assert.match(detail, /<span class="comp-rank-missing"[^>]*>-<\/span>/);
+    if (cate_id) {
+      assert.match(detail, /类目 ID <span class="comp-rank-cate-id">350213<\/span>/);
+      assert.match(detail, /title="当前类目尚未查询榜单排名">-<\/span>/);
+    } else {
+      assert.match(detail, /尚未识别类目，可填写类目 ID 后刷新排名/);
+      assert.match(detail, /title="尚未识别类目，填写类目 ID 后可查询榜单排名">-<\/span>/);
+      assert.match(detail, /<details class="comp-rank-cate-edit" open>/);
+    }
+
+    // Snapshot history keeps the historical rank untouched.
+    assert.match(
+      api.buildCollectionDetails(item.latest),
+      /<th scope="row">市场榜单<\/th>\s*<td><span class="badge green">已上榜<\/span><\/td>\s*<td>#8<\/td>/,
+    );
+    api.state.history = [item.latest];
+    api.state.detail = { item, history: [item.latest] };
+    api.state.detailLoadedFor = item.item_id;
+    api.state.screen = "history";
+    api.paint();
+    assert.match(root.innerHTML, /<td>#8<\/td>/);
+    assert.match(root.innerHTML, /<span class="badge green">已上榜<\/span>/);
+  }
+});
+
+test("merging an item with explicit market_rank null clears a previously cached rank and category", () => {
+  const { api, root } = loadCompetitors();
+  const oldItem = api.normalizeItem({
+    ...baseCompetitor,
+    cate_id: "50002889",
+    cate_name: "连衣裙",
+    market_rank: { status: "ranked", rank: 27, cate_id: "50002889", cate_name: "连衣裙", update_time: "2026-12-27 10:00" },
+    latest: { ...baseCompetitor.latest, market_rank: { status: "ranked", rank: 8, cate_id: "50002889" } },
+  });
+  api.state.items = [oldItem];
+  api.state.selectedId = oldItem.item_id;
+  api.state.detail = { item: oldItem, history: [] };
+  api.state.screen = "detail";
+
+  api.mergeItem(api.normalizeItem({
+    ...baseCompetitor,
+    cate_id: "350213",
+    cate_name: "",
+    market_rank: null,
+    latest: { ...baseCompetitor.latest, market_rank: { status: "ranked", rank: 8, cate_id: "50002889" } },
+  }));
+  assert.equal(api.state.items[0].cate_id, "350213");
+  assert.equal(api.state.items[0].cate_name, "");
+  assert.equal(api.state.items[0].market_rank, null);
+  assert.equal(api.itemMarketRank(api.state.items[0]), null);
+  assert.equal(api.state.items[0].latest.market_rank.rank, 8);
+  assert.doesNotMatch(api.buildItemCard(api.state.items[0]), /#8/);
+  api.paint();
+  assert.doesNotMatch(root.innerHTML, /#8|#27/);
+
+  api.mergeItem(api.normalizeItem({
+    ...baseCompetitor,
+    cate_id: "",
+    cate_name: "",
+    market_rank: null,
+    latest: { ...baseCompetitor.latest, market_rank: { status: "ranked", rank: 8, cate_id: "50002889" } },
+  }));
+  assert.equal(api.state.items[0].cate_id, "");
+  assert.equal(api.state.items[0].cate_name, "");
+  assert.equal(api.itemMarketRank(api.state.items[0]), null);
+  api.paint();
+  assert.doesNotMatch(root.innerHTML, /#8/);
+});
+
+test("refresh rank response with explicit market_rank null clears the stale current rank", async () => {
+  const { api, root, toasts } = loadCompetitors({
+    fetchHandler: ({ endpoint, method }) => (
+      endpoint === "/api/competitors/rank" && method === "POST"
+        ? jsonTextResponse({
+          ok: true,
+          item_id: "1001",
+          market_rank: null,
+          item: {
+            ...baseCompetitor,
+            cate_id: "350213",
+            cate_name: "女装/衬衫",
+            market_rank: null,
+            latest: { ...baseCompetitor.latest, market_rank: { status: "ranked", rank: 8, cate_id: "50002889" } },
+          },
+        })
+        : null
+    ),
+  });
+  const item = api.normalizeItem({
+    ...baseCompetitor,
+    cate_id: "50002889",
+    cate_name: "连衣裙",
+    market_rank: { ...rankedMarketRank, cate_id: "50002889" },
+    latest: { ...baseCompetitor.latest, market_rank: { status: "ranked", rank: 8, cate_id: "50002889" } },
+  });
+  mountDetail(api, item);
+
+  await api.refreshMarketRank("1001");
+
+  assert.equal(api.state.items[0].cate_id, "350213");
+  assert.equal(api.state.items[0].market_rank, null);
+  assert.equal(api.itemMarketRank(api.state.items[0]), null);
+  assert.doesNotMatch(root.innerHTML, /#8|#27/);
+  assert.match(root.innerHTML, /<span class="badge comp-rank-status">未获取<\/span>/);
+  assert.match(api.marketRankPill(api.state.items[0]), /榜单 -/);
+  assert.equal(toasts.at(-1).type, "success");
+});
+
+test("detail panel prefixes the checked_at fallback with 检测 and keeps 更新 for update_time", () => {
+  const { api, root } = loadCompetitors();
+  const checkedOnly = api.normalizeItem({
+    ...baseCompetitor,
+    cate_id: "50002889",
+    cate_name: "连衣裙",
+    market_rank: {
+      status: "ranked",
+      rank: 12,
+      cate_id: "50002889",
+      cate_name: "连衣裙",
+      update_time: "",
+      checked_at: "2026-12-27 10:05",
+    },
+  });
+  mountDetail(api, checkedOnly);
+  assert.match(root.innerHTML, /检测 2026-12-27 10:05/);
+  assert.doesNotMatch(root.innerHTML, /更新 2026-12-27 10:05/);
+  assert.match(api.marketRankPill(checkedOnly), /检测 2026-12-27 10:05/);
+
+  const withUpdate = api.normalizeItem({
+    ...baseCompetitor,
+    cate_id: "50002889",
+    cate_name: "连衣裙",
+    market_rank: {
+      status: "ranked",
+      rank: 12,
+      cate_id: "50002889",
+      cate_name: "连衣裙",
+      update_time: "2026-12-27 10:00",
+      checked_at: "2026-12-27 10:05",
+    },
+  });
+  mountDetail(api, withUpdate);
+  assert.match(root.innerHTML, /更新 2026-12-27 10:00/);
+  assert.doesNotMatch(root.innerHTML, /检测 2026-12-27 10:05/);
 });
 
 test("competitor detail renders the market rank panel, refresh button, category editor and metrics", () => {
@@ -931,6 +1123,8 @@ test("competitor category ID editor posts item_id + cate_id and updates the pane
   assert.deepEqual(post.body, { item_id: "1001", cate_id: "50012345" });
   assert.equal(api.state.items[0].cate_id, "50012345");
   assert.equal(api.state.items[0].cate_name, "女装/连衣裙");
+  assert.equal(api.state.items[0].market_rank, null);
+  assert.equal(api.itemMarketRank(api.state.items[0]), null);
   assert.match(root.innerHTML, /value="50012345"[^>]*data-comp-cate-input="1001"/);
   assert.match(root.innerHTML, /类目 ID <span class="comp-rank-cate-id">50012345<\/span>/);
   assert.match(root.innerHTML, /类目 女装\/连衣裙/);
