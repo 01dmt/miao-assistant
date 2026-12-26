@@ -213,9 +213,14 @@ def compare_snapshots(previous, current) -> dict:
     previous_rank = previous.get("market_rank") if isinstance(previous, dict) else None
     current_rank = current.get("market_rank") if isinstance(current, dict) else None
     if isinstance(previous_rank, dict) or isinstance(current_rank, dict):
+        prev_cate = (_text(previous_rank.get("cate_id"))
+                     if isinstance(previous_rank, dict) else "")
+        curr_cate = (_text(current_rank.get("cate_id"))
+                     if isinstance(current_rank, dict) else "")
         prev_ok, prev_label, prev_value = _comparable_rank(previous)
         curr_ok, curr_label, curr_value = _comparable_rank(current)
-        if not prev_ok or not curr_ok:
+        if (prev_cate and curr_cate and prev_cate != curr_cate
+                or not prev_ok or not curr_ok):
             unavailable.add("market_rank")
         elif prev_label != curr_label:
             events.append({

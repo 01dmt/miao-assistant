@@ -282,6 +282,18 @@ class CompareSnapshotsMarketRankTests(unittest.TestCase):
             "before_rank": 27, "after_rank": 31,
         }])
 
+    def test_cross_category_rank_comparison_is_unavailable(self):
+        previous = _snapshot(
+            include_market_rank=True,
+            market_rank=_market_rank(rank=31, cate_id="350213"))
+        current = _snapshot(
+            captured_at="2026-01-02T10:00:00+08:00",
+            include_market_rank=True,
+            market_rank=_market_rank(rank=12, cate_id="50002889"))
+        comparison = changes.compare_snapshots(previous, current)
+        self.assertEqual(self._events(comparison), [])
+        self.assertIn("market_rank", comparison["unavailable"])
+
     def test_same_rank_emits_no_event(self):
         previous = _snapshot(include_market_rank=True,
                              market_rank=_market_rank(rank=31))

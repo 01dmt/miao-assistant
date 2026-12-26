@@ -663,6 +663,89 @@ class RefreshMarketRankTests(RankBase):
         self.assertTrue(result["ok"])
         self.assertEqual(result["market_rank"]["status"], "unavailable")
 
+    def test_concurrent_cate_edit_discards_stale_rank(self):
+        self.save({"url": RAW, "cate_id": "50002889", "cate_name": "暖手宝"})
+        self.configure()
+        original = self.service.market_rank_fetcher
+        self.service.market_rank_fetcher = None
+        try:
+            self.assertEqual(self.fetch()["status"], "ok")
+        finally:
+            self.service.market_rank_fetcher = original
+        before_snapshot = self.db_row(
+            "SELECT snapshot_id, market_rank_json FROM competitor_snapshots "
+            "WHERE item_id=? ORDER BY snapshot_id DESC LIMIT 1", (ITEM,))
+        self.assertIsNone(before_snapshot["market_rank_json"])
+
+        def edit_category():
+            self.save({"url": RAW, "cate_id": "350213", "cate_name": "新类目"})
+
+        self.rank_fetcher.on_call = edit_category
+        self.rank_fetcher.result = _rank(
+            rank=8, cate_id="50002889", cate_name="暖手宝")
+        result = self.service.refresh_market_rank(ITEM)
+
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["skipped"])
+        self.assertEqual(result["reason"], "stale_state")
+        self.assertEqual(result["item_id"], ITEM)
+        self.assertIsNone(result["market_rank"])
+        monitor = self.db_row(
+            "SELECT cate_id, cate_name, config_generation, latest_rank_json "
+            "FROM competitor_monitors WHERE item_id=?", (ITEM,))
+        self.assertEqual(monitor["cate_id"], "350213")
+        self.assertEqual(monitor["cate_name"], "新类目")
+        self.assertEqual(monitor["config_generation"], 1)
+        self.assertIsNone(monitor["latest_rank_json"])
+        after_snapshot = self.db_row(
+            "SELECT snapshot_id, market_rank_json FROM competitor_snapshots "
+            "WHERE item_id=? ORDER BY snapshot_id DESC LIMIT 1", (ITEM,))
+        self.assertEqual(after_snapshot["snapshot_id"], before_snapshot["snapshot_id"])
+        self.assertIsNone(after_snapshot["market_rank_json"])
+        item = self.item()
+        self.assertEqual(item["cate_id"], "350213")
+        self.assertIsNone(item["market_rank"])
+
+    def test_concurrent_newer_snapshot_discards_stale_rank(self):
+        self.save({"url": RAW, "cate_id": "50002889", "cate_name": "暖手宝"})
+        self.configure()
+        self.rank_fetcher.result = _rank(
+            rank=12, cate_id="50002889", cate_name="暖手宝")
+        self.assertEqual(self.fetch()["status"], "ok")
+        before_snapshot = self.db_row(
+            "SELECT snapshot_id FROM competitor_snapshots WHERE item_id=? "
+            "ORDER BY snapshot_id DESC LIMIT 1", (ITEM,))
+
+        def newer_capture():
+            self.rank_fetcher.on_call = None
+            self.service.market_rank_fetcher = None
+            try:
+                self.clock.advance(minutes=1)
+                self.assertEqual(self.fetch()["status"], "ok")
+            finally:
+                self.service.market_rank_fetcher = self.rank_fetcher
+
+        self.rank_fetcher.on_call = newer_capture
+        self.rank_fetcher.result = _rank(
+            rank=3, cate_id="50002889", cate_name="暖手宝")
+        result = self.service.refresh_market_rank(ITEM)
+
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["skipped"])
+        self.assertEqual(result["reason"], "stale_state")
+        after_snapshot = self.db_row(
+            "SELECT snapshot_id, market_rank_json FROM competitor_snapshots "
+            "WHERE item_id=? ORDER BY snapshot_id DESC LIMIT 1", (ITEM,))
+        self.assertGreater(
+            after_snapshot["snapshot_id"], before_snapshot["snapshot_id"])
+        self.assertIsNone(after_snapshot["market_rank_json"])
+        monitor = self.db_row(
+            "SELECT latest_rank_json FROM competitor_monitors WHERE item_id=?",
+            (ITEM,))
+        self.assertEqual(json.loads(monitor["latest_rank_json"])["rank"], 12)
+        self.assertEqual(result["market_rank"]["rank"], 12)
+        self.assertEqual(self.item()["market_rank"]["rank"], 12)
+
 
 class RankApiTests(RankBase):
     def setUp(self):
@@ -761,6 +844,15 @@ class RankApiTests(RankBase):
             "POST", f"/api/competitors/rank?item_id={ITEM}", {"item_id": ITEM})
         self.assertEqual(status, 400)
         self.assertEqual(payload["code"], "invalid_request")
+
+    def test_post_rank_rejects_non_numeric_item_id(self):
+        self.request("POST", "/api/competitors/item", {"url": RAW})
+        for item_id in ("abc", "../../1", "0", "000", "", "１２３", "1" * 21):
+            with self.subTest(item_id=item_id):
+                status, payload = self.request(
+                    "POST", "/api/competitors/rank", {"item_id": item_id})
+                self.assertEqual(status, 400)
+                self.assertEqual(payload["code"], "invalid_item_id")
 
     def test_post_item_passes_cate_fields_and_rejects_invalid(self):
         status, payload = self.request("POST", "/api/competitors/item", {

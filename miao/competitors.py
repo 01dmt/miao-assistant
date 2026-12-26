@@ -88,6 +88,8 @@ _MESSAGES = {
 }
 _SAFE_CODE = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,47}")
 _CATE_ID_RE = re.compile(r"[0-9]{1,20}")
+_RANK_ITEM_ID_RE = re.compile(r"[0-9]{1,20}")
+INVALID_ITEM_ID_MESSAGE = "商品 ID 必须为 1-20 位正整数"
 MAX_CATE_NAME_LENGTH = 200
 NO_CATEGORY_MESSAGE = "暂未识别该商品所属叶子类目，请先抓取商品页或填写类目 ID"
 
@@ -437,6 +439,14 @@ def _clean_item_id(value: object, *, code: str = "invalid_item_id") -> str:
             and not any(ch.isspace() for ch in value)):
         raise CompetitorError(code)
     return value
+
+
+def _clean_rank_item_id(value: object) -> str:
+    """Rank lookups only accept a positive ASCII numeric item id (1..20 digits)."""
+    if (isinstance(value, str) and _RANK_ITEM_ID_RE.fullmatch(value)
+            and int(value) > 0):
+        return value
+    raise CompetitorError("invalid_item_id", INVALID_ITEM_ID_MESSAGE, status=400)
 
 
 def _clean_label(value: object) -> str:
@@ -1528,8 +1538,10 @@ class CompetitorService:
                     new_cate_name = ""
                 else:
                     new_cate_name = old_cate_name
+                cate_changed = new_cate_id != old_cate_id
                 changed = (new_enabled != old_enabled or new_interval != old_interval
-                           or new_label != old_label or canonical_url != old_url)
+                           or new_label != old_label or canonical_url != old_url
+                           or cate_changed)
                 generation = int(row["config_generation"]) + (1 if changed else 0)
                 enabled_at = row["enabled_at"]
                 next_run = row["next_run_at"]
@@ -1548,11 +1560,13 @@ class CompetitorService:
                     """
                     UPDATE competitor_monitors SET
                         url=?, label=?, enabled=?, interval_minutes=?, config_generation=?,
-                        enabled_at=?, updated_at=?, next_run_at=?, cate_id=?, cate_name=?
+                        enabled_at=?, updated_at=?, next_run_at=?, cate_id=?, cate_name=?,
+                        latest_rank_json=CASE WHEN ? THEN NULL ELSE latest_rank_json END
                     WHERE item_id=?
                     """,
                     (canonical_url, new_label, int(new_enabled), new_interval, generation,
-                     enabled_at, now_text, next_run, new_cate_id, new_cate_name, item_id),
+                     enabled_at, now_text, next_run, new_cate_id, new_cate_name,
+                     int(cate_changed), item_id),
                 )
                 state = _read_state(conn, item_id, fingerprint)
                 state_next_run = (
@@ -2417,14 +2431,47 @@ class CompetitorService:
                 result["rank_error"] = error
         return result
 
-    def _persist_rank_result(self, item_id: str, result: Mapping) -> None:
-        """Persist a manual rank refresh without touching changes_json."""
+    def _persist_rank_result(self, item_id: str, result: Mapping, *,
+                             before_gen: int, before_cate_id: str,
+                             before_snapshot_id: int | None) -> dict | None:
+        """Persist a manual rank refresh without touching changes_json.
+
+        Returns a ``stale_state`` payload when the monitor was edited or a
+        newer capture landed while the lookup was in flight; otherwise returns
+        ``None`` after persisting.
+        """
         rank_json = json.dumps(dict(result), ensure_ascii=False)
         raw_name = result.get("cate_name")
         cate_name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else ""
         status = result.get("status")
         with self._snapshot_lock, write_connection(
                 self.db_path, row_factory=sqlite3.Row) as conn, immediate_transaction(conn):
+            current = conn.execute(
+                "SELECT cate_id, cate_name, config_generation, latest_rank_json "
+                "FROM competitor_monitors WHERE item_id=?",
+                (item_id,),
+            ).fetchone()
+            if current is None:
+                raise CompetitorError("not_found", status=404)
+            latest = conn.execute(
+                "SELECT snapshot_id, market_rank_json FROM competitor_snapshots "
+                "WHERE item_id=? ORDER BY snapshot_id DESC LIMIT 1",
+                (item_id,),
+            ).fetchone()
+            cur_latest_id = latest["snapshot_id"] if latest is not None else None
+            if (int(current["config_generation"] or 0) != before_gen
+                    or str(current["cate_id"] or "") != before_cate_id
+                    or cur_latest_id != before_snapshot_id):
+                current_rank = _json_dict_value(current["latest_rank_json"])
+                if current_rank is None and latest is not None:
+                    current_rank = _json_dict_value(latest["market_rank_json"])
+                return {
+                    "ok": True,
+                    "skipped": True,
+                    "reason": "stale_state",
+                    "item_id": item_id,
+                    "market_rank": current_rank,
+                }
             if cate_name:
                 conn.execute(
                     "UPDATE competitor_monitors SET latest_rank_json=?, cate_name=? "
@@ -2437,15 +2484,17 @@ class CompetitorService:
                     (rank_json, item_id),
                 )
             if status not in {"ranked", "unranked"}:
-                return
-            latest = conn.execute(
+                return None
+            if before_snapshot_id is None:
+                return None
+            snapshot = conn.execute(
                 "SELECT snapshot_id, market_rank_json FROM competitor_snapshots "
-                "WHERE item_id=? ORDER BY snapshot_id DESC LIMIT 1",
-                (item_id,),
+                "WHERE snapshot_id=? AND item_id=?",
+                (before_snapshot_id, item_id),
             ).fetchone()
-            if latest is None:
-                return
-            existing_raw = latest["market_rank_json"]
+            if snapshot is None:
+                return None
+            existing_raw = snapshot["market_rank_json"]
             existing = _json_dict_value(existing_raw)
             replaceable = (
                 existing_raw is None
@@ -2454,31 +2503,48 @@ class CompetitorService:
                 or existing.get("status") == "timeout"
             )
             if not replaceable:
-                return
+                return None
             conn.execute(
                 "UPDATE competitor_snapshots SET market_rank_json=? WHERE snapshot_id=?",
-                (rank_json, latest["snapshot_id"]),
+                (rank_json, snapshot["snapshot_id"]),
             )
+            return None
 
     def refresh_market_rank(self, item_id: object) -> dict:
         """Manually refresh one competitor item's SYCM live market rank."""
-        item_id = _clean_item_id(item_id, code="invalid_item_id")
+        item_id = _clean_rank_item_id(item_id)
         with read_connection(self.db_path, row_factory=sqlite3.Row) as conn:
             conn.execute("BEGIN")
             row = conn.execute(
-                "SELECT cate_id, cate_name FROM competitor_monitors WHERE item_id=?",
+                "SELECT cate_id, cate_name, config_generation FROM competitor_monitors "
+                "WHERE item_id=?",
                 (item_id,),
             ).fetchone()
+            latest = conn.execute(
+                "SELECT snapshot_id FROM competitor_snapshots WHERE item_id=? "
+                "ORDER BY snapshot_id DESC LIMIT 1",
+                (item_id,),
+            ).fetchone() if row is not None else None
         if row is None:
             raise CompetitorError("not_found", status=404)
-        cate_id = row["cate_id"] or ""
+        before_gen = int(row["config_generation"] or 0)
+        before_cate_id = str(row["cate_id"] or "")
+        before_snapshot_id = latest["snapshot_id"] if latest is not None else None
+        expected = {
+            "before_gen": before_gen,
+            "before_cate_id": before_cate_id,
+            "before_snapshot_id": before_snapshot_id,
+        }
+        cate_id = before_cate_id
         cate_name = row["cate_name"] or ""
         if not cate_id:
             result = _rank_result(
                 item_id, "", cate_name, status="no_category",
                 error=NO_CATEGORY_MESSAGE,
             )
-            self._persist_rank_result(item_id, result)
+            stale = self._persist_rank_result(item_id, result, **expected)
+            if stale is not None:
+                return stale
             return {"ok": True, "item_id": item_id, "market_rank": result}
         fetcher = self._rank_fetcher()
         if fetcher is None:
@@ -2486,10 +2552,14 @@ class CompetitorService:
                 item_id, cate_id, cate_name, status="unavailable",
                 error="店铺生意参谋未登录或取数桥未连接",
             )
-            self._persist_rank_result(item_id, result)
+            stale = self._persist_rank_result(item_id, result, **expected)
+            if stale is not None:
+                return stale
             return {"ok": True, "item_id": item_id, "market_rank": result}
         result = self._lookup_rank(fetcher, item_id, cate_id, cate_name)
-        self._persist_rank_result(item_id, result)
+        stale = self._persist_rank_result(item_id, result, **expected)
+        if stale is not None:
+            return stale
         if result.get("status") == "timeout":
             error = result.get("error") or _rank_timeout_text()
             exc = CompetitorError("rank_timeout", error, status=504)

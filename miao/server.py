@@ -2024,9 +2024,7 @@ def make_handler(
                         elif path == "/api/competitors/rank":
                             if set(body) != {"item_id"}:
                                 raise competitors.CompetitorError("invalid_request")
-                            item_id = body["item_id"]
-                            if not isinstance(item_id, str) or not item_id.strip():
-                                raise competitors.CompetitorError("invalid_item_id")
+                            item_id = competitors._clean_rank_item_id(body["item_id"])
                             try:
                                 result = competitor_service.refresh_market_rank(item_id)
                             except competitors.CompetitorError as exc:
