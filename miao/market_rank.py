@@ -24,6 +24,7 @@ LIVE_RANK_PATH = "/mc/mq/mkt/item/live/rank.json"
 DAILY_RANK_PATH = "/mc/mq/mkt/item/offline/rank.json"
 MARKET_VERSION = "free"
 RANK_PAGE_SIZE = 20
+RANK_MAX_PAGES = 5
 RANK_TIMEOUT_SECONDS = 60
 CATE_CACHE_TTL = timedelta(hours=24)
 
@@ -32,6 +33,7 @@ UNAVAILABLE_ERROR = "店铺生意参谋未登录或取数桥未连接"
 NOT_AUTHORIZED_ERROR = "该商品类目不在当前店铺生意参谋市场排行权限内"
 NO_CATEGORY_ERROR = "未识别商品所属类目"
 GENERIC_ERROR = "生意参谋榜单排名查询失败"
+INCOMPLETE_SEARCH_ERROR = "市场排行搜索结果分页不完整，无法确认未上榜"
 
 _TIMEOUT_TEXT_RE = re.compile(
     r"timeout|timed\s*out|time\s+out|超时|命令执行超过|超过\s*\d+\s*秒|ETIMEDOUT",
@@ -378,57 +380,72 @@ def _normalize_rank_row(raw: dict) -> dict | None:
     }
 
 
+_RANK_ROW_KEYS = ("data", "list", "rows")
+
+
+def _extract_rank_rows(
+    node: Any,
+    *,
+    inherited_count: int | None,
+    inherited_time: str,
+    depth: int = 0,
+) -> tuple[list[Any], int | None, str]:
+    """Validate nested envelopes and extract a recognized row list container."""
+    node = _maybe_json(node)
+    if isinstance(node, list):
+        return node, inherited_count, inherited_time
+    if not isinstance(node, dict):
+        raise MarketRankApiError("市场排行 data 字段格式异常", category="response")
+    # Every nested envelope may carry its own business code (e.g. outer code=0
+    # wrapping ``{"data": {"code": 504, "message": "timeout"}}``).
+    _check_payload_code(node)
+    count = inherited_count
+    if "recordCount" in node:
+        parsed_count = _to_count(node.get("recordCount"))
+        if parsed_count is not None:
+            count = parsed_count
+    update_time = _text(node.get("updateTime")) or inherited_time
+    if depth >= 6:
+        raise MarketRankApiError("市场排行返回嵌套层级异常", category="response")
+    for key in _RANK_ROW_KEYS:
+        if key not in node:
+            continue
+        child = _maybe_json(node.get(key))
+        if isinstance(child, list):
+            return child, count, update_time
+        if isinstance(child, dict):
+            return _extract_rank_rows(
+                child, inherited_count=count, inherited_time=update_time, depth=depth + 1,
+            )
+    raise MarketRankApiError("市场排行返回缺少列表数据", category="response")
+
+
 def parse_rank_rows(payload: Any) -> tuple[list[dict], int | None, str]:
     """解析实时 / 离线榜单响应。
 
     返回 ``(normalized_rows, record_count, update_time)``。兼容
-    ``data.data.data`` 嵌套、``data.data`` 直接为列表、空列表与
-    ``{"recordCount": 0, "data": []}`` 等形状。
+    ``data.data.data`` 嵌套、``data.data`` 直接为列表、显式空列表与
+    ``{"recordCount": 0, "data": []}`` 等形状；缺少可识别的列表容器时抛
+    ``MarketRankApiError(category="response")``，绝不静默当作未上榜。
     """
-    record_count: int | None = None
-    update_time = ""
     if isinstance(payload, dict):
         _check_payload_code(payload)
-        outer = payload.get("data")
-        update_time = _text(payload.get("updateTime"))
-        if record_count is None and "recordCount" in payload:
-            record_count = _to_count(payload.get("recordCount"))
+        inherited_count = (
+            _to_count(payload.get("recordCount")) if "recordCount" in payload else None
+        )
+        inherited_time = _text(payload.get("updateTime"))
+        root_key = next((key for key in _RANK_ROW_KEYS if key in payload), None)
+        if root_key is None:
+            raise MarketRankApiError("市场排行返回缺少列表数据", category="response")
+        raw_rows, record_count, update_time = _extract_rank_rows(
+            payload.get(root_key),
+            inherited_count=inherited_count,
+            inherited_time=inherited_time,
+        )
     elif isinstance(payload, list):
-        outer = payload
+        raw_rows, record_count, update_time = payload, None, ""
     else:
         raise MarketRankApiError("市场排行返回格式异常", category="response")
-    outer = _maybe_json(outer)
-    raw_rows: Any = []
-    if outer is None:
-        raw_rows = []
-    elif isinstance(outer, list):
-        raw_rows = outer
-    elif isinstance(outer, dict):
-        update_time = _text(outer.get("updateTime")) or update_time
-        if record_count is None and "recordCount" in outer:
-            record_count = _to_count(outer.get("recordCount"))
-        inner = _maybe_json(outer.get("data"))
-        if isinstance(inner, list):
-            raw_rows = inner
-        elif isinstance(inner, dict):
-            if "recordCount" in inner:
-                record_count = _to_count(inner.get("recordCount"))
-            update_time = _text(inner.get("updateTime")) or update_time
-            nested = _maybe_json(inner.get("data"))
-            if isinstance(nested, list):
-                raw_rows = nested
-            elif isinstance(nested, dict):
-                if record_count is None and "recordCount" in nested:
-                    record_count = _to_count(nested.get("recordCount"))
-                deeper = _maybe_json(nested.get("data"))
-                if isinstance(deeper, list):
-                    raw_rows = deeper
-        elif inner is None:
-            raw_rows = []
-        else:
-            raise MarketRankApiError("市场排行 data 字段格式异常", category="response")
-    else:
-        raise MarketRankApiError("市场排行 data 字段格式异常", category="response")
     rows: list[dict] = []
     for raw in raw_rows:
         if not isinstance(raw, dict):
@@ -737,12 +754,13 @@ def _rank_params(
     cate_flag: Any = "2",
     day: str,
     date_type: str,
+    page: int = 1,
 ) -> dict[str, str]:
     return {
         "dateRange": f"{day}|{day}",
         "dateType": date_type,
         "pageSize": str(RANK_PAGE_SIZE),
-        "page": "1",
+        "page": str(max(1, int(page or 1))),
         "cateId": _id_text(cate_id),
         "cateFlag": _text(cate_flag) or "2",
         "rankType": "gmv",
@@ -767,6 +785,7 @@ def _fetch_rank(
     date_type: str,
     api_caller: Callable[..., Any] | None,
     on_retry: Callable[[int, int, str], None] | None,
+    page: int = 1,
 ) -> tuple[list[dict], int | None, str]:
     if date_type == "today":
         target_day = _text(day) or _today()
@@ -774,6 +793,7 @@ def _fetch_rank(
         target_day = _text(day) or _yesterday()
     params = _rank_params(
         cate_id, keyword=keyword, cate_flag=cate_flag, day=target_day, date_type=date_type,
+        page=page,
     )
     try:
         payload = _call_market_api(
@@ -797,11 +817,12 @@ def fetch_live_rank(
     day: str | None = None,
     api_caller: Callable[..., Any] | None = None,
     on_retry: Callable[[int, int, str], None] | None = None,
+    page: int = 1,
 ) -> tuple[list[dict], int | None, str]:
     """查询实时市场排行（默认今日、交易总量、不限价格、全部店铺）。"""
     return _fetch_rank(
         db_path, LIVE_RANK_PATH, cate_id, keyword=keyword, cate_flag=cate_flag,
-        day=day, date_type="today", api_caller=api_caller, on_retry=on_retry,
+        day=day, date_type="today", api_caller=api_caller, on_retry=on_retry, page=page,
     )
 
 
@@ -814,11 +835,12 @@ def fetch_daily_rank(
     cate_flag: Any = "2",
     api_caller: Callable[..., Any] | None = None,
     on_retry: Callable[[int, int, str], None] | None = None,
+    page: int = 1,
 ) -> tuple[list[dict], int | None, str]:
     """查询离线市场排行日榜。"""
     return _fetch_rank(
         db_path, DAILY_RANK_PATH, cate_id, keyword=keyword, cate_flag=cate_flag,
-        day=day, date_type="day", api_caller=api_caller, on_retry=on_retry,
+        day=day, date_type="day", api_caller=api_caller, on_retry=on_retry, page=page,
     )
 
 
@@ -902,9 +924,48 @@ def _apply_exception(result: dict, exc: BaseException) -> None:
 
 
 def _record_complete(record_count: int | None, row_count: int) -> bool:
-    if record_count is None:
-        return row_count < RANK_PAGE_SIZE
-    return record_count <= row_count
+    """Whether a single page provably covers the declared result count."""
+    return record_count is not None and row_count > 0 and record_count == row_count
+
+
+def _find_rank_row(rows: list[dict], item_id: str) -> dict | None:
+    return next((row for row in rows if row.get("item_id") == item_id), None)
+
+
+def _search_item_with_pagination(
+    item_id: str,
+    fetch_page: Callable[[int], tuple[list[dict], int | None, str]],
+) -> tuple[dict | None, str, bool]:
+    """Search an exact item keyword across bounded pages.
+
+    Returns ``(row, update_time, incomplete)``. ``incomplete`` is True when the
+    declared ``recordCount`` exceeds what was actually fetched within the page
+    cap, meaning "not found" cannot prove the item is unranked.
+    """
+    rows, record_count, update_time = fetch_page(1)
+    row = _find_rank_row(rows, item_id)
+    if row is not None:
+        return row, update_time, False
+    total_rows = len(rows)
+    page = 1
+    while (
+        record_count is not None
+        and total_rows < record_count
+        and page < RANK_MAX_PAGES
+    ):
+        page += 1
+        page_rows, page_count, page_update = fetch_page(page)
+        if page_count is not None:
+            record_count = page_count
+        update_time = page_update or update_time
+        total_rows += len(page_rows)
+        row = _find_rank_row(page_rows, item_id)
+        if row is not None:
+            return row, update_time, False
+        if not page_rows:
+            break
+    incomplete = record_count is not None and total_rows < record_count
+    return None, update_time, incomplete
 
 
 def _check_cancel(cancel_check: Callable[[], None] | None) -> None:
@@ -1006,15 +1067,17 @@ def lookup_watched_ranks(
             time.sleep(delay)
         requests_made += 1
 
-    def query(cate_id: str, cate_flag: str, keyword: str) -> tuple[list[dict], int | None, str]:
+    def query(
+        cate_id: str, cate_flag: str, keyword: str, *, page: int = 1,
+    ) -> tuple[list[dict], int | None, str]:
         if mode == "daily":
             return fetch_daily_rank(
                 db_path, cate_id, day, keyword=keyword, cate_flag=cate_flag,
-                api_caller=api_caller, on_retry=on_retry,
+                api_caller=api_caller, on_retry=on_retry, page=page,
             )
         return fetch_live_rank(
             db_path, cate_id, keyword=keyword, cate_flag=cate_flag, day=day,
-            api_caller=api_caller, on_retry=on_retry,
+            api_caller=api_caller, on_retry=on_retry, page=page,
         )
 
     for cate_id, group in groups.items():
@@ -1064,8 +1127,21 @@ def lookup_watched_ranks(
 
         for item_id, _, item_cate_name in unresolved:
             wait_slot()
+
+            def fetch_page(
+                page: int,
+                _cate_id: str = cate_id,
+                _cate_flag: str = cate_flag,
+                _item_id: str = item_id,
+            ) -> tuple[list[dict], int | None, str]:
+                if page > 1:
+                    wait_slot()
+                return query(_cate_id, _cate_flag, _item_id, page=page)
+
             try:
-                rows, _record_count, update_time = query(cate_id, cate_flag, item_id)
+                row, update_time, incomplete = _search_item_with_pagination(
+                    item_id, fetch_page,
+                )
             except Exception as exc:
                 if exc.__class__.__name__ in _CANCEL_CLASS_NAMES:
                     raise
@@ -1079,9 +1155,12 @@ def lookup_watched_ranks(
                 item_id, cate_id, item_cate_name or cate_name,
                 update_time=update_time, checked_at=checked_at,
             )
-            row = next((row for row in rows if row.get("item_id") == item_id), None)
             if row is not None:
                 _apply_row(result, row, update_time)
+            elif incomplete:
+                result["status"] = "error"
+                result["rank"] = None
+                result["error"] = INCOMPLETE_SEARCH_ERROR
             else:
                 result["status"] = "unranked"
                 result["rank"] = None
@@ -1104,8 +1183,10 @@ def lookup_competitor_live_rank(
     cate_name: str = "",
     shop: str | None = None,
     day: str | None = None,
+    delay: float = 0.5,
     api_caller: Callable[..., Any] | None = None,
     cates_map: dict[str, dict] | None = None,
+    cancel_check: Callable[[], None] | None = None,
 ) -> dict:
     """查询单个竞品商品的实时市场排行（精确按商品 ID 搜索）。"""
     iid = _id_text(item_id)
@@ -1125,10 +1206,19 @@ def lookup_competitor_live_rank(
             error=NOT_AUTHORIZED_ERROR, checked_at=checked_at,
         )
     cate_flag = _cate_flag(info)
-    try:
-        rows, _record_count, update_time = fetch_live_rank(
-            db_path, cid, keyword=iid, cate_flag=cate_flag, day=day, api_caller=api_caller,
+    _check_cancel(cancel_check)
+
+    def fetch_page(page: int) -> tuple[list[dict], int | None, str]:
+        _check_cancel(cancel_check)
+        if page > 1 and delay and delay > 0:
+            time.sleep(delay)
+        return fetch_live_rank(
+            db_path, cid, keyword=iid, cate_flag=cate_flag, day=day,
+            api_caller=api_caller, page=page,
         )
+
+    try:
+        row, update_time, incomplete = _search_item_with_pagination(iid, fetch_page)
     except Exception as exc:
         if exc.__class__.__name__ in _CANCEL_CLASS_NAMES:
             raise
@@ -1136,9 +1226,12 @@ def lookup_competitor_live_rank(
         _apply_exception(result, exc)
         return result
     result = _result(iid, cid, cname, update_time=update_time, checked_at=checked_at)
-    row = next((row for row in rows if row.get("item_id") == iid), None)
     if row is not None:
         _apply_row(result, row, update_time)
+    elif incomplete:
+        result["status"] = "error"
+        result["rank"] = None
+        result["error"] = INCOMPLETE_SEARCH_ERROR
     else:
         result["status"] = "unranked"
         result["rank"] = None

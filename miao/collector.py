@@ -1977,27 +1977,35 @@ def run_sync_job(
                     rank_failed: list[str] = []
                     rank_titles = {iid: title for iid, title in targets}
                     items_with_cates: list[tuple[str, str, str]] = []
+                    cate_timeouts: dict[str, BaseException] = {}
                     rank_results: dict[str, dict[str, Any]] = {}
                     rank_hard_failure: BaseException | None = None
                     try:
                         for iid, _title in targets:
                             check_cancel()
-                            cate_id, cate_name = _resolve_item_cate(db_path, active_shop, iid)
+                            try:
+                                cate_id, cate_name = _resolve_item_cate(
+                                    db_path, active_shop, iid, propagate_timeout=True,
+                                )
+                            except market_rank.MarketRankTimeoutError as exc:
+                                cate_timeouts[iid] = exc
+                                continue
                             items_with_cates.append((iid, cate_id, cate_name))
-                        market_api_caller = _market_rank_api_caller(
-                            db_path, default_on_retry=make_retry_cb("[市场排行实时]"),
-                        )
-                        cates_map = None
-                        if any(cate_id for _, cate_id, _ in items_with_cates):
-                            cates_map = market_rank.get_authorized_cates(
-                                db_path, active_shop, api_caller=market_api_caller,
+                        if items_with_cates:
+                            market_api_caller = _market_rank_api_caller(
+                                db_path, default_on_retry=make_retry_cb("[市场排行实时]"),
                             )
-                        rank_results = market_rank.lookup_watched_ranks(
-                            db_path, active_shop, items_with_cates,
-                            mode="live", day=day, delay=max(0.3, delay * 0.5),
-                            api_caller=market_api_caller, cates_map=cates_map,
-                            on_retry=make_retry_cb("[市场排行实时]"), cancel_check=check_cancel,
-                        )
+                            cates_map = None
+                            if any(cate_id for _, cate_id, _ in items_with_cates):
+                                cates_map = market_rank.get_authorized_cates(
+                                    db_path, active_shop, api_caller=market_api_caller,
+                                )
+                            rank_results = market_rank.lookup_watched_ranks(
+                                db_path, active_shop, items_with_cates,
+                                mode="live", day=day, delay=max(0.3, delay * 0.5),
+                                api_caller=market_api_caller, cates_map=cates_map,
+                                on_retry=make_retry_cb("[市场排行实时]"), cancel_check=check_cancel,
+                            )
                     except (TaskCancelled, login_recovery.Paused):
                         raise
                     except Exception as exc:
@@ -2005,8 +2013,12 @@ def run_sync_job(
                         rank_results = {}
                         resolved = {iid: (cid, cname) for iid, cid, cname in items_with_cates}
                         for iid, _title in targets:
+                            if iid in cate_timeouts:
+                                continue
                             cid, cname = resolved.get(iid, ("", ""))
                             rank_results[iid] = _market_rank_failure_result(exc, iid, cid, cname)
+                    for iid, exc in cate_timeouts.items():
+                        rank_results.setdefault(iid, _market_rank_failure_result(exc, iid))
                     rank_observed_at = datetime.now(CN).isoformat(timespec="seconds")
                     for iid, title in targets:
                         res = rank_results.get(iid)
@@ -2652,6 +2664,167 @@ def find_missing_daily_dates(
     return out
 
 
+_DAILY_RANK_VALID_STATUSES = ("matched_count", "returned", "empty")
+_DAILY_RANK_RETRY_STATUSES = ("timeout", "error", "unavailable")
+
+
+def _known_watched_cate_ids(
+    conn: sqlite3.Connection,
+    active_shop: str,
+    watched_iids: list[str],
+) -> set[str]:
+    """Watched item ids whose category is already known locally or from cache."""
+    watched = set(watched_iids)
+    known: set[str] = set()
+    try:
+        for eid, attrs_raw in conn.execute(
+            "SELECT entity_id, attrs FROM warehouse_row "
+            "WHERE shop = ? AND dataset = 'sycm.daily_items' AND scope = 'rank'",
+            (active_shop,),
+        ):
+            iid = str(eid)
+            if iid not in watched:
+                continue
+            try:
+                attrs = json.loads(attrs_raw or "{}")
+            except (TypeError, ValueError):
+                attrs = {}
+            if isinstance(attrs, dict) and (attrs.get("cateId") or attrs.get("cateLevel2Id")):
+                known.add(iid)
+    except sqlite3.OperationalError:
+        pass
+    prefix = f"item_cate:{active_shop}:"
+    try:
+        for key, value_raw in conn.execute(
+            "SELECT key, value_json FROM miao_settings WHERE key LIKE ?",
+            (f"{prefix}%",),
+        ):
+            iid = str(key)[len(prefix):]
+            if iid not in watched:
+                continue
+            try:
+                saved = json.loads(value_raw or "{}")
+            except (TypeError, ValueError):
+                saved = {}
+            if isinstance(saved, dict) and saved.get("cate_id"):
+                known.add(iid)
+    except sqlite3.OperationalError:
+        pass
+    return known
+
+
+def _find_missing_daily_rank_dates(
+    db_path: Path,
+    active_shop: str,
+    lookback_days: int = 30,
+    *,
+    plan_dates: set[str] | None = None,
+) -> dict[str, list[str]]:
+    """Return ``{date_str: missing_item_ids}`` needing daily market rank backfill.
+
+    Only dates that already have settled daily data (or are already in the
+    caller's ``plan_dates``) are considered.  A date is returned when its
+    ``sycm.daily_market_rank`` batch is absent/invalid (``partial`` / ``error``)
+    or when any enabled watched item is missing or has a retryable failed
+    status.  Dates with no rank batch at all are only included when at least
+    one watched item already has a known category (from local
+    ``sycm.daily_items`` attrs or the ``item_cate:{shop}:{iid}`` cache), which
+    keeps legacy fixtures without category evidence untouched while letting
+    upgraded databases receive their first rank backfill.
+    """
+    if not db_path.is_file():
+        return {}
+    yesterday = datetime.now(CN).date() - timedelta(days=1)
+    days = [
+        (yesterday - timedelta(days=i)).isoformat()
+        for i in range(max(1, int(lookback_days)) - 1, -1, -1)
+    ]
+    day_set = set(days)
+    if not day_set:
+        return {}
+    planned = set(plan_dates or ())
+    out: dict[str, list[str]] = {}
+    try:
+        with read_connection(db_path) as conn:
+            watched_iids = [
+                str(r[0]) for r in conn.execute(
+                    "SELECT item_id FROM watched_items WHERE shop = ? AND enabled = 1"
+                    " ORDER BY sort_order ASC, added_at ASC, item_id ASC",
+                    (active_shop,),
+                ).fetchall()
+            ]
+            if not watched_iids:
+                return {}
+            settled_daily: set[str] = set()
+            try:
+                for ds, dt, sc, rc, st, source_count, note in conn.execute(
+                    "SELECT dataset, report_date, scope, row_count, status, source_count, note "
+                    "FROM warehouse_batch WHERE shop = ? AND dataset = 'sycm.daily_items' "
+                    "AND scope = 'rank'",
+                    (active_shop,),
+                ):
+                    day = str(dt)
+                    if day not in day_set:
+                        continue
+                    if daily_batch_coverage(ds, st, rc, source_count, note) in ("complete", "empty"):
+                        settled_daily.add(day)
+            except sqlite3.OperationalError:
+                pass
+            candidates = [day for day in days if day in settled_daily or day in planned]
+            if not candidates:
+                return {}
+            rank_batch_status: dict[str, str] = {}
+            try:
+                for dt, st in conn.execute(
+                    "SELECT report_date, status FROM warehouse_batch "
+                    "WHERE shop = ? AND dataset = 'sycm.daily_market_rank' AND scope = 'rank'",
+                    (active_shop,),
+                ):
+                    day = str(dt)
+                    if day in day_set:
+                        rank_batch_status[day] = str(st or "")
+            except sqlite3.OperationalError:
+                pass
+            rank_row_status: dict[str, dict[str, str]] = {}
+            try:
+                for dt, eid, attrs_raw in conn.execute(
+                    "SELECT report_date, entity_id, attrs FROM warehouse_row "
+                    "WHERE shop = ? AND dataset = 'sycm.daily_market_rank' AND scope = 'rank'",
+                    (active_shop,),
+                ):
+                    day = str(dt)
+                    if day not in day_set:
+                        continue
+                    try:
+                        attrs = json.loads(attrs_raw or "{}")
+                    except (TypeError, ValueError):
+                        attrs = {}
+                    status = str((attrs or {}).get("status") or "").strip().lower()
+                    rank_row_status.setdefault(day, {})[str(eid)] = status
+            except sqlite3.OperationalError:
+                pass
+            known_cate_items = _known_watched_cate_ids(conn, active_shop, watched_iids)
+            for day in candidates:
+                batch_status = rank_batch_status.get(day)
+                if batch_status is None:
+                    if known_cate_items:
+                        out[day] = list(watched_iids)
+                    continue
+                if batch_status not in _DAILY_RANK_VALID_STATUSES:
+                    out[day] = list(watched_iids)
+                    continue
+                rows = rank_row_status.get(day, {})
+                missing = [
+                    iid for iid in watched_iids
+                    if iid not in rows or rows[iid] in _DAILY_RANK_RETRY_STATUSES
+                ]
+                if missing:
+                    out[day] = missing
+    except sqlite3.OperationalError:
+        return out
+    return out
+
+
 _PROMO_DATE_KEYS = (
     "statDate", "stat_date", "reportDate", "report_date", "reportDay", "report_day",
     "date", "day", "bizDate", "biz_date", "theDate", "dt",
@@ -2760,12 +2933,27 @@ def backfill_daily_settled(
                 raise ValueError(f"补全日期格式应为 YYYY-MM-DD：{text}")
             if normalized <= report_date:
                 cleaned_dates.add(normalized)
-        plan = [(d, True, True, list(all_watched)) for d in sorted(cleaned_dates)]
+        plan = [(d, True, True, list(all_watched), True) for d in sorted(cleaned_dates)]
     else:
-        plan = find_missing_daily_dates(db_path, active_shop, lookback_days=lookback_days)
+        base_plan = find_missing_daily_dates(db_path, active_shop, lookback_days=lookback_days)
+        plan_dates = {d for d, *_ in base_plan}
+        rank_missing = _find_missing_daily_rank_dates(
+            db_path, active_shop, lookback_days=lookback_days, plan_dates=plan_dates,
+        )
+        plan = [
+            (d, need_sycm, need_ad, flow_iids, d in rank_missing)
+            for d, need_sycm, need_ad, flow_iids in base_plan
+        ]
+        for d in sorted(rank_missing):
+            if d not in plan_dates:
+                plan.append((d, False, False, [], True))
+        plan.sort(key=lambda entry: entry[0])
 
     check_cancel()
-    step_total = sum((1 if ms else 0) + (1 if ma else 0) + len(mf) for _, ms, ma, mf in plan)
+    step_total = sum(
+        (1 if ms else 0) + (1 if ma else 0) + len(mf)
+        for _, ms, ma, mf, *_ in plan
+    )
     prog = {"job_name": "关注商品-日报", "step_done": 0, "step_total": step_total, "current_step": "正在扫描缺失日结日期..."}
 
     def emit(step_text: str | None = None, *, done_delta: int = 0) -> None:
@@ -2866,7 +3054,7 @@ def backfill_daily_settled(
                     VALUES('sycm.daily_item_flow', '生意参谋 / 单品日结流量来源', '店铺 × 日期 × 单品 × 来源节点', '无线端已结算单品流量来源树（含手淘搜索-商品及其他）')
                     """
                 )
-            for d, need_sycm, need_ad, flow_iids in plan:
+            for d, need_sycm, need_ad, flow_iids, need_rank in plan:
                 check_cancel()
                 day_ok = True
                 day_sycm_empty: bool | None = None
@@ -3002,13 +3190,16 @@ def backfill_daily_settled(
                     interruptible_wait(max(0.4, delay * 0.5))
 
                 # 日结市场排行（生意参谋「市场 → 市场排行」离线类目交易总量日榜）
-                if watched_titles and (dates or not _daily_market_rank_settled(conn, active_shop, d)):
+                if watched_titles and (
+                    need_rank or (not dates and not _daily_market_rank_settled(conn, active_shop, d))
+                ):
                     check_cancel()
                     emit(f"正在补全 {d} 日结市场排行...")
                     rank_rows: list[tuple[str, str, dict[str, Any], dict[str, Any]]] = []
                     rank_failed: list[str] = []
                     watched_iids = list(watched_titles.keys())
                     items_with_cates: list[tuple[str, str, str]] = []
+                    cate_timeouts: dict[str, BaseException] = {}
                     rank_results: dict[str, dict[str, Any]] = {}
                     rank_hard_failure: BaseException | None = None
                     try:
@@ -3016,25 +3207,32 @@ def backfill_daily_settled(
                         try:
                             for iid in watched_iids:
                                 check_cancel()
-                                cate_id, cate_name = _resolve_item_cate(db_path, active_shop, iid)
+                                try:
+                                    cate_id, cate_name = _resolve_item_cate(
+                                        db_path, active_shop, iid, propagate_timeout=True,
+                                    )
+                                except market_rank.MarketRankTimeoutError as exc:
+                                    cate_timeouts[iid] = exc
+                                    continue
                                 items_with_cates.append((iid, cate_id, cate_name))
                         finally:
                             _CATE_API_FALLBACK.reset(token)
-                        market_api_caller = _market_rank_api_caller(
-                            db_path, default_on_retry=make_retry_cb(f"[日结市场排行] {d}"),
-                        )
-                        cates_map = None
-                        if any(cate_id for _, cate_id, _ in items_with_cates):
-                            cates_map = market_rank.get_authorized_cates(
-                                db_path, active_shop, api_caller=market_api_caller,
+                        if items_with_cates:
+                            market_api_caller = _market_rank_api_caller(
+                                db_path, default_on_retry=make_retry_cb(f"[日结市场排行] {d}"),
                             )
-                        rank_results = market_rank.lookup_watched_ranks(
-                            db_path, active_shop, items_with_cates,
-                            mode="daily", day=d, delay=max(0.3, delay * 0.5),
-                            api_caller=market_api_caller, cates_map=cates_map,
-                            on_retry=make_retry_cb(f"[日结市场排行] {d}"),
-                            cancel_check=check_cancel,
-                        )
+                            cates_map = None
+                            if any(cate_id for _, cate_id, _ in items_with_cates):
+                                cates_map = market_rank.get_authorized_cates(
+                                    db_path, active_shop, api_caller=market_api_caller,
+                                )
+                            rank_results = market_rank.lookup_watched_ranks(
+                                db_path, active_shop, items_with_cates,
+                                mode="daily", day=d, delay=max(0.3, delay * 0.5),
+                                api_caller=market_api_caller, cates_map=cates_map,
+                                on_retry=make_retry_cb(f"[日结市场排行] {d}"),
+                                cancel_check=check_cancel,
+                            )
                     except (TaskCancelled, login_recovery.Paused):
                         raise
                     except Exception as exc:
@@ -3042,8 +3240,12 @@ def backfill_daily_settled(
                         rank_results = {}
                         resolved = {iid: (cid, cname) for iid, cid, cname in items_with_cates}
                         for iid in watched_iids:
+                            if iid in cate_timeouts:
+                                continue
                             cid, cname = resolved.get(iid, ("", ""))
                             rank_results[iid] = _market_rank_failure_result(exc, iid, cid, cname)
+                    for iid, exc in cate_timeouts.items():
+                        rank_results.setdefault(iid, _market_rank_failure_result(exc, iid))
                     rank_stamp = datetime.now(CN).isoformat(timespec="seconds")
                     for iid in watched_iids:
                         res = rank_results.get(iid)
@@ -3998,8 +4200,16 @@ def _resolve_item_cate(
     db_path: Path,
     active_shop: str,
     item_id: str,
+    *,
+    propagate_timeout: bool = False,
 ) -> tuple[str, str]:
-    """Resolve (cate_id, cate_name) for an item from local sycm.daily_items or SYCM cate API."""
+    """Resolve (cate_id, cate_name) for an item.
+
+    Order: local ``sycm.daily_items`` -> cached ``miao_settings``
+    (``item_cate:{shop}:{iid}``) -> remote ``/cc/item/view/top.json``.
+    When ``propagate_timeout`` is true a remote timeout is re-raised as
+    ``MarketRankTimeoutError`` instead of being swallowed.
+    """
     iid = str(item_id or "").strip()
     cate_id = ""
     if iid and db_path.is_file():
@@ -4019,6 +4229,23 @@ def _resolve_item_cate(
                     cid = attrs.get("cateId") or attrs.get("cateLevel2Id")
                     if cid:
                         cate_id = str(cid).strip()
+        except (sqlite3.OperationalError, ValueError, TypeError):
+            pass
+
+    if not cate_id and iid and db_path.is_file():
+        try:
+            with read_connection(db_path) as conn:
+                row = conn.execute(
+                    "SELECT value_json FROM miao_settings WHERE key = ?",
+                    (f"item_cate:{active_shop}:{iid}",),
+                ).fetchone()
+                if row and row[0]:
+                    saved = json.loads(row[0])
+                    if isinstance(saved, dict) and saved.get("cate_id"):
+                        return (
+                            str(saved["cate_id"]).strip(),
+                            str(saved.get("cate_name") or "").strip(),
+                        )
         except (sqlite3.OperationalError, ValueError, TypeError):
             pass
 
@@ -4056,27 +4283,14 @@ def _resolve_item_cate(
                             break
         except (TaskCancelled, login_recovery.Paused):
             raise
-        except Exception:
+        except Exception as exc:
             session = getattr(_collection, "session", None)
             if session is not None and session.invalid:
                 raise
-            pass
-
-    if not cate_id:
-        if iid and db_path.is_file():
-            try:
-                with read_connection(db_path) as conn:
-                    row = conn.execute(
-                        "SELECT value_json FROM miao_settings WHERE key = ?",
-                        (f"item_cate:{active_shop}:{iid}",),
-                    ).fetchone()
-                    if row and row[0]:
-                        saved = json.loads(row[0])
-                        if isinstance(saved, dict) and saved.get("cate_id"):
-                            return str(saved["cate_id"]).strip(), str(saved.get("cate_name") or "").strip()
-            except (sqlite3.OperationalError, ValueError, TypeError):
-                pass
-        return "", ""
+            if propagate_timeout and market_rank.is_timeout_error(exc):
+                if isinstance(exc, market_rank.MarketRankTimeoutError):
+                    raise
+                raise market_rank.MarketRankTimeoutError(market_rank.TIMEOUT_ERROR) from exc
 
     return cate_id, ""
 

@@ -289,6 +289,72 @@ class MarketRankLiveCollectionTests(_MarketRankBase):
         self.assertEqual(len(result["failures"]), 2)
         self.assertTrue(all(f["platform"] == "sycm" for f in result["failures"]))
 
+    def test_live_cate_resolution_timeout_marks_item_timeout_and_records_failure(self):
+        self.watch(ITEM_A)
+        self.add_job(["sycm.market_rank_live"], [ITEM_A])
+        calls: list[list[str]] = []
+
+        def fake_cli(platform, argv, **kwargs):
+            calls.append(argv)
+            if argv and argv[0] == "api" and argv[1] == "/cc/item/view/top.json":
+                raise TimeoutError("请求超时")
+            raise AssertionError(f"unexpected call: {platform} {argv}")
+
+        with patch.object(collector, "_call_json_cli", side_effect=fake_cli):
+            result = collector.run_sync_job(self.db, "rank_live", shop=SHOP, delay=0)
+
+        self.assertEqual(result["status"], "error")
+        self.assertEqual(len(result["failures"]), 1)
+        self.assertEqual(result["failures"][0]["platform"], "sycm")
+        self.assertEqual(result["failures"][0]["category"], "timeout")
+        rows = self.rank_rows()
+        self.assertEqual(rows[ITEM_A][1]["status"], "timeout")
+        self.assertEqual(rows[ITEM_A][1]["error"], market_rank.TIMEOUT_ERROR)
+        self.assertFalse(any(
+            argv and argv[0] == "api" and argv[1] == market_rank.LIVE_RANK_PATH
+            for argv in calls
+        ))
+
+    def test_live_uses_cached_item_cate_before_remote_cate_api(self):
+        self.watch(ITEM_A)
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO miao_settings(key, value_json, updated_at) VALUES(?,?,?) "
+                "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, "
+                "updated_at=excluded.updated_at",
+                (
+                    f"item_cate:{SHOP}:{ITEM_A}",
+                    json.dumps({"cate_id": "5001", "cate_name": "连衣裙"}, ensure_ascii=False),
+                    DAY,
+                ),
+            )
+        self.add_job(["sycm.market_rank_live"], [ITEM_A])
+        calls: list[str] = []
+
+        def fake_cli(platform, argv, **kwargs):
+            if argv and argv[0] == "api":
+                path = argv[1]
+                calls.append(path)
+                if path == "/cc/item/view/top.json":
+                    raise AssertionError("cached category should skip remote lookup")
+                if path == market_rank.CATE_INFO_PATH:
+                    return {"code": 0, "data": [{"cateId": "5001", "cateName": "连衣裙"}]}
+                if path == market_rank.LIVE_RANK_PATH:
+                    return live_rank_payload([
+                        {"itemId": ITEM_A, "cateRankId": 12, "isSelfItem": True,
+                         "payByrCnt": "50", "uv": "1000", "shopTitle": SHOP},
+                    ])
+            raise AssertionError(f"unexpected call: {platform} {argv}")
+
+        with patch.object(collector, "_call_json_cli", side_effect=fake_cli):
+            result = collector.run_sync_job(self.db, "rank_live", shop=SHOP, delay=0)
+
+        self.assertEqual(result["status"], "ok")
+        self.assertNotIn("/cc/item/view/top.json", calls)
+        rows = self.rank_rows()
+        self.assertEqual(rows[ITEM_A][1]["status"], "ranked")
+        self.assertEqual(rows[ITEM_A][1]["cate_id"], "5001")
+
 
 class MarketRankDailyBackfillTests(_MarketRankBase):
     def daily_cli(self, *, items, rank_rows, cate_rows=None, rank_error=None, calls=None):
@@ -531,6 +597,55 @@ class MarketRankDailyBackfillTests(_MarketRankBase):
         self.assertEqual(result["status"], "ok")
         self.assertFalse(any(market_rank.DAILY_RANK_PATH in argv for argv in calls))
 
+    def test_rank_only_failure_is_retried_without_refetching_daily_sources(self):
+        self.watch(ITEM_A)
+        items = self.daily_items((ITEM_A, 5001))
+        cates = [{"cateId": "5001", "cateName": "连衣裙"}]
+        timeout = collector.CollectionError(
+            "sycm", "timeout", market_rank.DAILY_RANK_PATH, "命令执行超过 60 秒",
+        )
+        with patch.object(collector, "_call_json_cli", side_effect=self.daily_cli(
+            items=items, cate_rows=cates, rank_rows=[], rank_error=timeout,
+        )):
+            first = collector.backfill_daily_settled(
+                self.db, shop=SHOP, dates=[DAY], delay=0,
+            )
+        self.assertEqual(first["status"], "partial")
+        self.assertEqual(first["filled_dates"], [])
+
+        calls: list[list[str]] = []
+        with patch.object(collector, "_call_json_cli", side_effect=self.daily_cli(
+            items=items, cate_rows=cates,
+            rank_rows=[{
+                "itemId": ITEM_A, "cateRankId": 12, "cycleCqc": 3,
+                "isSelfItem": True, "shopTitle": SHOP,
+            }],
+            calls=calls,
+        )):
+            second = collector.backfill_daily_settled(
+                self.db, shop=SHOP, lookback_days=1, delay=0,
+            )
+
+        self.assertEqual(second["status"], "ok")
+        self.assertEqual(second["filled_dates"], [DAY])
+        self.assertFalse(any(argv and argv[0] == "item-list" for argv in calls))
+        self.assertFalse(any(argv and argv[0] == "report-campaign" for argv in calls))
+        self.assertFalse(any(
+            argv and argv[0] == "api" and "/flow/" in argv[1] for argv in calls
+        ))
+        self.assertTrue(any(
+            argv and argv[0] == "api" and argv[1] == market_rank.DAILY_RANK_PATH
+            for argv in calls
+        ))
+        row = self.conn.execute(
+            "SELECT attrs FROM warehouse_row WHERE shop = ? "
+            "AND dataset = 'sycm.daily_market_rank' AND entity_id = ? AND report_date = ?",
+            (SHOP, ITEM_A, DAY),
+        ).fetchone()
+        attrs = json.loads(row["attrs"])
+        self.assertEqual(attrs["status"], "ranked")
+        self.assertEqual(self.metrics_of("sycm.daily_market_rank", ITEM_A)["cateRankId"], 12.0)
+
 
 class MarketRankReportQueryTests(_MarketRankBase):
     def test_hourly_live_board_exposes_market_rank_fields_and_delta(self):
@@ -623,6 +738,74 @@ class MarketRankReportQueryTests(_MarketRankBase):
         self.assertIsNone(metrics["market_rank_cqc"])
         self.assertEqual(metrics["market_rank_cate_name"], "")
         self.assertEqual(metrics["market_rank_error"], "")
+
+    def test_hourly_board_does_not_fallback_market_rank_by_hour_label(self):
+        self.watch(ITEM_A)
+        overview_scope = f"{DAY}T09:01:00+08:00"
+        rank_scope = f"{DAY}T09:03:00+08:00"
+        self.save_batch(
+            "sycm.live_item_overview", overview_scope,
+            [(ITEM_A, f"商品-{ITEM_A}", {"observed_at": overview_scope},
+              {"payAmt": 100.0, "payByrCnt": 1, "itmUv": 10.0})],
+            observed_at=overview_scope,
+        )
+        self.save_batch(
+            "sycm.live_market_rank", rank_scope,
+            [(ITEM_A, f"商品-{ITEM_A}", {
+                "item_id": ITEM_A, "cate_id": "5001", "cate_name": "连衣裙",
+                "status": "ranked", "updateTime": "2026-12-20 09:03:00",
+                "observed_at": rank_scope, "pay_byr_cnt": "50", "uv": "1000", "error": "",
+            }, {"cateRankId": 12.0})],
+            observed_at=rank_scope,
+        )
+
+        data = query.get_hourly_live(self.conn, SHOP, DAY)
+        board = {b["item_id"]: b for b in data["link_hourly_board"]}
+        rows_a = {row["hour"]: row for row in board[ITEM_A]["rows"]}
+        self.assertIsNone(rows_a["09:00"]["market_rank"])
+        self.assertEqual(rows_a["09:00"]["market_rank_status"], "missing")
+
+    def test_daily_board_single_day_cqc_uses_preceding_settled_rank_batch(self):
+        self.watch(ITEM_A)
+        for day, rank in ((PREV_DAY, 15), (DAY, 12)):
+            self.save_item_cates({ITEM_A: 5001}, day=day)
+            self.save_batch(
+                "sycm.daily_market_rank", "rank",
+                [(ITEM_A, f"商品-{ITEM_A}", {
+                    "item_id": ITEM_A, "cate_id": "5001", "cate_name": "连衣裙",
+                    "status": "ranked", "observed_at": f"{day}T09:00:00+08:00",
+                    "pay_byr_cnt": "50", "uv": "1000", "error": "",
+                }, {"cateRankId": float(rank)})],
+                day=day, status="matched_count", expected_count=1,
+            )
+
+        single = query.get_watched_daily(self.conn, SHOP, DAY, DAY)["link_daily_board"]
+        wide = query.get_watched_daily(self.conn, SHOP, PREV_DAY, DAY)["link_daily_board"]
+        single_metrics = single[0]["rows"][0]["metrics"]
+        wide_day = {r["date"]: r for r in wide[0]["rows"]}[DAY]["metrics"]
+        self.assertEqual(single_metrics["market_rank_cqc"], 3)
+        self.assertEqual(wide_day["market_rank_cqc"], 3)
+
+    def test_daily_board_cqc_fallback_requires_same_category(self):
+        self.watch(ITEM_A)
+        for day, cate, rank in ((PREV_DAY, 5001, 15), (DAY, 5002, 12)):
+            self.save_item_cates({ITEM_A: cate}, day=day)
+            self.save_batch(
+                "sycm.daily_market_rank", "rank",
+                [(ITEM_A, f"商品-{ITEM_A}", {
+                    "item_id": ITEM_A, "cate_id": str(cate),
+                    "cate_name": "连衣裙" if cate == 5001 else "衬衫",
+                    "status": "ranked", "observed_at": f"{day}T09:00:00+08:00",
+                    "pay_byr_cnt": "50", "uv": "1000", "error": "",
+                }, {"cateRankId": float(rank)})],
+                day=day, status="matched_count", expected_count=1,
+            )
+
+        single = query.get_watched_daily(self.conn, SHOP, DAY, DAY)["link_daily_board"]
+        wide = query.get_watched_daily(self.conn, SHOP, PREV_DAY, DAY)["link_daily_board"]
+        self.assertIsNone(single[0]["rows"][0]["metrics"]["market_rank_cqc"])
+        wide_day = {r["date"]: r for r in wide[0]["rows"]}[DAY]["metrics"]
+        self.assertIsNone(wide_day["market_rank_cqc"])
 
 
 class MarketRankNotifyTests(_MarketRankBase):

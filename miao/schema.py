@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import datetime
 import json
 import sqlite3
+from typing import Any
 
 from .config import CN
 from .db import immediate_transaction
@@ -844,7 +845,20 @@ WATCHED_HOURLY_REQUIRED_CAPS = (
     "sycm.market_rank_live",
 )
 
+# A built-in default watched_hourly job always contains this trio.  Custom jobs
+# (for example a user-configured job that only runs item_overview) must never be
+# rewritten by schema repairs.
+WATCHED_HOURLY_DEFAULT_CAPS = (
+    "sycm.item_overview",
+    "sycm.item_flow",
+    "alimama.live_campaigns",
+)
+
 MARKET_RANK_DATASETS = ("sycm.live_market_rank", "sycm.daily_market_rank")
+
+
+def _is_default_watched_hourly_caps(caps: Any) -> bool:
+    return isinstance(caps, list) and set(WATCHED_HOURLY_DEFAULT_CAPS).issubset(set(caps))
 
 
 def _upgrade_watched_hourly_job(conn: sqlite3.Connection, now: str) -> None:
@@ -858,7 +872,7 @@ def _upgrade_watched_hourly_job(conn: sqlite3.Connection, now: str) -> None:
         cur_caps = json.loads(wh_row[0])
     except (TypeError, ValueError):
         cur_caps = []
-    if not isinstance(cur_caps, list):
+    if not _is_default_watched_hourly_caps(cur_caps):
         return
     changed = False
     for req_cap in WATCHED_HOURLY_REQUIRED_CAPS:
@@ -942,7 +956,7 @@ def ensure_miao_schema(conn: sqlite3.Connection) -> None:
                 wh_caps = json.loads(wh_row[0])
             except (TypeError, ValueError):
                 wh_caps = []
-            if isinstance(wh_caps, list):
+            if _is_default_watched_hourly_caps(wh_caps):
                 watched_hourly_missing = any(
                     cap not in wh_caps for cap in WATCHED_HOURLY_REQUIRED_CAPS
                 )
