@@ -2940,22 +2940,11 @@ def get_hourly_live(
         for hr in all_hours:
             slot = grouped.get(hr, (None, None, None))[0]
             record = None
-            candidates: list[str] = []
             if slot:
-                slot_scope = str(slot.get("logical_slot") or "")
-                if slot_scope:
-                    candidates.append(slot_scope)
-                candidates.extend(str(scope) for scope in slot.get("related_slots") or [])
-                slot_rec = next((it for it in slot["items"] if it["item_id"] == iid), None)
-                if slot_rec is not None:
-                    rec_scope = str(slot_rec.get("logical_slot") or "")
-                    if rec_scope:
-                        candidates.append(rec_scope)
-            for scope in candidates:
-                if scope and scope in market_rank_data:
-                    record = market_rank_data[scope].get(iid)
-                    if record is not None:
-                        break
+                it_rec = next((it for it in slot["items"] if it["item_id"] == iid), None)
+                rec_scope = str(it_rec.get("logical_slot") or "") if it_rec is not None else ""
+                if rec_scope and rec_scope in market_rank_data:
+                    record = market_rank_data[rec_scope].get(iid)
             if record is None:
                 market_rank_by_hour[hr] = {
                     "status": "missing", "rank": None, "cate_name": "",

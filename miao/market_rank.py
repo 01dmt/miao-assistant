@@ -221,8 +221,11 @@ def _platform_message(payload: dict) -> str:
 
 def _classify_message(message: str, code: Any = None) -> str:
     text = str(message or "")
-    if str(code) == "5810" or _LOGIN_TEXT_RE.search(text):
+    code_text = str(code).strip() if code is not None else ""
+    if code_text == "5810" or _LOGIN_TEXT_RE.search(text):
         return "login"
+    if code_text in ("504", "408"):
+        return "timeout"
     if _RISK_TEXT_RE.search(text):
         return "risk"
     if _PERMISSION_TEXT_RE.search(text):
@@ -449,10 +452,11 @@ def parse_rank_rows(payload: Any) -> tuple[list[dict], int | None, str]:
     rows: list[dict] = []
     for raw in raw_rows:
         if not isinstance(raw, dict):
-            continue
+            raise MarketRankApiError("市场排行返回行格式异常", category="response")
         row = _normalize_rank_row(raw)
-        if row is not None:
-            rows.append(row)
+        if row is None:
+            raise MarketRankApiError("市场排行返回行缺少商品编号", category="response")
+        rows.append(row)
     return rows, record_count, update_time
 
 
@@ -946,7 +950,12 @@ def _search_item_with_pagination(
     row = _find_rank_row(rows, item_id)
     if row is not None:
         return row, update_time, False
-    total_rows = len(rows)
+    seen_ids = {
+        str(r.get("item_id") or "")
+        for r in rows
+        if str(r.get("item_id") or "")
+    }
+    total_rows = len(seen_ids)
     page = 1
     while (
         record_count is not None
@@ -958,12 +967,23 @@ def _search_item_with_pagination(
         if page_count is not None:
             record_count = page_count
         update_time = page_update or update_time
-        total_rows += len(page_rows)
         row = _find_rank_row(page_rows, item_id)
         if row is not None:
             return row, update_time, False
         if not page_rows:
             break
+        page_ids = {
+            str(r.get("item_id") or "")
+            for r in page_rows
+            if str(r.get("item_id") or "")
+        }
+        new_ids = page_ids - seen_ids
+        if not new_ids:
+            # A repeated page cannot prove coverage; never count duplicates
+            # toward the declared recordCount.
+            return None, update_time, True
+        seen_ids.update(new_ids)
+        total_rows = len(seen_ids)
     incomplete = record_count is not None and total_rows < record_count
     return None, update_time, incomplete
 
@@ -1112,18 +1132,25 @@ def lookup_watched_ranks(
                     or (shop_name and _text(row.get("shop_title")) == shop_name)
                     for row in rows
                 )
-                if _record_complete(record_count, len(rows)) and own_match:
+                if own_match and rows:
+                    # The shop keyword probe is only used to keep rows it
+                    # actually returned.  A miss there never proves the item is
+                    # unranked; every remaining item gets an exact-ID search.
                     by_id = {row["item_id"]: row for row in rows}
-                    for item_id, _, item_cate_name in unresolved:
+                    still_unresolved = []
+                    for entry in unresolved:
+                        item_id, _, item_cate_name = entry
+                        row = by_id.get(item_id)
+                        if row is None:
+                            still_unresolved.append(entry)
+                            continue
                         result = _result(
                             item_id, cate_id, item_cate_name or cate_name,
                             update_time=update_time, checked_at=checked_at,
                         )
-                        row = by_id.get(item_id)
-                        if row is not None:
-                            _apply_row(result, row, update_time)
+                        _apply_row(result, row, update_time)
                         results[item_id] = result
-                    unresolved = []
+                    unresolved = still_unresolved
 
         for item_id, _, item_cate_name in unresolved:
             wait_slot()
