@@ -823,6 +823,72 @@ class RankApiTests(RankBase):
         self.assertEqual(status, 200)
         self.assertEqual(listing["items"][0]["market_rank"]["status"], "timeout")
 
+    def test_category_edit_does_not_revive_old_snapshot_rank(self):
+        self.save({"url": RAW, "cate_id": "50002889", "cate_name": "旧类目"})
+        self.configure()
+        self.source.result["category_id"] = "50002889"
+        self.rank_fetcher.result = _rank(
+            rank=12, cate_id="50002889", cate_name="旧类目")
+        self.assertEqual(self.fetch()["status"], "ok")
+        status, payload = self.request("POST", "/api/competitors/item", {
+            "url": RAW, "cate_id": "350213", "cate_name": "新类目",
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["cate_id"], "350213")
+        self.assertEqual(payload["cate_name"], "新类目")
+        self.assertIsNone(payload["market_rank"])
+        status, listing = self.request("GET", f"/api/competitors?item_id={ITEM}")
+        self.assertEqual(status, 200)
+        item = listing["items"][0]
+        self.assertEqual(item["cate_id"], "350213")
+        self.assertIsNone(item["market_rank"])
+        # The historical snapshot still belongs to the old category.
+        self.assertEqual(item["latest"]["market_rank"]["cate_id"], "50002889")
+
+    def test_post_rank_timeout_with_concurrent_cate_edit_returns_504(self):
+        self.save({"url": RAW, "cate_id": "50002889", "cate_name": "旧类目"})
+        self.configure()
+        self.source.result["category_id"] = "50002889"
+        self.rank_fetcher.result = _rank(
+            rank=12, cate_id="50002889", cate_name="旧类目")
+        self.assertEqual(self.fetch()["status"], "ok")
+        old_snapshot = self.db_row(
+            "SELECT snapshot_id, market_rank_json FROM competitor_snapshots "
+            "WHERE item_id=? ORDER BY snapshot_id DESC LIMIT 1", (ITEM,))
+        self.assertEqual(json.loads(old_snapshot["market_rank_json"])["rank"], 12)
+
+        def edit_category():
+            self.save({"url": RAW, "cate_id": "350213", "cate_name": "新类目"})
+
+        self.rank_fetcher.on_call = edit_category
+        self.rank_fetcher.result = _rank(
+            status="timeout", rank=None, cate_id="50002889",
+            cate_name="旧类目", error=TIMEOUT_ERROR)
+        status, payload = self.request(
+            "POST", "/api/competitors/rank", {"item_id": ITEM})
+        self.assertEqual(status, 504)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["code"], "rank_timeout")
+        self.assertEqual(payload["error"], TIMEOUT_ERROR)
+        monitor = self.db_row(
+            "SELECT cate_id, cate_name, latest_rank_json "
+            "FROM competitor_monitors WHERE item_id=?", (ITEM,))
+        self.assertEqual(monitor["cate_id"], "350213")
+        self.assertEqual(monitor["cate_name"], "新类目")
+        self.assertIsNone(monitor["latest_rank_json"])
+        after_snapshot = self.db_row(
+            "SELECT snapshot_id, market_rank_json FROM competitor_snapshots "
+            "WHERE item_id=? ORDER BY snapshot_id DESC LIMIT 1", (ITEM,))
+        self.assertEqual(
+            after_snapshot["snapshot_id"], old_snapshot["snapshot_id"])
+        self.assertEqual(
+            after_snapshot["market_rank_json"], old_snapshot["market_rank_json"])
+        status, listing = self.request("GET", f"/api/competitors?item_id={ITEM}")
+        self.assertEqual(status, 200)
+        item = listing["items"][0]
+        self.assertEqual(item["cate_id"], "350213")
+        self.assertIsNone(item["market_rank"])
+
     def test_post_rank_missing_item_returns_404(self):
         status, payload = self.request(
             "POST", "/api/competitors/rank", {"item_id": "999999999"})

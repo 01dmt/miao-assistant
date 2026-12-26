@@ -843,6 +843,18 @@ def _state_item_paused(state: sqlite3.Row | None) -> bool:
     return state is not None and state["last_error"] in _ITEM_PAUSE_CODES
 
 
+def _snapshot_rank_matches_category(snapshot_rank: object, monitor_cate_id: object) -> bool:
+    """Whether a snapshot's rank belongs to the monitor's current category."""
+    if not isinstance(snapshot_rank, dict):
+        return False
+    monitor = (monitor_cate_id.strip() if isinstance(monitor_cate_id, str)
+               else str(monitor_cate_id or "").strip())
+    if not monitor:
+        return True
+    cate = snapshot_rank.get("cate_id")
+    return isinstance(cate, str) and cate.strip() == monitor
+
+
 def _item_view(conn: sqlite3.Connection, row: sqlite3.Row, latest: sqlite3.Row | None,
                state: sqlite3.Row | None, last_change: sqlite3.Row | None) -> dict:
     last_success = _state_value(state, "last_success_at")
@@ -855,14 +867,17 @@ def _item_view(conn: sqlite3.Connection, row: sqlite3.Row, latest: sqlite3.Row |
             (row["item_id"], state["buyer_fingerprint"])).fetchone()
         last_success = retained["captured_at"] if retained else None
     latest_view = _snapshot_view(latest) if latest is not None else None
+    monitor_cate_id = _row_value(row, "cate_id", "") or ""
     market_rank = _json_dict_value(_row_value(row, "latest_rank_json"))
     if market_rank is None and latest_view is not None:
-        market_rank = latest_view.get("market_rank")
+        snapshot_rank = latest_view.get("market_rank")
+        if _snapshot_rank_matches_category(snapshot_rank, monitor_cate_id):
+            market_rank = snapshot_rank
     return {
         "item_id": row["item_id"],
         "url": row["url"],
         "label": row["label"] or "",
-        "cate_id": _row_value(row, "cate_id", "") or "",
+        "cate_id": monitor_cate_id,
         "cate_name": _row_value(row, "cate_name", "") or "",
         "market_rank": market_rank,
         "featured_sku_id": row["featured_sku_id"],
@@ -2462,9 +2477,12 @@ class CompetitorService:
             if (int(current["config_generation"] or 0) != before_gen
                     or str(current["cate_id"] or "") != before_cate_id
                     or cur_latest_id != before_snapshot_id):
+                cur_cate_id = current["cate_id"] or ""
                 current_rank = _json_dict_value(current["latest_rank_json"])
                 if current_rank is None and latest is not None:
-                    current_rank = _json_dict_value(latest["market_rank_json"])
+                    snapshot_rank = _json_dict_value(latest["market_rank_json"])
+                    if _snapshot_rank_matches_category(snapshot_rank, cur_cate_id):
+                        current_rank = snapshot_rank
                 return {
                     "ok": True,
                     "skipped": True,
@@ -2558,13 +2576,13 @@ class CompetitorService:
             return {"ok": True, "item_id": item_id, "market_rank": result}
         result = self._lookup_rank(fetcher, item_id, cate_id, cate_name)
         stale = self._persist_rank_result(item_id, result, **expected)
-        if stale is not None:
-            return stale
         if result.get("status") == "timeout":
             error = result.get("error") or _rank_timeout_text()
             exc = CompetitorError("rank_timeout", error, status=504)
             exc.market_rank = result  # type: ignore[attr-defined]
             raise exc
+        if stale is not None:
+            return stale
         return {"ok": True, "item_id": item_id, "market_rank": result}
 
     # --- in-flight / scheduling ------------------------------------------
