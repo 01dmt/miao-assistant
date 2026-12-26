@@ -7081,3 +7081,128 @@ ol.ai-details-body { padding-inline-start: 36px; }
   .auth-account .auth-platform-info { grid-template-columns: 1fr auto; gap: 6px; align-items: center; }
   .auth-account .auth-platform-arrow { right: 0; }
 }
+
+/* ============================================================
+   SYCM 市场榜单排名（小时报 / 日报 / 竞品详情）
+   红涨绿跌：排名上升 ↑ 为红，排名下降 ↓ 为绿
+   ============================================================ */
+.rank-cell {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.rank-cell strong { font-weight: 800; }
+.rank-delta {
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1.2;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.rank-delta.is-up { color: var(--red); }
+.rank-delta.is-down { color: var(--green); }
+.rank-unranked { color: var(--muted); font-variant-numeric: tabular-nums; }
+.rank-timeout, .rank-error { white-space: nowrap; }
+.comp-section-head .rank-delta { margin-left: 2px; }
+
+.comp-rank-pill-wrap { display: inline-flex; max-width: 100%; }
+.comp-rank-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  width: fit-content;
+  max-width: 100%;
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1.35;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.comp-rank-pill.is-ranked { color: var(--accent-2); background: var(--blue-soft); border-color: transparent; }
+.comp-rank-pill.is-unranked { color: var(--muted); }
+.comp-rank-pill.is-timeout, .comp-rank-pill.is-error { border-color: transparent; }
+
+.comp-rank-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.comp-rank-panel .comp-section-head {
+  justify-content: flex-start;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  margin-bottom: 0;
+}
+.comp-rank-panel .comp-section-head h3 { margin: 0; }
+.comp-rank-status { flex: none; }
+.comp-rank-refresh {
+  margin-left: auto;
+  padding: 3px 9px;
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+.comp-rank-body {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 18px;
+  min-width: 0;
+}
+.comp-rank-main { display: flex; align-items: baseline; gap: 7px; min-width: 0; }
+.comp-rank-label { color: var(--muted); font-size: 11px; }
+.comp-rank-value { font-size: 24px; line-height: 1.1; font-variant-numeric: tabular-nums; }
+.comp-rank-timeout { font-size: 11px; white-space: nowrap; }
+.comp-rank-unranked, .comp-rank-missing {
+  color: var(--muted);
+  font-size: 18px;
+  font-weight: 700;
+  line-height: 1.1;
+  font-variant-numeric: tabular-nums;
+}
+.comp-rank-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+.comp-rank-cate-id { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.comp-rank-alert { margin: 0; }
+.comp-rank-cate-edit { font-size: 11.5px; color: var(--muted); }
+.comp-rank-cate-edit > summary { width: fit-content; color: var(--accent-2); cursor: pointer; }
+.comp-rank-cate-edit > summary:focus-visible { outline: 2px solid var(--accent-2); outline-offset: 2px; }
+.comp-rank-cate-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 6px 0 4px;
+}
+.comp-rank-cate-form .input {
+  flex: 1 1 130px;
+  min-width: 0;
+  max-width: 220px;
+  height: 30px;
+  padding: 4px 8px;
+  font-size: 12px;
+}
+.comp-rank-cate-form .btn { padding: 4px 10px; font-size: 11.5px; white-space: nowrap; }
+
+@media (max-width: 520px) {
+  .comp-rank-refresh { margin-left: 0; }
+  .comp-rank-value { font-size: 21px; }
+  .comp-rank-body { gap: 4px 12px; }
+  .comp-rank-cate-form .input { max-width: none; }
+  .comp-rank-cate-form .btn { flex: 1 1 auto; }
+}
