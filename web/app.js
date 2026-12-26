@@ -952,6 +952,57 @@
     return parts.join("");
   }
 
+  // -------------------------------------------------------------------------
+  // 生意参谋 · 市场榜单排名（小时报 / 日报 / CSV）
+  // 红涨绿跌：排名上升(delta > 0)为红，排名下降(delta < 0)为绿。
+  // -------------------------------------------------------------------------
+  const MARKET_RANK_REASON_HINT = {
+    not_authorized: "类目无市场排行权限",
+    no_category: "未识别类目",
+    unavailable: "生意参谋未登录",
+    error: "榜单排名获取失败",
+    timeout: "生意参谋榜单排名查询超时",
+  };
+
+  function renderMarketRankCell(rank, status, delta, meta = {}) {
+    const st = String(status ?? "").trim();
+    const error = String(meta?.error ?? "").trim();
+    if (st === "ranked" && isNum(rank) && Number(rank) > 0) {
+      const value = Math.round(Number(rank));
+      const diff = isNum(delta) ? Math.round(Number(delta)) : 0;
+      const deltaHtml = diff === 0 ? ""
+        : `<span class="rank-delta ${diff > 0 ? "is-up" : "is-down"}">${diff > 0 ? "↑" : "↓"}${Math.abs(diff)}</span>`;
+      const tip = [
+        meta?.cateName ? `类目：${meta.cateName}` : "",
+        meta?.updateTime ? `更新：${meta.updateTime}` : "",
+        error,
+      ].filter(Boolean).join(" · ");
+      return `<span class="rank-cell"${tip ? ` title="${esc(tip)}"` : ""}><strong>#${value}</strong>${deltaHtml}</span>`;
+    }
+    if (st === "unranked") {
+      return `<span class="rank-unranked" title="未进入类目 Top 300">-</span>`;
+    }
+    if (st === "timeout") {
+      return `<span class="badge red rank-timeout" title="${esc(error || "生意参谋榜单排名查询超时")}">超时</span>`;
+    }
+    if (st === "error") {
+      return `<span class="badge red rank-error" title="${esc(error || "榜单排名获取失败")}">异常</span>`;
+    }
+    if (st === "not_authorized" || st === "no_category" || st === "unavailable") {
+      return `<span class="rank-unranked" title="${esc(error || MARKET_RANK_REASON_HINT[st] || "暂不可用")}">-</span>`;
+    }
+    return `<span style="color:var(--muted);">—</span>`;
+  }
+
+  function marketRankCsvValue(metrics) {
+    const m = metrics || {};
+    const status = String(m.market_rank_status ?? "").trim();
+    if (status === "ranked" && isNum(m.market_rank)) return Math.round(Number(m.market_rank));
+    if (status === "unranked") return "-";
+    if (status === "timeout") return "超时";
+    return "";
+  }
+
   async function parseApiResponse(res) {
     let data = {};
     try { data = await res.json(); } catch { data = {}; }
@@ -1758,7 +1809,7 @@
 
   function downloadDailyTable(rows, itemId, filename) {
     const columns = [
-      "日期", "成交金额", "成功退款金额", "当日成交退款额", "总退款率", "访客", "支付件数", "支付人数", "支付率",
+      "日期", "榜单排名", "成交金额", "成功退款金额", "当日成交退款额", "总退款率", "访客", "支付件数", "支付人数", "支付率",
       "加购", "加购率", "收藏", "收藏率",
       "搜索访客", "搜索成交", "搜索转化率", "费比", "ROI",
       "直通车花费", "直通车ROI", "直通车PPC", "直通车点击", "直通车成交", "直通车转化率", "直通车加购", "直通车加购率", "直通车收藏", "直通车收藏率",
@@ -1780,6 +1831,7 @@
         const { feeRatio, roi, channels, spend, attributedAmount } = r.paid;
         return [
           r.date || "",
+          marketRankCsvValue(m),
           amount(m.pay_amt),
           amount(m.refund_amt),
           amount(m.pay_refund_amt),
@@ -3282,6 +3334,7 @@
           <table class="hourly-main-table">
             <thead><tr>
               <th>日期</th>
+              <th class="num" title="生意参谋离线类目交易总量日榜（不限价格·全部店铺·Top 300；未上榜显示 -）">榜单排名</th>
               <th class="num col-group-start">成交金额</th>
               <th class="num">成功退款金额</th>
               <th class="num">当日成交退款额</th>
@@ -3302,6 +3355,7 @@
                 const { feeRatio, roi } = r.paid;
                 return `<tr>
                   <td title="${esc([r.sourceLabel, r.adInfo?.reasonDetail].filter(Boolean).join(" · "))}"><strong>${esc(r.date)}</strong>${renderSupplementDeductHint(m.supplement_count ?? r.supplement_count)}${renderDailyRowReason(r)}</td>
+                  <td class="num">${renderMarketRankCell(m.market_rank, m.market_rank_status, m.market_rank_cqc, { error: m.market_rank_error, cateName: m.market_rank_cate_name })}</td>
                   <td class="num col-group-start"><strong>${fmtCny(m.pay_amt, 2)}</strong></td>
                   <td class="num">${fmtCny(m.refund_amt, 2)}</td>
                   <td class="num">${fmtCny(m.pay_refund_amt, 2)}</td>
@@ -3320,7 +3374,7 @@
                   <td class="num col-group-start"><strong>${fmtPct(feeRatio, 1)}</strong></td>
                   <td class="num"><strong>${isNum(roi) ? fmtNum(roi, 2) + "x" : "—"}</strong></td>
                 </tr>`;
-              }).join("") || `<tr><td colspan="18" class="empty-state">该商品暂无往日数据</td></tr>`}
+              }).join("") || `<tr><td colspan="19" class="empty-state">该商品暂无往日数据</td></tr>`}
             </tbody>
           </table>
         </div>
@@ -8539,6 +8593,12 @@
         sourceLabel,
         supplementCount,
         supplementFollowupCount,
+        market_rank: row.market_rank ?? metrics.market_rank ?? null,
+        market_rank_status: row.market_rank_status ?? metrics.market_rank_status ?? "missing",
+        market_rank_delta: row.market_rank_delta ?? metrics.market_rank_delta ?? null,
+        market_rank_cate_name: row.market_rank_cate_name ?? metrics.market_rank_cate_name ?? "",
+        market_rank_update_time: row.market_rank_update_time ?? metrics.market_rank_update_time ?? "",
+        market_rank_error: row.market_rank_error ?? metrics.market_rank_error ?? "",
       };
     });
     const hasSupplements = linkRows.some((r) => r.supplementCount > 0 || r.supplementFollowupCount > 0);
@@ -8651,6 +8711,7 @@
           <table class="hourly-main-table">
             <thead><tr>
               <th>${state.hourlyAllSnapshots ? "采集时间" : "整点"}</th>
+              <th class="num" title="生意参谋实时类目交易总量榜（不限价格·全部店铺·Top 300；未上榜显示 -）">榜单排名</th>
               <th class="num col-group-start">成交金额</th>
               <th class="num">访客</th>
               <th class="num col-group-start">支付件数</th>
@@ -8673,6 +8734,7 @@
                 ].filter(Boolean);
                 return `<tr${r.missing ? ` style="opacity:0.55;"` : ""}>
                   <td title="${esc(r.sourceLabel)}"><strong>${esc(r.hour)}</strong>${!r.missing && isDelta && r.span_hours && r.span_hours > 1.35 ? `<span class="span-tag" title="距上一有效快照 ${r.span_hours.toFixed(1)} 小时">${r.span_hours.toFixed(1)}h</span>` : ""}${renderSupplementDeductHint(r.supplementCount, r.supplementFollowupCount)}${warnParts.length ? `<span class="sub-code">${esc(warnParts.join(" · "))}</span>` : ""}</td>
+                  <td class="num">${renderMarketRankCell(r.market_rank, r.market_rank_status, r.market_rank_delta, { error: r.market_rank_error, cateName: r.market_rank_cate_name, updateTime: r.market_rank_update_time })}</td>
                   <td class="num col-group-start"><strong>${fmtCny(m.pay_amt, 2)}</strong></td>
                   <td class="num"><strong>${fmtInt(m.uv)}</strong></td>
                   <td class="num col-group-start"><strong>${fmtInt(m.pay_units)}</strong></td>
@@ -8688,7 +8750,7 @@
                   <td class="num col-group-start"><strong>${fmtPct(feeRatio, 1)}</strong></td>
                   <td class="num"><strong>${isNum(roi) ? fmtNum(roi, 2) + "x" : "—"}</strong></td>
                 </tr>`;
-              }).join("") || `<tr><td colspan="15" class="empty-state">${state.hourlyAllSnapshots ? "该商品当日暂无采集数据，可点右上角「立即采集」抓取" : "当日暂无严格整点快照（仅显示 :00~:05 内采集的数据），可打开上方「全量数据」开关查看全部采集记录"}</td></tr>`}
+              }).join("") || `<tr><td colspan="16" class="empty-state">${state.hourlyAllSnapshots ? "该商品当日暂无采集数据，可点右上角「立即采集」抓取" : "当日暂无严格整点快照（仅显示 :00~:05 内采集的数据），可打开上方「全量数据」开关查看全部采集记录"}</td></tr>`}
             </tbody>
           </table>
         </div>
