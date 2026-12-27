@@ -509,6 +509,32 @@ class DailyBackfillMappingTest(unittest.TestCase):
         self.assertEqual(len(calls), collector._PROMO_MAX_PAGES)
         self.assertEqual(res["row_count"], 0)
 
+    def test_non_item_short_video_promotions_do_not_fail_mapping_backfill(self):
+        short_video_row = {
+            "date": DAY,
+            "campaignId": "17103012731",
+            "campaignName": "超级短视频_20261209",
+            "originalBizCode": "onebpShortVideo",
+            "promotionId": "277842058603430",
+            "subPromotionTypeStr": "SHORT_VIDEO",
+            "linkUrl": "https://market.m.taobao.com/app/tb-source-app/video-fullpage/pages/index?id=1339825352909284",
+            "promotions": [{
+                "promotionId": "1339825352909284",
+                "promotionName": "短视频素材",
+                "subPromotionTypeStr": "SHORT_VIDEO",
+                "linkUrl": "https://market.m.taobao.com/app/tb-source-app/video-fullpage/pages/index?id=1339825352909284",
+            }],
+        }
+
+        def mixed_fake(platform, argv, **kwargs):
+            return {"data": {"count": 2, "list": [report_row(DAY, "9", ITEM), short_video_row]}}
+
+        with patch.object(collector, "_call_json_cli", side_effect=mixed_fake):
+            res = collector.backfill_historical_promo_units(self.db, DAY, DAY, shop=SHOP, delay=0)
+        self.assertEqual(res["status"], "ok")
+        self.assertTrue(res["verified"])
+        self.assertEqual(res["row_count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

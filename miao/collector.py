@@ -3068,7 +3068,7 @@ def backfill_daily_settled(
                 )
                 stamp = datetime.now(CN).isoformat(timespec="seconds")
                 for needed, platform, dataset, scope, page_size, parser, label in (
-                    (need_sycm, "sycm", "sycm.daily_items", "rank", 50, _parse_sycm_daily_items, "日结单品"),
+                    (need_sycm, "sycm", "sycm.daily_items", "rank", 20, _parse_sycm_daily_items, "日结单品"),
                     (need_ad, "alimama", "alimama.campaigns", "15d", 100, _parse_alimama_daily_campaigns, "日结计划"),
                 ):
                     check_cancel()
@@ -3463,19 +3463,21 @@ def _item_id_from_promo_link(link: str) -> str:
     return match.group(1) if match else ""
 
 
-def _parse_campaign_promotion_units_meta(
+def _parse_campaign_promotion_units_detail(
     payload: dict,
     *,
     start_date: str | None = None,
     end_date: str | None = None,
     allow_missing_date: bool | None = None,
-) -> tuple[list[tuple[str, str, dict, dict[str, Any]]], int, int]:
+) -> tuple[list[tuple[str, str, dict, dict[str, Any]]], int, int, int]:
     """Parse report rows, keeping each row on its actual report date.
 
-    Returns (rows, invalid_row_count, duplicate_row_count). Rows with an
-    explicit date outside the requested range are rejected instead of leaking
-    across days. Missing dates are only accepted for a single-day request;
-    unparseable dates are always rejected.
+    Returns (rows, invalid_row_count, duplicate_row_count, non_item_row_count).
+    Rows with an explicit date outside the requested range are rejected instead
+    of leaking across days. Missing dates are only accepted for a single-day
+    request; unparseable dates are always rejected. Non-item promotions (e.g.
+    SHORT_VIDEO / SHOP / LIVE without item.htm) are counted in non_item so they
+    do not falsely fail campaign-to-item coverage checks.
     """
     if allow_missing_date is None:
         allow_missing_date = (
@@ -3484,11 +3486,12 @@ def _parse_campaign_promotion_units_meta(
     data = payload.get("data") if isinstance(payload, dict) else None
     items = data.get("list") if isinstance(data, dict) else None
     if not isinstance(items, list):
-        return [], 0, 0
+        return [], 0, 0, 0
     out: list[tuple[str, str, dict, dict[str, Any]]] = []
     seen: set[tuple[str, str, str, str]] = set()
     invalid = 0
     duplicate = 0
+    non_item = 0
     for r in items:
         if not isinstance(r, dict):
             invalid += 1
@@ -3514,6 +3517,7 @@ def _parse_campaign_promotion_units_meta(
         cname = str(r.get("campaignName") or "").strip()
         promos = r.get("promotions") if isinstance(r.get("promotions"), list) else []
         candidates: list[tuple[str, str]] = []
+        non_item_types: list[str] = []
         for promo in promos:
             if not isinstance(promo, dict):
                 continue
@@ -3524,13 +3528,21 @@ def _parse_campaign_promotion_units_meta(
             ptype = str(promo.get("subPromotionTypeStr") or "").upper()
             if pid and (ptype == "ITEM" or "item.htm" in link):
                 candidates.append((pid, str(promo.get("promotionName") or "").strip()))
+            elif ptype and ptype != "ITEM" and "item.htm" not in link:
+                non_item_types.append(ptype)
         if not candidates:
             link = str(r.get("linkUrl") or "")
             pid = _promo_text_id(r.get("promotionId"))
             if not pid and "item.htm" in link:
                 pid = _item_id_from_promo_link(link)
+            top_ptype = str(r.get("subPromotionTypeStr") or "").upper()
             if pid and "item.htm" in link:
                 candidates.append((pid, str(r.get("promotionName") or cname).strip()))
+            elif (top_ptype and top_ptype != "ITEM" and "item.htm" not in link) or (
+                promos and len(non_item_types) == len(promos)
+            ):
+                non_item += 1
+                continue
         for iid, title in candidates:
             key = (day, biz, cid, iid)
             if key in seen:
@@ -3553,7 +3565,23 @@ def _parse_campaign_promotion_units_meta(
             if day:
                 attrs["report_date"] = day
             out.append((entity_id, title or iid, attrs, {}))
-    return out, invalid, duplicate
+    return out, invalid, duplicate, non_item
+
+
+def _parse_campaign_promotion_units_meta(
+    payload: dict,
+    *,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    allow_missing_date: bool | None = None,
+) -> tuple[list[tuple[str, str, dict, dict[str, Any]]], int, int]:
+    rows, invalid, duplicate, _ = _parse_campaign_promotion_units_detail(
+        payload,
+        start_date=start_date,
+        end_date=end_date,
+        allow_missing_date=allow_missing_date,
+    )
+    return rows, invalid, duplicate
 
 
 def _parse_campaign_promotion_units(
@@ -3563,7 +3591,7 @@ def _parse_campaign_promotion_units(
     end_date: str | None = None,
 ) -> list[tuple[str, str, dict, dict[str, Any]]]:
     """Extract official (campaign_id -> item_id) rows from /report/query.json (campaign x promotion)."""
-    rows, _, _ = _parse_campaign_promotion_units_meta(payload, start_date=start_date, end_date=end_date)
+    rows, _, _, _ = _parse_campaign_promotion_units_detail(payload, start_date=start_date, end_date=end_date)
     return rows
 
 
@@ -3592,6 +3620,7 @@ def _fetch_campaign_promotion_day(
     raw_entries = 0
     invalid_rows = 0
     duplicate_rows = 0
+    non_item_rows = 0
     status = "partial"
     detail = ""
     offset = 0
@@ -3656,7 +3685,7 @@ def _fetch_campaign_promotion_day(
             elif total != page_total:
                 status, detail = "partial", "分页声明总数不一致"
                 break
-        parsed, invalid, duplicate = _parse_campaign_promotion_units_meta(
+        parsed, invalid, duplicate, non_item = _parse_campaign_promotion_units_detail(
             payload,
             start_date=day,
             end_date=day,
@@ -3664,6 +3693,7 @@ def _fetch_campaign_promotion_day(
         )
         invalid_rows += invalid
         duplicate_rows += duplicate
+        non_item_rows += non_item
         raw_entries += len(raw_list)
         page_ids = {row[0] for row in parsed}
         if page_ids & seen_entities:
@@ -3678,7 +3708,7 @@ def _fetch_campaign_promotion_day(
         if duplicate_rows:
             status, detail = "partial", "报表含重复计划商品行"
             break
-        if raw_entries and len(rows_by_id) < raw_entries:
+        if raw_entries and (len(rows_by_id) + non_item_rows) < raw_entries:
             status, detail = "partial", "解析后的计划商品行数少于原始行数"
             break
         if not raw_list:
