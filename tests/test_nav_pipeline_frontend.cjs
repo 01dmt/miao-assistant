@@ -828,8 +828,8 @@ test("pending browser probe renders unknown state and retries until settled", as
   assert.equal(ui.shopBrowserState.supported, true);
   const cardHtml = ui.node("viewRoot").querySelector("#competitorBuyerCard")?.innerHTML || "";
   assert.doesNotMatch(cardHtml, /data-cb-browser-pending|正在检测浏览器状态/);
-  assert.match(cardHtml, /data-cb-browser-status>未启用无感后台（需手动保持独立 Chrome 开启）</);
-  assert.match(cardHtml, /data-buyer-browser-action="login"[^>]*>打开买家登录\/配置窗/);
+  assert.match(cardHtml, /data-cb-browser-status>首次使用</);
+  assert.match(cardHtml, /data-buyer-browser-action="login"[^>]*>打开浏览器登录/);
   const shopHtml = ui.node("viewRoot").querySelector("#shopBrowserMount")?.innerHTML || "";
   assert.doesNotMatch(shopHtml, /data-shop-browser-pending|正在检测浏览器状态/);
   assert.match(shopHtml, /data-shop-cft-ready>已内置自动加载取数桥</);
