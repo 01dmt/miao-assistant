@@ -94,6 +94,7 @@ def _campaign_channel(attrs: dict, title: str = "") -> str:
             "onebpSearch": "ztc", "keyword": "ztc",
             "onebpDisplay": "crowd", "crowd": "crowd",
             "onebpSite": "site", "wholesite": "site",
+            "onebpShortVideo": "video", "shortvideo": "video", "video": "video",
         }.get(attrs.get(field))
         if channel:
             return channel
@@ -104,6 +105,8 @@ def _campaign_channel(attrs: dict, title: str = "") -> str:
         return "crowd"
     if "全站" in scene or "全站" in title:
         return "site"
+    if "短视频" in scene or "内容推广" in scene or "短视频" in title:
+        return "video"
     return ""
 
 
@@ -604,7 +607,7 @@ def _mapped_campaign_items(mapping: dict, key: tuple[str, str], ambiguous_ids: s
     channel, cid = key
     if key in mapping:
         return set(mapping[key])
-    if cid not in ambiguous_ids and not any((other, cid) in mapping for other in ("ztc", "crowd", "site") if other != channel):
+    if cid not in ambiguous_ids and not any((other, cid) in mapping for other in ("ztc", "crowd", "site", "video") if other != channel):
         return set(mapping.get(("", cid), ()))
     return set()
 
@@ -3070,7 +3073,7 @@ def get_hourly_live(
                     values = summary.get(field, {})
                     metrics[f"{key}_uv"] = values.get(f"{mode}_uv")
                     metrics[f"{key}_pay_buyers"] = values.get(f"{mode}_payByrCnt")
-                for channel in ("ztc", "crowd", "site"):
+                for channel in ("ztc", "crowd", "site", "video"):
                     # A disappeared row still identifies the participating channel, but cannot be valued.
                     camps = ad_channels.get(channel, [])
                     site_missing = channel == "site" and ad_slot and (

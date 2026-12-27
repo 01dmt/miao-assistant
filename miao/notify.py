@@ -1270,7 +1270,7 @@ def _frank(rank: Any, status: Any, delta: Any = None) -> str:
     return ""
 
 
-_PAID_CHANNEL_LABELS = {"ztc": "直通车", "crowd": "人群", "site": "全站"}
+_PAID_CHANNEL_LABELS = {"ztc": "直通车", "crowd": "人群", "site": "全站", "video": "短视频"}
 
 
 def _channel_roi_suffix(metrics: dict[str, Any], *, hourly_row: dict[str, Any] | None = None) -> str:
@@ -1488,7 +1488,7 @@ def _daily_summary(conn: sqlite3.Connection, shop: str, target_date: str) -> _Me
         item_paid = calculate_paid_metrics(metrics)
         channels = [
             f"{name}{_money(metrics[f'{key}_spend'])}"
-            for key, name in (("ztc", "直"), ("crowd", "人"), ("site", "全"))
+            for key, name in (("ztc", "直"), ("crowd", "人"), ("site", "全"), ("video", "视"))
             if metrics.get(f"{key}_spend") is not None
         ]
         channel_text = f"（{' / '.join(channels)}）" if channels else ""

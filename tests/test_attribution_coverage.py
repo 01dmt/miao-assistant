@@ -368,12 +368,12 @@ class AttributionCoverageTest(unittest.TestCase):
         self.assertEqual((row_a["cumulative"]["ztc_spend"], row_a["delta"]["ztc_spend"]), (80, 30))
         self.assertEqual((row_b["cumulative"]["ztc_spend"], row_b["delta"]["ztc_spend"]), (10, 0))
 
-        # Daily settled: untracked short-video plan (onebpShortVideo) must not wipe out ztc/crowd/site.
+        # Daily settled: untracked third-party scene plan must not wipe out ztc/crowd/site/video.
         self.save("sycm.daily_items", "rank", [("a", "a", {}, {"payAmt": 1_000})])
         self.plans(DAY, "15d", [
             self.campaign("9", "onebpSearch", 80, 240),
             self.campaign("10", "onebpSearch", 10, 20),
-            self.campaign("1710", "onebpShortVideo", 260.8, 980),
+            self.campaign("1710", "onebpOtherScene", 260.8, 980),
         ])
         daily = query.get_watched_daily(self.conn, SHOP, DAY, DAY)["link_daily_board"]
         a_daily = next(p for p in daily if p["item_id"] == "a")["rows"][0]

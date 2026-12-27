@@ -378,7 +378,9 @@
     { key: "ztc", label: "直通车", color: "#2563eb" },
     { key: "crowd", label: "人群推广", color: "#f97316" },
     { key: "site", label: "全站推广", color: "#10b981" },
+    { key: "video", label: "超级短视频", color: "#8b5cf6" },
   ];
+  const CORE_AD_CHANNELS = ["ztc", "crowd", "site"];
   const REPORT_AD_FIELDS = ["impressions", "clicks", "ad_orders", "dir_orders", "carts", "collects"];
 
   function calculateReportPaidMetrics(m, comparablePayWindow = true) {
@@ -404,7 +406,11 @@
         attributedAmounts.push(attributed);
       }
     }
-    if (REPORT_AD_CHANNELS.every(({ key }) => m[`${key}_active`] === false)) {
+    if (
+      CORE_AD_CHANNELS.every((key) => m[`${key}_active`] === false)
+      && (m.video_active === false || m.video_active === undefined || m.video_active === null)
+      && !spendAmounts.length
+    ) {
       spendAmounts.push(reportDecimal(0));
       attributedAmounts.push(reportDecimal(0));
     }
@@ -1815,6 +1821,7 @@
       "直通车花费", "直通车ROI", "直通车PPC", "直通车点击", "直通车成交", "直通车转化率", "直通车加购", "直通车加购率", "直通车收藏", "直通车收藏率",
       "人群花费", "人群ROI", "人群PPC", "人群点击", "人群成交", "人群转化率", "人群加购", "人群加购率", "人群收藏", "人群收藏率",
       "全站花费", "全站ROI", "全站PPC", "全站点击", "全站成交", "全站转化率", "全站加购", "全站加购率", "全站收藏", "全站收藏率",
+      "短视频花费", "短视频ROI", "短视频PPC", "短视频点击", "短视频成交", "短视频转化率", "短视频加购", "短视频加购率", "短视频收藏", "短视频收藏率",
       "商品 ID", "补单扣除笔数", "付费合计", "归因成交", "数据来源",
     ];
     const integer = (v) => (isNum(v) ? Math.round(Number(v)) : "");
@@ -1879,6 +1886,16 @@
           rate(m.site_carts, m.site_clicks),
           integer(m.site_collects),
           rate(m.site_collects, m.site_clicks),
+          amount(channels.video.spend),
+          amount(channels.video.roi),
+          amount(calcPpc(channels.video.spend, m.video_clicks)),
+          integer(m.video_clicks),
+          integer(m.video_dir_orders),
+          rate(m.video_dir_orders, m.video_clicks),
+          integer(m.video_carts),
+          rate(m.video_carts, m.video_clicks),
+          integer(m.video_collects),
+          rate(m.video_collects, m.video_clicks),
           itemId,
           supplementCountOf(m.supplement_count ?? r.supplement_count) || "",
           amount(spend),
@@ -3383,7 +3400,7 @@
           <div class="paid-header-bar">
             <div>
               <div class="card-title">付费统计 · ${esc(paidRow?.date || "—")} ${paidBadge}</div>
-              <div class="card-sub" style="margin-top:3px;">直通车 · 人群推广 · 全站推广（万相台口径 · 直接成交笔数 · 点击下方任意日期行切换）</div>
+              <div class="card-sub" style="margin-top:3px;">直通车 · 人群推广 · 全站推广 · 超级短视频（万相台口径 · 直接成交笔数 · 点击下方任意日期行切换）</div>
               <div class="card-sub" style="margin-top:2px;">付费合计 <strong>${fmtCny(totalPaidSpend, 2)}</strong> ｜ 归因成交 <strong>${fmtCny(attributedAmount, 2)}</strong> ｜ 单品成交 <strong>${fmtCny(linkPayAmt, 2)}</strong></div>
               ${supplementTotal ? `<div class="card-sub" style="margin-top:2px;">补单扣除：商品成交金额/件数/买家/访客各扣一次；同日同品同买家合并后按组只扣 1 笔（直通车扣直接成交笔数、归因金额、归因订单（保留点击花费）或搜索买家/访客）；费比=推广花费÷扣减后商品成交金额，转化率按扣减后口径计算。</div>` : ""}
             </div>
@@ -3418,6 +3435,10 @@
                 <th class="num">全站成交</th><th class="num">全站转化率</th>
                 <th class="num">全站加购</th><th class="num">全站加购率</th>
                 <th class="num">全站收藏</th><th class="num">全站收藏率</th>
+                <th class="num">短视频花费</th><th class="num">短视频ROI</th><th class="num">短视频PPC</th><th class="num">短视频点击</th>
+                <th class="num">短视频成交</th><th class="num">短视频转化率</th>
+                <th class="num">短视频加购</th><th class="num">短视频加购率</th>
+                <th class="num">短视频收藏</th><th class="num">短视频收藏率</th>
               </tr></thead>
               <tbody>
                 ${displayRows.map((r) => {
@@ -3455,8 +3476,18 @@
                     <td class="num" style="color:var(--muted);">${fmtRate(m.site_carts, m.site_clicks)}</td>
                     <td class="num"><strong>${fmtInt(m.site_collects)}</strong></td>
                     <td class="num" style="color:var(--muted);">${fmtRate(m.site_collects, m.site_clicks)}</td>
+                    <td class="num"><strong>${fmtCny(r.paid.channels.video.spend, 2)}</strong></td>
+                    ${renderDailyChannelRoiCell(r, "video")}
+                    <td class="num">${fmtCny(calcPpc(r.paid.channels.video.spend, m.video_clicks), 2)}</td>
+                    <td class="num"><strong>${fmtInt(m.video_clicks)}</strong></td>
+                    <td class="num"><strong>${fmtInt(m.video_dir_orders)}</strong></td>
+                    <td class="num" style="color:var(--muted);">${fmtRate(m.video_dir_orders, m.video_clicks)}</td>
+                    <td class="num"><strong>${fmtInt(m.video_carts)}</strong></td>
+                    <td class="num" style="color:var(--muted);">${fmtRate(m.video_carts, m.video_clicks)}</td>
+                    <td class="num"><strong>${fmtInt(m.video_collects)}</strong></td>
+                    <td class="num" style="color:var(--muted);">${fmtRate(m.video_collects, m.video_clicks)}</td>
                   </tr>`;
-                }).join("") || `<tr><td colspan="31" class="empty-state">暂无往日付费数据</td></tr>`}
+                }).join("") || `<tr><td colspan="41" class="empty-state">暂无往日付费数据</td></tr>`}
               </tbody>
             </table>
           </div>
@@ -8759,7 +8790,7 @@
           <div class="paid-header-bar">
             <div>
               <div class="card-title">付费统计 · ${esc(paidRow?.hour || "—")} <span class="badge ${isDelta ? "amber" : "blue"}">${modeLabel}</span></div>
-              <div class="card-sub" style="margin-top:3px;">直通车 · 人群推广 · 全站推广（万相台口径 · 直接成交笔数 · 点击下方任意整点行切换时段）</div>
+              <div class="card-sub" style="margin-top:3px;">直通车 · 人群推广 · 全站推广 · 超级短视频（万相台口径 · 直接成交笔数 · 点击下方任意整点行切换时段）</div>
               <div class="card-sub" style="margin-top:2px;">付费合计 <strong>${fmtCny(totalPaidSpend, 2)}</strong> ｜ 归因成交 <strong>${fmtCny(attributedAmount, 2)}</strong> ｜ 单品成交 <strong>${fmtCny(linkPayAmt, 2)}</strong></div>
               ${hasSupplements ? `<div class="card-sub" style="margin-top:2px;">补单扣除：商品成交金额/件数/买家/访客各扣一次；同日同品同买家合并后按组只扣 1 笔（直通车扣直接成交笔数、归因金额、归因订单（保留点击花费）或搜索买家/访客）；费比=推广花费÷扣减后商品成交金额，转化率按扣减后口径计算。</div>` : ""}
             </div>
@@ -8792,15 +8823,20 @@
                 <th class="num">全站成交</th><th class="num">全站转化率</th>
                 <th class="num">全站加购</th><th class="num">全站加购率</th>
                 <th class="num">全站收藏</th><th class="num">全站收藏率</th>
+                <th class="num">短视频花费</th><th class="num">短视频ROI</th><th class="num">短视频PPC</th><th class="num">短视频点击</th>
+                <th class="num">短视频成交</th><th class="num">短视频转化率</th>
+                <th class="num">短视频加购</th><th class="num">短视频加购率</th>
+                <th class="num">短视频收藏</th><th class="num">短视频收藏率</th>
               </tr></thead>
               <tbody>
                 ${[...linkRows].reverse().map((r) => {
                   const m = r.metrics;
                   const active = paidRow && r.hour === paidRow.hour;
-                  const { ztc, crowd, site } = r.paid.channels;
+                  const { ztc, crowd, site, video } = r.paid.channels;
                   const threshold = thresholds.high_spend_zero_dir_orders ?? 80;
                   const badZtc = isDelta && ztc.spend !== null && ztc.spend >= threshold && isNum(m.ztc_dir_orders) && Number(m.ztc_dir_orders) === 0;
                   const badCrw = isDelta && crowd.spend !== null && crowd.spend >= threshold && isNum(m.crowd_dir_orders) && Number(m.crowd_dir_orders) === 0;
+                  const badVid = isDelta && video.spend !== null && video.spend >= threshold && isNum(m.video_dir_orders) && Number(m.video_dir_orders) === 0;
                   return `<tr class="clickable" data-paid-hour="${esc(r.hour)}" style="${active ? "background:var(--accent-soft);" : ""}">
                     <td><strong>${esc(r.hour)}</strong></td>
                     <td class="num" style="${badZtc ? "color:var(--red);font-weight:800;" : ""}"><strong>${fmtCny(ztc.spend, 2)}</strong></td>
@@ -8833,8 +8869,18 @@
                     <td class="num" style="color:var(--muted);">${fmtRate(m.site_carts, m.site_clicks)}</td>
                     <td class="num">${fmtInt(m.site_collects)}</td>
                     <td class="num" style="color:var(--muted);">${fmtRate(m.site_collects, m.site_clicks)}</td>
+                    <td class="num" style="${badVid ? "color:var(--red);font-weight:800;" : ""}">${fmtCny(video.spend, 2)}</td>
+                    <td class="num">${fmtNum(video.roi, 2)}</td>
+                    <td class="num">${fmtCny(calcPpc(video.spend, m.video_clicks), 2)}</td>
+                    <td class="num">${fmtInt(m.video_clicks)}</td>
+                    <td class="num">${fmtInt(m.video_dir_orders)}</td>
+                    <td class="num" style="color:var(--muted);">${fmtRate(m.video_dir_orders, m.video_clicks)}</td>
+                    <td class="num">${fmtInt(m.video_carts)}</td>
+                    <td class="num" style="color:var(--muted);">${fmtRate(m.video_carts, m.video_clicks)}</td>
+                    <td class="num">${fmtInt(m.video_collects)}</td>
+                    <td class="num" style="color:var(--muted);">${fmtRate(m.video_collects, m.video_clicks)}</td>
                   </tr>`;
-                }).join("") || `<tr><td colspan="31" class="empty-state">暂无数据</td></tr>`}
+                }).join("") || `<tr><td colspan="41" class="empty-state">暂无数据</td></tr>`}
               </tbody>
             </table>
           </div>
@@ -16684,6 +16730,7 @@
     { prefix: "ztc", name: "直通车（关键词推广）" },
     { prefix: "crowd", name: "人群推广" },
     { prefix: "site", name: "全站推广" },
+    { prefix: "video", name: "超级短视频（内容推广）" },
   ];
 
   function fmtAbVal(v, fmt, isPerHour = false) {

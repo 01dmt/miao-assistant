@@ -2160,7 +2160,7 @@ def run_sync_job(
                 if delay > 0:
                     interruptible_wait(max(delay, 2.5))
 
-            # 5b. alimama.campaign_status (wholesite + keyword + crowd plan status & dayBudget)
+            # 5b. alimama.campaign_status (wholesite + keyword + crowd + shortvideo plan status & dayBudget)
             if "alimama.campaign_status" in caps:
                 check_cancel()
                 emit("正在采集：[万相台计划状态]")
@@ -2168,25 +2168,41 @@ def run_sync_job(
                     st_total = 0
                     st_scenes_ok = 0
                     for scene_idx, (scene_key, biz) in enumerate((
-                        ("wholesite", "onebpSite"), ("keyword", "onebpSearch"), ("crowd", "onebpDisplay"),
+                        ("wholesite", "onebpSite"),
+                        ("keyword", "onebpSearch"),
+                        ("crowd", "onebpDisplay"),
+                        ("shortvideo", "onebpShortVideo"),
                     )):
                         check_cancel()
                         if scene_idx > 0 and delay > 0:
                             interruptible_wait(max(delay, 2.0))
                         label = f"[计划状态:{scene_key}]"
 
-                        def fetch_status(page: int):
+                        def fetch_status(page: int, _scene_key=scene_key, _biz=biz):
                             if page > 1 and delay > 0:
                                 interruptible_wait(delay)
+                            if _scene_key == "shortvideo":
+                                body = json.dumps({
+                                    "bizCode": _biz,
+                                    "mx_bizCode": _biz,
+                                    "offset": (page - 1) * 100,
+                                    "pageSize": 100,
+                                    "statusList": ["start", "pause", "end"],
+                                })
+                                return _call_json_cli(
+                                    "alimama",
+                                    ["api", f"/campaign/horizontal/findPage.json?bizCode={_biz}", "--method", "POST", "--body", body],
+                                    on_retry=make_retry_cb(label), db_path=db_path,
+                                )
                             return _call_json_cli(
                                 "alimama",
-                                [f"promo-{scene_key}", "--status", "start", "pause", "end", "--limit", "100", "--page", str(page)],
-                                out_file=stage / f"status_{scene_key}-{page}.json",
+                                [f"promo-{_scene_key}", "--status", "start", "pause", "end", "--limit", "100", "--page", str(page)],
+                                out_file=stage / f"status_{_scene_key}-{page}.json",
                                 on_retry=make_retry_cb(label), db_path=db_path,
                             )
 
                         entries, count, st_status, detail = _collect_pages(
-                            fetch_status, lambda payload: _parse_alimama_daily_campaigns(payload, biz=biz),
+                            fetch_status, lambda payload, _biz=biz: _parse_alimama_daily_campaigns(payload, biz=_biz),
                             platform="alimama", page_size=100,
                         )
                         st_stamp = datetime.now(CN).isoformat(timespec="seconds")
@@ -2292,6 +2308,26 @@ def run_sync_job(
                             pu_status = "matched_count" if expected is not None else "returned"
                         else:
                             pu_status = "empty" if expected == 0 else "missing"
+                        if pu_status in ("returned", "matched_count", "empty"):
+                            try:
+                                sv_rows = _fetch_shortvideo_promo_units(
+                                    db_path,
+                                    delay=delay,
+                                    on_retry=make_retry_cb("[万相台短视频单元映射]"),
+                                )
+                            except (TaskCancelled, login_recovery.Paused):
+                                raise
+                            except Exception as sv_exc:
+                                _record_collection_failure(log, failures, "alimama", "[万相台短视频单元映射]", sv_exc)
+                            else:
+                                if sv_rows:
+                                    seen_eids = {row[0] for row in pu_rows}
+                                    added_sv = [row for row in sv_rows if row[0] not in seen_eids]
+                                    pu_rows.extend(added_sv)
+                                    if expected is not None:
+                                        expected += len(added_sv)
+                                    if pu_status == "empty":
+                                        pu_status = "matched_count" if expected is not None else "returned"
                     except TaskCancelled:
                         raise
                     except Exception as exc:
@@ -2869,7 +2905,7 @@ def _unmapped_daily_campaign_keys(
         if not cid:
             continue
         channel = _campaign_channel(attrs, title or "")
-        if channel not in ("ztc", "crowd", "site"):
+        if channel not in ("ztc", "crowd", "site", "video"):
             continue
         keys.append((channel, cid))
     unique = list(dict.fromkeys(keys))
@@ -3605,6 +3641,148 @@ def _validate_promo_date(value: str, label: str) -> date:
     return date.fromisoformat(day)
 
 
+def _parse_shortvideo_adgroups(
+    payload: Any,
+    *,
+    day: str = "",
+    campaign_ids: set[str] | None = None,
+    campaign_names: dict[str, str] | None = None,
+) -> list[tuple[str, str, dict, dict[str, Any]]]:
+    """Extract (campaign_id -> item_id) rows from onebpShortVideo adgroup findPage response."""
+    if not isinstance(payload, dict):
+        return []
+    data = payload.get("data")
+    items = data.get("list") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        return []
+    out: list[tuple[str, str, dict, dict[str, Any]]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for ag in items:
+        if not isinstance(ag, dict):
+            continue
+        cid = _promo_text_id(ag.get("campaignId"))
+        agid = _promo_text_id(ag.get("adgroupId"))
+        if not cid:
+            continue
+        if campaign_ids is not None and cid not in campaign_ids:
+            continue
+        cname = str(
+            ag.get("campaignName")
+            or (campaign_names or {}).get(cid)
+            or ""
+        ).strip()
+        mat = ag.get("material") if isinstance(ag.get("material"), dict) else {}
+        short_items = mat.get("shortVItems") if isinstance(mat.get("shortVItems"), list) else []
+        candidates: list[tuple[str, str]] = []
+        for entry in short_items:
+            if not isinstance(entry, dict):
+                continue
+            iid = _promo_text_id(entry.get("id") or entry.get("itemId") or entry.get("materialId"))
+            if iid:
+                candidates.append((iid, str(entry.get("title") or ag.get("adgroupName") or "").strip()))
+        if not candidates:
+            fallback_iid = _promo_text_id(ag.get("itemId"))
+            if fallback_iid:
+                candidates.append((fallback_iid, str(ag.get("adgroupName") or "").strip()))
+        for iid, title in candidates:
+            if day:
+                dedup_key = (day, cid, iid)
+                if dedup_key in seen:
+                    continue
+                seen.add(dedup_key)
+                eid = f"report:{day}:onebpShortVideo:{cid}:{iid}"
+                attrs: dict[str, Any] = {
+                    "item_id": iid,
+                    "campaign_id": cid,
+                    "bizCode": "onebpShortVideo",
+                    "originalBizCode": "onebpShortVideo",
+                    "originalSceneName": "超级短视频",
+                    "campaignName": cname,
+                    "source": "shortvideo_adgroup",
+                    "report_date": day,
+                }
+            else:
+                unit_key = agid or cid
+                dedup_key = (unit_key, cid, iid)
+                if dedup_key in seen:
+                    continue
+                seen.add(dedup_key)
+                eid = f"onebpShortVideo:{unit_key}:{iid}"
+                attrs = {
+                    "item_id": iid,
+                    "campaign_id": cid,
+                    "adgroup_id": agid,
+                    "campaignName": cname,
+                    "biz": "onebpShortVideo",
+                    "bizCode": "onebpShortVideo",
+                    "originalBizCode": "onebpShortVideo",
+                    "source": "shortvideo_adgroup",
+                }
+                if ag.get("onlineStatus") is not None:
+                    attrs["online_status"] = ag.get("onlineStatus")
+            out.append((eid, title or iid, attrs, {}))
+    return out
+
+
+def _fetch_shortvideo_promo_units(
+    db_path: Path,
+    *,
+    delay: float = 0.5,
+    on_retry: Callable[[int, int, str], None] | None = None,
+    campaign_ids: set[str] | None = None,
+    day: str = "",
+    campaign_names: dict[str, str] | None = None,
+) -> list[tuple[str, str, dict, dict[str, Any]]]:
+    """Fetch onebpShortVideo adgroups and extract bound item IDs via material.shortVItems."""
+    page_size = 50
+    offset = 0
+    total: int | None = None
+    rows_by_id: dict[str, tuple[str, str, dict, dict[str, Any]]] = {}
+    seen_raw: set[str] = set()
+    for page in range(1, _PROMO_MAX_PAGES + 1):
+        check_cancel()
+        if page > 1 and delay > 0:
+            time.sleep(delay)
+        body: dict[str, Any] = {
+            "bizCode": "onebpShortVideo",
+            "mx_bizCode": "onebpShortVideo",
+            "offset": offset,
+            "pageSize": page_size,
+            "statusList": ["start", "pause", "end"],
+        }
+        if campaign_ids and len(campaign_ids) == 1:
+            only_cid = next(iter(campaign_ids))
+            if only_cid.isdigit():
+                body["campaignId"] = int(only_cid)
+        payload = _call_json_cli(
+            "alimama",
+            ["api", "/adgroup/horizontal/findPage.json?bizCode=onebpShortVideo", "--method", "POST", "--body", json.dumps(body, ensure_ascii=False)],
+            on_retry=on_retry,
+            db_path=db_path,
+        )
+        if not isinstance(payload, dict) or payload.get("success") is False:
+            break
+        data = payload.get("data")
+        raw_list = data.get("list") if isinstance(data, dict) else None
+        if not isinstance(raw_list, list) or not raw_list:
+            break
+        sigs = [json.dumps(item, ensure_ascii=False, sort_keys=True, default=str) for item in raw_list]
+        if any(sig in seen_raw for sig in sigs):
+            break
+        seen_raw.update(sigs)
+        raw_count = data.get("count")
+        if raw_count is not None and not isinstance(raw_count, bool) and str(raw_count).strip().isdigit():
+            total = int(str(raw_count).strip())
+        for row in _parse_shortvideo_adgroups(
+            payload, day=day, campaign_ids=campaign_ids, campaign_names=campaign_names,
+        ):
+            rows_by_id.setdefault(row[0], row)
+        offset += len(raw_list)
+        if len(raw_list) < page_size or (total is not None and offset >= total):
+            break
+    return list(rows_by_id.values())
+
+
 def _fetch_campaign_promotion_day(
     db_path: Path,
     day: str,
@@ -3621,6 +3799,7 @@ def _fetch_campaign_promotion_day(
     invalid_rows = 0
     duplicate_rows = 0
     non_item_rows = 0
+    shortvideo_cids: dict[str, str] = {}
     status = "partial"
     detail = ""
     offset = 0
@@ -3702,6 +3881,15 @@ def _fetch_campaign_promotion_day(
         seen_entities.update(page_ids)
         for row in parsed:
             rows_by_id.setdefault(row[0], row)
+        for raw_item in raw_list:
+            if not isinstance(raw_item, dict):
+                continue
+            raw_cid = _promo_text_id(raw_item.get("campaignId"))
+            if not raw_cid:
+                continue
+            raw_cname = str(raw_item.get("campaignName") or "").strip()
+            if _campaign_channel(raw_item, raw_cname) == "video":
+                shortvideo_cids.setdefault(raw_cid, raw_cname)
         if invalid_rows:
             status, detail = "partial", "报表含无法识别日期或计划的行"
             break
@@ -3738,6 +3926,21 @@ def _fetch_campaign_promotion_day(
             status, detail = "partial", "超出分页调用预算"
             break
         offset += page_size
+    if status in ("matched_count", "returned") and shortvideo_cids:
+        try:
+            sv_rows = _fetch_shortvideo_promo_units(
+                db_path,
+                delay=delay,
+                campaign_ids=set(shortvideo_cids),
+                day=day,
+                campaign_names=shortvideo_cids,
+            )
+        except (TaskCancelled, login_recovery.Paused):
+            raise
+        except Exception:
+            sv_rows = []
+        for row in sv_rows:
+            rows_by_id.setdefault(row[0], row)
     if status in ("matched_count", "returned") and not rows_by_id:
         if raw_entries > 0:
             status, detail = "partial", "报表行未包含可用商品映射"

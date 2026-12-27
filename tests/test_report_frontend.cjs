@@ -6867,7 +6867,7 @@ test("daily report treats missing_daily_dates empty rows as pending settlement, 
 
   const paidPendingRow = html.match(/<tr class="clickable" data-daily-paid-date="2026-11-26"[\s\S]*?<\/tr>/)?.[0];
   assert.ok(paidPendingRow);
-  assert.equal((paidPendingRow.match(/data-daily-reason="missing">日结未出/g) || []).length, 3);
+  assert.equal((paidPendingRow.match(/data-daily-reason="missing">日结未出/g) || []).length, 4);
   assert.doesNotMatch(paidPendingRow, /无投放/);
 
   const csv = await ui.dailyCsv();

@@ -712,7 +712,7 @@ def compute_hourly_alerts(
             return span is not None and 0 < span <= 1.35
 
         # 1. 高花费零直接成交（直通车 / 人群 / 全站）
-        for ch_key, ch_name in (("ztc", "直通车"), ("crowd", "人群推广"), ("site", "全站推广")):
+        for ch_key, ch_name in (("ztc", "直通车"), ("crowd", "人群推广"), ("site", "全站推广"), ("video", "超级短视频")):
             if not hourly_window(latest, "ad", ch_key):
                 continue
             spend = d.get(f"{ch_key}_spend")
@@ -937,7 +937,7 @@ def _watched_plan_totals(plans: list[dict], coverage: str, watched: set[str]) ->
         shop_by_channel.setdefault(plan["channel"] or "unknown", []).append(plan)
     tracked_unmapped = [
         p for p in plans
-        if p["channel"] in ("ztc", "crowd", "site") and not p["item_ids"] and not _plan_has_zero_impact(p)
+        if p["channel"] in ("ztc", "crowd", "site", "video") and not p["item_ids"] and not _plan_has_zero_impact(p)
     ]
     unmapped = len(tracked_unmapped)
     unmapped_channels = {p["channel"] for p in tracked_unmapped}
@@ -963,7 +963,7 @@ def _daily_item_ad_metrics(
     ad_metrics: dict[str, Any] = {}
     channel_status: dict[str, str] = {}
     has_unknown = bool(am.get(""))
-    for channel in ("ztc", "crowd", "site"):
+    for channel in ("ztc", "crowd", "site", "video"):
         channel_plans = am.get(channel, [])
         if any(len(p["item_ids"]) > 1 for p in channel_plans):
             status = "unallocated"
@@ -2056,6 +2056,8 @@ def _normalize_ad_scene(scene: str | None, biz: str | None, title: str | None) -
         return "精准人群推广"
     if "关键词" in s or b in ("keyword", "onebpSearch") or "关键词" in t:
         return "关键词推广"
+    if "短视频" in s or "内容推广" in s or b in ("shortvideo", "onebpShortVideo", "video") or "短视频" in t:
+        return "超级短视频"
     return s or b or "其他推广"
 
 
@@ -2303,7 +2305,7 @@ def get_watched_campaigns(
         )
         scene = _normalize_ad_scene(
             (st and st.get("scene")) or (lv and lv.get("scene")),
-            (lv and lv.get("biz_code")) or {"ztc": "onebpSearch", "crowd": "onebpDisplay", "site": "onebpSite"}.get(cid[0]),
+            (lv and lv.get("biz_code")) or {"ztc": "onebpSearch", "crowd": "onebpDisplay", "site": "onebpSite", "video": "onebpShortVideo"}.get(cid[0]),
             title,
         )
         h_spend = h["spend"] if h else None
