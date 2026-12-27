@@ -143,9 +143,9 @@ class TestManagedBrowser(unittest.TestCase):
             {"id": "edge", "name": "Microsoft Edge", "path": "/bin/edge"},
             {"id": "chrome", "name": "Google Chrome", "path": "/bin/chrome"},
         ]
-        self.assertEqual(browser.resolve_browser_binary({"browser": "auto"}, detected=detected), ("edge", "/bin/edge"))
-        self.assertEqual(browser.resolve_browser_binary({"browser": "chrome"}, detected=detected), ("chrome", "/bin/chrome"))
-        self.assertEqual(browser.resolve_browser_binary({"browser": "custom", "binary_path": "/nope"}, detected=detected), ("", ""))
+        self.assertEqual(browser.resolve_browser_binary({"browser": "auto"}, detected=detected, db_path=self.db), ("edge", "/bin/edge"))
+        self.assertEqual(browser.resolve_browser_binary({"browser": "chrome"}, detected=detected, db_path=self.db), ("chrome", "/bin/chrome"))
+        self.assertEqual(browser.resolve_browser_binary({"browser": "custom", "binary_path": "/nope"}, detected=detected, db_path=self.db), ("", ""))
 
     def test_manager_auto_wake_and_idle_release(self) -> None:
         mgr = browser.ManagedBrowserManager()

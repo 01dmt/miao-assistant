@@ -6,7 +6,8 @@ from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 
 
-_CHANNELS = ("ztc", "crowd", "site")
+_CHANNELS = ("ztc", "crowd", "site", "video")
+_CORE_CHANNELS = ("ztc", "crowd", "site")
 _AD_FIELDS = ("impressions", "clicks", "ad_orders", "dir_orders", "carts", "collects")
 
 
@@ -53,7 +54,11 @@ def calculate_paid_metrics(metrics) -> dict:
         ):
             channels.append((spend, gmv))
 
-    if all(metrics.get(f"{prefix}_active") is False for prefix in _CHANNELS):
+    if (
+        all(metrics.get(f"{prefix}_active") is False for prefix in _CORE_CHANNELS)
+        and metrics.get("video_active") in (False, None)
+        and not channels
+    ):
         channels.append((Decimal(0), Decimal(0)))
     spend_values, gmv_values = zip(*channels) if channels else ((), ())
     spend = sum(spend_values) if spend_values and None not in spend_values else None

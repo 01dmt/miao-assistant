@@ -318,7 +318,7 @@ class DailyAdMappingTest(unittest.TestCase):
 
         row = self.board_row(DAY)
         self.assertEqual(row["ad_channel_status"], {
-            "ztc": "available", "crowd": "mapping_unknown", "site": "inactive",
+            "ztc": "available", "crowd": "mapping_unknown", "site": "inactive", "video": "inactive",
         })
         metrics = row["metrics"]
         self.assertEqual(metrics["ztc_spend"], 80)
@@ -349,18 +349,19 @@ class DailyAdMappingTest(unittest.TestCase):
         self.watch(ITEM_A)
         self.daily_item(DAY)
         row = (
-            f"{DAY}:c9", "短视频-c9",
-            {"campaign_id": "c9", "bizCode": "onebpShortVideo", "originalSceneName": "短视频"},
+            f"{DAY}:c9", "未知场景-c9",
+            {"campaign_id": "c9", "bizCode": "onebpUnknownScene", "originalSceneName": "未知推广"},
             {"charge": 30, "alipayInshopAmt": 60},
         )
         self.daily_ad(DAY, row)
-        self.live_mapping(DAY, [("onebpShortVideo", "c9", ITEM_A)])
+        self.live_mapping(DAY, [("onebpUnknownScene", "c9", ITEM_A)])
 
         board_row = self.board_row(DAY)
         self.assertEqual(board_row["ad_channel_status"], {
-            "ztc": "mapping_unknown", "crowd": "mapping_unknown", "site": "mapping_unknown",
+            "ztc": "mapping_unknown", "crowd": "mapping_unknown",
+            "site": "mapping_unknown", "video": "mapping_unknown",
         })
-        for channel in ("ztc", "crowd", "site"):
+        for channel in ("ztc", "crowd", "site", "video"):
             self.assertIsNone(board_row["metrics"][f"{channel}_spend"])
             self.assertIsNone(board_row["metrics"][f"{channel}_gmv"])
             self.assertEqual(board_row["metrics"][f"{channel}_active"], True)
@@ -368,7 +369,7 @@ class DailyAdMappingTest(unittest.TestCase):
 
         totals = query.get_watched_daily(self.conn, SHOP, DAY, DAY)["daily_ad_totals"][DAY]
         self.assertEqual(totals["channels"]["unknown"]["spend"], 30)
-        for channel in ("ztc", "crowd", "site"):
+        for channel in ("ztc", "crowd", "site", "video"):
             self.assertNotIn(channel, totals["channels"])
         # The plan's spend is known, but its channel split is not guessed.
         self.assertEqual(totals["spend"], 30)

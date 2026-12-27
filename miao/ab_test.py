@@ -52,7 +52,7 @@ _CHANNEL_ADDITIVE_SUFFIXES = (
     "collects",
 )
 
-_AD_CHANNELS = ("ztc", "crowd", "site")
+_AD_CHANNELS = ("ztc", "crowd", "site", "video")
 
 
 def _safe_div(num: float | None, den: float | None) -> float | None:

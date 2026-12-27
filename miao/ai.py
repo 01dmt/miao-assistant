@@ -1607,7 +1607,7 @@ def _title_daily_trend(result: dict[str, Any], item_id: str, date_range: str) ->
         return {"has_data": False}
     daily = []
     ad_amounts = []
-    channels = ("ztc", "crowd", "site")
+    channels = ("ztc", "crowd", "site", "video")
     for row in rows:
         metrics = row["metrics"]
         ad_cost = _sum_title_metric(metrics.get(f"{channel}_spend") for channel in channels)

@@ -1245,7 +1245,32 @@ def _roi(value: float | None) -> str:
     return f"{value:.2f}" if value is not None else "—"
 
 
-_PAID_CHANNEL_LABELS = {"ztc": "直通车", "crowd": "人群", "site": "全站"}
+def _frank(rank: Any, status: Any, delta: Any = None) -> str:
+    """Format market rank suffix for Bark briefs (empty when not collected)."""
+    state = str(status or "").strip().lower()
+    if state == "ranked" and rank is not None:
+        try:
+            value = int(rank)
+        except (TypeError, ValueError):
+            return ""
+        base = f"#{value}"
+        delta_value: int | None = None
+        if delta is not None and not isinstance(delta, bool):
+            try:
+                delta_value = int(round(float(delta)))
+            except (TypeError, ValueError):
+                delta_value = None
+        if delta_value:
+            base += f"↑{delta_value}" if delta_value > 0 else f"↓{abs(delta_value)}"
+        return f"榜{base}"
+    if state == "unranked":
+        return "榜-"
+    if state == "timeout":
+        return "榜超时"
+    return ""
+
+
+_PAID_CHANNEL_LABELS = {"ztc": "直通车", "crowd": "人群", "site": "全站", "video": "短视频"}
 
 
 def _channel_roi_suffix(metrics: dict[str, Any], *, hourly_row: dict[str, Any] | None = None) -> str:
@@ -1385,10 +1410,16 @@ def build_hourly_report_message(
 
         d_paid = calculate_paid_metrics(d)
         c_paid = calculate_paid_metrics(c)
+        rank_text = _frank(
+            latest.get("market_rank"),
+            latest.get("market_rank_status"),
+            latest.get("market_rank_delta"),
+        )
         body_sections.append(
             f"「{label}」\n"
             f"本时 ▸ 花费{_fm(d_paid['spend'])} · ROI {_roi(d_paid['roi'])} · 实付{_fi(d.get('pay_buyers'))}人\n"
             f"今日 ▸ GMV{_fm(c.get('pay_amt'))} · ROI {_roi(c_paid['roi'])} · 费比{_fpct(c_paid['fee_ratio'])}"
+            + (f" · {rank_text}" if rank_text else "")
         )
 
     hr_label = latest_hour or now_hm
@@ -1457,12 +1488,21 @@ def _daily_summary(conn: sqlite3.Connection, shop: str, target_date: str) -> _Me
         item_paid = calculate_paid_metrics(metrics)
         channels = [
             f"{name}{_money(metrics[f'{key}_spend'])}"
-            for key, name in (("ztc", "直"), ("crowd", "人"), ("site", "全"))
+            for key, name in (("ztc", "直"), ("crowd", "人"), ("site", "全"), ("video", "视"))
             if metrics.get(f"{key}_spend") is not None
         ]
         channel_text = f"（{' / '.join(channels)}）" if channels else ""
+        rank_text = _frank(
+            metrics.get("market_rank"),
+            metrics.get("market_rank_status"),
+            metrics.get("market_rank_cqc"),
+        )
+        first_line = (
+            f"▸ {label}  {_money(metrics.get('pay_amt'))} · {_fi(visitors)}访 · {_fi(buyers)}付(转化{_fpct(cvr)})"
+            + (f" · {rank_text}" if rank_text else "")
+        )
         lines.append(
-            f"▸ {label}  {_money(metrics.get('pay_amt'))} · {_fi(visitors)}访 · {_fi(buyers)}付(转化{_fpct(cvr)})\n"
+            f"{first_line}\n"
             f"  付费{_money(item_paid['spend'])}{channel_text}"
             f" · 费比{_fpct(item_paid['fee_ratio'])} · 综合ROI {_roi(item_paid['roi'])}"
             f"{_channel_roi_suffix(metrics)}"

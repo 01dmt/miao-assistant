@@ -712,7 +712,7 @@ def compute_hourly_alerts(
             return span is not None and 0 < span <= 1.35
 
         # 1. 高花费零直接成交（直通车 / 人群 / 全站）
-        for ch_key, ch_name in (("ztc", "直通车"), ("crowd", "人群推广"), ("site", "全站推广")):
+        for ch_key, ch_name in (("ztc", "直通车"), ("crowd", "人群推广"), ("site", "全站推广"), ("video", "超级短视频")):
             if not hourly_window(latest, "ad", ch_key):
                 continue
             spend = d.get(f"{ch_key}_spend")
@@ -937,7 +937,7 @@ def _watched_plan_totals(plans: list[dict], coverage: str, watched: set[str]) ->
         shop_by_channel.setdefault(plan["channel"] or "unknown", []).append(plan)
     tracked_unmapped = [
         p for p in plans
-        if p["channel"] in ("ztc", "crowd", "site") and not p["item_ids"] and not _plan_has_zero_impact(p)
+        if p["channel"] in ("ztc", "crowd", "site", "video") and not p["item_ids"] and not _plan_has_zero_impact(p)
     ]
     unmapped = len(tracked_unmapped)
     unmapped_channels = {p["channel"] for p in tracked_unmapped}
@@ -963,7 +963,7 @@ def _daily_item_ad_metrics(
     ad_metrics: dict[str, Any] = {}
     channel_status: dict[str, str] = {}
     has_unknown = bool(am.get(""))
-    for channel in ("ztc", "crowd", "site"):
+    for channel in ("ztc", "crowd", "site", "video"):
         channel_plans = am.get(channel, [])
         if any(len(p["item_ids"]) > 1 for p in channel_plans):
             status = "unallocated"
@@ -1160,6 +1160,20 @@ def get_watched_daily(
     # 2. Load settled daily dates from sycm.daily_items + alimama.campaigns
     if settled_dates:
         placeholders = ",".join("?" for _ in settled_dates)
+        # Every settled date may need its immediately preceding calendar day's
+        # rank to compute fallback CQC, even when that predecessor has no
+        # settled daily metrics of its own.  Load these dates only for the
+        # fallback calculation; visible board rows stay strictly settled_dates.
+        rank_query_dates = set(settled_dates)
+        for day in settled_dates:
+            try:
+                rank_query_dates.add(
+                    (date.fromisoformat(day) - timedelta(days=1)).isoformat()
+                )
+            except ValueError:
+                continue
+        rank_dates = sorted(rank_query_dates)
+        rank_placeholders = ",".join("?" for _ in rank_dates)
         # 2a. sycm.daily_items
         item_metrics_by_day: dict[tuple[str, str], dict[str, float]] = {}
         try:
@@ -1253,6 +1267,66 @@ def get_watched_daily(
         except sqlite3.OperationalError:
             pass
 
+        # 2d. sycm.daily_market_rank -> 市场排行（日榜）排名与环比
+        market_rank_by_item_day: dict[tuple[str, str], dict[str, Any]] = {}
+        try:
+            for r in conn.execute(
+                f"""
+                SELECT r.report_date, r.entity_id, r.attrs,
+                       MAX(CASE WHEN m.metric = 'cateRankId' THEN m.value END) AS cate_rank_id,
+                       MAX(CASE WHEN m.metric = 'cateRankCycleCqc' THEN m.value END) AS cate_rank_cqc
+                FROM warehouse_row r
+                JOIN warehouse_batch b USING (shop, dataset, report_date, scope)
+                LEFT JOIN warehouse_metric m
+                  ON m.shop = r.shop AND m.dataset = r.dataset
+                 AND m.report_date = r.report_date AND m.scope = r.scope
+                 AND m.entity_id = r.entity_id
+                 AND m.metric IN ('cateRankId', 'cateRankCycleCqc')
+                WHERE r.shop = ? AND r.dataset = 'sycm.daily_market_rank'
+                  AND r.scope = 'rank' AND r.report_date IN ({rank_placeholders})
+                  AND b.status IN ('matched_count', 'returned', 'empty', 'partial', 'error')
+                GROUP BY r.report_date, r.entity_id, r.attrs
+                """,
+                (active_shop, *rank_dates),
+            ):
+                iid = str(r["entity_id"] or "").strip()
+                if not iid:
+                    continue
+                if watched_order and iid not in watched_order:
+                    continue
+                try:
+                    attrs = json.loads(r["attrs"] or "{}")
+                except (TypeError, ValueError):
+                    attrs = {}
+                if not isinstance(attrs, dict):
+                    attrs = {}
+                rank_value = r["cate_rank_id"]
+                status = str(
+                    attrs.get("status") or ("ranked" if rank_value is not None else "missing")
+                ).strip().lower() or "missing"
+                rank_int = None
+                if status == "ranked" and rank_value is not None:
+                    try:
+                        rank_int = int(round(float(rank_value)))
+                    except (TypeError, ValueError):
+                        rank_int = None
+                cqc = None
+                if r["cate_rank_cqc"] is not None:
+                    try:
+                        cqc = int(round(float(r["cate_rank_cqc"])))
+                    except (TypeError, ValueError):
+                        cqc = None
+                market_rank_by_item_day[(iid, str(r["report_date"]))] = {
+                    "status": status,
+                    "rank": rank_int,
+                    "cqc": cqc,
+                    "cate_id": str(attrs.get("cate_id") or attrs.get("cateId") or ""),
+                    "cate_name": str(attrs.get("cate_name") or ""),
+                    "error": str(attrs.get("error") or ""),
+                }
+        except sqlite3.OperationalError:
+            pass
+
         for iid in candidate_iids:
             for dt in settled_dates:
                 im = item_metrics_by_day.get((iid, dt))
@@ -1271,6 +1345,28 @@ def get_watched_daily(
                 confirmed_empty = (iid, dt) in flow_empty and fm is None
                 search_uv = 0.0 if confirmed_empty else (fm or {}).get("uv")
                 search_pay = 0.0 if confirmed_empty else (fm or {}).get("payByrCnt")
+                market_rank = market_rank_by_item_day.get((iid, dt)) or {
+                    "status": "missing", "rank": None, "cqc": None,
+                    "cate_id": "", "cate_name": "", "error": "",
+                }
+                market_rank_cqc = market_rank.get("cqc")
+                if market_rank_cqc is None and market_rank.get("status") == "ranked":
+                    try:
+                        prev_day = (date.fromisoformat(dt) - timedelta(days=1)).isoformat()
+                    except ValueError:
+                        prev_day = ""
+                    prev_market_rank = market_rank_by_item_day.get((iid, prev_day)) or {}
+                    prev_rank_value = prev_market_rank.get("rank")
+                    curr_rank_value = market_rank.get("rank")
+                    prev_cate = str(prev_market_rank.get("cate_id") or "").strip()
+                    curr_cate = str(market_rank.get("cate_id") or "").strip()
+                    if (
+                        prev_market_rank.get("status") == "ranked"
+                        and prev_rank_value is not None
+                        and curr_rank_value is not None
+                        and prev_cate and curr_cate and prev_cate == curr_cate
+                    ):
+                        market_rank_cqc = int(prev_rank_value) - int(curr_rank_value)
                 per_item_days.setdefault(iid, {})[dt] = {
                     "date": dt,
                     "source": "daily",
@@ -1288,6 +1384,11 @@ def get_watched_daily(
                         "collect_cnt": im.get("itemCltByrCnt"),
                         "search_item_uv": search_uv,
                         "search_item_pay_buyers": search_pay,
+                        "market_rank": market_rank.get("rank") if market_rank.get("status") == "ranked" else None,
+                        "market_rank_status": market_rank.get("status") or "missing",
+                        "market_rank_cqc": market_rank_cqc,
+                        "market_rank_cate_name": market_rank.get("cate_name") or "",
+                        "market_rank_error": market_rank.get("error") or "",
                         **ad_metrics,
                     },
                 }
@@ -1955,6 +2056,8 @@ def _normalize_ad_scene(scene: str | None, biz: str | None, title: str | None) -
         return "精准人群推广"
     if "关键词" in s or b in ("keyword", "onebpSearch") or "关键词" in t:
         return "关键词推广"
+    if "短视频" in s or "内容推广" in s or b in ("shortvideo", "onebpShortVideo", "video") or "短视频" in t:
+        return "超级短视频"
     return s or b or "其他推广"
 
 
@@ -2202,7 +2305,7 @@ def get_watched_campaigns(
         )
         scene = _normalize_ad_scene(
             (st and st.get("scene")) or (lv and lv.get("scene")),
-            (lv and lv.get("biz_code")) or {"ztc": "onebpSearch", "crowd": "onebpDisplay", "site": "onebpSite"}.get(cid[0]),
+            (lv and lv.get("biz_code")) or {"ztc": "onebpSearch", "crowd": "onebpDisplay", "site": "onebpSite", "video": "onebpShortVideo"}.get(cid[0]),
             title,
         )
         h_spend = h["spend"] if h else None

@@ -7,6 +7,7 @@ from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 import json
 from pathlib import Path
+import sqlite3
 import tempfile
 import threading
 import unittest
@@ -14,7 +15,10 @@ from unittest import mock
 
 from miao import browser, competitors, schema, server
 from miao.config import CN
-from miao.db import write_connection
+from miao.db import immediate_transaction, write_connection
+
+ITEM = "1088705488446"
+RAW = f"https://item.taobao.com/item.htm?id={ITEM}&utm_source=secret"
 
 
 class FakeSource:
@@ -54,8 +58,11 @@ class FakeManager:
         self.role = role
         self.hide_calls: list[tuple[Path, bool, bool]] = []
         self.status_calls: list[Path] = []
+        self.wake_calls: list[Path] = []
+        self.sync_calls: list[dict] = []
         self.hide_result = {"ok": True, "message": "hidden"}
         self.effective_binding = f"{role}-instance"
+        self.running = True
 
     def get_status(self, db_path, *, include_memory=False):
         self.status_calls.append(Path(db_path))
@@ -64,6 +71,23 @@ class FakeManager:
             "config": {"enabled": True},
             "effective_binding": self.effective_binding,
         }
+
+    def is_running(self, db_path):
+        return self.running
+
+    def get_effective_binding(self, db_path):
+        return self.effective_binding
+
+    def ensure_ready_for_collection(self, db_path):
+        self.wake_calls.append(Path(db_path))
+        return {"managed": True, "ready": True, "woke_up": True}
+
+    def mark_activity(self):
+        return None
+
+    def sync_from_bridge(self, db_path, **kwargs):
+        self.sync_calls.append({"db_path": Path(db_path), **kwargs})
+        return {"ok": False, "error": "未检测到在线的网页浏览器取数桥"}
 
     def hide(self, db_path, *, auto_bind=True, cleanup_tabs=True):
         self.hide_calls.append((Path(db_path), auto_bind, cleanup_tabs))
@@ -184,7 +208,7 @@ class UnifiedBrowserApiTests(unittest.TestCase):
             {"role": "buyer", "action": "hide", "enable": True, "sync_binding": True},
         )
 
-        self.assertEqual(status, 200)
+        self.assertEqual(status, 200, payload)
         self.assertTrue(payload["ok"])
         self.assertTrue(payload["binding_synced"])
         self.assertEqual(payload["buyer"]["binding"]["instance_id"], "buyer-new")
@@ -231,6 +255,111 @@ class UnifiedBrowserApiTests(unittest.TestCase):
         self.assertNotIn("binding_synced", payload)
         self.assertNotIn("buyer", payload)
         save_buyer.assert_not_called()
+
+    def test_buyer_hide_after_closing_window_with_virtual_display_enables_and_binds(self) -> None:
+        self.seed_buyer("buyer-old", label="旧备注")
+        self.buyer_mgr.running = False
+        self.buyer_mgr.effective_binding = "buyer-local"
+        buyer_profile = browser.get_profile_dir(self.path, role="buyer")
+
+        def fake_detect(profile_dir, *args, **kwargs):
+            return "buyer-local" if Path(profile_dir) == buyer_profile else ""
+
+        with (
+            mock.patch.object(server.sys, "platform", "linux"),
+            mock.patch.object(browser, "_has_linux_display", return_value=False),
+            mock.patch.object(browser.virtual_display, "is_available", return_value=True),
+            mock.patch.object(browser, "detect_profile_instance_id", side_effect=fake_detect),
+        ):
+            status, payload = self.post(
+                "/api/browser/action",
+                {"role": "buyer", "action": "hide", "enable": True, "sync_binding": True},
+            )
+
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload["ok"])
+        self.assertTrue(payload["binding_synced"])
+        self.assertEqual(payload["buyer"]["binding"]["instance_id"], "buyer-local")
+        self.assertEqual(payload["buyer"]["binding"]["status"], "verified")
+        self.assertEqual(payload["status"]["role"], "buyer")
+        self.assertEqual(self.buyer_mgr.hide_calls, [])
+        self.assertEqual(self.buyer_mgr.sync_calls, [])
+        self.assertEqual(
+            [p.resolve() for p in self.buyer_mgr.wake_calls], [self.path.resolve()],
+        )
+        self.assertIn((self.path, {"enabled": True}, "buyer"), self.save_calls)
+        self.assertIn("buyer-local", self.source.probe_calls)
+        view = competitors.get_buyer(self.path, service=self.service)
+        self.assertEqual(view["binding"]["instance_id"], "buyer-local")
+
+    def test_buyer_hide_when_stopped_rejects_conflicting_profile_instance(self) -> None:
+        self.buyer_mgr.running = False
+        self.buyer_mgr.effective_binding = "shop-profile-inst"
+        with (
+            mock.patch.object(server.sys, "platform", "linux"),
+            mock.patch.object(browser, "_has_linux_display", return_value=False),
+            mock.patch.object(browser.virtual_display, "is_available", return_value=True),
+            mock.patch.object(
+                browser, "detect_profile_instance_id", return_value="shop-profile-inst",
+            ),
+            mock.patch.object(
+                browser, "collect_merchant_instances",
+                return_value={"shop-profile-inst"}, create=True,
+            ),
+        ):
+            status, payload = self.post(
+                "/api/browser/action",
+                {"role": "buyer", "action": "hide", "enable": True, "sync_binding": True},
+            )
+
+        self.assertEqual(status, 400, payload)
+        self.assertFalse(payload["ok"])
+        self.assertIn("冲突", payload["error"])
+        self.assertEqual(self.save_calls, [])
+        self.assertEqual(self.buyer_mgr.sync_calls, [])
+        self.assertEqual(self.buyer_mgr.hide_calls, [])
+        self.assertEqual(self.source.probe_calls, [])
+
+    def test_risk_pause_is_cleared_after_hide_sync_binding_verification(self) -> None:
+        self.seed_buyer("buyer-1")
+        competitors.save_item(
+            self.path, {"url": RAW, "enabled": True}, service=self.service,
+        )
+        with write_connection(self.path) as conn, immediate_transaction(conn):
+            conn.execute(
+                "UPDATE competitor_config SET paused_reason='risk', "
+                "paused_at='2026-01-01T10:00:00+08:00', last_error='risk' WHERE id=1"
+            )
+            conn.execute(
+                "UPDATE competitor_states SET last_error='risk', "
+                "risk_stage='item_html', next_run_at=NULL WHERE item_id=?",
+                (ITEM,),
+            )
+        paused_view = competitors.get_buyer(self.path, service=self.service)
+        self.assertEqual(paused_view["binding"]["status"], "paused")
+        self.buyer_mgr.effective_binding = "buyer-1"
+
+        status, payload = self.post(
+            "/api/browser/action",
+            {"role": "buyer", "action": "hide", "enable": True, "sync_binding": True},
+        )
+
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["ok"])
+        self.assertTrue(payload["binding_synced"])
+        self.assertEqual(payload["buyer"]["binding"]["status"], "verified")
+        self.assertIsNone(payload["buyer"]["binding"]["last_error"])
+        with write_connection(self.path, row_factory=sqlite3.Row) as conn:
+            row = conn.execute(
+                "SELECT paused_reason, paused_at, last_error FROM competitor_config WHERE id=1"
+            ).fetchone()
+            self.assertIsNone(row["paused_reason"])
+            self.assertIsNone(row["paused_at"])
+            self.assertIsNone(row["last_error"])
+            state = conn.execute(
+                "SELECT next_run_at FROM competitor_states WHERE item_id=?", (ITEM,)
+            ).fetchone()
+            self.assertIsNotNone(state["next_run_at"])
 
     # ---- 2. shop CfT install and idle_release ----
 

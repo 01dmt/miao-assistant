@@ -40,6 +40,8 @@
     identity_paused: "买家身份已暂停，请重新保存取数桥编号或登录买家账号",
     scheduler_disabled: "本机未启用定时调度，请使用「立即抓取」",
     invalid_featured_sku: "请选择当前快照中的 SKU",
+    rank_timeout: "生意参谋榜单排名查询超时",
+    invalid_cate_id: "类目 ID 格式无效，请填写数字类目 ID",
     network_error: "网络请求失败，请检查本机服务连接",
     invalid_response: "服务返回格式异常，请稍后重试",
   });
@@ -84,6 +86,8 @@
     intervalDrafts: {},
     busy: {},
     itemErrors: {},
+    rankErrors: {},
+    cateDrafts: {},
     fetching: {},
     terminalTimer: null,
     rootBound: false,
@@ -281,6 +285,7 @@
       const err = new Error(msg);
       err.status = res.status;
       err.code = apiCode || "http_error";
+      err.data = data;
       throw err;
     }
     if (!parsed) {
@@ -295,6 +300,7 @@
           ? describeErrorCode(apiCode, pickApiError(data))
           : sanitizeMessage(pickApiError(data), "操作未受理"));
         err.code = apiCode || "rejected";
+        err.data = data;
         throw err;
       }
       if (typeof data.error === "string" && data.error.trim() && !("items" in data) && !("ok" in data)) {
@@ -302,6 +308,7 @@
           ? describeErrorCode(apiCode, data.error)
           : sanitizeMessage(data.error, "操作失败"));
         err.code = apiCode || "api_error";
+        err.data = data;
         throw err;
       }
     }
@@ -318,6 +325,22 @@
       price_label: asText(r.price_label) || null,
       sale_price: asText(r.sale_price),
       sale_price_label: asText(r.sale_price_label) || null,
+    };
+  }
+
+  function normalizeMarketRank(raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    const rank = toNumberOrNull(raw.rank);
+    return {
+      status: asText(raw.status),
+      rank: rank !== null && rank > 0 ? Math.round(rank) : null,
+      cate_id: asText(raw.cate_id),
+      cate_name: asText(raw.cate_name),
+      update_time: asText(raw.update_time),
+      pay_byr_cnt: asText(raw.pay_byr_cnt),
+      uv: asText(raw.uv),
+      error: asText(raw.error),
+      checked_at: asText(raw.checked_at),
     };
   }
 
@@ -342,6 +365,7 @@
         detail_status: asText(r.changes.detail_status),
         detail_baseline_at: asText(r.changes.detail_baseline_at),
       } : null,
+      market_rank: normalizeMarketRank(r.market_rank),
     };
   }
 
@@ -349,6 +373,7 @@
     if (!raw || typeof raw !== "object") throw new Error("监控对象格式异常");
     const id = asText(raw.item_id);
     if (!id) throw new Error("监控对象缺少编号");
+    const hasOwn = (key) => Object.prototype.hasOwnProperty.call(raw, key);
     return {
       item_id: id,
       url: asText(raw.url),
@@ -361,6 +386,15 @@
       next_run_at: asText(raw.next_run_at) || null,
       last_error: asText(raw.last_error),
       risk_stage: asText(raw.risk_stage),
+      cate_id: asText(raw.cate_id),
+      cate_name: asText(raw.cate_name),
+      market_rank: normalizeMarketRank(raw.market_rank),
+      // Whether the backend answered for the current category. An explicit
+      // market_rank: null (category cleared/changed, not yet queried) is a real
+      // answer and must not fall back to a previous snapshot's rank.
+      market_rank_provided: hasOwn("market_rank"),
+      cate_id_provided: hasOwn("cate_id"),
+      cate_name_provided: hasOwn("cate_name"),
       latest: raw.latest && typeof raw.latest === "object" ? normalizeSnapshot(raw.latest) : null,
       last_change: raw.last_change && Array.isArray(raw.last_change.events) ? {
         snapshot_id: asText(raw.last_change.snapshot_id), captured_at: asText(raw.last_change.captured_at),
@@ -436,9 +470,17 @@
   function normalizeLoadedItem(item) {
     const current = findItem(item.item_id);
     if (!current) return item;
+    const hasOwn = (key) => Object.prototype.hasOwnProperty.call(item, key);
+    const provided = (flag, key) => item[flag] === true || (item[flag] === undefined && hasOwn(key));
+    const cateIdProvided = provided("cate_id_provided", "cate_id");
+    const cateNameProvided = provided("cate_name_provided", "cate_name");
+    const rankProvided = provided("market_rank_provided", "market_rank");
     return {
       ...item,
       url: item.url || current.url,
+      cate_id: cateIdProvided ? item.cate_id : (item.cate_id || current.cate_id || ""),
+      cate_name: cateNameProvided ? item.cate_name : (item.cate_name || current.cate_name || ""),
+      market_rank: rankProvided ? item.market_rank : (item.market_rank || current.market_rank || null),
     };
   }
 
@@ -918,6 +960,191 @@
     return value ? `¥${value}` : "未获取";
   }
 
+  // ---------------------------------------------------------------------------
+  // 生意参谋 · 竞品市场榜单排名
+  // ---------------------------------------------------------------------------
+  const MARKET_RANK_STATUS_LABELS = {
+    ranked: "已上榜",
+    unranked: "未上榜",
+    timeout: "超时",
+    not_authorized: "无权限",
+    no_category: "未识别类目",
+    unavailable: "未登录",
+    error: "获取失败",
+    missing: "未获取",
+  };
+  const MARKET_RANK_REASON_HINTS = {
+    not_authorized: "类目无市场排行权限",
+    no_category: "未识别类目",
+    unavailable: "生意参谋未登录",
+    timeout: "生意参谋榜单排名查询超时",
+    error: "榜单排名获取失败",
+  };
+
+  function marketRankStatusLabel(status) {
+    return MARKET_RANK_STATUS_LABELS[asText(status)] || "未获取";
+  }
+
+  function marketRankReason(status) {
+    return MARKET_RANK_REASON_HINTS[asText(status)] || "";
+  }
+
+  function marketRankNumber(mr) {
+    if (!mr || typeof mr !== "object") return null;
+    const rank = toNumberOrNull(mr.rank);
+    if (rank === null || rank <= 0) return null;
+    return Math.round(rank);
+  }
+
+  function marketRankLabel(value, rank) {
+    const text = asText(value);
+    if (text) return text;
+    const n = toNumberOrNull(rank);
+    return n !== null && n > 0 ? `#${Math.round(n)}` : "-";
+  }
+
+  function marketRankDelta(beforeRank, afterRank) {
+    const before = toNumberOrNull(beforeRank);
+    const after = toNumberOrNull(afterRank);
+    if (before === null || after === null || before <= 0 || after <= 0) return 0;
+    return Math.round(before) - Math.round(after);
+  }
+
+  function marketRankDeltaHtml(diff) {
+    if (!diff) return "";
+    return `<span class="rank-delta ${diff > 0 ? "is-up" : "is-down"}">${diff > 0 ? "↑" : "↓"}${Math.abs(diff)}</span>`;
+  }
+
+  function marketRankEventCaption(event) {
+    const before = marketRankLabel(event?.before, event?.before_rank);
+    const after = marketRankLabel(event?.after, event?.after_rank);
+    return `${before} → ${after}`;
+  }
+
+  function marketRankChangeText(event) {
+    const diff = marketRankDelta(event?.before_rank, event?.after_rank);
+    if (diff > 0) return `排名上升 ${diff} 位`;
+    if (diff < 0) return `排名下降 ${Math.abs(diff)} 位`;
+    return "已更新";
+  }
+
+  function itemMarketRank(item) {
+    if (!item || typeof item !== "object") return null;
+    if (item.market_rank && typeof item.market_rank === "object") return item.market_rank;
+    // The backend already answered for the current category: an explicit null
+    // (category cleared or edited, not yet queried) must not resurrect the
+    // previous category's rank from the latest snapshot.
+    if (item.market_rank_provided === true) return null;
+    if (item.market_rank_provided === undefined
+      && Object.prototype.hasOwnProperty.call(item, "market_rank")) return null;
+    const latest = item?.latest?.market_rank;
+    if (!latest || typeof latest !== "object") return null;
+    // Legacy items without a top-level market_rank may fall back only when the
+    // snapshot rank belongs to the monitor's current, non-empty category.
+    const cateId = asText(item.cate_id);
+    if (!cateId) return null;
+    if (asText(latest.cate_id) !== cateId) return null;
+    return latest;
+  }
+
+  function marketRankPill(item) {
+    const mr = itemMarketRank(item);
+    const status = asText(mr?.status);
+    if (!mr || !status || status === "missing") {
+      const cateId = asText(item?.cate_id);
+      const title = asText(mr?.error)
+        || (cateId ? "当前类目尚未查询榜单排名" : "尚未识别类目，暂无榜单排名");
+      return `<span class="comp-rank-pill is-unranked" title="${esc(title)}">榜单 -</span>`;
+    }
+    if (status === "ranked") {
+      const rank = marketRankNumber(mr);
+      if (rank === null) {
+        return `<span class="comp-rank-pill is-unranked" title="榜单排名数据缺失">榜单 -</span>`;
+      }
+      const meta = [
+        mr.cate_name ? `类目 ${mr.cate_name}` : "",
+        mr.update_time
+          ? `更新 ${mr.update_time}`
+          : (mr.checked_at ? `检测 ${mr.checked_at}` : ""),
+      ].filter(Boolean).join(" · ");
+      const title = `生意参谋类目交易总量榜（实时 Top 300）${meta ? ` · ${meta}` : ""}`;
+      return `<span class="comp-rank-pill is-ranked" title="${esc(title)}">榜单 #${rank}</span>`;
+    }
+    if (status === "unranked") {
+      return `<span class="comp-rank-pill is-unranked" title="未进入类目实时 Top 300">榜单 -</span>`;
+    }
+    if (status === "timeout") {
+      return `<span class="badge red comp-rank-pill is-timeout" title="${esc(mr.error || "生意参谋榜单排名查询超时")}">榜单超时</span>`;
+    }
+    if (status === "error") {
+      return `<span class="badge red comp-rank-pill is-error" title="${esc(mr.error || "榜单排名获取失败")}">榜单异常</span>`;
+    }
+    if (status === "not_authorized" || status === "no_category" || status === "unavailable") {
+      return `<span class="comp-rank-pill is-unranked" title="${esc(mr.error || marketRankReason(status))}">榜单 -</span>`;
+    }
+    return "";
+  }
+
+  function buildMarketRankPanel(item) {
+    const id = item.item_id;
+    const mr = itemMarketRank(item);
+    const status = asText(mr?.status) || "missing";
+    const rank = marketRankNumber(mr);
+    const cateName = asText(mr?.cate_name) || asText(item.cate_name);
+    const cateId = asText(mr?.cate_id) || asText(item.cate_id);
+    const updateRaw = asText(mr?.update_time);
+    const checkedRaw = asText(mr?.checked_at);
+    const updateTime = updateRaw || checkedRaw;
+    const updatePrefix = updateRaw ? "更新" : "检测";
+    const payByr = asText(mr?.pay_byr_cnt);
+    const uv = asText(mr?.uv);
+    const busy = state.busy[id] || {};
+    const rankBusy = Boolean(busy.rank);
+    const cateBusy = Boolean(busy.cate);
+    const mrError = asText(mr?.error);
+    const transientError = asText(state.rankErrors[id]);
+    const timeoutText = status === "timeout" ? (mrError || "生意参谋榜单排名查询超时") : "";
+    const errorAlert = transientError || timeoutText || (status === "error" ? (mrError || "榜单排名获取失败") : "");
+    const tone = status === "ranked" ? "green"
+      : (status === "timeout" || status === "error") ? "red"
+        : status === "missing" ? "" : "amber";
+    const rankHtml = status === "ranked" && rank !== null
+      ? `<strong class="comp-rank-value">#${rank}</strong>`
+      : status === "timeout"
+        ? `<span class="badge red comp-rank-timeout">超时</span>`
+        : status === "missing"
+          ? `<span class="comp-rank-missing" title="${cateId ? "当前类目尚未查询榜单排名" : "尚未识别类目，填写类目 ID 后可查询榜单排名"}">-</span>`
+          : `<span class="comp-rank-unranked" title="${esc(mrError || marketRankReason(status) || "暂未上榜")}">-</span>`;
+    const metaParts = [
+      cateName ? `<span>类目 ${esc(cateName)}</span>` : "",
+      cateId ? `<span>类目 ID <span class="comp-rank-cate-id">${esc(cateId)}</span></span>` : "",
+      updateTime ? `<span>${updatePrefix} ${esc(formatTime(updateTime) || updateTime)}</span>` : "",
+      payByr ? `<span>支付买家 ${esc(payByr)}</span>` : "",
+      uv ? `<span>访客 ${esc(uv)}</span>` : "",
+    ].filter(Boolean);
+    const draft = Object.prototype.hasOwnProperty.call(state.cateDrafts, id) ? state.cateDrafts[id] : cateId;
+    return `<section class="comp-panel comp-rank-panel" aria-label="市场榜单排名" data-comp-rank-panel="${esc(id)}">
+      <header class="comp-section-head">
+        <h3>市场榜单排名</h3>
+        <span class="badge${tone ? ` ${tone}` : ""} comp-rank-status">${esc(marketRankStatusLabel(status))}</span>
+        <button type="button" class="btn comp-rank-refresh" data-comp-refresh-rank="${esc(id)}" data-comp-focus="refresh-rank:${esc(id)}" ${rankBusy ? "disabled" : ""}>${rankBusy ? "刷新中..." : "刷新排名"}</button>
+      </header>
+      ${errorAlert ? `<div class="comp-alert is-error comp-rank-alert" role="alert"><span>${esc(errorAlert)}</span></div>` : ""}
+      <div class="comp-rank-body">
+        <div class="comp-rank-main"><span class="comp-rank-label">当前排名</span>${rankHtml}</div>
+        <div class="comp-rank-meta">${metaParts.length ? metaParts.join("") : `<span class="comp-muted">尚未识别类目，可填写类目 ID 后刷新排名</span>`}</div>
+      </div>
+      <details class="comp-rank-cate-edit"${cateId ? "" : " open"}>
+        <summary>${cateId ? "修改类目 ID" : "填写类目 ID"}</summary>
+        <form class="comp-rank-cate-form" data-comp-cate-form="${esc(id)}" novalidate>
+          <input class="input" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" placeholder="输入生意参谋类目 ID" aria-label="类目 ID" value="${esc(draft)}" data-comp-cate-input="${esc(id)}" data-comp-focus="cate:${esc(id)}" ${cateBusy ? "disabled" : ""} />
+          <button type="submit" class="btn" data-comp-focus="cate-save:${esc(id)}" ${cateBusy ? "disabled" : ""}>${cateBusy ? "保存中..." : "保存类目"}</button>
+        </form>
+        <div class="comp-hint">类目 ID 用于生意参谋市场排行查询；自动识别不到时可手动填写后刷新排名。</div>
+      </details>
+    </section>`;
+  }
+
   function listThumb(raw, label, className = "") {
     const url = safeMediaUrl(raw);
     return `<span class="comp-thumb ${className}">
@@ -952,10 +1179,11 @@
       const label = group === "sku_prices" ? "SKU 价格" : missingLabel(group);
       const caption = group === "detail_images" ? `+${added} / −${removed}`
         : group === "sku_prices" && events.length === 1 ? `${formatMoney(first.before)} → ${formatMoney(first.after)}`
+        : group === "market_rank" ? marketRankEventCaption(first)
         : events.length === 1 ? ({ updated: "已更新", moved: "换序", added: "新增", removed: "移除" }[first.kind] || "有变化")
         : `${events.length} 项`;
       return `<span class="comp-change-tile">
-        ${thumbnail ? listThumb(thumbnail, "", "comp-diff-thumb") : `<span class="comp-change-type">${group === "main_video_url" ? "▶" : esc(label.slice(0, 3))}</span>`}
+        ${thumbnail ? listThumb(thumbnail, "", "comp-diff-thumb") : `<span class="comp-change-type">${group === "main_video_url" ? "▶" : esc(group === "market_rank" ? "榜单" : label.slice(0, 3))}</span>`}
         <span><strong>${esc(label)}</strong><small>${esc(caption)}</small></span>
       </span>`;
     });
@@ -975,6 +1203,7 @@
     const interval = state.intervalDrafts[id] ?? item.interval_minutes ?? "";
     const title = itemTitle(item);
     const cardError = itemErrorText(item);
+    const rankPill = marketRankPill(item);
     return `<article class="comp-item comp-overview-row${id === state.selectedId ? " is-selected" : ""}" data-comp-item-card="${esc(id)}">
       <button type="button" class="comp-item-select" data-comp-select="${esc(id)}" data-comp-focus="select:${esc(id)}" aria-label="查看商品详情 ${esc(title)}">
         <span class="comp-item-main">
@@ -998,6 +1227,7 @@
         <strong>${esc(formatMoney(price?.value))}</strong>
         ${price ? `<span class="comp-price-source${price.label.includes("优惠前") ? " is-regular" : ""}">${esc(price.label)}</span>` : ""}
         <span>${price?.sku.name ? `${esc(price.sku.name)} · ` : ""}SKU ${latest ? `${latest.skus.length} 个` : "未获取"}</span>
+        ${rankPill ? `<span class="comp-rank-pill-wrap">${rankPill}</span>` : ""}
       </div>
       <div class="comp-row-changes">
         ${change ? `<button type="button" class="comp-change-button" data-comp-item-history="${esc(id)}" data-comp-focus="change:${esc(id)}">
@@ -1071,6 +1301,7 @@
         <span>加载详情失败：${esc(detailLoadError)}</span>
         <button type="button" class="btn" data-comp-retry-detail data-comp-focus="retry-detail">重试</button>
       </div>` : ""}
+      ${buildMarketRankPanel(item)}
       ${latest ? buildSnapshot(latest, item) : buildNoSnapshot(item)}
       ${buildHistory(item)}
     </section>`;
@@ -1095,6 +1326,7 @@
     sale_price: "展示活动价",
     sku_price: "优惠前价",
     sku_sale_price: "展示活动价",
+    market_rank: "榜单排名",
   };
 
   function missingLabel(key) {
@@ -1126,6 +1358,12 @@
   function changeDetails(event) {
     const title = missingLabel(event.field);
     const sku = event.sku_id ? ` · ${asText(event.sku_name) || asText(event.sku_id)}（${asText(event.sku_id)}）` : "";
+    if (event.field === "market_rank") {
+      const before = marketRankLabel(event.before, event.before_rank);
+      const after = marketRankLabel(event.after, event.after_rank);
+      const diff = marketRankDelta(event.before_rank, event.after_rank);
+      return `${esc(title + sku)} · ${esc(before)} → ${esc(after)}${marketRankDeltaHtml(diff)}`;
+    }
     if (event.kind !== "updated") {
       const change = event.field === "detail_images" && event.kind === "removed"
         ? `减少 · 原第 ${event.from_position} 位` : positionChange(event);
@@ -1463,6 +1701,10 @@
     const price = ["sku_price", "sku_sale_price"].includes(event.field);
     let before = event.before;
     let after = event.after;
+    if (event.field === "market_rank") {
+      before = marketRankLabel(event.before, event.before_rank);
+      after = marketRankLabel(event.after, event.after_rank);
+    }
     if (event.kind !== "updated") {
       before = event.kind === "added" ? "" : event.value;
       after = event.kind === "removed" ? "" : event.value;
@@ -1475,10 +1717,13 @@
       before = formatMoney(before);
       after = formatMoney(after);
     }
-    const change = event.kind === "updated" ? (event.to_position ? `换图 · 第 ${event.to_position} 位` : "已更新") : positionChange(event);
+    const rankDiff = event.field === "market_rank" ? marketRankDelta(event.before_rank, event.after_rank) : 0;
+    const change = event.field === "market_rank"
+      ? marketRankChangeText(event)
+      : (event.kind === "updated" ? (event.to_position ? `换图 · 第 ${event.to_position} 位` : "已更新") : positionChange(event));
     const name = event.sku_id ? ` · ${asText(event.sku_name) || asText(event.sku_id)}` : "";
     return `<article class="comp-comparison-card">
-      <div class="comp-section-head"><strong>${esc(missingLabel(event.field) + name)}</strong>${changeBadge(change)}</div>
+      <div class="comp-section-head"><strong>${esc(missingLabel(event.field) + name)}</strong>${changeBadge(change)}${rankDiff ? marketRankDeltaHtml(rankDiff) : ""}</div>
       <div class="comp-compare-pair">${comparisonValue(before, "变更前", kind, index)}<span aria-hidden="true">→</span>${comparisonValue(after, "变更后", kind, index)}</div>
     </article>`;
   }
@@ -1524,6 +1769,19 @@
   function buildCollectionDetails(record) {
     const skuCount = record.skus.length;
     const count = (key) => record.skus.filter((sku) => Boolean(sku[key])).length;
+    const mr = record.market_rank && typeof record.market_rank === "object" ? record.market_rank : null;
+    const mrStatus = asText(mr?.status) || "missing";
+    const mrRank = marketRankNumber(mr);
+    const mrError = asText(mr?.error);
+    const marketRankRow = mrStatus === "ranked" && mrRank !== null
+      ? ["市场榜单", `#${mrRank}`, true, "已上榜", "green"]
+      : mrStatus === "unranked"
+        ? ["市场榜单", "-", true, "未上榜", ""]
+        : mrStatus === "timeout"
+          ? ["市场榜单", mrError || "生意参谋榜单排名查询超时", false, "超时", "red"]
+          : mrStatus === "missing"
+            ? ["市场榜单", "—", false, "未获取", "amber"]
+            : ["市场榜单", mrError || marketRankReason(mrStatus) || "—", false, "未获取", "amber"];
     const outcomes = [
       ["商品名称", record.title, Boolean(record.title)],
       ["1:1 主图", record.main_images_1x1.length ? `${record.main_images_1x1.length} 张` : "", Boolean(record.main_images_1x1.length)],
@@ -1535,14 +1793,15 @@
         const present = count(key);
         return [label, skuCount ? `${present} / ${skuCount} 个 SKU` : "", present > 0 && present === skuCount];
       }),
+      marketRankRow,
     ];
     const completed = outcomes.filter((row) => row[2]).length;
     return `<section class="card comp-collected" aria-label="采集明细">
       <header class="comp-section-head"><h3>采集明细与字段覆盖</h3><span class="comp-count">完整字段 ${completed} / ${outcomes.length}</span></header>
       <div class="comp-collected-meta"><span>数据来源 <strong>专用买家账号</strong></span><span>抓取时间 <strong>${esc(formatTime(record.captured_at) || "未获取")}</strong></span></div>
       <table><thead><tr><th scope="col">字段</th><th scope="col">状态</th><th scope="col">采集结果</th></tr></thead><tbody>
-        ${outcomes.map(([label, value, complete]) => `<tr><th scope="row">${label}</th>
-          <td><span class="badge ${complete ? "green" : "amber"}">${complete ? "已获取" : value && !value.startsWith("0 /") ? "部分获取" : "未获取"}</span></td>
+        ${outcomes.map(([label, value, complete, statusText, tone]) => `<tr><th scope="row">${label}</th>
+          <td><span class="badge ${tone !== undefined ? tone : (complete ? "green" : "amber")}">${esc(statusText || (complete ? "已获取" : value && !value.startsWith("0 /") ? "部分获取" : "未获取"))}</span></td>
           <td>${esc(value || "—")}</td></tr>`).join("")}
       </tbody></table>
       ${skuCount ? `<details class="comp-collected-skus"><summary>查看本次 ${skuCount} 个 SKU 明细</summary>${buildSkuSection(record.skus, record.changes?.events || [])}</details>` : ""}
@@ -1565,6 +1824,8 @@
     state.intervalDrafts = {};
     state.busy = {};
     state.itemErrors = {};
+    state.rankErrors = {};
+    state.cateDrafts = {};
     if (hasFreshList) {
       state.loading = false;
       if (!findItem(state.selectedId)) {
@@ -1940,6 +2201,124 @@
     }
   }
 
+  async function refreshMarketRank(id) {
+    const key = asText(id);
+    const item = getItemById(key);
+    if (!item || state.busy[key]?.rank) return;
+    state.busy[key] = { ...(state.busy[key] || {}), rank: true };
+    delete state.rankErrors[key];
+    paint();
+    try {
+      const res = await requestJson("POST", "/api/competitors/rank", { item_id: key }, { timeoutMs: 60000 });
+      if (!isActive()) return;
+      state.listLoadedAt = 0;
+      state.detailLoadedAt = 0;
+      const payload = normalizeMarketRank(res?.market_rank);
+      const returned = extractItemResponse(res);
+      if (returned && payload && !returned.market_rank) {
+        mergeItem({ ...returned, market_rank: payload });
+      } else if (!returned && payload) {
+        mergeItem({ ...item, market_rank: payload });
+      }
+      state.busy[key] = { ...(state.busy[key] || {}), rank: false };
+      delete state.rankErrors[key];
+      paint();
+      const latestRank = marketRankNumber(itemMarketRank(getItemById(key) || item));
+      showToast(latestRank ? `榜单排名已刷新：#${latestRank}` : "榜单排名已刷新", "success");
+    } catch (err) {
+      if (!isActive()) return;
+      state.busy[key] = { ...(state.busy[key] || {}), rank: false };
+      const data = err?.data && typeof err.data === "object" ? err.data : {};
+      const isTimeout = Number(err?.status) === 504 || err?.code === "rank_timeout" || err?.code === "timeout";
+      const message = isTimeout
+        ? (asText(data.error) || "生意参谋榜单排名查询超时")
+        : (errorText(err, "榜单排名刷新失败") || "榜单排名刷新失败");
+      const current = getItemById(key) || item;
+      const nextMr = normalizeMarketRank(data.market_rank) || {
+        status: isTimeout ? "timeout" : "error",
+        rank: null,
+        cate_id: asText(current.cate_id) || asText(current.market_rank?.cate_id),
+        cate_name: asText(current.cate_name) || asText(current.market_rank?.cate_name),
+        update_time: "",
+        pay_byr_cnt: "",
+        uv: "",
+        error: message,
+        checked_at: new Date().toISOString(),
+      };
+      if (isTimeout) {
+        nextMr.status = "timeout";
+        if (!nextMr.error) nextMr.error = message;
+      }
+      mergeItem({ ...current, market_rank: nextMr });
+      state.rankErrors[key] = message;
+      paint();
+      showToast(message, "error");
+    }
+  }
+
+  async function saveCateId(id, rawValue) {
+    const key = asText(id);
+    const item = getItemById(key);
+    if (!item || state.busy[key]?.cate) return;
+    const cateId = asText(rawValue);
+    if (!cateId) {
+      state.itemErrors[key] = "请输入类目 ID";
+      paint();
+      return;
+    }
+    if (!/^[0-9A-Za-z_-]{1,64}$/.test(cateId)) {
+      state.itemErrors[key] = "类目 ID 格式无效，请填写数字类目 ID";
+      paint();
+      return;
+    }
+    state.busy[key] = { ...(state.busy[key] || {}), cate: true };
+    delete state.itemErrors[key];
+    paint();
+    try {
+      const res = await requestJson("POST", "/api/competitors/item", { item_id: key, cate_id: cateId });
+      if (!isActive()) return;
+      state.listLoadedAt = 0;
+      state.detailLoadedAt = 0;
+      const returned = extractItemResponse(res, item.url);
+      const cateChanged = cateId !== asText(item.cate_id);
+      if (!returned) {
+        mergeItem({
+          ...item,
+          cate_id: cateId,
+          cate_id_provided: true,
+          ...(cateChanged ? {
+            cate_name: "",
+            cate_name_provided: true,
+            market_rank: null,
+            market_rank_provided: true,
+          } : {}),
+        });
+      } else if (asText(returned.cate_id) !== cateId) {
+        mergeItem({
+          ...returned,
+          cate_id: cateId,
+          cate_id_provided: true,
+          ...(cateChanged ? {
+            cate_name: "",
+            cate_name_provided: true,
+            market_rank: null,
+            market_rank_provided: true,
+          } : {}),
+        });
+      }
+      delete state.cateDrafts[key];
+      delete state.rankErrors[key];
+      state.busy[key] = { ...(state.busy[key] || {}), cate: false };
+      paint();
+      showToast(`类目 ID 已保存：${cateId}`, "success");
+    } catch (err) {
+      if (!isActive()) return;
+      state.busy[key] = { ...(state.busy[key] || {}), cate: false };
+      state.itemErrors[key] = `保存类目 ID 失败：${errorText(err, "请稍后重试")}`;
+      paint();
+    }
+  }
+
   async function selectItem(id, screen = "detail", keyToOpen = "") {
     const key = asText(id);
     if (!key || !findItem(key)) return;
@@ -2083,6 +2462,11 @@
       if (state.selectedId) loadDetail(state.selectedId, { silent: false });
       return;
     }
+    const refreshRankBtn = t.closest("[data-comp-refresh-rank]");
+    if (refreshRankBtn) {
+      refreshMarketRank(refreshRankBtn.getAttribute("data-comp-refresh-rank"));
+      return;
+    }
     if (t.closest("[data-comp-focus-add]")) {
       state.addOpen = true;
       paint();
@@ -2218,6 +2602,13 @@
       const id = form.getAttribute("data-comp-interval-form") || "";
       const input = form.querySelector("[data-comp-interval-input]");
       saveItemInterval(id, input ? input.value : "");
+      return;
+    }
+    if (form.hasAttribute("data-comp-cate-form")) {
+      e.preventDefault();
+      const id = form.getAttribute("data-comp-cate-form") || "";
+      const input = form.querySelector("[data-comp-cate-input]");
+      saveCateId(id, input ? input.value : "");
     }
   }
 
@@ -2245,6 +2636,15 @@
     if (t.matches("[data-comp-interval-input]")) {
       const id = t.getAttribute("data-comp-interval-input") || "";
       state.intervalDrafts[id] = t.value;
+      if (state.itemErrors[id]) {
+        delete state.itemErrors[id];
+        clearItemErrorDom(id);
+      }
+      return;
+    }
+    if (t.matches("[data-comp-cate-input]")) {
+      const id = t.getAttribute("data-comp-cate-input") || "";
+      state.cateDrafts[id] = t.value;
       if (state.itemErrors[id]) {
         delete state.itemErrors[id];
         clearItemErrorDom(id);
@@ -2513,5 +2913,11 @@
       && (Date.now() - state.listLoadedAt) < 30000;
   }
 
-  globalThis.MiaoCompetitors = { render, leave, refresh, handleTasksTerminal, describeErrorCode, hasFreshCache };
+  globalThis.MiaoCompetitors = {
+    render, leave, refresh, handleTasksTerminal, describeErrorCode, hasFreshCache,
+    state, setRoot, paint, buildView, buildItemCard, buildDetail, buildSnapshot,
+    buildMarketRankPanel, buildCollectionDetails, changeTiles, changeDetails,
+    comparisonCard, normalizeItem, normalizeSnapshot, normalizeMarketRank,
+    marketRankPill, itemMarketRank, mergeItem, refreshMarketRank, saveCateId,
+  };
 })();

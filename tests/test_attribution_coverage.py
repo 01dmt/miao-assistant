@@ -100,12 +100,12 @@ class AttributionCoverageTest(unittest.TestCase):
     def test_backfill_page_boundaries_and_empty_batches(self):
         # Confirmed empty is verified on a fresh day; later refreshes with real rows
         # must not be blocked, while an empty refresh cannot replace existing rows.
-        for sycm_total, ad_total in ((0, 0), (49, 99), (50, 100), (51, 101)):
+        for sycm_total, ad_total in ((0, 0), (19, 99), (20, 100), (21, 101)):
             with self.subTest(sycm=sycm_total, ad=ad_total):
                 requests = {"sycm": [], "alimama": []}
                 result = self.backfill(self.fake_page({"sycm": sycm_total, "alimama": ad_total}, requests))
                 self.assertEqual(result["filled_dates"], [DAY])
-                self.assertEqual(requests["sycm"], [0, 50] if sycm_total > 50 else [0])
+                self.assertEqual(requests["sycm"], [0, 20] if sycm_total > 20 else [0])
                 self.assertEqual(requests["alimama"], [0, 100] if ad_total > 100 else [0])
                 rows = self.conn.execute(
                     "SELECT dataset, row_count, source_count, status FROM warehouse_batch ORDER BY dataset"
@@ -125,7 +125,7 @@ class AttributionCoverageTest(unittest.TestCase):
         )
         self.assertEqual([tuple(r) for r in rows], [
             ("alimama.campaigns", 101, 101, "matched_count"),
-            ("sycm.daily_items", 51, 51, "matched_count"),
+            ("sycm.daily_items", 21, 21, "matched_count"),
         ])
 
     def test_duplicate_page_stops_and_failures_remain_eligible(self):
@@ -135,8 +135,8 @@ class AttributionCoverageTest(unittest.TestCase):
             if platform == "alimama":
                 return None
             calls.append(argv[-1])
-            return {"data": {"recordCount": 51, "data": [
-                {"item": {"itemId": str(i + 1)}} for i in range(50)
+            return {"data": {"recordCount": 21, "data": [
+                {"item": {"itemId": str(i + 1)}} for i in range(20)
             ]}}
 
         result = self.backfill(call)
@@ -144,7 +144,7 @@ class AttributionCoverageTest(unittest.TestCase):
         self.assertEqual(calls, ["1", "2"])
         batches = self.conn.execute("SELECT dataset, row_count, source_count, status FROM warehouse_batch")
         self.assertEqual([tuple(r) for r in batches], [
-            ("alimama.campaigns", 0, None, "missing"), ("sycm.daily_items", 50, 51, "partial"),
+            ("alimama.campaigns", 0, None, "missing"), ("sycm.daily_items", 20, 21, "partial"),
         ])
         self.assertEqual(collector.find_missing_daily_dates(self.db, SHOP, 1), [(DAY, True, True, [])])
 
@@ -368,12 +368,12 @@ class AttributionCoverageTest(unittest.TestCase):
         self.assertEqual((row_a["cumulative"]["ztc_spend"], row_a["delta"]["ztc_spend"]), (80, 30))
         self.assertEqual((row_b["cumulative"]["ztc_spend"], row_b["delta"]["ztc_spend"]), (10, 0))
 
-        # Daily settled: untracked short-video plan (onebpShortVideo) must not wipe out ztc/crowd/site.
+        # Daily settled: untracked third-party scene plan must not wipe out ztc/crowd/site/video.
         self.save("sycm.daily_items", "rank", [("a", "a", {}, {"payAmt": 1_000})])
         self.plans(DAY, "15d", [
             self.campaign("9", "onebpSearch", 80, 240),
             self.campaign("10", "onebpSearch", 10, 20),
-            self.campaign("1710", "onebpShortVideo", 260.8, 980),
+            self.campaign("1710", "onebpOtherScene", 260.8, 980),
         ])
         daily = query.get_watched_daily(self.conn, SHOP, DAY, DAY)["link_daily_board"]
         a_daily = next(p for p in daily if p["item_id"] == "a")["rows"][0]

@@ -530,6 +530,33 @@ class BrowserRoleApiTests(unittest.TestCase):
         self.assertEqual(payload["buyer_browser"]["role"], "buyer")
         self.assertTrue(self.buyer_mgr.status_calls)
 
+    def test_competitor_buyer_get_includes_readonly_browser_summary(self):
+        self.buyer_mgr._status = {
+            "role": "buyer",
+            "supported": True,
+            "visible": False,
+            "running": True,
+            "config": {"enabled": True},
+            "virtual_display_available": False,
+            "cft": {"installed": True, "installing": False},
+            "effective_binding": "buyer-instance",
+            "detected_instance_id": "buyer-instance",
+        }
+        with mock.patch.object(
+            browser, "get_browser_config", return_value={"enabled": True},
+        ):
+            status, payload = self.request("GET", "/api/auth/competitor-buyer")
+        self.assertEqual(status, 200)
+        summary = payload["browser"]
+        self.assertTrue({
+            "supported", "visible", "running", "enabled",
+            "virtual_display_available", "cft",
+        } <= set(summary))
+        self.assertTrue(summary["supported"])
+        self.assertTrue(summary["running"])
+        self.assertTrue(summary["enabled"])
+        self.assertEqual(summary["cft"]["installed"], True)
+
     def test_invalid_role_is_rejected(self):
         status, payload = self.request("GET", "/api/browser/status?role=unknown")
         self.assertEqual(status, 400)
