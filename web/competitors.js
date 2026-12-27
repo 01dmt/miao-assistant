@@ -11,6 +11,10 @@
     ["item_page", "打开商品页"], ["shop_page", "打开店铺页"], ["desc_page", "打开图文详情"],
     ["degraded", "商品页提示访问异常"],
   ]);
+  const BUYER_VERIFY_CODES = new Set(["risk", "identity_unverified"]);
+  const BUYER_RELOGIN_CODES = new Set([
+    "login", "buyer_changed", "buyer_identity_conflict", "bridge_unavailable", "buyer_identity_required",
+  ]);
   const ERROR_HINTS = Object.freeze({
     invalid_request: "请求内容无效，请刷新页面后重试",
     invalid_url: "商品链接无效，请输入淘宝或天猫商品链接",
@@ -18,26 +22,26 @@
     invalid_enabled: "启停状态无效，请刷新列表后重试",
     invalid_interval: "采集间隔须为 15–1440 分钟的整数",
     invalid_item_id: "商品编号无效，请刷新列表后重试",
-    invalid_buyer_instance: "浏览器实例 ID 不能包含空白字符，且不超过 128 个字符，请前往「账号与连接」修改",
-    buyer_instance_required: "请先在「账号与连接」选择并核验竞品买家账号，再抓取",
-    buyer_identity_required: "请前往「账号与连接」重新保存并核验竞品买家账号",
-    buyer_changed: "个人账号与绑定不符，请登录原账号后重新核验",
-    buyer_identity_conflict: "该浏览器实例或账号已绑定商家店铺，请换用独立的买家浏览器实例",
-    identity_unverified: "买家身份核验失败，请前往「账号与连接」重新保存并核验，并确认买家浏览器已登录",
-    login: "买家浏览器未登录，请先登录买家账号，再重新抓取或保存",
-    risk: "买家浏览器遇到平台验证，请先在浏览器中人工处理验证，再重新抓取或保存",
+    invalid_buyer_instance: "买家账号设置格式不正确，请重新登录买家账号后再试",
+    buyer_instance_required: "请先打开浏览器登录竞品买家账号，再抓取",
+    buyer_identity_required: "请先打开浏览器登录竞品买家账号，完成身份核验",
+    buyer_changed: "当前登录的买家账号与原账号不一致，请打开窗口重新登录原账号",
+    buyer_identity_conflict: "当前买家账号已绑定商家店铺，请改用独立的买家账号登录",
+    identity_unverified: "买家身份核验未通过，请打开浏览器重新登录买家账号并完成验证",
+    login: "买家账号尚未登录，请打开浏览器登录后再试",
+    risk: "买家账号遇到平台验证，请打开窗口完成验证后再试",
     permission_denied: "买家浏览器无权访问该商品页面，请检查买家账号权限或商品链接",
     not_found: "商品页面不存在或已下架，请检查商品链接",
-    bridge_unavailable: "取数桥未连接，请检查独立买家浏览器与取数桥是否已启动",
-    bridge_upgrade_required: "取数桥版本过低，请更新取数桥后重试",
+    bridge_unavailable: "买家浏览器未就绪，请打开窗口重新登录后再试",
+    bridge_upgrade_required: "买家浏览器版本过低，请更新后重试",
     source_conflict: "商品页面跳转到了其他商品，请确认商品链接后重试",
     parse_failed: "商品页面解析失败，请稍后重试；若持续失败，请检查商品页是否可正常访问",
-    fetch_failed: "请稍后重试；若持续失败，请检查买家浏览器与取数桥连接",
+    fetch_failed: "请稍后重试；若持续失败，请重新打开买家浏览器后再试",
     competitor_not_found: "该竞品监控不存在，请刷新列表",
     source_unavailable: "竞品采集组件暂不可用，请确认本机服务已更新并重启",
     config_changed: "配置已变更，本次采集结果已放弃，请刷新后重试",
     not_due: "尚未到下次采集时间",
-    identity_paused: "买家身份已暂停，请重新保存取数桥编号或登录买家账号",
+    identity_paused: "买家账号验证已暂停，请打开窗口重新登录后再试",
     scheduler_disabled: "本机未启用定时调度，请使用「立即抓取」",
     invalid_featured_sku: "请选择当前快照中的 SKU",
     rank_timeout: "生意参谋榜单排名查询超时",
@@ -66,9 +70,13 @@
       loading: false,
       loaded: false,
       error: "",
-      binding: { instance_id: "", label: "", status: "", verified_at: "", last_error: "" },
+      binding: {
+        instance_id: "", label: "", status: "", verified_at: "", last_error: "", paused_reason: "",
+      },
       coverage: null,
+      browser: null,
     },
+    buyerAction: { busy: false, windowOpen: false, feedback: "", feedbackTone: "", remoteUrl: "" },
     selectedId: "",
     screen: "list",
     filter: "all",
@@ -581,7 +589,11 @@
           error: errorText(buyerError, "读取买家账号状态失败"),
         };
       } else {
-        state.buyer = { loading: false, loaded: true, error: "", ...parseBuyerStatus(buyerData) };
+        const parsedBuyer = parseBuyerStatus(buyerData);
+        state.buyer = { loading: false, loaded: true, error: "", ...parsedBuyer };
+        if (parsedBuyer.browser?.visible === true) {
+          state.buyerAction.windowOpen = true;
+        }
       }
       const parsed = parseListResponse(data);
       state.items = parsed.items;
@@ -767,6 +779,9 @@
     const b = raw.binding && typeof raw.binding === "object" ? raw.binding : {};
     const instance = asText(b.instance_id);
     const label = asText(b.label);
+    const browserRaw = raw.browser && typeof raw.browser === "object"
+      ? raw.browser
+      : (raw.buyer_browser && typeof raw.buyer_browser === "object" ? raw.buyer_browser : null);
     return {
       binding: {
         instance_id: instance,
@@ -774,9 +789,31 @@
         status: asText(b.status),
         verified_at: asText(b.verified_at),
         last_error: asText(b.last_error),
+        paused_reason: asText(b.paused_reason),
       },
       coverage: raw.coverage && typeof raw.coverage === "object" ? raw.coverage : null,
+      browser: browserRaw
+        ? { visible: browserRaw.visible === true, running: browserRaw.running === true }
+        : null,
     };
+  }
+
+  function buyerAccountState(binding) {
+    const bound = Boolean(asText(binding?.instance_id));
+    if (!bound) return "unbound";
+    const codes = [binding?.last_error, binding?.status, binding?.paused_reason]
+      .map((value) => asText(value).toLowerCase())
+      .filter(Boolean);
+    if (codes.some((code) => BUYER_VERIFY_CODES.has(code))) return "needsVerify";
+    if (codes.some((code) => BUYER_RELOGIN_CODES.has(code))) return "needsRelogin";
+    return "healthy";
+  }
+
+  function buyerDisplayLabel(binding) {
+    const label = asText(binding?.label);
+    const instance = asText(binding?.instance_id);
+    if (!label || (instance && label.includes(instance))) return "买家账号";
+    return label;
   }
 
   function buyerStatusInfo(binding) {
@@ -805,8 +842,8 @@
       paused: ["amber", "已暂停"],
       unconfigured: ["", "未绑定"],
       risk: ["amber", "需人工验证"],
-      bridge_unavailable: ["red", "取数桥未连接"],
-      bridge_upgrade_required: ["amber", "取数桥需更新"],
+      bridge_unavailable: ["red", "买家窗口未连接"],
+      bridge_upgrade_required: ["amber", "买家窗口需更新"],
       source_unavailable: ["red", "组件不可用"],
       error: ["red", "核验失败"],
       failed: ["red", "核验失败"],
@@ -823,7 +860,7 @@
   function buyerSummary() {
     const buyer = state.buyer;
     const binding = buyer.binding || {};
-    const bound = Boolean(binding.instance_id);
+    const bound = Boolean(asText(binding.instance_id));
     const status = buyerStatusInfo(binding);
     if (buyer.loading && !buyer.loaded) {
       return { tone: "", label: "读取中...", hint: "正在读取竞品买家账号状态" };
@@ -837,25 +874,70 @@
         label: status.label,
         hint: buyer.error
           ? "状态刷新失败，请前往账号与连接查看买家账号状态"
-          : "在账号与连接中选择独立 Chrome 买家账号并保存核验",
+          : "尚未登录买家账号，点击「打开浏览器登录」完成登录",
       };
     }
-    const parts = [binding.label || "独立买家账号", `实例 ${binding.instance_id}`];
+    const parts = [buyerDisplayLabel(binding)];
     if (binding.verified_at) parts.push(`上次核验 ${formatTime(binding.verified_at)}`);
     else parts.push("尚无核验时间");
     if (buyer.error) parts.push("状态刷新失败");
-    else if (binding.last_error) {
-      const last = /[\u4e00-\u9fff]/.test(binding.last_error)
-        ? sanitizeMessage(binding.last_error, "上次核验未通过，请重新保存并核验")
-        : describeErrorCode(binding.last_error, "上次核验未通过，请重新保存并核验");
+    else if (binding.last_error || binding.paused_reason) {
+      const rawError = binding.last_error || binding.paused_reason;
+      const last = /[\u4e00-\u9fff]/.test(rawError)
+        ? sanitizeMessage(rawError, "买家账号需要重新登录后再试")
+        : describeErrorCode(rawError, "买家账号需要重新登录后再试");
       parts.push(last);
     }
     return { tone: status.tone, label: status.label, hint: parts.join(" · ") };
   }
 
+  function buildBuyerActionButtons(accountState) {
+    const action = state.buyerAction || {};
+    const busy = Boolean(action.busy);
+    const disabled = busy ? " disabled" : "";
+    const button = (attrs, label, primary) =>
+      `<button type="button" class="btn${primary ? " btn-primary" : ""}" ${attrs}${disabled}>${label}</button>`;
+    const goAuth = button('data-comp-go-auth data-comp-focus="go-auth"', "账号设置", false);
+    const loginLabel = accountState === "needsVerify"
+      ? "打开窗口处理验证"
+      : accountState === "needsRelogin" ? "打开窗口重新登录" : "打开浏览器登录";
+    const hideLabel = accountState === "needsVerify" ? "已完成验证，恢复监控" : "我已登录完成";
+    const loginBtn = button(
+      'data-comp-buyer-action="login" data-comp-focus="buyer-login"', loginLabel, true,
+    );
+    const reopenBtn = button(
+      'data-comp-buyer-action="login" data-comp-focus="buyer-login"', "重新打开窗口", false,
+    );
+    const hideBtn = button(
+      'data-comp-buyer-action="hide" data-comp-focus="buyer-hide"', hideLabel, true,
+    );
+    if (action.windowOpen) {
+      if (accountState === "healthy") return `${hideBtn}${goAuth}`;
+      return `${hideBtn}${reopenBtn}`;
+    }
+    if (accountState === "healthy") return goAuth;
+    if (accountState === "unbound") return `${loginBtn}${goAuth}`;
+    return loginBtn;
+  }
+
+  function buildBuyerFeedback() {
+    const action = state.buyerAction || {};
+    const text = asText(action.feedback);
+    if (!text) return "";
+    const tone = action.feedbackTone === "error" ? "error" : "success";
+    const remoteUrl = asText(action.remoteUrl);
+    const link = remoteUrl
+      ? ` <a class="comp-buyer-remote-link" href="${esc(remoteUrl)}" target="_blank" rel="noopener noreferrer">打开远程窗口</a>`
+      : "";
+    const color = tone === "error" ? "var(--red)" : "var(--muted)";
+    return `<div class="comp-buyer-feedback is-${tone}" data-comp-buyer-feedback role="${tone === "error" ? "alert" : "status"}" style="margin-top:6px;font-size:11.5px;line-height:1.45;color:${color};overflow-wrap:anywhere;">
+      <span>${esc(text)}</span>${link}</div>`;
+  }
+
   function buildTopGrid() {
     const sched = schedulerInfo();
     const buyer = buyerSummary();
+    const buyerState = buyerAccountState(state.buyer?.binding || {});
     return `<div class="comp-top-grid">
       <section class="card comp-config-card" aria-label="竞品监控设置">
         <div class="comp-config-row">
@@ -871,8 +953,9 @@
             <span class="badge ${esc(buyer.tone)}">${esc(buyer.label)}</span>
             <span class="comp-hint">${esc(buyer.hint)}</span>
           </div>
-          <button type="button" class="btn" data-comp-go-auth data-comp-focus="go-auth">前往账号与连接</button>
+          <div class="comp-buyer-actions">${buildBuyerActionButtons(buyerState)}</div>
         </div>
+        ${buildBuyerFeedback()}
       </section>
       <section class="card comp-add-card${state.addOpen ? " is-add-open" : ""}" aria-label="添加竞品">
         <form class="comp-add-form" id="compAddForm" novalidate>
@@ -1826,6 +1909,7 @@
     state.itemErrors = {};
     state.rankErrors = {};
     state.cateDrafts = {};
+    state.buyerAction = { busy: false, windowOpen: false, feedback: "", feedbackTone: "", remoteUrl: "" };
     if (hasFreshList) {
       state.loading = false;
       if (!findItem(state.selectedId)) {
@@ -1870,20 +1954,26 @@
       loading: true,
       loaded: false,
       error: "",
-      binding: { instance_id: "", label: "", status: "", verified_at: "", last_error: "" },
+      binding: {
+        instance_id: "", label: "", status: "", verified_at: "", last_error: "", paused_reason: "",
+      },
       coverage: null,
+      browser: null,
     };
     ensureRootBound();
     paint();
     await loadList({ silent: true });
   }
 
-  async function refresh() {
+  async function refresh(options = {}) {
     if (!isActive()) return;
-    state.itemErrors = {};
-    state.listLoadedAt = 0;
-    state.detailLoadedAt = 0;
-    const ok = await loadList({ silent: false });
+    const silent = Boolean(options && options.silent);
+    if (!silent) {
+      state.itemErrors = {};
+      state.listLoadedAt = 0;
+      state.detailLoadedAt = 0;
+    }
+    const ok = await loadList({ silent });
     if (!ok || !isActive()) return;
     if (state.screen !== "list" && state.selectedId) await loadDetail(state.selectedId, { silent: true });
   }
@@ -2442,9 +2532,96 @@
     }
   }
 
+  function buyerRemoteDisplayUrl(res) {
+    const port = asText(res?.remote_display_port);
+    const path = asText(res?.remote_display_url_path);
+    if (!port || !path) return "";
+    const host = asText(globalThis.location?.hostname)
+      || asText(globalThis.window?.location?.hostname)
+      || "127.0.0.1";
+    return `http://${host}:${port}${path}`;
+  }
+
+  async function runBuyerAction(action) {
+    const st = state.buyerAction;
+    if (!st || st.busy) return;
+    if (action !== "login" && action !== "hide") return;
+    st.busy = true;
+    st.feedback = "";
+    st.feedbackTone = "";
+    if (action === "login") st.remoteUrl = "";
+    paint();
+    try {
+      if (action === "login") {
+        const res = await requestJson("POST", "/api/browser/action", { role: "buyer", action: "login" });
+        if (!isActive()) return;
+        const remoteUrl = buyerRemoteDisplayUrl(res);
+        if (remoteUrl) {
+          try {
+            if (typeof globalThis.window?.open === "function") {
+              globalThis.window.open(remoteUrl, "_blank", "noopener");
+            }
+          } catch (_) {}
+          st.remoteUrl = remoteUrl;
+          st.feedback = `${asText(res?.message) || "已打开买家浏览器窗口"}（远程画面：${remoteUrl}）`;
+        } else {
+          st.remoteUrl = "";
+          st.feedback = asText(res?.message)
+            || "已打开买家浏览器窗口，请在窗口中完成操作后点击「我已登录完成」";
+        }
+        st.feedbackTone = "success";
+        st.windowOpen = true;
+        return;
+      }
+      const res = await requestJson("POST", "/api/browser/action", {
+        role: "buyer", action: "hide", enable: true, sync_binding: true,
+      });
+      if (!isActive()) return;
+      if (res?.ok === true && res?.binding_synced !== false) {
+        st.windowOpen = false;
+        st.remoteUrl = "";
+        st.feedback = asText(res?.message) || "已切回后台并恢复监控";
+        st.feedbackTone = "success";
+        if (res?.buyer && typeof res.buyer === "object") {
+          const parsedBuyer = parseBuyerStatus(res.buyer);
+          state.buyer = { loading: false, loaded: true, error: "", ...parsedBuyer };
+          if (parsedBuyer.browser?.visible === true) st.windowOpen = true;
+        }
+        paint();
+        await refresh({ silent: true });
+        return;
+      }
+      const rawDetail = asText(res?.binding_error) || asText(res?.message) || asText(res?.error);
+      const detailCode = asText(res?.binding_error_code)
+        || (isRawErrorCode(rawDetail) ? rawDetail : "");
+      const detail = detailCode
+        ? describeErrorCode(detailCode, rawDetail)
+        : sanitizeMessage(rawDetail, "");
+      if (res?.binding_synced === false) {
+        st.feedback = `买家账号绑定未同步${detail ? `：${detail}` : "，请稍后重试"}`;
+      } else {
+        st.feedback = detail || "恢复监控失败，请稍后重试";
+      }
+      st.feedbackTone = "error";
+    } catch (err) {
+      if (!isActive()) return;
+      st.feedback = errorText(err, action === "login"
+        ? "打开买家浏览器窗口失败，请稍后重试"
+        : "恢复监控失败，请稍后重试");
+      st.feedbackTone = "error";
+    } finally {
+      st.busy = false;
+      if (isActive()) paint();
+    }
+  }
+
   function onClick(e) {
     const t = e.target instanceof Element ? e.target : null;
     if (!t) return;
+    const buyerActionBtn = t.closest("[data-comp-buyer-action]");
+    if (buyerActionBtn) {
+      return runBuyerAction(buyerActionBtn.getAttribute("data-comp-buyer-action"));
+    }
     if (t.closest("[data-comp-go-auth]")) {
       if (typeof state.host?.goAuth === "function") state.host.goAuth();
       else document.querySelector('#mainNav [data-tab="auth"]')?.click();
