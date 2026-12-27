@@ -406,6 +406,51 @@ class UnifiedBrowserApiTests(unittest.TestCase):
         self.assertFalse(payload["status"]["config"]["enabled"])
         self.assertEqual(payload["status"]["config"]["bind_instance"], "buyer-old")
 
+    def test_buyer_hide_sync_from_bridge_safe_disable_is_not_reenabled_by_rollback(self) -> None:
+        self.buyer_mgr.running = False
+        self.config_state["buyer"] = {"enabled": True, "bind_instance": "buyer-old"}
+
+        def fake_sync(db_path, **kwargs):
+            # 模拟内层 sync_from_bridge post_identity_error 已为安全目的停用买家浏览器。
+            self.config_state["buyer"] = {"enabled": False, "bind_instance": "buyer-old"}
+            return {
+                "ok": False,
+                "code": "buyer_identity_conflict",
+                "error": "导入后的浏览器登录的是商家店铺账号，已拒绝启用买家无感后台",
+                "cleanup_error": "旧进程未能退出",
+            }
+
+        def dynamic_status(db_path, *, include_memory=False):
+            self.buyer_mgr.status_calls.append(Path(db_path))
+            cfg = dict(self.config_state.get("buyer") or {})
+            return {
+                "role": "buyer",
+                "config": {
+                    "enabled": bool(cfg.get("enabled", False)),
+                    "bind_instance": str(cfg.get("bind_instance") or ""),
+                },
+                "effective_binding": self.buyer_mgr.effective_binding,
+            }
+
+        with (
+            mock.patch.object(self.buyer_mgr, "get_status", side_effect=dynamic_status),
+            mock.patch.object(server, "_enable_stopped_buyer_browser", return_value=None),
+            mock.patch.object(self.buyer_mgr, "sync_from_bridge", side_effect=fake_sync),
+            mock.patch.object(server.sys, "platform", "linux"),
+            mock.patch.object(browser, "_has_linux_display", return_value=False),
+            mock.patch.object(browser.virtual_display, "is_available", return_value=False),
+        ):
+            status, payload = self.post(
+                "/api/browser/action",
+                {"role": "buyer", "action": "hide", "enable": True, "sync_binding": True},
+            )
+
+        self.assertEqual(status, 400, payload)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["code"], "buyer_identity_conflict")
+        self.assertFalse(self.config_state["buyer"]["enabled"])
+        self.assertFalse(payload["status"]["config"]["enabled"])
+
     def test_buyer_hide_running_conflict_rolls_back_bind_and_refreshes_status(self) -> None:
         self.buyer_mgr.running = True
         self.config_state["buyer"] = {"enabled": False, "bind_instance": "buyer-old"}
@@ -937,6 +982,48 @@ class RollbackBrowserConfigTests(unittest.TestCase):
         self.assertFalse(state["enabled"])
         self.assertEqual(saved, [
             {"enabled": False, "bind_instance": "shop-profile-inst"},
+            {"enabled": False},
+        ])
+        self.assertEqual(status, {"role": "buyer", "enabled": False})
+
+    def test_rollback_failure_forces_disable_when_prev_and_cur_enabled(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "miao.sqlite"
+            state = {"enabled": True, "bind_instance": "buyer-new"}
+            saved: list[dict] = []
+
+            def fake_get_config(db_path, *, role="shop"):
+                return dict(state)
+
+            def fake_save_config(db_path, payload, *, role="shop"):
+                saved.append(dict(payload))
+                if (
+                    "bind_instance" in payload
+                    and payload["bind_instance"] == "shop-profile-inst"
+                ):
+                    raise ValueError("买家托管浏览器实例与店铺实例冲突")
+                if "enabled" in payload:
+                    state["enabled"] = bool(payload["enabled"])
+                if "bind_instance" in payload:
+                    state["bind_instance"] = str(payload["bind_instance"] or "")
+                return dict(state)
+
+            mgr = mock.MagicMock()
+            mgr.get_status.return_value = {"role": "buyer", "enabled": False}
+            with (
+                mock.patch.object(browser, "get_browser_config", side_effect=fake_get_config),
+                mock.patch.object(browser, "save_browser_config", side_effect=fake_save_config),
+            ):
+                status = server._rollback_browser_config(
+                    db,
+                    mgr,
+                    {"enabled": True, "bind_instance": "shop-profile-inst"},
+                    "buyer",
+                )
+
+        self.assertFalse(state["enabled"])
+        self.assertEqual(saved, [
+            {"bind_instance": "shop-profile-inst"},
             {"enabled": False},
         ])
         self.assertEqual(status, {"role": "buyer", "enabled": False})

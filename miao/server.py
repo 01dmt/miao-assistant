@@ -678,7 +678,7 @@ def _browser_config_snapshot(db_path: Path, role: str = "buyer") -> dict[str, An
 def _rollback_browser_config(
     db_path: Path, mgr, prev: dict[str, Any], role: str = "buyer",
 ) -> dict[str, Any]:
-    """Restore browser enabled/bind_instance after a failed hide/sync step."""
+    """Restore browser bind_instance after a failed hide/sync step without re-enabling."""
     try:
         raw = browser.get_browser_config(db_path, role=role)
     except Exception:
@@ -692,8 +692,6 @@ def _rollback_browser_config(
     rollback: dict[str, Any] = {}
     if not prev_enabled and cur_enabled:
         rollback["enabled"] = False
-    elif prev_enabled and not cur_enabled:
-        rollback["enabled"] = True
     if cur_bind != prev_bind:
         rollback["bind_instance"] = prev_bind
     if rollback:
@@ -703,24 +701,11 @@ def _rollback_browser_config(
             logging.getLogger(__name__).warning(
                 "回滚专用浏览器配置失败", exc_info=True
             )
-            if "enabled" in rollback:
-                fallback_enabled = bool(rollback["enabled"])
-                if fallback_enabled and str(role).strip() == "buyer":
-                    try:
-                        after_raw = browser.get_browser_config(db_path, role=role)
-                    except Exception:
-                        after_raw = {}
-                    after_bind = (
-                        str((after_raw or {}).get("bind_instance") or "").strip()
-                        if isinstance(after_raw, dict) else ""
-                    )
-                    if after_bind and competitors._buyer_instance_conflict(
-                        db_path, after_bind,
-                    ):
-                        fallback_enabled = False
+            # 回滚写库失败时绝不能留下 enabled=True：买家角色或当前已启用都强制安全禁用。
+            if str(role).strip() == "buyer" or cur_enabled:
                 try:
                     _save_browser_config_for_role(
-                        db_path, {"enabled": fallback_enabled}, role,
+                        db_path, {"enabled": False}, role,
                     )
                 except Exception:
                     logging.getLogger(__name__).warning(
