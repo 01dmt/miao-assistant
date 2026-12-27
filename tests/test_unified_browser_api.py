@@ -149,9 +149,12 @@ class UnifiedBrowserApiTests(unittest.TestCase):
                 state["enabled"] = bool(payload["enabled"])
             if "idle_release" in payload:
                 state["idle_release"] = bool(payload["idle_release"])
+            if "bind_instance" in payload:
+                state["bind_instance"] = str(payload["bind_instance"] or "")
             return {
                 "enabled": bool(state.get("enabled", False)),
                 "idle_release": bool(state.get("idle_release", False)),
+                "bind_instance": str(state.get("bind_instance") or ""),
             }
 
         self.patches = [
@@ -205,7 +208,8 @@ class UnifiedBrowserApiTests(unittest.TestCase):
 
         status, payload = self.post(
             "/api/browser/action",
-            {"role": "buyer", "action": "hide", "enable": True, "sync_binding": True},
+            {"role": "buyer", "action": "hide", "enable": True,
+             "sync_binding": True, "allow_switch": True},
         )
 
         self.assertEqual(status, 200, payload)
@@ -238,9 +242,136 @@ class UnifiedBrowserApiTests(unittest.TestCase):
         self.assertFalse(payload["binding_synced"])
         self.assertEqual(payload["binding_error_code"], "login")
         self.assertIn("登录", payload["binding_error"])
-        self.assertEqual(self.save_calls[-1], (
-            self.path, {"enabled": True}, "buyer",
-        ))
+        self.assertEqual(self.save_calls, [
+            (self.path, {"enabled": True}, "buyer"),
+            (self.path, {"enabled": False}, "buyer"),
+        ])
+        self.assertEqual(payload["status"]["role"], "buyer")
+        self.assertFalse(self.config_state["buyer"]["enabled"])
+
+    def test_buyer_hide_sync_binding_rejects_changed_account_without_overwrite(self) -> None:
+        self.seed_buyer("buyer-1", label="原个人号")
+        self.buyer_mgr.effective_binding = "buyer-1"
+        with write_connection(self.path, row_factory=sqlite3.Row) as conn:
+            old_fp = conn.execute(
+                "SELECT buyer_fingerprint FROM competitor_config WHERE id=1"
+            ).fetchone()[0]
+
+        with (
+            mock.patch.object(
+                self.source, "probe_buyer_identity",
+                return_value={"uid": "other-personal-uid", "nick": ""},
+            ),
+            mock.patch.object(competitors, "save_buyer") as save_buyer,
+        ):
+            status, payload = self.post(
+                "/api/browser/action",
+                {"role": "buyer", "action": "hide", "enable": True, "sync_binding": True},
+            )
+
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload["ok"])
+        self.assertFalse(payload["binding_synced"])
+        self.assertEqual(payload["binding_error_code"], "buyer_changed")
+        self.assertEqual(
+            payload["binding_error"],
+            "当前登录的个人账号与原绑定不符，请登录原账号，或在「管理个人账号」中点击「切换个人号」",
+        )
+        save_buyer.assert_not_called()
+        self.assertFalse(self.config_state["buyer"]["enabled"])
+        with write_connection(self.path, row_factory=sqlite3.Row) as conn:
+            row = conn.execute(
+                "SELECT buyer_instance, buyer_fingerprint FROM competitor_config WHERE id=1"
+            ).fetchone()
+        self.assertEqual(row["buyer_instance"], "buyer-1")
+        self.assertEqual(row["buyer_fingerprint"], old_fp)
+
+    def test_buyer_hide_sync_binding_allow_switch_true_rebinds_new_account(self) -> None:
+        self.seed_buyer("buyer-1")
+        self.buyer_mgr.effective_binding = "buyer-1"
+        with write_connection(self.path, row_factory=sqlite3.Row) as conn:
+            old_fp = conn.execute(
+                "SELECT buyer_fingerprint FROM competitor_config WHERE id=1"
+            ).fetchone()[0]
+
+        with mock.patch.object(
+            self.source, "probe_buyer_identity",
+            return_value={"uid": "new-personal-uid", "nick": ""},
+        ):
+            status, payload = self.post(
+                "/api/browser/action",
+                {"role": "buyer", "action": "hide", "enable": True,
+                 "sync_binding": True, "allow_switch": True},
+            )
+
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload["binding_synced"])
+        self.assertEqual(payload["buyer"]["binding"]["instance_id"], "buyer-1")
+        self.assertEqual(payload["buyer"]["binding"]["status"], "verified")
+        with write_connection(self.path, row_factory=sqlite3.Row) as conn:
+            new_fp = conn.execute(
+                "SELECT buyer_fingerprint FROM competitor_config WHERE id=1"
+            ).fetchone()[0]
+        self.assertNotEqual(new_fp, old_fp)
+
+    def test_buyer_hide_sync_binding_failure_rolls_back_enabled_and_bind_instance(self) -> None:
+        self.buyer_mgr.running = False
+        self.buyer_mgr.effective_binding = "buyer-new"
+        self.config_state["buyer"] = {"enabled": False, "bind_instance": "buyer-old"}
+        buyer_profile = browser.get_profile_dir(self.path, role="buyer")
+
+        def fake_detect(profile_dir, *args, **kwargs):
+            return "buyer-new" if Path(profile_dir) == buyer_profile else ""
+
+        def dynamic_status(db_path, *, include_memory=False):
+            self.buyer_mgr.status_calls.append(Path(db_path))
+            cfg = dict(self.config_state.get("buyer") or {})
+            return {
+                "role": "buyer",
+                "config": {
+                    "enabled": bool(cfg.get("enabled", False)),
+                    "bind_instance": str(cfg.get("bind_instance") or ""),
+                },
+                "effective_binding": self.buyer_mgr.effective_binding,
+            }
+
+        with (
+            mock.patch.object(self.buyer_mgr, "get_status", side_effect=dynamic_status),
+            mock.patch.object(server.sys, "platform", "linux"),
+            mock.patch.object(browser, "_has_linux_display", return_value=False),
+            mock.patch.object(browser.virtual_display, "is_available", return_value=True),
+            mock.patch.object(browser, "detect_profile_instance_id", side_effect=fake_detect),
+            mock.patch.object(
+                competitors, "save_buyer",
+                side_effect=competitors.CompetitorError("login"),
+            ),
+        ):
+            status, payload = self.post(
+                "/api/browser/action",
+                {"role": "buyer", "action": "hide", "enable": True, "sync_binding": True},
+            )
+
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload["ok"])
+        self.assertFalse(payload["binding_synced"])
+        self.assertEqual(self.config_state["buyer"], {
+            "enabled": False, "bind_instance": "buyer-old",
+        })
+        self.assertFalse(payload["status"]["config"]["enabled"])
+        self.assertEqual(payload["status"]["config"]["bind_instance"], "buyer-old")
+
+    def test_buyer_hide_rejects_non_bool_allow_switch(self) -> None:
+        for bad in ("true", 1, None, [], {}):
+            with self.subTest(allow_switch=bad):
+                status, payload = self.post(
+                    "/api/browser/action",
+                    {"role": "buyer", "action": "hide", "enable": True,
+                     "sync_binding": True, "allow_switch": bad},
+                )
+                self.assertEqual(status, 400)
+                self.assertEqual(payload["code"], "invalid_request")
+        self.assertEqual(self.buyer_mgr.hide_calls, [])
+        self.assertEqual(self.save_calls, [])
 
     def test_buyer_hide_without_sync_binding_does_not_save_buyer(self) -> None:
         self.buyer_mgr.effective_binding = "buyer-new"
@@ -273,7 +404,8 @@ class UnifiedBrowserApiTests(unittest.TestCase):
         ):
             status, payload = self.post(
                 "/api/browser/action",
-                {"role": "buyer", "action": "hide", "enable": True, "sync_binding": True},
+                {"role": "buyer", "action": "hide", "enable": True,
+                 "sync_binding": True, "allow_switch": True},
             )
 
         self.assertEqual(status, 200, payload)
@@ -314,6 +446,7 @@ class UnifiedBrowserApiTests(unittest.TestCase):
 
         self.assertEqual(status, 400, payload)
         self.assertFalse(payload["ok"])
+        self.assertEqual(payload["code"], "buyer_identity_conflict")
         self.assertIn("冲突", payload["error"])
         self.assertEqual(self.save_calls, [])
         self.assertEqual(self.buyer_mgr.sync_calls, [])

@@ -58,7 +58,39 @@ class LinuxBrowserSupportTests(unittest.TestCase):
             self.assertNotIn("--no-sandbox", args)
             self.assertNotIn("--disable-dev-shm-usage", args)
 
-    def test_linux_buyer_collect_wakes_visible_window_as_headless(self):
+    def test_linux_buyer_collect_keeps_visible_login_window_open(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "miao.sqlite3"
+            mgr = browser.ManagedBrowserManager(role="buyer")
+            profile_dir = browser.get_profile_dir(db, role="buyer")
+            browser.save_browser_config(
+                db, {"enabled": True, "browser": "chrome", "idle_release": True}, role="buyer"
+            )
+            old_pid = 611111
+            mgr._proc = mock.MagicMock(pid=old_pid)
+            mgr._proc.poll.return_value = None
+            mgr._tracked_pid = old_pid
+            mgr._tracked_profile = profile_dir
+            mgr._visible = True
+            mgr._save_persisted_state(profile_dir, old_pid, True)
+            with (
+                mock.patch.object(browser.sys, "platform", "linux"),
+                mock.patch.object(browser.os, "name", "posix"),
+                mock.patch.object(mgr, "_active_pids", return_value=[old_pid]),
+                mock.patch.object(mgr, "stop") as stop,
+                mock.patch.object(mgr, "start") as start,
+            ):
+                result = mgr.ensure_ready_for_collection(db)
+            self.assertFalse(result["ready"])
+            self.assertTrue(result["managed"])
+            self.assertFalse(result["woke_up"])
+            self.assertEqual(result["pid"], old_pid)
+            self.assertIn("买家登录窗正在打开", result["error"])
+            self.assertIn("我已登录完成", result["error"])
+            stop.assert_not_called()
+            start.assert_not_called()
+
+    def test_linux_buyer_collect_migrates_non_visible_legacy_process_to_headless(self):
         with tempfile.TemporaryDirectory() as tmp:
             db = Path(tmp) / "miao.sqlite3"
             mgr = browser.ManagedBrowserManager(role="buyer")
@@ -73,8 +105,8 @@ class LinuxBrowserSupportTests(unittest.TestCase):
             mgr._proc.poll.return_value = None
             mgr._tracked_pid = old_pid
             mgr._tracked_profile = profile_dir
-            mgr._visible = True
-            mgr._save_persisted_state(profile_dir, old_pid, True)
+            mgr._visible = False
+            mgr._save_persisted_state(profile_dir, old_pid, False)
             new_proc = mock.MagicMock(pid=new_pid)
             new_proc.poll.return_value = None
             with (
@@ -85,6 +117,11 @@ class LinuxBrowserSupportTests(unittest.TestCase):
                 mock.patch.object(mgr, "_spawn_process", return_value=new_proc) as spawn,
                 mock.patch.object(browser, "_is_pid_alive", return_value=True),
                 mock.patch.object(browser, "_posix_find_profile_pids", return_value=[]),
+                mock.patch.object(
+                    browser,
+                    "_pid_command_lines",
+                    return_value=[f"/fake/chrome --user-data-dir={profile_dir}"],
+                ),
                 mock.patch.object(
                     browser,
                     "detect_profile_instance_id",
@@ -195,7 +232,7 @@ class LinuxBrowserSupportTests(unittest.TestCase):
             cmd_mock.assert_called_once_with("abcd1234", ["save", "miao_shop_managed"], timeout=20)
             start_mock.assert_called_once()
             restore_mock.assert_called_once_with(db, instance_id="cafe9999")
-            stop_mock.assert_called_once_with(db, reason="idle")
+            stop_mock.assert_called_once_with(db, reason="sync_cleanup", save_vault=False)
             cfg = browser.get_browser_config(db, role="shop")
             self.assertTrue(cfg["enabled"])
             self.assertTrue(cfg["idle_release"])
@@ -226,6 +263,7 @@ class LinuxBrowserSupportTests(unittest.TestCase):
             mgr = browser.ManagedBrowserManager(role="buyer")
             with (
                 mock.patch.object(browser, "_discover_online_bridge_instances", return_value=["abcd1234"]),
+                mock.patch.object(browser, "_buyer_sync_source_identity_error", return_value=None),
                 mock.patch.object(browser, "_run_bridge_account_cmd", return_value=(0, "ok")),
                 mock.patch.object(mgr, "start", return_value={"ok": True}),
                 mock.patch.object(mgr, "_wait_for_instance_id", return_value="cafe9999"),
@@ -239,6 +277,153 @@ class LinuxBrowserSupportTests(unittest.TestCase):
             cfg = browser.get_browser_config(db, role="buyer")
             self.assertTrue(cfg["enabled"])
             self.assertEqual(cfg["bind_instance"], "cafe9999")
+
+    def test_sync_from_bridge_buyer_rejects_merchant_uid_before_cookie_export(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "miao.sqlite3"
+            mgr = browser.ManagedBrowserManager(role="buyer")
+            with (
+                mock.patch.object(browser, "_discover_online_bridge_instances", return_value=["abcd1234"]),
+                mock.patch.object(
+                    browser, "collect_merchant_instances", return_value=set(),
+                ),
+                mock.patch(
+                    "miao.competitors.CompetitorService._known_merchant_identities",
+                    return_value=(set(), {"shop-uid-123"}),
+                ),
+                mock.patch(
+                    "miao.competitor_source.probe_buyer_identity",
+                    return_value={"uid": "shop-uid-123", "nick": "某店铺"},
+                ),
+                mock.patch.object(
+                    browser, "_run_bridge_account_cmd", return_value=(0, "saved"),
+                ) as cmd_mock,
+                mock.patch.object(mgr, "start") as start_mock,
+                mock.patch.object(mgr, "get_status", return_value={"ok": True}),
+            ):
+                res = mgr.sync_from_bridge(db, idle_release=True)
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["code"], "buyer_identity_conflict")
+            self.assertEqual(
+                res["error"], "来源浏览器当前登录的是商家店铺账号，请使用独立个人买家号"
+            )
+            cmd_mock.assert_not_called()
+            start_mock.assert_not_called()
+            cfg = browser.get_browser_config(db, role="buyer")
+            self.assertFalse(cfg.get("enabled"))
+
+    def test_sync_from_bridge_buyer_rejects_merchant_nick_before_cookie_export(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "miao.sqlite3"
+            mgr = browser.ManagedBrowserManager(role="buyer")
+            with (
+                mock.patch.object(browser, "_discover_online_bridge_instances", return_value=["abcd1234"]),
+                mock.patch.object(
+                    browser, "collect_merchant_instances", return_value=set(),
+                ),
+                mock.patch(
+                    "miao.competitors.CompetitorService._known_merchant_identities",
+                    return_value=(set(), set()),
+                ),
+                mock.patch(
+                    "miao.competitors.CompetitorService._known_merchant_names",
+                    return_value={"商家旗舰店"},
+                ),
+                mock.patch(
+                    "miao.competitor_source.probe_buyer_identity",
+                    return_value={"uid": "personal-uid", "nick": "商家旗舰店"},
+                ),
+                mock.patch.object(
+                    browser, "_run_bridge_account_cmd", return_value=(0, "saved"),
+                ) as cmd_mock,
+                mock.patch.object(mgr, "get_status", return_value={"ok": True}),
+            ):
+                res = mgr.sync_from_bridge(db, idle_release=True)
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["code"], "buyer_identity_conflict")
+            cmd_mock.assert_not_called()
+
+    def test_sync_from_bridge_reports_stop_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "miao.sqlite3"
+            mgr = browser.ManagedBrowserManager(role="shop")
+            with (
+                mock.patch.object(browser, "_discover_online_bridge_instances", return_value=["abcd1234"]),
+                mock.patch.object(browser, "_run_bridge_account_cmd", return_value=(0, "saved")),
+                mock.patch.object(mgr, "start", return_value={"ok": True}),
+                mock.patch.object(mgr, "_wait_for_instance_id", return_value="cafe9999"),
+                mock.patch.object(mgr, "restore_vault_snapshot", return_value={"ok": True}),
+                mock.patch.object(
+                    mgr, "stop", return_value={"ok": False, "error": "旧进程未能退出"},
+                ) as stop_mock,
+                mock.patch.object(mgr, "get_status", return_value={"ok": True}),
+            ):
+                res = mgr.sync_from_bridge(db, idle_release=True)
+            self.assertFalse(res["ok"])
+            self.assertIn("旧进程未能退出", res["error"])
+            stop_mock.assert_called_once_with(db, reason="sync_cleanup", save_vault=False)
+
+    def test_stop_save_vault_flag_controls_snapshot(self):
+        for save_vault in (False, True):
+            with self.subTest(save_vault=save_vault):
+                with tempfile.TemporaryDirectory() as tmp:
+                    db = Path(tmp) / "miao.sqlite3"
+                    mgr = browser.ManagedBrowserManager(role="shop")
+                    profile_dir = browser.get_profile_dir(db, role="shop")
+                    pid = 644444
+                    mgr._proc = mock.MagicMock(pid=pid)
+                    mgr._proc.poll.return_value = None
+                    mgr._tracked_pid = pid
+                    mgr._tracked_profile = profile_dir
+                    mgr._save_persisted_state(profile_dir, pid, False)
+                    calls = {"n": 0}
+
+                    def fake_active_pids(_profile):
+                        calls["n"] += 1
+                        return [pid] if calls["n"] == 1 else []
+
+                    with (
+                        mock.patch.object(mgr, "_active_pids", side_effect=fake_active_pids),
+                        mock.patch.object(
+                            mgr, "_config", return_value={"vault_account": "miao_shop_managed"},
+                        ),
+                        mock.patch.object(mgr, "_resolve_binary", return_value=("cft", "/fake/chrome")),
+                        mock.patch.object(browser, "_is_pid_alive", return_value=False),
+                        mock.patch.object(browser.os, "kill"),
+                        mock.patch.object(browser, "_maybe_stop_virtual_display"),
+                        mock.patch.object(
+                            mgr, "_best_effort_save_vault", return_value=True,
+                        ) as save_mock,
+                        mock.patch.object(mgr, "get_status", return_value={"ok": True}),
+                    ):
+                        res = mgr.stop(db, reason="idle", save_vault=save_vault)
+                    self.assertTrue(res["ok"])
+                    if save_vault:
+                        save_mock.assert_called_once()
+                    else:
+                        save_mock.assert_not_called()
+
+    def test_stop_reports_process_release_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "miao.sqlite3"
+            mgr = browser.ManagedBrowserManager(role="shop")
+            profile_dir = browser.get_profile_dir(db, role="shop")
+            pid = 655555
+            mgr._proc = mock.MagicMock(pid=pid)
+            mgr._proc.poll.return_value = None
+            mgr._tracked_pid = pid
+            mgr._tracked_profile = profile_dir
+            mgr._save_persisted_state(profile_dir, pid, False)
+            with (
+                mock.patch.object(mgr, "_active_pids", return_value=[pid]),
+                mock.patch.object(browser, "_is_pid_alive", return_value=False),
+                mock.patch.object(browser.os, "kill"),
+                mock.patch.object(mgr, "_best_effort_save_vault", return_value=True),
+                mock.patch.object(mgr, "get_status", return_value={"ok": True}),
+            ):
+                res = mgr.stop(db, reason="idle", save_vault=False)
+            self.assertFalse(res["ok"])
+            self.assertIn("未能退出", res["error"])
 
     def test_headless_linux_with_virtual_display_starts_novnc_and_passes_display(self):
         with tempfile.TemporaryDirectory() as tmp:

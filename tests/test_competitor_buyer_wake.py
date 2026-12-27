@@ -518,6 +518,7 @@ class BrowserRoleApiTests(unittest.TestCase):
             )
         self.assertEqual(status, 400)
         self.assertFalse(payload["ok"])
+        self.assertEqual(payload["code"], "buyer_identity_conflict")
         self.assertIn("冲突", payload["error"])
         self.assertEqual(self.save_calls, [])
 
