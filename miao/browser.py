@@ -1028,6 +1028,7 @@ def build_launch_args(
         # 统一使用 mock keychain 确保可见登录窗与后台无头模式共享同一加密密钥。
         args.append("--use-mock-keychain")
     if sys.platform.startswith("linux"):
+        args.append("--lang=zh-CN")
         if browser_id == "cft":
             # Linux 无桌面 / Docker 环境通常没有 GNOME Keyring / KWallet，
             # 统一使用 basic password store 确保 Cookies 稳定加密落盘与跨模式读取。
@@ -1355,6 +1356,7 @@ _DEBUG_PORT_ARG_RE = re.compile(
     r"(?:^|\s)[\"']?--remote-debugging-port(?:=|\s+)[\"']?(\d+)[\"']?(?=\s|$)",
     re.IGNORECASE,
 )
+_HEADLESS_ARG_RE = re.compile(r"(?:^|\s)--headless(?:=[^\s]+)?(?=\s|$)", re.IGNORECASE)
 
 
 def _command_line_load_extension_values(command_line: str) -> list[str]:
@@ -1426,6 +1428,23 @@ def _command_line_loads_extension_dir(
             if candidate and _normalize_path_for_match(candidate) in targets:
                 return True
     return False
+
+
+def _running_process_is_headless(
+    pids: list[int] | set[int] | tuple[int, ...], profile_dir: Path | None = None
+) -> bool | None:
+    """Inspect main-browser argv; return None when process arguments are unavailable."""
+    found = False
+    for line in _pid_command_lines(pids):
+        text = str(line or "")
+        if not text or "--type=" in text.lower() or not _is_managed_browser_cmdline(text):
+            continue
+        if profile_dir is not None and not _command_line_has_exact_profile_arg(text, profile_dir):
+            continue
+        found = True
+        if _HEADLESS_ARG_RE.search(text):
+            return True
+    return False if found else None
 
 
 def _running_process_uses_cft(
@@ -3490,7 +3509,16 @@ class ManagedBrowserManager:
                     pids, cft_binary=binary, extension_dir=ext_dir
                 )
             )
-            if pids and not need_cft_switch:
+            buyer_needs_headless = bool(
+                pids
+                and self.role == "buyer"
+                and sys.platform.startswith("linux")
+                and (
+                    self._current_mode_visible(profile_dir)
+                    or _running_process_is_headless(pids, profile_dir) is False
+                )
+            )
+            if pids and not need_cft_switch and not buyer_needs_headless:
                 if not self._visible and os.name == "nt":
                     _win_set_windows_visible(set(pids), False)
                 inst = self._maybe_persist_instance_binding(db_path, profile_dir)
@@ -3559,9 +3587,10 @@ class ManagedBrowserManager:
                     "error": error,
                 }
 
-            if need_cft_switch:
-                # 买家 Profile 当前运行的是系统 Chrome/Edge 等非 CfT 进程：先安全停止，再以 CfT 启动。
-                stop_res = self.stop(db_path, reason="cft_switch")
+            if need_cft_switch or buyer_needs_headless:
+                # Linux 买家可见窗口或旧普通窗口必须切换为真实无头后台；CfT 切换沿用原逻辑。
+                reason = "mode_switch" if buyer_needs_headless else "cft_switch"
+                stop_res = self.stop(db_path, reason=reason)
                 if not stop_res.get("ok"):
                     error = str(stop_res.get("error") or "专用浏览器旧进程未能退出，请稍后重试")
                     self._last_error = error

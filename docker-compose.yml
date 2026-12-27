@@ -14,6 +14,8 @@ services:
       - "4322:3000" # 按需启动 miao-chromium 时的网页版 Chrome HTTP 备用端口
     environment:
       - TZ=Asia/Shanghai
+      - LANG=zh_CN.UTF-8
+      - LC_ALL=zh_CN.UTF-8
       - MIAO_HOST=0.0.0.0
       - MIAO_PORT=4320
       - MIAO_ALIMAMA_ROOT=/app/alimama
@@ -52,4 +54,29 @@ services:
       - CHROME_CLI=https://one.alimama.com https://sycm.taobao.com
     volumes:
       - ./chromium-config:/config
+      - ./alimama/extension/unpacked:/extensions/taobao-bridge:ro
+
+  # 竞品买家专用常规 Chrome（独立 ./chromium-buyer-config，与店铺完全隔离）：
+  #   docker compose --profile buyer-vnc up -d miao-chromium-buyer
+  miao-chromium-buyer:
+    profiles: ["buyer-vnc"]
+    image: lscr.io/linuxserver/chrome:latest
+    container_name: miao-chromium-buyer
+    restart: unless-stopped
+    network_mode: "service:miao-assistant"
+    depends_on:
+      - miao-assistant
+    shm_size: "2gb"
+    security_opt:
+      - seccomp:unconfined
+    devices:
+      - /dev/dri:/dev/dri
+    environment:
+      - PUID=1000
+      - PGID=1000
+      - TZ=Asia/Shanghai
+      - LC_ALL=zh_CN.UTF-8
+      - CHROME_CLI=https://www.taobao.com/
+    volumes:
+      - ./chromium-buyer-config:/config
       - ./alimama/extension/unpacked:/extensions/taobao-bridge:ro

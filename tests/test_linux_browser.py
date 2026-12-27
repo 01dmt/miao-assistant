@@ -31,6 +31,7 @@ class LinuxBrowserSupportTests(unittest.TestCase):
                 )
             self.assertIn("--headless=new", args)
             self.assertIn("--disable-gpu", args)
+            self.assertIn("--lang=zh-CN", args)
             self.assertIn("--password-store=basic", args)
             self.assertIn("--no-sandbox", args)
             self.assertIn("--disable-dev-shm-usage", args)
@@ -56,6 +57,100 @@ class LinuxBrowserSupportTests(unittest.TestCase):
             self.assertIn("--password-store=basic", args)
             self.assertNotIn("--no-sandbox", args)
             self.assertNotIn("--disable-dev-shm-usage", args)
+
+    def test_linux_buyer_collect_wakes_visible_window_as_headless(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "miao.sqlite3"
+            mgr = browser.ManagedBrowserManager(role="buyer")
+            profile_dir = browser.get_profile_dir(db, role="buyer")
+            browser.save_browser_config(
+                db, {"enabled": True, "browser": "chrome", "idle_release": True}, role="buyer"
+            )
+            ext = Path(tmp) / "ext"
+            ext.mkdir()
+            old_pid, new_pid = 611111, 622222
+            mgr._proc = mock.MagicMock(pid=old_pid)
+            mgr._proc.poll.return_value = None
+            mgr._tracked_pid = old_pid
+            mgr._tracked_profile = profile_dir
+            mgr._visible = True
+            mgr._save_persisted_state(profile_dir, old_pid, True)
+            new_proc = mock.MagicMock(pid=new_pid)
+            new_proc.poll.return_value = None
+            with (
+                mock.patch.object(browser.sys, "platform", "linux"),
+                mock.patch.object(browser.os, "name", "posix"),
+                mock.patch.object(mgr, "_active_pids", side_effect=[[old_pid], [], [new_pid], [new_pid]]),
+                mock.patch.object(mgr, "_resolve_binary", return_value=("chrome", "/fake/chrome")),
+                mock.patch.object(mgr, "_spawn_process", return_value=new_proc) as spawn,
+                mock.patch.object(browser, "_is_pid_alive", return_value=True),
+                mock.patch.object(browser, "_posix_find_profile_pids", return_value=[]),
+                mock.patch.object(
+                    browser,
+                    "detect_profile_instance_id",
+                    side_effect=lambda path, *args, **kwargs: (
+                        "aaaabbbb" if Path(path) == profile_dir else ""
+                    ),
+                ),
+                mock.patch.object(browser, "_resolve_extension_unpacked_dir", return_value=None),
+                mock.patch.object(
+                    browser, "inspect_profile_extension", return_value={"installed": True, "enabled": True}
+                ),
+                mock.patch.object(mgr, "_maybe_persist_instance_binding", return_value="aaaabbbb"),
+                mock.patch.object(mgr, "_process_alive", return_value=True),
+                mock.patch.object(mgr, "stop", return_value={"ok": True}) as stop,
+                mock.patch.object(browser.time, "sleep"),
+            ):
+                result = mgr.ensure_ready_for_collection(db)
+            self.assertTrue(result["ready"])
+            self.assertTrue(result["woke_up"])
+            stop.assert_called_once_with(db, reason="mode_switch")
+            cmd = spawn.call_args.args[0]
+            self.assertIn("--headless=new", cmd)
+            self.assertNotIn("--restore-last-session", cmd)
+            self.assertFalse(any(arg.startswith("--remote-debugging-port=") for arg in cmd))
+            self.assertIn(f"--user-data-dir={profile_dir}", cmd)
+
+    def test_linux_buyer_headless_process_is_reused_for_collection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "miao.sqlite3"
+            mgr = browser.ManagedBrowserManager(role="buyer")
+            profile_dir = browser.get_profile_dir(db, role="buyer")
+            browser.save_browser_config(
+                db, {"enabled": True, "browser": "chrome", "idle_release": True}, role="buyer"
+            )
+            pid = 633333
+            mgr._proc = mock.MagicMock(pid=pid)
+            mgr._proc.poll.return_value = None
+            mgr._tracked_pid = pid
+            mgr._tracked_profile = profile_dir
+            mgr._visible = False
+            mgr._save_persisted_state(profile_dir, pid, False)
+            with (
+                mock.patch.object(browser.sys, "platform", "linux"),
+                mock.patch.object(browser.os, "name", "posix"),
+                mock.patch.object(mgr, "_active_pids", return_value=[pid]),
+                mock.patch.object(mgr, "_resolve_binary", return_value=("chrome", "/fake/chrome")),
+                mock.patch.object(browser, "_pid_command_lines", return_value=[
+                    f"/fake/chrome --user-data-dir={profile_dir} --headless=new"
+                ]),
+                mock.patch.object(
+                    browser,
+                    "detect_profile_instance_id",
+                    side_effect=lambda path, *args, **kwargs: (
+                        "aaaabbbb" if Path(path) == profile_dir else ""
+                    ),
+                ),
+                mock.patch.object(browser, "inspect_profile_extension", return_value={"installed": True, "enabled": True}),
+                mock.patch.object(mgr, "_maybe_persist_instance_binding", return_value="aaaabbbb"),
+                mock.patch.object(mgr, "start") as start,
+                mock.patch.object(mgr, "stop") as stop,
+            ):
+                result = mgr.ensure_ready_for_collection(db)
+            self.assertTrue(result["ready"])
+            self.assertFalse(result["woke_up"])
+            start.assert_not_called()
+            stop.assert_not_called()
 
     def test_headless_linux_open_login_returns_clear_error(self):
         with tempfile.TemporaryDirectory() as tmp:
