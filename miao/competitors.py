@@ -388,6 +388,8 @@ def _ensure_buyer_browser_ready(db_path: Path, target_instance: str = "") -> boo
         raise CompetitorError("bridge_unavailable", status=409) from None
     if isinstance(wake, Mapping) and wake.get("managed") and not wake.get("ready"):
         LOG.warning("托管买家浏览器未就绪：%s", wake.get("error") or "unknown")
+        if str(wake.get("code") or "").strip() == "buyer_identity_conflict":
+            raise CompetitorError("buyer_identity_conflict", status=409)
         raise CompetitorError("bridge_unavailable", status=409)
     return True
 
