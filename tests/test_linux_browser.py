@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import sqlite3
 import tempfile
 import unittest
 from unittest import mock
@@ -362,6 +363,93 @@ class LinuxBrowserSupportTests(unittest.TestCase):
             self.assertFalse(res["ok"])
             self.assertIn("旧进程未能退出", res["error"])
             stop_mock.assert_called_once_with(db, reason="sync_cleanup", save_vault=False)
+
+    def test_sync_from_bridge_buyer_fails_closed_when_identity_db_unreadable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "miao.sqlite3"
+            browser.save_browser_config(db, {"enabled": False}, role="buyer")
+            mgr = browser.ManagedBrowserManager(role="buyer")
+            with (
+                mock.patch.object(browser, "_discover_online_bridge_instances", return_value=["abcd1234"]),
+                mock.patch.object(
+                    browser, "read_connection",
+                    side_effect=sqlite3.OperationalError("synthetic db failure"),
+                ),
+                mock.patch.object(browser, "_run_bridge_account_cmd") as cmd_mock,
+                mock.patch.object(mgr, "start") as start_mock,
+                mock.patch.object(mgr, "get_status", return_value={"ok": True}),
+            ):
+                res = mgr.sync_from_bridge(db, idle_release=True)
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["code"], "internal_error")
+            self.assertEqual(res["error"], "无法读取商家账号信息以完成隔离核验，已拒绝导入")
+            cmd_mock.assert_not_called()
+            start_mock.assert_not_called()
+            cfg = browser.get_browser_config(db, role="buyer")
+            self.assertFalse(cfg.get("enabled"))
+            self.assertEqual(cfg.get("bind_instance"), "")
+
+    def test_sync_from_bridge_buyer_post_import_conflict_rejects_and_cleans(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "miao.sqlite3"
+            mgr = browser.ManagedBrowserManager(role="buyer")
+            identity_calls = []
+
+            def fake_identity(_db, inst):
+                identity_calls.append(inst)
+                if inst == "abcd1234":
+                    return None
+                return {
+                    "code": "buyer_identity_conflict",
+                    "error": "导入后发现商家账号",
+                }
+
+            with (
+                mock.patch.object(browser, "_discover_online_bridge_instances", return_value=["abcd1234"]),
+                mock.patch.object(browser, "_buyer_sync_source_identity_error", side_effect=fake_identity),
+                mock.patch.object(browser, "_run_bridge_account_cmd", return_value=(0, "ok")) as cmd_mock,
+                mock.patch.object(mgr, "start", return_value={"ok": True}),
+                mock.patch.object(mgr, "_wait_for_instance_id", return_value="cafe9999"),
+                mock.patch.object(mgr, "stop", return_value={"ok": True}) as stop_mock,
+                mock.patch.object(mgr, "get_status", return_value={"ok": True}),
+                mock.patch.object(browser.time, "sleep", return_value=None),
+            ):
+                res = mgr.sync_from_bridge(db, idle_release=False)
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["code"], "buyer_identity_conflict")
+            self.assertEqual(identity_calls, ["abcd1234", "cafe9999"])
+            stop_mock.assert_called_once_with(db, reason="sync_cleanup", save_vault=False)
+            rm_calls = [
+                call for call in cmd_mock.call_args_list
+                if call.args[0] == "cafe9999" and call.args[1][:1] == ["rm"]
+            ]
+            self.assertGreaterEqual(len(rm_calls), 2)
+            cfg = browser.get_browser_config(db, role="buyer")
+            self.assertFalse(cfg.get("enabled"))
+            self.assertEqual(cfg.get("bind_instance"), "")
+
+    def test_sync_from_bridge_buyer_stop_failure_rolls_back_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "miao.sqlite3"
+            browser.save_browser_config(db, {"enabled": False}, role="buyer")
+            mgr = browser.ManagedBrowserManager(role="buyer")
+            with (
+                mock.patch.object(browser, "_discover_online_bridge_instances", return_value=["abcd1234"]),
+                mock.patch.object(browser, "_buyer_sync_source_identity_error", return_value=None),
+                mock.patch.object(browser, "_run_bridge_account_cmd", return_value=(0, "ok")),
+                mock.patch.object(mgr, "start", return_value={"ok": True}),
+                mock.patch.object(mgr, "_wait_for_instance_id", return_value="cafe9999"),
+                mock.patch.object(mgr, "stop", return_value={"ok": False, "error": "旧进程未能退出"}),
+                mock.patch.object(mgr, "get_status", return_value={"ok": True, "role": "buyer"}),
+                mock.patch.object(browser.time, "sleep", return_value=None),
+            ):
+                res = mgr.sync_from_bridge(db, idle_release=True)
+            self.assertFalse(res["ok"])
+            self.assertIn("旧进程未能退出", res["error"])
+            self.assertEqual(res["status"], {"ok": True, "role": "buyer"})
+            cfg = browser.get_browser_config(db, role="buyer")
+            self.assertFalse(cfg.get("enabled"))
+            self.assertEqual(cfg.get("bind_instance"), "")
 
     def test_stop_save_vault_flag_controls_snapshot(self):
         for save_vault in (False, True):

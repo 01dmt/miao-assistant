@@ -11009,7 +11009,10 @@
       if (cft.installed === true && cft.installing !== true) {
         stopCompetitorBuyerCftPolling();
         competitorBuyerState.cftAutoLoginPending = false;
-        await runCompetitorBuyerBrowserAction("login", { forceLogin: true });
+        await runCompetitorBuyerBrowserAction("login", {
+          forceLogin: true,
+          allowSwitch: competitorBuyerState.allowSwitchOnHide === true,
+        });
         return;
       }
       if (cft.installing !== true) {
@@ -11784,8 +11787,9 @@
     return /不支持|unsupported|unknown action|not supported/i.test(String(err?.message || ""));
   }
 
-  async function startCompetitorBuyerCftInstall() {
+  async function startCompetitorBuyerCftInstall(options = {}) {
     const st = competitorBuyerState;
+    const allowSwitch = options.allowSwitch === true;
     st.browserBusy = true;
     st.feedback = "";
     st.feedbackTone = "";
@@ -11863,11 +11867,11 @@
     }
     if (fallbackLegacy) {
       st.cftAutoLoginPending = false;
-      await runCompetitorBuyerBrowserAction("login", { skipCft: true });
+      await runCompetitorBuyerBrowserAction("login", { skipCft: true, allowSwitch });
       return;
     }
     if (continueLogin) {
-      await runCompetitorBuyerBrowserAction("login", { skipCft: true, forceLogin: true });
+      await runCompetitorBuyerBrowserAction("login", { skipCft: true, forceLogin: true, allowSwitch });
       return;
     }
     syncCompetitorBuyerCftPolling();
@@ -11894,7 +11898,8 @@
     if (!["login", "hide", "system_chrome"].includes(key)) return;
     const skipCft = options.skipCft === true;
     const forceLogin = options.forceLogin === true;
-    if (key !== "hide") st.allowSwitchOnHide = false;
+    const allowSwitch = options.allowSwitch === true;
+    if (key !== "hide") st.allowSwitchOnHide = allowSwitch;
     if (key === "login" && !skipCft) {
       const cft = competitorBuyerCft(st.buyerBrowser);
       if (cft?.installing) {
@@ -11904,7 +11909,7 @@
         return;
       }
       if (cft && cft.installed !== true) {
-        await startCompetitorBuyerCftInstall();
+        await startCompetitorBuyerCftInstall({ allowSwitch });
         return;
       }
     }
@@ -12776,7 +12781,10 @@
       if (cftNow?.installed === true && cftNow.installing !== true
           && competitorBuyerState.cftAutoLoginPending && !competitorBuyerState.browserBusy) {
         competitorBuyerState.cftAutoLoginPending = false;
-        await runCompetitorBuyerBrowserAction("login", { forceLogin: true });
+        await runCompetitorBuyerBrowserAction("login", {
+          forceLogin: true,
+          allowSwitch: competitorBuyerState.allowSwitchOnHide === true,
+        });
         if (state.tab !== "auth" || renderId !== authRenderId || (background && !canRefreshAuthView())) return;
       }
       if (buyerResult && !buyerResult.__error && competitorBuyerAuthoritative(buyerResult)) {

@@ -646,6 +646,120 @@ test("switching buyer account from settings sends allow_switch on hide and reset
   assert.equal(ui.competitorBuyerState.allowSwitchOnHide, false);
 });
 
+test("switching buyer account keeps allow_switch across CfT install polling", async () => {
+  const buyerState = {
+    binding: {
+      instance_id: "buyer-inst-6",
+      label: "买家小号",
+      uid_masked: "42…0506",
+      profile_key: "a".repeat(32),
+      status: "verified",
+      verified_at: "2026-12-19T09:00:00+08:00",
+      last_error: null,
+    },
+    coverage: null,
+  };
+  const installingCft = {
+    installed: false,
+    version: "",
+    installing: true,
+    stage: "downloading",
+    percent: 45,
+    downloaded_mb: 68.2,
+    total_mb: 152.0,
+    error: "",
+  };
+  const installedCft = {
+    installed: true,
+    version: "131.0.6778.85",
+    installing: false,
+    stage: "done",
+    percent: 100,
+    downloaded_mb: 152.0,
+    total_mb: 152.0,
+    error: "",
+  };
+  const browser = buyerBrowserFixture({
+    config: { enabled: true, idle_release: true, idle_minutes: 10, bind_instance: "buyer-inst-6" },
+    effective_binding: "buyer-inst-6",
+    extension_installed: false,
+    extension_enabled: false,
+    extension_auto_loaded: true,
+    cft: {
+      installed: false,
+      version: "",
+      installing: false,
+      stage: "idle",
+      percent: 0,
+      downloaded_mb: 0,
+      total_mb: 0,
+      error: "",
+    },
+  });
+  let status = browser;
+  const actions = [];
+  const ui = setupBuyerUi({
+    buyerState,
+    browser,
+    onStatus: () => status,
+    onAction: (body) => {
+      actions.push(body);
+      if (body.action === "install_cft") {
+        status = { ...browser, cft: installingCft };
+        return { ok: true, message: "开始准备内置浏览器", cft: installingCft, status };
+      }
+      if (body.action === "login") {
+        status = {
+          ...browser,
+          extension_installed: true,
+          extension_enabled: true,
+          cft: installedCft,
+          running: true,
+          visible: true,
+        };
+        return { ok: true, message: "已打开买家登录窗口", status };
+      }
+      return {
+        ok: true,
+        binding_synced: true,
+        buyer: buyerState,
+        status: {
+          ...browser,
+          extension_installed: true,
+          extension_enabled: true,
+          cft: installedCft,
+          config: { ...browser.config, enabled: true },
+          running: false,
+          visible: false,
+          effective_binding: "buyer-inst-6",
+        },
+      };
+    },
+  });
+  await ui.renderAuth();
+  await cardOf(ui).querySelector("[data-cb-switch-login]").onclick();
+  assert.deepEqual(actions, [{ role: "buyer", action: "install_cft" }]);
+  assert.equal(ui.competitorBuyerState.allowSwitchOnHide, true);
+  const timer = ui.takeTimer(1500);
+  assert.ok(timer, "cft polling timer is scheduled");
+
+  status = {
+    ...browser,
+    extension_installed: true,
+    extension_enabled: true,
+    cft: installedCft,
+  };
+  await timer.fn();
+  assert.deepEqual(actions.at(-1), { role: "buyer", action: "login" });
+  assert.equal(ui.competitorBuyerState.allowSwitchOnHide, true);
+
+  await cardOf(ui).querySelector('[data-buyer-browser-action="hide"]').onclick();
+  assert.deepEqual(actions.at(-1), {
+    role: "buyer", action: "hide", enable: true, sync_binding: true, allow_switch: true,
+  });
+  assert.equal(ui.competitorBuyerState.allowSwitchOnHide, false);
+});
+
 test("reverify posts buyer check and keeps the ready state", async () => {
   const buyerState = {
     binding: {
