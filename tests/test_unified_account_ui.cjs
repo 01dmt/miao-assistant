@@ -340,7 +340,7 @@ function shopBrowserFixture(overrides = {}) {
   };
 }
 
-function setupUi({ buyerState, buyerBrowser, shopBrowser = null, onStatus, onAction, onConfig } = {}) {
+function setupUi({ buyerState, buyerBrowser, shopBrowser = null, onStatus, onAction, onConfig, onSave, onCheck } = {}) {
   buyerState.buyer_browser = buyerBrowser;
   return app({
     fetchOverride: ({ url, endpoint, method, body }) => {
@@ -354,8 +354,11 @@ function setupUi({ buyerState, buyerBrowser, shopBrowser = null, onStatus, onAct
         return jsonResponse(buyerBrowser);
       }
       if (endpoint === "/api/auth/competitor-buyer" && method === "GET") return jsonResponse(buyerState);
-      if (endpoint === "/api/auth/competitor-buyer/discover" && method === "POST") {
-        return jsonResponse({ instances: [] });
+      if (endpoint === "/api/auth/competitor-buyer" && method === "POST") {
+        return jsonResponse(onSave ? onSave(body) : { ok: true, ...buyerState });
+      }
+      if (endpoint === "/api/auth/competitor-buyer/check" && method === "POST") {
+        return jsonResponse(onCheck ? onCheck(body) : { ok: true, ...buyerState });
       }
       if (endpoint === "/api/browser/action" && method === "POST") {
         return jsonResponse(onAction ? onAction(body) : { ok: true, message: "已处理", status: buyerBrowser });
@@ -369,6 +372,16 @@ function setupUi({ buyerState, buyerBrowser, shopBrowser = null, onStatus, onAct
 }
 
 const cardOf = (ui) => ui.node("viewRoot").querySelector("#competitorBuyerCard");
+function cardHtml(ui) {
+  const card = cardOf(ui);
+  if (card && card.innerHTML) return card.innerHTML;
+  const html = ui.html();
+  const marker = 'id="competitorBuyerCard"';
+  const start = html.indexOf(marker);
+  if (start < 0) return "";
+  const end = html.indexOf('<section class="card auth-section auth-routing"', start);
+  return html.slice(start, end > start ? end : html.length);
+}
 const shopMountHtml = (ui) => ui.node("viewRoot").querySelector("#shopBrowserMount")?.innerHTML || "";
 
 function buyerStateWith(instanceId, label = "旧买家") {
@@ -376,6 +389,8 @@ function buyerStateWith(instanceId, label = "旧买家") {
     binding: {
       instance_id: instanceId,
       label,
+      profile_key: "f".repeat(32),
+      uid_masked: "42…0506",
       status: "verified",
       verified_at: "2026-12-19T09:00:00+08:00",
       last_error: null,
@@ -384,14 +399,18 @@ function buyerStateWith(instanceId, label = "旧买家") {
   };
 }
 
-test("buyer hide sends sync_binding and adopts the synced buyer binding with a success message", async () => {
-  const buyerState = buyerStateWith("old-instance");
-  const browser = buyerBrowserFixture({ effective_binding: "old-instance" });
+test("buyer first-time flow opens the browser window, completes login with hide sync_binding, and enters ready state", async () => {
+  const buyerState = { binding: { instance_id: "", label: "", status: "unconfigured", verified_at: null, last_error: null }, coverage: null };
+  const browser = buyerBrowserFixture({
+    config: { enabled: false, idle_release: true, idle_minutes: 10, bind_instance: "" },
+  });
   const actions = [];
   const syncedBuyer = {
     binding: {
       instance_id: "buyer-inst-2",
       label: "新买家号",
+      profile_key: "a".repeat(32),
+      uid_masked: "42…0506",
       status: "verified",
       verified_at: "2026-12-19T10:00:00+08:00",
       last_error: "",
@@ -409,6 +428,9 @@ test("buyer hide sends sync_binding and adopts the synced buyer binding with a s
     onStatus: ({ role }) => (role === "shop" ? null : browser),
     onAction: (body) => {
       actions.push(body);
+      if (body.action === "login") {
+        return { ok: true, message: "已打开买家登录窗口", status: { ...browser, running: true, visible: true } };
+      }
       return {
         ok: true,
         message: "已切回后台",
@@ -421,26 +443,37 @@ test("buyer hide sends sync_binding and adopts the synced buyer binding with a s
   });
   ui.state.tab = "auth";
   await ui.renderAuth();
-  await cardOf(ui).querySelector('[data-buyer-browser-action="hide"]').onclick();
+  let html = cardHtml(ui);
+  assert.match(html, /data-buyer-browser-action="login"[^>]*>打开浏览器登录/);
+  assert.doesNotMatch(html, /data-cb-discover|data-cb-manual|data-cb-instance|data-cb-save|refresh_binding|发现买家账号|实例 ID/);
 
+  await cardOf(ui).querySelector('[data-buyer-browser-action="login"]').onclick();
+  html = cardHtml(ui);
+  assert.match(html, /请在新打开的浏览器窗口中登录个人淘宝号，完成后点击下方按钮/);
+  assert.match(html, /data-buyer-browser-action="hide"[^>]*>我已登录完成/);
+
+  await cardOf(ui).querySelector('[data-buyer-browser-action="hide"]').onclick();
   assert.deepEqual(actions.at(-1), { role: "buyer", action: "hide", enable: true, sync_binding: true });
-  const request = ui.requests.find((row) => row.endpoint === "/api/browser/action");
+  const request = ui.requests.filter((row) => row.endpoint === "/api/browser/action").at(-1);
   assert.equal(request.method, "POST");
   assert.equal(request.body.sync_binding, true);
-  const card = cardOf(ui);
-  const html = card.innerHTML;
+  html = cardHtml(ui);
   assert.match(html, /新买家号/);
-  assert.match(html, /实例 buyer-inst-2/);
-  assert.match(html, /已切回后台启用无感，并自动切换绑定且核验通过/);
-  assert.match(html, /data-cb-feedback[^>]*is-success|cb-feedback is-success/);
-  assert.equal(card.querySelector("[data-cb-manual]").value, "");
+  assert.match(html, /42…0506/);
+  assert.match(html, /data-cb-status>已就绪</);
+  assert.match(html, /已登录并完成核验，后续将在后台自动运行/);
+  assert.doesNotMatch(html, /buyer-inst-2|浏览器实例|打开浏览器登录|打开窗口|我已登录完成/);
   assert.equal(ui.competitorBuyerState.binding.instance_id, "buyer-inst-2");
   assert.equal(ui.competitorBuyerState.feedbackTone, "success");
 });
 
-test("buyer hide reports why binding sync failed and fills the effective instance as draft", async () => {
+test("buyer hide reports binding sync failure with browser window guidance and never fills an instance draft", async () => {
   const buyerState = buyerStateWith("old-instance");
-  const browser = buyerBrowserFixture({ effective_binding: "buyer-inst-7" });
+  const browser = buyerBrowserFixture({
+    config: { enabled: true, idle_release: true, idle_minutes: 10, bind_instance: "" },
+    effective_binding: "buyer-inst-7",
+    visible: true,
+  });
   const ui = setupUi({
     buyerState,
     buyerBrowser: browser,
@@ -449,6 +482,7 @@ test("buyer hide reports why binding sync failed and fills the effective instanc
     onAction: () => ({
       ok: true,
       binding_synced: false,
+      binding_error_code: "not_logged_in",
       binding_error: "not_logged_in",
       instance_id: "buyer-inst-7",
       status: { ...browser, config: { ...browser.config, enabled: true }, running: false, visible: false,
@@ -459,14 +493,19 @@ test("buyer hide reports why binding sync failed and fills the effective instanc
   await ui.renderAuth();
   await cardOf(ui).querySelector('[data-buyer-browser-action="hide"]').onclick();
 
-  const card = cardOf(ui);
-  assert.match(card.innerHTML, /已切回后台，但买家账号尚未登录，请打开买家登录窗扫码登录/);
-  assert.equal(card.querySelector("[data-cb-manual]").value, "buyer-inst-7");
+  let html = cardHtml(ui);
+  assert.match(html, /尚未在浏览器中完成登录，请重新打开浏览器窗口登录个人淘宝号后再点「我已登录完成」/);
+  assert.doesNotMatch(html, /buyer-inst-7|浏览器实例|data-cb-manual|实例 ID/);
+  assert.equal(cardOf(ui).querySelector("[data-cb-manual]"), null);
   assert.equal(ui.competitorBuyerState.feedbackTone, "error");
   assert.equal(ui.competitorBuyerState.binding.instance_id, "old-instance");
 
   const otherState = buyerStateWith("old-instance");
-  const otherBrowser = buyerBrowserFixture({ effective_binding: "buyer-inst-8" });
+  const otherBrowser = buyerBrowserFixture({
+    config: { enabled: true, idle_release: true, idle_minutes: 10, bind_instance: "" },
+    effective_binding: "buyer-inst-8",
+    visible: true,
+  });
   const otherUi = setupUi({
     buyerState: otherState,
     buyerBrowser: otherBrowser,
@@ -475,77 +514,175 @@ test("buyer hide reports why binding sync failed and fills the effective instanc
     onAction: () => ({
       ok: true,
       binding_synced: false,
+      binding_error_code: "buyer_changed",
       binding_error: "buyer_changed",
       instance_id: "buyer-inst-8",
-      status: { ...otherBrowser, config: { ...otherBrowser.config, enabled: true }, effective_binding: "buyer-inst-8" },
+      status: { ...otherBrowser, config: { ...otherBrowser.config, enabled: true }, visible: false,
+        effective_binding: "buyer-inst-8" },
     }),
   });
   otherUi.state.tab = "auth";
   await otherUi.renderAuth();
   await cardOf(otherUi).querySelector('[data-buyer-browser-action="hide"]').onclick();
-  assert.match(cardOf(otherUi).innerHTML, /已切回后台，但自动切换绑定未完成：当前登录的个人账号与绑定不符/);
-  assert.equal(cardOf(otherUi).querySelector("[data-cb-manual]").value, "buyer-inst-8");
+  html = cardHtml(otherUi);
+  assert.match(html, /当前登录的个人账号与绑定不符，请在浏览器窗口中重新登录原账号后再点「我已登录完成」/);
+  assert.doesNotMatch(html, /buyer-inst-8|浏览器实例|data-cb-manual|实例 ID/);
+  assert.equal(otherUi.competitorBuyerState.binding.instance_id, "old-instance");
 });
 
-test("buyer low-frequency browser controls live inside the advanced details but remain clickable", async () => {
-  const buyerState = buyerStateWith("old-instance");
+test("buyer ready card keeps window controls out of the main area and manages label, clear and disable", async () => {
+  const buyerState = buyerStateWith("old-instance", "旧买家");
   const browser = buyerBrowserFixture({
-    config: { enabled: true, idle_release: true, idle_minutes: 10, bind_instance: "" },
+    config: { enabled: true, idle_release: true, idle_minutes: 10, bind_instance: "old-instance" },
+    effective_binding: "old-instance",
   });
   const configCalls = [];
-  const actionCalls = [];
+  const posts = [];
   const ui = setupUi({
     buyerState,
     buyerBrowser: browser,
     shopBrowser: null,
     onStatus: ({ role }) => (role === "shop" ? null : browser),
+    onSave: (body) => {
+      posts.push(body);
+      if (body.buyer_instance === "") {
+        buyerState.binding = { instance_id: "", label: "", status: "unconfigured", verified_at: null, last_error: null };
+        buyerState.coverage = null;
+      } else {
+        buyerState.binding = { ...buyerState.binding, label: body.buyer_label };
+      }
+      return { ok: true, ...buyerState };
+    },
     onConfig: (body) => {
       configCalls.push(body);
       browser.config = { ...browser.config, enabled: false };
       return { ok: true, config: browser.config, status: { ...browser } };
     },
-    onAction: (body) => {
-      actionCalls.push(body);
-      return {
-        ok: true,
-        message: "已识别并绑定专用浏览器实例：buyer-inst-3",
-        instance_id: "buyer-inst-3",
-        status: { ...browser, effective_binding: "buyer-inst-3", detected_instance_id: "buyer-inst-3" },
-      };
-    },
   });
   ui.state.tab = "auth";
   await ui.renderAuth();
 
-  const html = ui.html();
-  const detailsStart = html.indexOf('<details class="cb-browser-advanced"');
-  assert.ok(detailsStart >= 0, "advanced details exists when silent mode is enabled");
+  let html = cardHtml(ui);
+  assert.match(html, /data-cb-status>已就绪</);
+  assert.match(html, /旧买家/);
+  assert.match(html, /data-cb-reverify/);
+  assert.doesNotMatch(html, /打开浏览器登录|打开窗口处理验证|打开窗口重新登录|我已登录完成|已完成验证，恢复监控/);
+  assert.doesNotMatch(html, /old-instance|浏览器实例|无感后台浏览器（隔离 Profile）|data-buyer-browser-action="refresh_binding"/);
+  const detailsStart = html.indexOf('<details class="cb-settings"');
+  assert.ok(detailsStart >= 0, "account management details exists");
   const detailsEnd = html.indexOf("</details>", detailsStart);
-  assert.ok(detailsEnd > detailsStart);
   const detailsHtml = html.slice(detailsStart, detailsEnd);
-  assert.match(detailsHtml, /高级选项（实例识别 \/ 停用无感）/);
-  assert.match(detailsHtml, /data-buyer-browser-config="disable"/);
-  assert.match(detailsHtml, /data-buyer-browser-action="refresh_binding"/);
+  assert.match(detailsHtml, /<summary>管理个人账号<\/summary>/);
+  assert.match(detailsHtml, /data-cb-label/);
+  assert.match(detailsHtml, /data-cb-save[^>]*>保存备注/);
+  assert.match(detailsHtml, /data-buyer-browser-action="login"[^>]*>切换 \/ 重新登录个人号/);
+  assert.match(detailsHtml, /data-cb-clear[^>]*>清空绑定/);
+  assert.match(detailsHtml, /data-buyer-browser-config="disable"[^>]*>停用无感后台/);
 
-  const browserSectionStart = html.indexOf('data-cb-browser');
-  assert.ok(browserSectionStart >= 0, "buyer browser section exists");
-  const actionsStart = html.indexOf('<div class="cb-current-actions">', browserSectionStart);
-  const actionsEnd = html.indexOf("</div>", actionsStart);
-  const actionsHtml = html.slice(actionsStart, actionsEnd);
-  assert.match(actionsHtml, /data-buyer-browser-action="login"/);
-  assert.match(actionsHtml, /data-buyer-browser-action="hide"/);
-  assert.doesNotMatch(actionsHtml, /data-buyer-browser-config="disable"|data-buyer-browser-action="refresh_binding"/);
+  const labelInput = cardOf(ui).querySelector("[data-cb-label]");
+  assert.equal(labelInput.value, "旧买家");
+  labelInput.value = "新备注";
+  labelInput.oninput();
+  await cardOf(ui).querySelector("[data-cb-save]").onclick();
+  assert.deepEqual(posts.at(-1), { buyer_instance: "old-instance", buyer_label: "新备注" });
+  html = cardHtml(ui);
+  assert.match(html, /新备注/);
+  assert.doesNotMatch(html, /old-instance|浏览器实例/);
 
   await cardOf(ui).querySelector('[data-buyer-browser-config="disable"]').onclick();
   assert.deepEqual(configCalls, [{ role: "buyer", enabled: false }]);
   assert.equal(ui.requests.at(-1).endpoint, "/api/browser/config");
+  html = cardHtml(ui);
+  assert.doesNotMatch(html, /data-buyer-browser-config="disable"/);
 
-  browser.config = { ...browser.config, enabled: true };
-  await ui.renderAuth();
-  await cardOf(ui).querySelector('[data-buyer-browser-action="refresh_binding"]').onclick();
-  assert.deepEqual(actionCalls, [{ role: "buyer", action: "refresh_binding" }]);
-  assert.equal(cardOf(ui).querySelector("[data-cb-manual]").value, "buyer-inst-3");
-  assert.match(cardOf(ui).innerHTML, /已识别买家实例 buyer-inst-3/);
+  await cardOf(ui).querySelector("[data-cb-clear]").onclick();
+  assert.deepEqual(posts.at(-1), { buyer_instance: "" });
+  html = cardHtml(ui);
+  assert.match(html, /data-buyer-browser-action="login"[^>]*>打开浏览器登录/);
+  assert.doesNotMatch(html, /old-instance|浏览器实例|data-cb-manual|data-cb-discover/);
+});
+
+test("buyer intervention states highlight verify or relogin reasons and recover after hide", async () => {
+  const makeState = (code) => ({
+    binding: {
+      instance_id: "buyer-inst-5",
+      label: "买家小号",
+      profile_key: "b".repeat(32),
+      uid_masked: "42…0506",
+      status: "paused",
+      verified_at: "2026-12-19T09:00:00+08:00",
+      last_error: code,
+      paused_reason: code,
+    },
+    coverage: null,
+  });
+  const riskUi = setupUi({
+    buyerState: makeState("risk"),
+    buyerBrowser: buyerBrowserFixture({ config: { enabled: true, idle_release: true, idle_minutes: 10, bind_instance: "" } }),
+    shopBrowser: null,
+  });
+  riskUi.state.tab = "auth";
+  await riskUi.renderAuth();
+  let html = cardHtml(riskUi);
+  assert.match(html, /data-cb-intervention="verify"/);
+  assert.match(html, /data-buyer-browser-action="login"[^>]*>打开窗口处理验证/);
+  assert.match(html, /data-cb-reverify/);
+  assert.doesNotMatch(html, /打开浏览器登录|打开窗口重新登录|buyer-inst-5|浏览器实例/);
+
+  const loginUi = setupUi({
+    buyerState: makeState("login"),
+    buyerBrowser: buyerBrowserFixture({ config: { enabled: true, idle_release: true, idle_minutes: 10, bind_instance: "" } }),
+    shopBrowser: null,
+  });
+  loginUi.state.tab = "auth";
+  await loginUi.renderAuth();
+  html = cardHtml(loginUi);
+  assert.match(html, /data-cb-intervention="relogin"/);
+  assert.match(html, /data-buyer-browser-action="login"[^>]*>打开窗口重新登录/);
+  assert.match(html, /data-cb-reverify/);
+  assert.doesNotMatch(html, /打开浏览器登录|打开窗口处理验证|buyer-inst-5|浏览器实例/);
+
+  const verifiedBuyer = {
+    binding: {
+      instance_id: "buyer-inst-5",
+      label: "买家小号",
+      profile_key: "b".repeat(32),
+      uid_masked: "42…0506",
+      status: "verified",
+      verified_at: "2026-12-19T11:00:00+08:00",
+      last_error: "",
+    },
+    coverage: null,
+  };
+  const actions = [];
+  const verifyUi = setupUi({
+    buyerState: makeState("risk"),
+    buyerBrowser: buyerBrowserFixture({ config: { enabled: true, idle_release: true, idle_minutes: 10, bind_instance: "" } }),
+    shopBrowser: null,
+    onStatus: ({ role }) => (role === "shop" ? null : buyerBrowserFixture({ config: { enabled: true, idle_release: true, idle_minutes: 10, bind_instance: "" } })),
+    onAction: (body) => {
+      actions.push(body);
+      if (body.action === "login") {
+        return { ok: true, message: "已打开买家登录窗口", status: { ...buyerBrowserFixture(), running: true, visible: true } };
+      }
+      return {
+        ok: true,
+        binding_synced: true,
+        buyer: verifiedBuyer,
+        status: { ...buyerBrowserFixture(), config: { enabled: true, idle_release: true, idle_minutes: 10, bind_instance: "" }, running: false, visible: false },
+      };
+    },
+  });
+  verifyUi.state.tab = "auth";
+  await verifyUi.renderAuth();
+  await cardOf(verifyUi).querySelector('[data-buyer-browser-action="login"]').onclick();
+  html = cardHtml(verifyUi);
+  assert.match(html, /data-buyer-browser-action="hide"[^>]*>已完成验证，恢复监控/);
+  await cardOf(verifyUi).querySelector('[data-buyer-browser-action="hide"]').onclick();
+  assert.deepEqual(actions.at(-1), { role: "buyer", action: "hide", enable: true, sync_binding: true });
+  html = cardHtml(verifyUi);
+  assert.match(html, /已完成验证，竞品监控已恢复/);
+  assert.match(html, /data-cb-status>已就绪</);
 });
 
 test("shop silent browser bar renders, installs CfT, auto logs in after polling and hides with idle_release", async () => {

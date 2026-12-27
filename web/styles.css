@@ -7029,6 +7029,10 @@ ol.ai-details-body { padding-inline-start: 36px; }
 .auth-roles .auth-account.is-current:not(.is-unhealthy), .auth-roles .cb-current.is-bound {
   border: 0; background: var(--surface-2); box-shadow: none;
 }
+.auth-roles .cb-current.is-attention {
+  border: 1px solid color-mix(in srgb, var(--amber) 45%, var(--border));
+  background: var(--surface);
+}
 .auth-roles .auth-account .notify-ch-name, .auth-roles .auth-account .notify-ch-type {
   white-space: normal; overflow-wrap: anywhere;
 }
