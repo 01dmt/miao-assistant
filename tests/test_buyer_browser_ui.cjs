@@ -480,7 +480,8 @@ test("clicking open-browser login then 我已登录完成 hides to headless and 
   await cardOf(ui).querySelector('[data-buyer-browser-action="login"]').onclick();
   assert.deepEqual(actions.at(-1), { role: "buyer", action: "login" });
   let html = cardHtml(ui);
-  assert.match(html, /请在新打开的浏览器窗口中登录个人淘宝号，完成后点击下方按钮/);
+  assert.match(html, /浏览器窗口已打开，完成登录后点击「我已登录完成」/);
+  assert.doesNotMatch(html, /下方按钮/);
   assert.match(html, /data-buyer-browser-action="hide"[^>]*>我已登录完成/);
   assert.match(html, /data-buyer-browser-action="login"[^>]*>重新打开窗口/);
 
@@ -494,10 +495,11 @@ test("clicking open-browser login then 我已登录完成 hides to headless and 
   assert.match(html, /买家小号/);
   assert.match(html, /42…0506/);
   assert.match(html, /上次核验/);
-  assert.match(html, /data-cb-reverify/);
+  assert.match(html, /<div class="cb-current-actions"><button[^>]*data-cb-reverify[^>]*>重新核验<\/button><\/div>/);
   assert.match(html, /已登录并完成核验，后续将在后台自动运行/);
   assert.match(html, /<details class="cb-settings"/);
   assert.match(html, /<summary>管理个人账号<\/summary>/);
+  assert.doesNotMatch(html.slice(html.indexOf('<details class="cb-settings"'), html.indexOf("</details>", html.indexOf('<details class="cb-settings"'))), /data-cb-reverify/);
   assert.doesNotMatch(html, /打开浏览器登录|打开窗口处理验证|打开窗口重新登录|我已登录完成/);
   assert.doesNotMatch(html, /data-cb-discover|data-cb-manual|data-cb-instance|refresh_binding|浏览器实例|buyer-inst-1|无感后台浏览器（隔离 Profile）/);
 });
@@ -541,6 +543,7 @@ test("ready state keeps the main area clean and moves account management into co
   assert.match(detailsHtml, /data-buyer-browser-action="login"[^>]*>切换 \/ 重新登录个人号/);
   assert.match(detailsHtml, /data-cb-clear[^>]*>清空绑定/);
   assert.match(detailsHtml, /data-buyer-browser-config="disable"[^>]*>停用无感后台/);
+  assert.doesNotMatch(detailsHtml, /data-cb-reverify/);
   assert.ok(card.querySelector("[data-cb-label]"));
   assert.ok(card.querySelector("[data-cb-save]"));
   assert.doesNotMatch(html, /data-buyer-browser-action="hide"|data-buyer-browser-action="refresh_binding"/);
@@ -596,6 +599,53 @@ test("saving account label posts only the existing binding and new label without
   assert.doesNotMatch(html, /secret-hex-77|data-cb-manual|data-cb-discover/);
 });
 
+test("switching buyer account from settings sends allow_switch on hide and resets afterwards", async () => {
+  const buyerState = {
+    binding: {
+      instance_id: "buyer-inst-6",
+      label: "买家小号",
+      uid_masked: "42…0506",
+      profile_key: "a".repeat(32),
+      status: "verified",
+      verified_at: "2026-12-19T09:00:00+08:00",
+      last_error: null,
+    },
+    coverage: null,
+  };
+  const browser = buyerBrowserFixture({
+    config: { enabled: true, idle_release: true, idle_minutes: 10, bind_instance: "buyer-inst-6" },
+    effective_binding: "buyer-inst-6",
+  });
+  const actions = [];
+  const ui = setupBuyerUi({
+    buyerState,
+    browser,
+    onAction: (body) => {
+      actions.push(body);
+      if (body.action === "login") {
+        return { ok: true, message: "已打开买家登录窗口", status: { ...browser, running: true, visible: true } };
+      }
+      return {
+        ok: true,
+        binding_synced: true,
+        buyer: buyerState,
+        status: { ...browser, config: { ...browser.config, enabled: true }, running: false, visible: false,
+          effective_binding: "buyer-inst-6" },
+      };
+    },
+  });
+  await ui.renderAuth();
+  await cardOf(ui).querySelector("[data-cb-switch-login]").onclick();
+  assert.deepEqual(actions.at(-1), { role: "buyer", action: "login" });
+  assert.match(cardHtml(ui), /浏览器窗口已打开，完成登录后点击「我已登录完成」/);
+
+  await cardOf(ui).querySelector('[data-buyer-browser-action="hide"]').onclick();
+  assert.deepEqual(actions.at(-1), {
+    role: "buyer", action: "hide", enable: true, sync_binding: true, allow_switch: true,
+  });
+  assert.equal(ui.competitorBuyerState.allowSwitchOnHide, false);
+});
+
 test("reverify posts buyer check and keeps the ready state", async () => {
   const buyerState = {
     binding: {
@@ -647,6 +697,8 @@ test("intervention states show verify or relogin prompts and recover after hide"
     assert.match(html, /data-cb-intervention="verify"/, code);
     assert.match(html, /data-buyer-browser-action="login"[^>]*>打开窗口处理验证/, code);
     assert.match(html, /data-cb-reverify/, code);
+    assert.equal((html.match(/需人工验证/g) || []).length, 1, code);
+    assert.match(html, /<section class="cb-current" data-cb-browser data-cb-intervention="verify"/, code);
     assert.doesNotMatch(html, /打开浏览器登录|打开窗口重新登录|buyer-inst-5|浏览器实例/, code);
   }
   for (const code of ["login", "buyer_changed", "buyer_identity_conflict", "bridge_unavailable", "buyer_identity_required"]) {
@@ -691,6 +743,8 @@ test("intervention states show verify or relogin prompts and recover after hide"
   await verifyUi.renderAuth();
   await cardOf(verifyUi).querySelector('[data-buyer-browser-action="login"]').onclick();
   let html = cardHtml(verifyUi);
+  assert.match(html, /浏览器窗口已打开，完成验证后点击「已完成验证，恢复监控」/);
+  assert.doesNotMatch(html, /遇到平台验证（滑块或安全验证），请/);
   assert.match(html, /data-buyer-browser-action="hide"[^>]*>已完成验证，恢复监控/);
   assert.match(html, /data-buyer-browser-action="login"[^>]*>重新打开窗口/);
   await cardOf(verifyUi).querySelector('[data-buyer-browser-action="hide"]').onclick();
@@ -804,7 +858,7 @@ test("enabled silent browser replaces bridge_unavailable copy with wake-up guida
   browser.config.enabled = false;
   await ui.renderAuth();
   html = ui.html();
-  assert.match(html, /内置浏览器尚未就绪或登录态已失效，请打开浏览器窗口重新登录个人淘宝号/);
+  assert.match(html, /内置浏览器尚未就绪或登录态已失效，请在新打开的浏览器窗口中重新登录个人淘宝号/);
   assert.doesNotMatch(html, /后台买家浏览器尚未唤醒/);
 });
 
@@ -883,7 +937,7 @@ test("built-in CfT with auto-loaded bridge shows the badge and opens login direc
   });
   await ui.renderAuth();
   let html = ui.html();
-  assert.match(html, /data-cb-cft-ready>已内置自动加载取数桥</);
+  assert.doesNotMatch(cardHtml(ui), /data-cb-cft-ready|已内置自动加载取数桥/);
   assert.match(html, /data-buyer-browser-action="login"[^>]*>打开浏览器登录/);
   assert.doesNotMatch(html, /data-buyer-browser-action="system_chrome"|正在准备内置浏览器/);
 
@@ -895,7 +949,7 @@ test("built-in CfT with auto-loaded bridge shows the badge and opens login direc
   assert.equal(actionRequests[0].body.action, "login");
   assert.match(cardHtml(ui), /已打开买家登录窗口/);
   assert.match(cardHtml(ui), /data-buyer-browser-action="hide"[^>]*>我已登录完成/);
-  assert.match(cardHtml(ui), /data-cb-cft-ready>已内置自动加载取数桥</);
+  assert.doesNotMatch(cardHtml(ui), /data-cb-cft-ready|已内置自动加载取数桥/);
 });
 
 test("missing built-in CfT triggers install_cft first and shows download progress", async () => {
@@ -1062,7 +1116,7 @@ test("installing CfT polls status and auto opens the buyer login window once rea
   assert.deepEqual(actions, [{ role: "buyer", action: "login" }]);
   assert.equal(ui.takeTimer(1500), null, "polling stops once CfT is installed");
   html = cardHtml(ui);
-  assert.match(html, /已内置自动加载取数桥/);
+  assert.doesNotMatch(html, /data-cb-cft-ready|已内置自动加载取数桥/);
   assert.match(html, /data-buyer-browser-action="hide"[^>]*>我已登录完成/);
   assert.match(html, /已打开买家登录窗口/);
 });
@@ -1144,7 +1198,7 @@ test("install_cft that finishes immediately opens login, while explicit install 
     { role: "buyer", action: "login" },
   ]);
   assert.match(cardHtml(readyUi), /已打开买家登录窗口/);
-  assert.match(cardHtml(readyUi), /已内置自动加载取数桥/);
+  assert.doesNotMatch(cardHtml(readyUi), /data-cb-cft-ready|已内置自动加载取数桥/);
   assert.match(cardHtml(readyUi), /data-buyer-browser-action="hide"[^>]*>我已登录完成/);
 
   const failedActions = [];

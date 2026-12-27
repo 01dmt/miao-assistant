@@ -10713,6 +10713,7 @@
     checking: false,
     clearing: false,
     windowOpened: false,
+    allowSwitchOnHide: false,
     buyerBrowser: {
       loaded: false,
       supported: false,
@@ -11175,24 +11176,24 @@
     const has = (...list) => list.some((code) => codes.includes(code));
     if (intervention?.needsVerify) {
       if (has("identity_unverified")) {
-        return "买家身份尚未核验通过，请打开浏览器窗口确认已登录个人淘宝号，完成后点击下方按钮。";
+        return "买家身份尚未核验通过，请在新打开的浏览器窗口中确认已登录个人淘宝号，完成后点击「已完成验证，恢复监控」。";
       }
-      return "遇到平台验证（滑块或安全验证），请打开浏览器窗口完成验证，完成后点击下方按钮。";
+      return "遇到平台验证（滑块或安全验证），请在新打开的浏览器窗口中完成验证，完成后点击「已完成验证，恢复监控」。";
     }
     if (intervention?.needsRelogin) {
       if (has("buyer_changed")) {
-        return "当前登录的个人账号与绑定不符，请打开浏览器窗口重新登录原账号。";
+        return "当前登录的个人账号与绑定不符，请在新打开的浏览器窗口中重新登录原账号，完成后点击「我已登录完成」。";
       }
       if (has("buyer_identity_conflict", "identity_conflict", "conflict", "shop_account_conflict")) {
-        return "该浏览器已用于店铺账号，请打开浏览器窗口登录只属于个人淘宝号的账号。";
+        return "该浏览器已用于店铺账号，请在新打开的浏览器窗口中登录只属于个人淘宝号的账号，完成后点击「我已登录完成」。";
       }
       if (has("bridge_unavailable", "bridge_not_installed", "bridge_missing", "extension_missing", "not_installed")) {
-        return "内置浏览器尚未就绪或登录态已失效，请打开浏览器窗口重新登录个人淘宝号。";
+        return "内置浏览器尚未就绪或登录态已失效，请在新打开的浏览器窗口中重新登录个人淘宝号，完成后点击「我已登录完成」。";
       }
       if (has("buyer_identity_required")) {
-        return "个人账号身份需要重新确认，请打开浏览器窗口登录个人淘宝号。";
+        return "个人账号身份需要重新确认，请在新打开的浏览器窗口中登录个人淘宝号，完成后点击「我已登录完成」。";
       }
-      return "个人淘宝号登录已失效，请打开浏览器窗口重新登录，完成后点击下方按钮。";
+      return "个人淘宝号登录已失效，请在新打开的浏览器窗口中重新登录，完成后点击「我已登录完成」。";
     }
     return "";
   }
@@ -11333,7 +11334,7 @@
     const loginAction = headlessLinux && cft.cftReady ? "open_web_chrome" : "login";
     let statusLabel = "首次使用";
     let statusTone = "blue";
-    let note = "首次使用：点击下方按钮，在弹出的浏览器窗口中登录个人淘宝号，完成后回到本页确认，系统会自动隐藏到后台并完成核验。";
+    let note = "首次使用：点击「打开浏览器登录」，在弹出的浏览器窗口中登录个人淘宝号，完成后回到本页确认，系统会自动隐藏到后台并完成核验。";
     let primaryLabel = "打开浏览器登录";
     if (cft.installing) {
       statusLabel = `正在准备内置浏览器 ${cft.percent}%`;
@@ -11349,14 +11350,12 @@
       note = "当前环境暂不支持内置浏览器，请确认本机服务已更新后重试。";
     } else if (windowOpen) {
       statusLabel = "等待登录确认";
-      note = "请在新打开的浏览器窗口中登录个人淘宝号，完成后点击下方按钮。";
+      note = "浏览器窗口已打开，完成登录后点击「我已登录完成」。";
       primaryLabel = "我已登录完成";
     } else if (headlessLinux && cft.cftReady) {
       note = "当前为无桌面 Linux/NAS 环境，请先打开网页版 Chrome 登录个人淘宝号，完成后回到本页点击「我已登录完成」交由内置无头浏览器接管。";
       primaryLabel = "打开网页浏览器登录 ↗";
     }
-    const cftBadge = cft.cftReady
-      ? `<span class="badge green" data-cb-cft-ready>已内置自动加载取数桥</span>` : "";
     const notes = [note];
     if (browser.last_error) {
       notes.push(competitorBuyerErrorText({ code: browser.last_error }, browser.last_error));
@@ -11378,7 +11377,6 @@
           <div class="cb-current-head">
             <strong>尚未绑定买家账号</strong>
             <span class="badge ${statusTone}" data-cb-browser-status>${esc(statusLabel)}</span>
-            ${cftBadge}
           </div>
           ${buyerBrowserMetaHtml(notes)}
         </div>
@@ -11391,15 +11389,18 @@
     const cft = buyerBrowserCftInfo(st);
     const needsVerify = intervention.needsVerify;
     const kind = needsVerify ? "verify" : (intervention.needsRelogin ? "relogin" : "login");
-    const reason = competitorBuyerInterventionReason(intervention, st.binding)
-      || "请在新打开的浏览器窗口中完成个人淘宝号登录，完成后点击下方按钮。";
+    const reason = windowOpen
+      ? (needsVerify
+        ? "浏览器窗口已打开，完成验证后点击「已完成验证，恢复监控」。"
+        : "浏览器窗口已打开，完成登录后点击「我已登录完成」。")
+      : (competitorBuyerInterventionReason(intervention, st.binding)
+        || "请在新打开的浏览器窗口中完成个人淘宝号登录，完成后点击「我已登录完成」。");
     const title = needsVerify ? "需要人工完成验证"
       : (intervention.needsRelogin ? "需要重新登录个人账号" : "请在浏览器窗口中完成登录");
     const badgeTone = needsVerify ? "amber" : (intervention.needsRelogin ? "red" : "blue");
     const badgeLabel = needsVerify ? "需人工验证" : (intervention.needsRelogin ? "需重新登录" : "等待确认");
-    const hint = windowOpen
-      ? (needsVerify ? "完成验证后点击「已完成验证，恢复监控」。" : "登录完成后点击「我已登录完成」。")
-      : "";
+    const duplicateBadge = competitorBuyerStatusInfo(st.binding).label === badgeLabel;
+    const badgeHtml = duplicateBadge ? "" : `<span class="badge ${badgeTone}" data-cb-browser-status>${esc(badgeLabel)}</span>`;
     const loginDisabled = busy || cft.installing || !supported;
     let actions;
     if (windowOpen) {
@@ -11411,13 +11412,13 @@
       actions = `<button type="button" class="btn btn-primary" data-buyer-browser-action="login" ${loginDisabled ? "disabled" : ""}>${esc(loginLabel)}</button>
           <button type="button" class="btn" data-cb-reverify ${busy ? "disabled" : ""}>${st.checking ? "核验中..." : "重新核验"}</button>`;
     }
-    return `<section class="cb-current is-attention" data-cb-browser data-cb-intervention="${kind}" aria-label="个人账号需要处理">
+    return `<section class="cb-current" data-cb-browser data-cb-intervention="${kind}" aria-label="个人账号需要处理">
         <div class="cb-current-main">
           <div class="cb-current-head">
             <strong>${esc(title)}</strong>
-            <span class="badge ${badgeTone}" data-cb-browser-status>${esc(badgeLabel)}</span>
+            ${badgeHtml}
           </div>
-          ${buyerBrowserMetaHtml([reason, hint])}
+          ${buyerBrowserMetaHtml([reason])}
         </div>
         <div class="cb-current-actions">${actions}</div>
       </section>`;
@@ -11493,7 +11494,9 @@
     const cfg = browser.config || {};
     const accountActions = st.pendingRead
       ? `<div class="cb-current-actions"><button type="button" class="btn btn-primary" data-cb-read-retry ${busy ? "disabled" : ""}>${st.reading ? "读取中..." : "重试读取"}</button></div>`
-      : "";
+      : (bound && !needsIntervention
+        ? `<div class="cb-current-actions"><button type="button" class="btn" data-cb-reverify ${busy ? "disabled" : ""}>${st.checking ? "核验中..." : "重新核验"}</button></div>`
+        : "");
     const settingsHtml = bound ? `<details class="cb-settings" ${editing ? "open" : ""}>
         <summary>管理个人账号</summary>
         <div class="cb-form">
@@ -11504,8 +11507,7 @@
           </label>
           <div class="cb-actions">
             <button type="button" class="btn" data-cb-save ${busy ? "disabled" : ""}>${st.saving ? "保存中..." : "保存备注"}</button>
-            ${!needsIntervention ? `<button type="button" class="btn" data-cb-reverify ${busy ? "disabled" : ""}>${st.checking ? "核验中..." : "重新核验"}</button>` : ""}
-            ${!needsIntervention ? `<button type="button" class="btn" data-buyer-browser-action="login" ${busy || cftInstalling || !browserSupported ? "disabled" : ""}>切换 / 重新登录个人号</button>` : ""}
+            ${!needsIntervention ? `<button type="button" class="btn" data-buyer-browser-action="login" data-cb-switch-login ${busy || cftInstalling || !browserSupported ? "disabled" : ""}>切换 / 重新登录个人号</button>` : ""}
             <button type="button" class="btn btn-ghost" data-cb-clear ${busy ? "disabled" : ""}>${st.clearing ? "清空中..." : "清空绑定"}</button>
             ${cfg.enabled ? `<button type="button" class="btn" data-buyer-browser-config="disable" ${busy ? "disabled" : ""}>停用无感后台</button>` : ""}
           </div>
@@ -11576,7 +11578,9 @@
     const clear = card.querySelector("[data-cb-clear]");
     if (clear) clear.onclick = () => clearCompetitorBuyer();
     card.querySelectorAll("[data-buyer-browser-action]").forEach((btn) => {
-      btn.onclick = () => runCompetitorBuyerBrowserAction(btn.dataset.buyerBrowserAction);
+      btn.onclick = () => runCompetitorBuyerBrowserAction(btn.dataset.buyerBrowserAction, {
+        allowSwitch: btn.dataset.cbSwitchLogin !== undefined,
+      });
     });
     card.querySelectorAll("[data-buyer-browser-config]").forEach((btn) => {
       btn.onclick = () => disableCompetitorBuyerBrowser();
@@ -11881,6 +11885,7 @@
         window.open(webUrl, "_blank", "noopener");
       }
       st.windowOpened = true;
+      st.allowSwitchOnHide = false;
       st.feedback = `已打开网页版 Chrome（${webUrl}）。若打不开，请先在 NAS 运行 docker compose --profile vnc up -d miao-chromium；登录个人淘宝号后回到本页点击「我已登录完成」。`;
       st.feedbackTone = "info";
       paintCompetitorBuyerCard('[data-buyer-browser-action="open_web_chrome"]');
@@ -11889,6 +11894,7 @@
     if (!["login", "hide", "system_chrome"].includes(key)) return;
     const skipCft = options.skipCft === true;
     const forceLogin = options.forceLogin === true;
+    if (key !== "hide") st.allowSwitchOnHide = false;
     if (key === "login" && !skipCft) {
       const cft = competitorBuyerCft(st.buyerBrowser);
       if (cft?.installing) {
@@ -11916,6 +11922,7 @@
       } else if (key === "hide") {
         payload.enable = true;
         payload.sync_binding = true;
+        if (st.allowSwitchOnHide) payload.allow_switch = true;
       }
       const res = await postJson("/api/browser/action", payload);
       if (res && res.ok === false) {
@@ -11972,6 +11979,7 @@
         }
       } else {
         st.windowOpened = true;
+        st.allowSwitchOnHide = options.allowSwitch === true;
         if (res?.remote_display_port && res?.remote_display_url_path && typeof window !== "undefined") {
           const host = (window.location && window.location.hostname) || "127.0.0.1";
           const vdUrl = `http://${host}:${res.remote_display_port}${res.remote_display_url_path}`;
@@ -11992,6 +12000,7 @@
       st.feedbackTone = "error";
     } finally {
       st.browserBusy = false;
+      if (key === "hide") st.allowSwitchOnHide = false;
       syncCompetitorBuyerCftPolling();
       paintCompetitorBuyerCard(key === "hide"
         ? '[data-buyer-browser-action="hide"]'

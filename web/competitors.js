@@ -865,6 +865,16 @@
     if (buyer.loading && !buyer.loaded) {
       return { tone: "", label: "读取中...", hint: "正在读取竞品买家账号状态" };
     }
+    if (state.buyerAction?.windowOpen === true) {
+      const needsVerify = bound && buyerAccountState(binding) === "needsVerify";
+      return {
+        tone: status.tone,
+        label: status.label,
+        hint: needsVerify
+          ? "浏览器窗口已打开，完成验证后点击「已完成验证，恢复监控」"
+          : "浏览器窗口已打开，完成登录后点击「我已登录完成」",
+      };
+    }
     if (buyer.error) {
       return { tone: "amber", label: "状态暂不可读", hint: "请前往账号与连接查看买家账号状态" };
     }
@@ -924,13 +934,13 @@
     const action = state.buyerAction || {};
     const text = asText(action.feedback);
     if (!text) return "";
-    const tone = action.feedbackTone === "error" ? "error" : "success";
+    const tone = action.feedbackTone === "error" ? "error"
+      : action.feedbackTone === "info" ? "info" : "success";
     const remoteUrl = asText(action.remoteUrl);
     const link = remoteUrl
       ? ` <a class="comp-buyer-remote-link" href="${esc(remoteUrl)}" target="_blank" rel="noopener noreferrer">打开远程窗口</a>`
       : "";
-    const color = tone === "error" ? "var(--red)" : "var(--muted)";
-    return `<div class="comp-buyer-feedback is-${tone}" data-comp-buyer-feedback role="${tone === "error" ? "alert" : "status"}" style="margin-top:6px;font-size:11.5px;line-height:1.45;color:${color};overflow-wrap:anywhere;">
+    return `<div class="comp-buyer-feedback is-${tone}" data-comp-buyer-feedback role="${tone === "error" ? "alert" : "status"}">
       <span>${esc(text)}</span>${link}</div>`;
   }
 

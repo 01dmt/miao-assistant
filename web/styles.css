@@ -6877,6 +6877,19 @@ ol.ai-details-body { padding-inline-start: 36px; }
 .capability-foot { margin-top: 8px; color: var(--muted); font-size: 11px; line-height: 1.5; }
 .comp-buyer-row { padding-top: 10px; border-top: 1px solid var(--border); }
 .comp-buyer-row .btn { align-self: flex-start; }
+.comp-buyer-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.comp-buyer-feedback {
+  flex: 1 0 100%;
+  width: 100%;
+  margin-top: 4px;
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.comp-buyer-feedback.is-success { color: var(--green); }
+.comp-buyer-feedback.is-error { color: var(--red); }
+.comp-buyer-feedback.is-info { color: var(--accent-2); }
+.comp-buyer-remote-link { color: inherit; text-decoration: underline; }
 
 @media (max-width: 760px) {
   .cb-form { grid-template-columns: minmax(0, 1fr); }
@@ -6886,6 +6899,8 @@ ol.ai-details-body { padding-inline-start: 36px; }
   .cb-card .card-header .toolbar .btn { width: 100%; }
 }
 @media (max-width: 560px) {
+  .comp-buyer-actions { width: 100%; }
+  .comp-buyer-actions .btn { flex: 1 1 auto; }
   .cb-current { align-items: flex-start; }
   .cb-current-actions { width: 100%; }
   .cb-current-actions .btn { flex: 1; }

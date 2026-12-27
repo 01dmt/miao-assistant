@@ -449,7 +449,8 @@ test("buyer first-time flow opens the browser window, completes login with hide 
 
   await cardOf(ui).querySelector('[data-buyer-browser-action="login"]').onclick();
   html = cardHtml(ui);
-  assert.match(html, /请在新打开的浏览器窗口中登录个人淘宝号，完成后点击下方按钮/);
+  assert.match(html, /浏览器窗口已打开，完成登录后点击「我已登录完成」/);
+  assert.doesNotMatch(html, /下方按钮/);
   assert.match(html, /data-buyer-browser-action="hide"[^>]*>我已登录完成/);
 
   await cardOf(ui).querySelector('[data-buyer-browser-action="hide"]').onclick();
@@ -565,7 +566,7 @@ test("buyer ready card keeps window controls out of the main area and manages la
   let html = cardHtml(ui);
   assert.match(html, /data-cb-status>已就绪</);
   assert.match(html, /旧买家/);
-  assert.match(html, /data-cb-reverify/);
+  assert.match(html, /<div class="cb-current-actions"><button[^>]*data-cb-reverify[^>]*>重新核验<\/button><\/div>/);
   assert.doesNotMatch(html, /打开浏览器登录|打开窗口处理验证|打开窗口重新登录|我已登录完成|已完成验证，恢复监控/);
   assert.doesNotMatch(html, /old-instance|浏览器实例|无感后台浏览器（隔离 Profile）|data-buyer-browser-action="refresh_binding"/);
   const detailsStart = html.indexOf('<details class="cb-settings"');
@@ -578,6 +579,7 @@ test("buyer ready card keeps window controls out of the main area and manages la
   assert.match(detailsHtml, /data-buyer-browser-action="login"[^>]*>切换 \/ 重新登录个人号/);
   assert.match(detailsHtml, /data-cb-clear[^>]*>清空绑定/);
   assert.match(detailsHtml, /data-buyer-browser-config="disable"[^>]*>停用无感后台/);
+  assert.doesNotMatch(detailsHtml, /data-cb-reverify/);
 
   const labelInput = cardOf(ui).querySelector("[data-cb-label]");
   assert.equal(labelInput.value, "旧买家");

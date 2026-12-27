@@ -297,6 +297,8 @@ test("unbound buyer can open the built-in browser, finish login, and auto refres
   assert.deepEqual(loginReq.body, { role: "buyer", action: "login" });
   assert.equal(ui.api.state.buyerAction.windowOpen, true);
   html = htmlOf(ui);
+  assert.match(html, /浏览器窗口已打开，完成登录后点击「我已登录完成」/);
+  assert.doesNotMatch(html, /尚未登录买家账号，点击「打开浏览器登录」完成登录/);
   assert.match(html, /data-comp-buyer-action="hide"[^>]*>我已登录完成</);
   assert.match(html, /data-comp-buyer-action="login"[^>]*>重新打开窗口</);
 
@@ -354,6 +356,10 @@ test("risk verification opens remote display url and lets the user resume monito
   html = htmlOf(ui);
   assert.match(html, /远程画面：http:\/\/localhost:6080\/vnc\.html\?autoconnect=true&amp;resize=scale/);
   assert.match(html, /data-comp-buyer-feedback/);
+  assert.match(html, /浏览器窗口已打开，完成验证后点击「已完成验证，恢复监控」/);
+  assert.doesNotMatch(html, /买家账号遇到平台验证，请打开窗口完成验证后再试/);
+  assert.match(html, /class="comp-buyer-feedback is-success"/);
+  assert.doesNotMatch(html, /style="margin-top:6px/);
   assert.match(html, /href="http:\/\/localhost:6080\/vnc\.html\?autoconnect=true&amp;resize=scale"/);
   assert.match(html, /data-comp-buyer-action="hide"[^>]*>已完成验证，恢复监控</);
   assert.match(html, /data-comp-buyer-action="login"[^>]*>重新打开窗口</);
@@ -425,4 +431,13 @@ test("unsynced buyer binding keeps the completion buttons and shows a Chinese er
   assert.match(html, /data-comp-buyer-action="login"[^>]*>重新打开窗口</);
   assert.equal(ui.api.state.buyerAction.windowOpen, true);
   assert.equal(ui.api.state.buyerAction.feedbackTone, "error");
+});
+
+test("competitor buyer action bar and feedback define spacing and status colors in CSS", () => {
+  const css = fs.readFileSync(path.join(__dirname, "../web/styles.css"), "utf8");
+  assert.match(css, /\.comp-buyer-actions\s*\{[^}]*display:\s*flex;[^}]*flex-wrap:\s*wrap;[^}]*gap:\s*8px;/);
+  assert.match(css, /\.comp-buyer-feedback\s*\{[^}]*flex:\s*1 0 100%;[^}]*width:\s*100%;[^}]*font-size:\s*12px;/);
+  assert.match(css, /\.comp-buyer-feedback\.is-success\s*\{[^}]*color:\s*var\(--green\)/);
+  assert.match(css, /\.comp-buyer-feedback\.is-error\s*\{[^}]*color:\s*var\(--red\)/);
+  assert.match(css, /\.comp-buyer-feedback\.is-info\s*\{[^}]*color:\s*var\(--accent-2\)/);
 });
