@@ -5598,7 +5598,8 @@ test("account center competitor buyer: browser login, hide sync, coverage, label
 
   // Unbound first use only opens the built-in browser; no discovery or instance selection exists.
   await card.querySelector('[data-buyer-browser-action="login"]').onclick();
-  assert.match(card.innerHTML, /请在新打开的浏览器窗口中登录个人淘宝号，完成后点击下方按钮/);
+  assert.match(card.innerHTML, /浏览器窗口已打开，完成登录后点击「我已登录完成」/);
+  assert.doesNotMatch(card.innerHTML, /下方按钮/);
   assert.match(card.innerHTML, /data-buyer-browser-action="hide"[^>]*>我已登录完成/);
   assert.equal(posts.length, 0);
 
@@ -5774,7 +5775,7 @@ test("paused competitor buyer status uses the last error in Chinese and hides an
   await ui.renderAuth();
   const html = ui.html();
   assert.match(html, /data-cb-status>需登录</);
-  assert.match(html, /个人淘宝号登录已失效，请打开浏览器窗口重新登录/);
+  assert.match(html, /个人淘宝号登录已失效，请在新打开的浏览器窗口中重新登录/);
   assert.match(html, /data-buyer-browser-action="login"[^>]*>打开窗口重新登录/);
   assert.doesNotMatch(html, /实例 5|浏览器实例|data-cb-discover|data-cb-manual/);
   assert.match(html, /暂无竞品实测记录/);
@@ -6573,7 +6574,7 @@ test("connection overview separates defaults, shared login, individual failures 
   assert.match(ui.html(), /data-mode="cookies" disabled/);
   assert.match(ui.html(), /data-shop-status[^>]*>上次检测正常/);
   assert.match(ui.html(), /data-cb-status>取数桥未连接/);
-  assert.match(ui.html(), /内置浏览器尚未就绪或登录态已失效，请打开浏览器窗口重新登录个人淘宝号/);
+  assert.match(ui.html(), /内置浏览器尚未就绪或登录态已失效，请在新打开的浏览器窗口中重新登录个人淘宝号/);
   assert.match(ui.html(), /data-buyer-browser-action="login"[^>]*>打开窗口重新登录/);
   assert.doesNotMatch(ui.html(), /实例 ID|发现买家账号|data-cb-manual|未检测到取数桥，请先安装/);
   platforms.sycm = { ok: false, status: "login", summary: "需重新登录", method: "取数桥" };
