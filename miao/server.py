@@ -617,20 +617,27 @@ def _verify_buyer_hide_binding(
         except Exception:
             status = {}
     binding = str(status.get("effective_binding") or "").strip()
+    detected_binding = str(status.get("detected_instance_id") or "").strip()
+    conflict = bool(status.get("conflict"))
+    if not conflict:
+        for candidate in (binding, detected_binding):
+            if candidate and competitors._buyer_instance_conflict(db_path, candidate):
+                conflict = True
+                break
+    if conflict:
+        return {
+            **res,
+            "ok": False,
+            "code": "buyer_identity_conflict",
+            "error": "买家浏览器实例与店铺专用浏览器实例冲突，已拒绝开启按需唤醒；请为买家浏览器单独加载取数桥插件并重新登录",
+            "status": status,
+        }
     if not binding:
         return {
             **res,
             "ok": False,
             "code": "identity_unverified",
             "error": "未识别到有效的买家浏览器实例编号，未开启按需唤醒；请先在买家专用浏览器中加载取数桥插件并重新登录买家账号",
-            "status": status,
-        }
-    if competitors._buyer_instance_conflict(db_path, binding):
-        return {
-            **res,
-            "ok": False,
-            "code": "buyer_identity_conflict",
-            "error": "买家浏览器实例与店铺专用浏览器实例冲突，已拒绝开启按需唤醒；请为买家浏览器单独加载取数桥插件并重新登录",
             "status": status,
         }
     return {**res, "status": status}
@@ -696,6 +703,29 @@ def _rollback_browser_config(
             logging.getLogger(__name__).warning(
                 "回滚专用浏览器配置失败", exc_info=True
             )
+            if "enabled" in rollback:
+                fallback_enabled = bool(rollback["enabled"])
+                if fallback_enabled and str(role).strip() == "buyer":
+                    try:
+                        after_raw = browser.get_browser_config(db_path, role=role)
+                    except Exception:
+                        after_raw = {}
+                    after_bind = (
+                        str((after_raw or {}).get("bind_instance") or "").strip()
+                        if isinstance(after_raw, dict) else ""
+                    )
+                    if after_bind and competitors._buyer_instance_conflict(
+                        db_path, after_bind,
+                    ):
+                        fallback_enabled = False
+                try:
+                    _save_browser_config_for_role(
+                        db_path, {"enabled": fallback_enabled}, role,
+                    )
+                except Exception:
+                    logging.getLogger(__name__).warning(
+                        "兜底回滚专用浏览器启用状态失败", exc_info=True
+                    )
     try:
         return mgr.get_status(db_path)
     except Exception:

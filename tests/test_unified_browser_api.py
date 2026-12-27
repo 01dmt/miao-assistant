@@ -898,5 +898,90 @@ class UnifiedBrowserApiTests(unittest.TestCase):
         ])
 
 
+class RollbackBrowserConfigTests(unittest.TestCase):
+    def test_rollback_falls_back_to_enabled_when_prev_bind_conflicts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "miao.sqlite"
+            state = {"enabled": True, "bind_instance": "buyer-new"}
+            saved: list[dict] = []
+
+            def fake_get_config(db_path, *, role="shop"):
+                return dict(state)
+
+            def fake_save_config(db_path, payload, *, role="shop"):
+                saved.append(dict(payload))
+                if (
+                    "bind_instance" in payload
+                    and payload["bind_instance"] == "shop-profile-inst"
+                ):
+                    raise ValueError("买家托管浏览器实例与店铺实例冲突")
+                if "enabled" in payload:
+                    state["enabled"] = bool(payload["enabled"])
+                if "bind_instance" in payload:
+                    state["bind_instance"] = str(payload["bind_instance"] or "")
+                return dict(state)
+
+            mgr = mock.MagicMock()
+            mgr.get_status.return_value = {"role": "buyer", "enabled": False}
+            with (
+                mock.patch.object(browser, "get_browser_config", side_effect=fake_get_config),
+                mock.patch.object(browser, "save_browser_config", side_effect=fake_save_config),
+            ):
+                status = server._rollback_browser_config(
+                    db,
+                    mgr,
+                    {"enabled": False, "bind_instance": "shop-profile-inst"},
+                    "buyer",
+                )
+
+        self.assertFalse(state["enabled"])
+        self.assertEqual(saved, [
+            {"enabled": False, "bind_instance": "shop-profile-inst"},
+            {"enabled": False},
+        ])
+        self.assertEqual(status, {"role": "buyer", "enabled": False})
+
+
+class VerifyBuyerHideBindingTests(unittest.TestCase):
+    def test_conflict_status_with_empty_binding_returns_buyer_identity_conflict(self) -> None:
+        db = Path("/tmp/miao-verify.sqlite")
+        res = {
+            "ok": True,
+            "status": {
+                "effective_binding": "",
+                "detected_instance_id": "",
+                "conflict": True,
+            },
+        }
+        with mock.patch.object(
+            competitors, "_buyer_instance_conflict", return_value=False,
+        ) as conflict:
+            out = server._verify_buyer_hide_binding(db, mock.MagicMock(), res)
+
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["code"], "buyer_identity_conflict")
+        conflict.assert_not_called()
+
+    def test_detected_conflicting_instance_with_empty_binding_returns_conflict(self) -> None:
+        db = Path("/tmp/miao-verify.sqlite")
+        res = {
+            "ok": True,
+            "status": {
+                "effective_binding": "",
+                "detected_instance_id": "shop-profile-inst",
+                "conflict": False,
+            },
+        }
+        with mock.patch.object(
+            competitors, "_buyer_instance_conflict",
+            side_effect=lambda _db, inst: inst == "shop-profile-inst",
+        ) as conflict:
+            out = server._verify_buyer_hide_binding(db, mock.MagicMock(), res)
+
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["code"], "buyer_identity_conflict")
+        conflict.assert_called_once_with(db, "shop-profile-inst")
+
+
 if __name__ == "__main__":
     unittest.main()

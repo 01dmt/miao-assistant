@@ -3318,22 +3318,44 @@ class ManagedBrowserManager:
                     _run_bridge_account_cmd(local_inst, ["rm", tmp_slot], timeout=10)
                 except Exception:
                     pass
-                cleanup_error = ""
+                cleanup_errors: list[str] = []
+                try:
+                    prev_buyer_cfg = get_browser_config(db_path, role="buyer")
+                except Exception:
+                    prev_buyer_cfg = {}
+                prev_buyer_enabled = bool(
+                    prev_buyer_cfg.get("enabled")
+                    if isinstance(prev_buyer_cfg, dict) else False
+                )
                 try:
                     cleanup_res = self.stop(db_path, reason="sync_cleanup", save_vault=False)
                     if isinstance(cleanup_res, dict) and not cleanup_res.get("ok"):
-                        cleanup_error = str(cleanup_res.get("error") or "")
+                        cleanup_errors.append(
+                            str(cleanup_res.get("error") or "") or "停止同步浏览器失败"
+                        )
                 except Exception as exc:
-                    cleanup_error = str(exc) or ""
-                if not cleanup_error:
+                    cleanup_errors.append(str(exc) or "停止同步浏览器失败")
+                # 无论 stop() 是否成功都必须尽力清理被拒绝的 Cookie，避免商家登录态残留磁盘。
+                try:
+                    buyer_profile_dir = self._profile_dir(db_path)
+                except Exception as exc:
+                    cleanup_errors.append(str(exc) or "读取买家 Profile 目录失败")
+                else:
+                    cookie_error = _purge_rejected_buyer_cookies(buyer_profile_dir)
+                    if cookie_error:
+                        cleanup_errors.append(f"清理被拒绝的买家 Cookie 失败：{cookie_error}")
+                cleanup_error = "；".join(item for item in cleanup_errors if item)
+                # 原本已启用（或清理失败可能残留会话）时必须显式停用，防止后台自动拉起残留会话。
+                if prev_buyer_enabled or cleanup_error:
                     try:
-                        buyer_profile_dir = self._profile_dir(db_path)
+                        save_browser_config(db_path, {"enabled": False}, role="buyer")
                     except Exception as exc:
-                        cleanup_error = str(exc) or ""
-                    else:
-                        cookie_error = _purge_rejected_buyer_cookies(buyer_profile_dir)
-                        if cookie_error:
-                            cleanup_error = f"清理被拒绝的买家 Cookie 失败：{cookie_error}"
+                        disable_error = str(exc) or "停用买家无感唤醒失败"
+                        cleanup_error = (
+                            f"{cleanup_error}；{disable_error}"
+                            if cleanup_error else disable_error
+                        )
+                status = self.get_status(db_path)
                 error_text = str(post_identity_error.get("error") or "").strip()
                 if not error_text:
                     error_text = (
@@ -3347,7 +3369,7 @@ class ManagedBrowserManager:
                     "error": error_text,
                     "synced_from": src_inst,
                     "instance_id": local_inst,
-                    "status": self.get_status(db_path),
+                    "status": status,
                 }
                 if cleanup_error:
                     payload["cleanup_error"] = cleanup_error

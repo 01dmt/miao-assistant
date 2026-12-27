@@ -558,6 +558,64 @@ class LinuxBrowserSupportTests(unittest.TestCase):
             self.assertFalse(cfg.get("enabled"))
             self.assertEqual(cfg.get("bind_instance"), "")
 
+    def test_sync_from_bridge_buyer_post_import_conflict_stop_failure_purges_and_disables(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "miao.sqlite3"
+            browser.save_browser_config(
+                db, {"enabled": True, "bind_instance": "cafe9999"}, role="buyer",
+            )
+            mgr = browser.ManagedBrowserManager(role="buyer")
+            profile_dir = browser.get_profile_dir(db, role="buyer")
+            cookie_file = profile_dir / "Default" / "Cookies"
+            cookie_file.parent.mkdir(parents=True, exist_ok=True)
+            cookie_file.write_bytes(b"rejected merchant cookie")
+            status_snapshot: dict[str, object] = {}
+
+            def fake_identity(_db, inst):
+                if inst == "abcd1234":
+                    return None
+                return {
+                    "code": "buyer_identity_conflict",
+                    "error": "导入后发现商家账号",
+                }
+
+            def fake_status(path):
+                status_snapshot["enabled"] = browser.get_browser_config(
+                    path, role="buyer",
+                )["enabled"]
+                return {"ok": True, "role": "buyer"}
+
+            with (
+                mock.patch.object(
+                    browser, "_discover_online_bridge_instances",
+                    return_value=["abcd1234"],
+                ),
+                mock.patch.object(
+                    browser, "_buyer_sync_source_identity_error",
+                    side_effect=fake_identity,
+                ),
+                mock.patch.object(browser, "_run_bridge_account_cmd", return_value=(0, "ok")),
+                mock.patch.object(mgr, "start", return_value={"ok": True}),
+                mock.patch.object(mgr, "_wait_for_instance_id", return_value="cafe9999"),
+                mock.patch.object(
+                    mgr, "stop",
+                    return_value={"ok": False, "error": "旧进程未能退出"},
+                ) as stop_mock,
+                mock.patch.object(mgr, "get_status", side_effect=fake_status),
+                mock.patch.object(browser.time, "sleep", return_value=None),
+            ):
+                res = mgr.sync_from_bridge(db, idle_release=False)
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["code"], "buyer_identity_conflict")
+            stop_mock.assert_called_once_with(db, reason="sync_cleanup", save_vault=False)
+            self.assertIn("旧进程未能退出", res.get("cleanup_error", ""))
+            self.assertFalse(cookie_file.exists())
+            cfg = browser.get_browser_config(db, role="buyer")
+            self.assertFalse(cfg.get("enabled"))
+            self.assertEqual(res["status"], {"ok": True, "role": "buyer"})
+            # 状态必须在停用配置落盘之后读取，确保返回最新 enabled=False。
+            self.assertIs(status_snapshot.get("enabled"), False)
+
     def test_stop_save_vault_flag_controls_snapshot(self):
         for save_vault in (False, True):
             with self.subTest(save_vault=save_vault):
