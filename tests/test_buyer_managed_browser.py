@@ -761,6 +761,34 @@ class TestBuyerManagedBrowser(unittest.TestCase):
         self.assertTrue(status["conflict"])
         self.assertEqual(status["effective_binding"], "")
 
+    def test_buyer_conflict_responses_include_identity_conflict_code(self) -> None:
+        manager = browser.ManagedBrowserManager(role="buyer")
+        buyer_dir = browser.get_profile_dir(self.db, role="buyer")
+        _write_instance_id(buyer_dir, "deadbeef")
+        with sqlite3.connect(self.db) as conn:
+            conn.execute(
+                "INSERT INTO review_shop_bindings(platform, shop, tenant_id, instance_id) VALUES(?, ?, ?, ?)",
+                (browser._platform_name(), "店A", "tenant-1", "deadbeef"),
+            )
+        browser.save_browser_config(self.db, {"enabled": True}, role="buyer")
+
+        with mock.patch.object(manager, "_spawn_process") as mock_spawn:
+            start_res = manager.start(self.db, visible=False)
+        self.assertFalse(start_res["ok"])
+        self.assertEqual(start_res.get("code"), "buyer_identity_conflict")
+        mock_spawn.assert_not_called()
+
+        with mock.patch.object(manager, "_active_pids", return_value=[432100]):
+            hide_res = manager.hide(self.db, auto_bind=True)
+        self.assertFalse(hide_res["ok"])
+        self.assertEqual(hide_res.get("code"), "buyer_identity_conflict")
+
+        with mock.patch.object(manager, "_spawn_process") as mock_spawn:
+            ready_res = manager.ensure_ready_for_collection(self.db)
+        self.assertFalse(ready_res["ready"])
+        self.assertEqual(ready_res.get("code"), "buyer_identity_conflict")
+        mock_spawn.assert_not_called()
+
     def test_stop_reaps_processes_and_reports_failure_if_still_alive(self) -> None:
         if browser.os.name == "nt":
             self.skipTest("posix stop test")

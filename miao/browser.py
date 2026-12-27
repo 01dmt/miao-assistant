@@ -299,8 +299,14 @@ def _assert_merchant_identity_db_readable(db_path: Path = DEFAULT_DB) -> None:
         raise _MerchantIdentityStoreError("无法读取商家账号身份库") from exc
 
 
-def collect_merchant_instances(db_path: Path = DEFAULT_DB) -> set[str]:
-    """Collect every locally known merchant/shop bridge instance id (never buyer-only ones)."""
+def collect_merchant_instances(
+    db_path: Path = DEFAULT_DB, *, strict: bool = False,
+) -> set[str]:
+    """Collect every locally known merchant/shop bridge instance id (never buyer-only ones).
+
+    When ``strict`` is true, local state read failures are re-raised instead of
+    being treated as "no merchant bindings", so callers can fail closed.
+    """
     instances: set[str] = set()
 
     def add(value: object) -> None:
@@ -312,12 +318,14 @@ def collect_merchant_instances(db_path: Path = DEFAULT_DB) -> set[str]:
     try:
         add(detect_profile_instance_id(_profile_dir_for(db_path, "shop")))
     except Exception:
-        pass
+        if strict:
+            raise
     # 2) Shop managed browser config's explicit bind_instance
     try:
         add(get_browser_config(db_path, role="shop").get("bind_instance"))
     except Exception:
-        pass
+        if strict:
+            raise
     # 3) Local SQLite merchant bindings (tables may be absent on older databases)
     try:
         if db_path and db_path.is_file():
@@ -326,10 +334,13 @@ def collect_merchant_instances(db_path: Path = DEFAULT_DB) -> set[str]:
                     for row in conn.execute("SELECT instance_id FROM review_shop_bindings").fetchall():
                         add(row[0] if row else "")
                 except sqlite3.Error:
-                    pass
+                    if strict:
+                        raise
                 try:
                     cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(account_sources)").fetchall()}
                 except sqlite3.Error:
+                    if strict:
+                        raise
                     cols = set()
                 if "instance_id" in cols:
                     query = "SELECT instance_id FROM account_sources"
@@ -339,10 +350,13 @@ def collect_merchant_instances(db_path: Path = DEFAULT_DB) -> set[str]:
                         for row in conn.execute(query).fetchall():
                             add(row[0] if row else "")
                     except sqlite3.Error:
-                        pass
+                        if strict:
+                            raise
                 try:
                     rows = conn.execute("SELECT key, value_json FROM miao_settings").fetchall()
                 except sqlite3.Error:
+                    if strict:
+                        raise
                     rows = []
                 current_source_key = f"account_sources:{_platform_name()}"
                 for row in rows:
@@ -356,6 +370,8 @@ def collect_merchant_instances(db_path: Path = DEFAULT_DB) -> set[str]:
                         try:
                             data = json.loads(raw) if isinstance(raw, str) else {}
                         except (TypeError, ValueError):
+                            if strict:
+                                raise
                             continue
                         shops = data.get("shops") if isinstance(data, dict) else None
                         if not isinstance(shops, dict):
@@ -375,10 +391,13 @@ def collect_merchant_instances(db_path: Path = DEFAULT_DB) -> set[str]:
                     try:
                         data = json.loads(raw) if isinstance(raw, str) else {}
                     except (TypeError, ValueError):
+                        if strict:
+                            raise
                         continue
                     _walk_merchant_instance_values(data, add)
     except (OSError, sqlite3.Error, ValueError):
-        pass
+        if strict:
+            raise
     return instances
 
 
@@ -406,13 +425,13 @@ def _buyer_sync_source_identity_error(db_path: Path, src_inst: str) -> dict[str,
         }
     try:
         _assert_merchant_identity_db_readable(db_path)
-        merchant_instances = collect_merchant_instances(db_path)
+        merchant_instances = collect_merchant_instances(db_path, strict=True)
         merchant_uids: set[str] = set()
         merchant_names: set[str] = set()
         from . import competitors
 
         service = competitors.CompetitorService(db_path)
-        instances, uids = service._known_merchant_identities()
+        instances, uids = service._known_merchant_identities(strict=True)
         for value in instances or ():
             norm = _normalize_instance_token(value)
             if norm:
@@ -423,7 +442,7 @@ def _buyer_sync_source_identity_error(db_path: Path, src_inst: str) -> dict[str,
                 merchant_uids.add(text)
         names_getter = getattr(service, "_known_merchant_names", None)
         if callable(names_getter):
-            for value in names_getter() or ():
+            for value in names_getter(strict=True) or ():
                 text = str(value or "").strip()
                 if text:
                     merchant_names.add(text)
@@ -473,6 +492,36 @@ def _buyer_sync_source_identity_error(db_path: Path, src_inst: str) -> dict[str,
             "error": "来源浏览器当前登录的是商家店铺账号，请使用独立个人买家号",
         }
     return None
+
+
+_REJECTED_BUYER_COOKIE_FILES: tuple[Path, ...] = (
+    Path("Default") / "Cookies",
+    Path("Default") / "Cookies-journal",
+    Path("Default") / "Cookies-wal",
+    Path("Default") / "Cookies-shm",
+    Path("Default") / "Network" / "Cookies",
+    Path("Default") / "Network" / "Cookies-journal",
+    Path("Default") / "Network" / "Cookies-wal",
+    Path("Default") / "Network" / "Cookies-shm",
+)
+
+
+def _purge_rejected_buyer_cookies(profile_dir: Path) -> str:
+    """Unlink Chromium cookie files written by a rejected buyer import.
+
+    Returns an error description when any existing file could not be removed.
+    """
+    errors: list[str] = []
+    for relative in _REJECTED_BUYER_COOKIE_FILES:
+        target = Path(profile_dir) / relative
+        try:
+            if target.is_file() or target.is_symlink():
+                target.unlink()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            errors.append(f"{relative.as_posix()}: {exc}")
+    return "; ".join(errors)
 
 
 @session_operation
@@ -3218,11 +3267,15 @@ class ManagedBrowserManager:
                 }
             start_res = self.start(db_path, visible=False, restore_session=False)
             if not start_res.get("ok"):
-                return {
+                start_failure: dict[str, Any] = {
                     "ok": False,
                     "error": start_res.get("error") or "内置无头买家浏览器启动失败",
                     "status": self.get_status(db_path),
                 }
+                start_code = str(start_res.get("code") or "").strip()
+                if start_code:
+                    start_failure["code"] = start_code
+                return start_failure
             local_inst = self._wait_for_instance_id(db_path, timeout=8.0)
             if not local_inst:
                 error = "内置无头买家浏览器未识别到取数桥实例编号"
@@ -3272,6 +3325,15 @@ class ManagedBrowserManager:
                         cleanup_error = str(cleanup_res.get("error") or "")
                 except Exception as exc:
                     cleanup_error = str(exc) or ""
+                if not cleanup_error:
+                    try:
+                        buyer_profile_dir = self._profile_dir(db_path)
+                    except Exception as exc:
+                        cleanup_error = str(exc) or ""
+                    else:
+                        cookie_error = _purge_rejected_buyer_cookies(buyer_profile_dir)
+                        if cookie_error:
+                            cleanup_error = f"清理被拒绝的买家 Cookie 失败：{cookie_error}"
                 error_text = str(post_identity_error.get("error") or "").strip()
                 if not error_text:
                     error_text = (
@@ -3461,6 +3523,7 @@ class ManagedBrowserManager:
                         "closed_tabs": 0,
                         "status": self.get_status(db_path),
                         "vault_saved": vault_saved,
+                        **({"code": str(res.get("code"))} if res.get("code") else {}),
                     }
                 msg = (
                     "已关闭买家可见窗口，已切入后台按需唤醒（下次采集时自动无头拉起）"
@@ -3812,6 +3875,7 @@ class ManagedBrowserManager:
                         return {
                             "managed": True,
                             "ready": False,
+                            "code": "buyer_identity_conflict",
                             "error": conflict_error,
                             "woke_up": False,
                             "pid": pids[0],
@@ -3884,7 +3948,14 @@ class ManagedBrowserManager:
             else:
                 res = self.start(db_path, visible=False)
             if not res.get("ok"):
-                return {"managed": True, "ready": False, "error": res.get("error") or "专用浏览器启动失败"}
+                failure: dict[str, Any] = {
+                    "managed": True,
+                    "ready": False,
+                    "error": res.get("error") or "专用浏览器启动失败",
+                }
+                if res.get("code"):
+                    failure["code"] = str(res.get("code"))
+                return failure
 
             # Give the extension service worker a brief moment to boot and connect to the bridge port
             time.sleep(3.5)
@@ -3911,7 +3982,13 @@ class ManagedBrowserManager:
                         self.stop(db_path, reason="instance_conflict")
                     except Exception:
                         pass
-                    return {"managed": True, "ready": False, "error": conflict_error, "woke_up": False}
+                    return {
+                        "managed": True,
+                        "ready": False,
+                        "code": "buyer_identity_conflict",
+                        "error": conflict_error,
+                        "woke_up": False,
+                    }
             vault_restored = False
             vault_restore_failed = False
             vault_account_configured = bool(
