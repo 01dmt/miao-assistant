@@ -175,11 +175,9 @@ def _buyer_browser_status(
     skip_if_disabled: bool = False,
 ) -> dict:
     """Read-only managed buyer browser status; never raises into competitor reads."""
-    cfg: Mapping | None = None
-    if skip_if_disabled:
-        cfg = _buyer_browser_config(db_path)
-        if not bool(cfg.get("enabled")):
-            return {}
+    cfg = _buyer_browser_config(db_path)
+    if skip_if_disabled and not bool(cfg.get("enabled")):
+        return {}
     mgr = _buyer_browser_manager()
     if mgr is None:
         return {}
@@ -193,7 +191,21 @@ def _buyer_browser_status(
     except Exception:
         LOG.warning("读取托管买家浏览器状态失败", exc_info=True)
         return {}
-    return dict(status) if isinstance(status, Mapping) else {}
+    result = dict(status) if isinstance(status, Mapping) else {}
+    if result and (
+        result.get("pending")
+        or not isinstance(result.get("config"), Mapping)
+    ):
+        pending_cfg = result.get("config")
+        merged_cfg = dict(pending_cfg) if isinstance(pending_cfg, Mapping) else {}
+        # Cold/busy placeholders fall back to a default config (enabled=False);
+        # the persisted config is authoritative for the real enabled state.
+        merged_cfg["enabled"] = bool(cfg.get("enabled"))
+        bind = str(cfg.get("bind_instance") or "").strip()
+        if bind:
+            merged_cfg["bind_instance"] = bind
+        result["config"] = merged_cfg
+    return result
 
 
 def _buyer_browser_summary(db_path: Path, status: Mapping | None = None) -> dict:
@@ -201,21 +213,33 @@ def _buyer_browser_summary(db_path: Path, status: Mapping | None = None) -> dict
     status = status if isinstance(status, Mapping) else {}
     cfg = _buyer_browser_config(db_path)
     cfg = cfg if isinstance(cfg, Mapping) else {}
-    enabled = bool(cfg.get("enabled"))
-    status_cfg = status.get("config")
-    if isinstance(status_cfg, Mapping) and "enabled" in status_cfg:
-        enabled = bool(status_cfg.get("enabled"))
-    elif "enabled" in status:
-        enabled = bool(status.get("enabled"))
-    if "supported" in status:
-        supported = status.get("supported")
+    cfg_enabled = bool(cfg.get("enabled"))
+    status_pending = bool(status.get("pending"))
+    # A cold/busy placeholder carries a default config; never let its
+    # placeholder enabled=False overwrite the real persisted enabled=True.
+    enabled = cfg_enabled
+    if status and not status_pending:
+        status_cfg = status.get("config")
+        if isinstance(status_cfg, Mapping) and "enabled" in status_cfg:
+            enabled = bool(status_cfg.get("enabled"))
+        elif "enabled" in status:
+            enabled = bool(status.get("enabled"))
+    pending = bool(status_pending or not status or status.get("supported") is None)
+    if status.get("supported") is not None:
+        supported = bool(status.get("supported"))
+    elif pending or not enabled:
+        # No synchronous browser/desktop probe in the GET request thread.
+        supported = None
     else:
         try:
             supported = bool(browser.is_supported("buyer", db_path=db_path))
         except Exception:
             supported = False
-    if "virtual_display_available" in status:
+    if not pending and "virtual_display_available" in status:
         virtual_available = bool(status.get("virtual_display_available"))
+    elif pending or not enabled:
+        # Unknown until a non-blocking probe finishes; the caller sees pending.
+        virtual_available = None
     else:
         try:
             virtual_available = bool(
@@ -229,6 +253,7 @@ def _buyer_browser_summary(db_path: Path, status: Mapping | None = None) -> dict
     return {
         "role": status.get("role") or "buyer",
         "supported": supported,
+        "pending": pending,
         "visible": bool(status.get("visible")),
         "running": bool(status.get("running")),
         "enabled": enabled,
@@ -1732,7 +1757,8 @@ class CompetitorService:
                     "permission_denied", "not_found", "parse_failed", "source_conflict"
                 } else exc.code)
             profile = {} if failure else _prepare_buyer_profile(self.db_path, instance, uid, expected)
-            now = stamp(self.current_time())
+            current = self.current_time()
+            now = stamp(current)
             with write_connection(self.db_path, row_factory=sqlite3.Row) as conn, immediate_transaction(conn):
                 if _read_config(conn)[:3] != (instance, expected, generation):
                     raise CompetitorError("config_changed", status=409)
@@ -1749,6 +1775,32 @@ class CompetitorService:
                         _save_buyer_profile(conn, {**profile, "generation": generation}, now)
                     conn.execute("UPDATE competitor_config SET verified_at=?, last_error=NULL, "
                                  "paused_reason=NULL, paused_at=NULL WHERE id=1", (now,))
+                    # Re-verification clears a global pause; restore the next
+                    # schedule slot for enabled monitors that are not paused
+                    # individually (mirrors save_buyer's rebind recovery).
+                    monitors = conn.execute(
+                        "SELECT item_id, enabled, interval_minutes FROM competitor_monitors"
+                    ).fetchall()
+                    for monitor in monitors:
+                        state = _read_state(conn, monitor["item_id"], expected)
+                        if state is None:
+                            next_run = (
+                                _next_run(current, int(monitor["interval_minutes"]))
+                                if monitor["enabled"] else None
+                            )
+                            conn.execute(
+                                "INSERT INTO competitor_states(item_id, buyer_fingerprint, "
+                                "next_run_at) VALUES(?, ?, ?)",
+                                (monitor["item_id"], expected, next_run),
+                            )
+                        elif (monitor["enabled"] and not state["next_run_at"]
+                              and not _state_item_paused(state)):
+                            conn.execute(
+                                "UPDATE competitor_states SET next_run_at=? "
+                                "WHERE item_id=? AND buyer_fingerprint=?",
+                                (_next_run(current, int(monitor["interval_minutes"])),
+                                 monitor["item_id"], expected),
+                            )
                 elif failure in _PAUSE_CODES or failure == "buyer_changed":
                     conn.execute("UPDATE competitor_config SET last_error=?, paused_reason=?, "
                                  "paused_at=? WHERE id=1", (failure, failure, now))
@@ -2890,6 +2942,12 @@ def get_buyer(db_path: Path | str, *,
 def save_buyer(db_path: Path | str, body: object, *,
                service: CompetitorService | None = None) -> dict:
     return (service or _default_service(db_path)).save_buyer(body)
+
+
+def reverify_buyer(db_path: Path | str, body: object, *,
+                   service: CompetitorService | None = None) -> dict:
+    """Re-probe the already bound buyer identity without replacing the binding."""
+    return (service or _default_service(db_path)).check_buyer(body)
 
 
 def discover_buyers(db_path: Path | str, *,

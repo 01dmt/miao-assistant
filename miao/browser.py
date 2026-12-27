@@ -360,6 +360,86 @@ def is_buyer_instance_conflict(db_path: Path = DEFAULT_DB, instance_id: str = ""
     return inst in collect_merchant_instances(db_path)
 
 
+def _buyer_sync_source_identity_error(db_path: Path, src_inst: str) -> dict[str, str] | None:
+    """Reject an external bridge source that is logged into a known merchant account.
+
+    This read-only probe must run before exporting any cookie from the external
+    bridge into the isolated buyer Profile.  Returns ``None`` when the source
+    identity is verifiably not a merchant account, otherwise a fixed-code error
+    payload fragment.
+    """
+    inst = _normalize_instance_token(src_inst)
+    if not inst:
+        return {
+            "code": "identity_unverified",
+            "error": "无法核验来源浏览器当前登录的账号，请确认已登录个人淘宝号后重试",
+        }
+    merchant_instances = collect_merchant_instances(db_path)
+    merchant_uids: set[str] = set()
+    merchant_names: set[str] = set()
+    try:
+        from . import competitors
+
+        service = competitors.CompetitorService(db_path)
+        instances, uids = service._known_merchant_identities()
+        for value in instances or ():
+            norm = _normalize_instance_token(value)
+            if norm:
+                merchant_instances.add(norm)
+        for value in uids or ():
+            text = str(value or "").strip()
+            if text:
+                merchant_uids.add(text)
+        names_getter = getattr(service, "_known_merchant_names", None)
+        if callable(names_getter):
+            for value in names_getter() or ():
+                text = str(value or "").strip()
+                if text:
+                    merchant_names.add(text)
+    except Exception:
+        _LOGGER.warning("读取商家已知账号身份失败", exc_info=True)
+    if inst in merchant_instances:
+        return {
+            "code": "buyer_identity_conflict",
+            "error": "来源浏览器当前登录的是商家店铺账号，请使用独立个人买家号",
+        }
+    try:
+        from . import competitor_source
+
+        identity = competitor_source.probe_buyer_identity(src_inst)
+    except Exception as exc:
+        code = str(getattr(exc, "code", "") or "").strip()
+        if code not in {
+            "login", "identity_unverified", "risk", "permission_denied",
+            "not_found", "bridge_unavailable", "bridge_upgrade_required",
+            "fetch_failed", "parse_failed", "source_conflict",
+        }:
+            code = "identity_unverified"
+        return {
+            "code": code,
+            "error": "无法核验来源浏览器当前登录的账号，请确认已登录个人淘宝号后重试",
+        }
+    uid = ""
+    nick = ""
+    if isinstance(identity, dict):
+        uid = str(identity.get("uid") or "").strip()
+        nick = str(identity.get("nick") or "").strip()
+    elif identity is not None:
+        uid = str(getattr(identity, "uid", "") or "").strip()
+        nick = str(getattr(identity, "nick", "") or "").strip()
+    if not uid:
+        return {
+            "code": "identity_unverified",
+            "error": "无法核验来源浏览器当前登录的账号，请确认已登录个人淘宝号后重试",
+        }
+    if uid in merchant_uids or (nick and nick in merchant_names):
+        return {
+            "code": "buyer_identity_conflict",
+            "error": "来源浏览器当前登录的是商家店铺账号，请使用独立个人买家号",
+        }
+    return None
+
+
 @session_operation
 def save_browser_config(db_path: Path, payload: dict[str, Any], *, role: str = "shop") -> dict[str, Any]:
     role = _normalize_role(role)
@@ -2980,6 +3060,17 @@ class ManagedBrowserManager:
             cfg = self._config(db_path)
             effective_idle = True if idle_release is None else bool(idle_release)
 
+            def _release_sync_browser() -> str:
+                """Release the just-started local browser after a bridge sync."""
+                stop_res = self.stop(db_path, reason="sync_cleanup", save_vault=False)
+                if isinstance(stop_res, dict) and stop_res.get("ok"):
+                    return ""
+                error = (
+                    str(stop_res.get("error") or "")
+                    if isinstance(stop_res, dict) else ""
+                )
+                return error or "同步后释放旧浏览器进程失败，请稍后重试"
+
             if self.role == "shop":
                 slot = "miao_shop_managed"
                 rc, output = _run_bridge_account_cmd(src_inst, ["save", slot], timeout=20)
@@ -3008,7 +3099,17 @@ class ManagedBrowserManager:
                     save_browser_config(db_path, {"bind_instance": local_inst}, role="shop")
                     self.restore_vault_snapshot(db_path, instance_id=local_inst)
                 if effective_idle:
-                    self.stop(db_path, reason="idle")
+                    stop_error = _release_sync_browser()
+                    if stop_error:
+                        self._last_error = stop_error
+                        return {
+                            "ok": False,
+                            "error": stop_error,
+                            "synced_from": src_inst,
+                            "vault_account": slot,
+                            "instance_id": local_inst or "",
+                            "status": self.get_status(db_path),
+                        }
                 return {
                     "ok": True,
                     "synced_from": src_inst,
@@ -3019,6 +3120,15 @@ class ManagedBrowserManager:
                 }
 
             # role == "buyer": 通过临时槽位将外部网页浏览器的买家持久 Cookie 一次性落盘到隔离的 browser_profile_buyer
+            # 导出 Cookie 前必须先核验来源浏览器登录账号不是已知商家账号，避免把店铺 Cookie 写进买家 Profile。
+            identity_error = _buyer_sync_source_identity_error(db_path, src_inst)
+            if identity_error:
+                return {
+                    "ok": False,
+                    "code": identity_error["code"],
+                    "error": identity_error["error"],
+                    "status": self.get_status(db_path),
+                }
             tmp_slot = "miao_buyer_sync_tmp"
             rc, output = _run_bridge_account_cmd(src_inst, ["save", tmp_slot], timeout=20)
             if rc != 0:
@@ -3037,11 +3147,14 @@ class ManagedBrowserManager:
                 }
             local_inst = self._wait_for_instance_id(db_path, timeout=8.0)
             if not local_inst:
+                error = "内置无头买家浏览器未识别到取数桥实例编号"
                 if effective_idle:
-                    self.stop(db_path, reason="idle")
+                    stop_error = _release_sync_browser()
+                    if stop_error:
+                        error = f"{error}；{stop_error}"
                 return {
                     "ok": False,
-                    "error": "内置无头买家浏览器未识别到取数桥实例编号",
+                    "error": error,
                     "status": self.get_status(db_path),
                 }
             rc_use, out_use = _run_bridge_account_cmd(local_inst, ["use", tmp_slot], timeout=20)
@@ -3051,11 +3164,14 @@ class ManagedBrowserManager:
             except Exception:
                 pass
             if rc_use != 0:
+                error = str(out_use or "").strip() or f"导入买家登录态到内置浏览器失败（rc={rc_use}）"
                 if effective_idle:
-                    self.stop(db_path, reason="idle")
+                    stop_error = _release_sync_browser()
+                    if stop_error:
+                        error = f"{error}；{stop_error}"
                 return {
                     "ok": False,
-                    "error": str(out_use or "").strip() or f"导入买家登录态到内置浏览器失败（rc={rc_use}）",
+                    "error": error,
                     "status": self.get_status(db_path),
                 }
             time.sleep(1.0)
@@ -3065,7 +3181,16 @@ class ManagedBrowserManager:
                 role="buyer",
             )
             if effective_idle:
-                self.stop(db_path, reason="idle")
+                stop_error = _release_sync_browser()
+                if stop_error:
+                    self._last_error = stop_error
+                    return {
+                        "ok": False,
+                        "error": stop_error,
+                        "synced_from": src_inst,
+                        "instance_id": local_inst,
+                        "status": self.get_status(db_path),
+                    }
             return {
                 "ok": True,
                 "synced_from": src_inst,
@@ -3306,7 +3431,13 @@ class ManagedBrowserManager:
         return not any(_is_pid_alive(pid) for pid in pids)
 
     @session_operation(method=True)
-    def stop(self, db_path: Path = DEFAULT_DB, *, reason: str = "manual") -> dict[str, Any]:
+    def stop(
+        self,
+        db_path: Path = DEFAULT_DB,
+        *,
+        reason: str = "manual",
+        save_vault: bool = True,
+    ) -> dict[str, Any]:
         with self._lock, self._track_busy("stop"):
             try:
                 profile_dir = self._profile_dir(db_path)
@@ -3323,7 +3454,7 @@ class ManagedBrowserManager:
                 return {"ok": True, "already_stopped": True, "message": "专用浏览器未在运行", "status": self.get_status(db_path)}
 
             # 空闲释放关闭进程前，刷新最新服务端换发的会话 Cookie 快照（失败绝不阻塞退出）。
-            if reason in ("idle", "idle_release"):
+            if save_vault and reason in ("idle", "idle_release"):
                 try:
                     cfg_stop = self._config(db_path)
                     should_save_vault = bool(str(cfg_stop.get("vault_account") or "").strip())
@@ -3498,6 +3629,21 @@ class ManagedBrowserManager:
                     self._last_error = conflict_error
                     return {"managed": True, "ready": False, "error": conflict_error}
             pids = self._active_pids(profile_dir)
+            if (
+                pids
+                and self.role == "buyer"
+                and sys.platform.startswith("linux")
+                and self._current_mode_visible(profile_dir)
+            ):
+                # 用户正在远程 noVNC 窗口扫码/过滑块：绝不关闭可见登录窗，
+                # 直接提示先完成登录/验证，由用户手动点击「我已登录完成」。
+                return {
+                    "managed": True,
+                    "ready": False,
+                    "error": "买家登录窗正在打开，请先完成登录或验证后点击「我已登录完成」",
+                    "woke_up": False,
+                    "pid": int(pids[0]),
+                }
             bid, binary = self._resolve_binary(cfg, db_path=db_path)
             ext_dir = _resolve_extension_unpacked_dir() if bid == "cft" else None
             auto_extension_loaded = bool(bid == "cft" and ext_dir is not None)
@@ -3513,10 +3659,7 @@ class ManagedBrowserManager:
                 pids
                 and self.role == "buyer"
                 and sys.platform.startswith("linux")
-                and (
-                    self._current_mode_visible(profile_dir)
-                    or _running_process_is_headless(pids, profile_dir) is False
-                )
+                and _running_process_is_headless(pids, profile_dir) is False
             )
             if pids and not need_cft_switch and not buyer_needs_headless:
                 if not self._visible and os.name == "nt":
