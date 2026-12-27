@@ -100,11 +100,49 @@ class LinuxBrowserSupportTests(unittest.TestCase):
             cmd_mock.assert_called_once_with("abcd1234", ["save", "miao_shop_managed"], timeout=20)
             start_mock.assert_called_once()
             restore_mock.assert_called_once_with(db, instance_id="cafe9999")
-            stop_mock.assert_called_once_with(db, reason="idle", save_vault=False)
+            stop_mock.assert_called_once_with(db, reason="idle")
             cfg = browser.get_browser_config(db, role="shop")
             self.assertTrue(cfg["enabled"])
             self.assertTrue(cfg["idle_release"])
             self.assertEqual(cfg["vault_account"], "miao_shop_managed")
+            self.assertEqual(cfg["bind_instance"], "cafe9999")
+
+    def test_sync_from_bridge_calls_real_stop_without_type_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "miao.sqlite3"
+            mgr = browser.ManagedBrowserManager(role="shop")
+            with (
+                mock.patch.object(browser, "_discover_online_bridge_instances", return_value=["abcd1234"]),
+                mock.patch.object(browser, "_run_bridge_account_cmd", return_value=(0, "saved")),
+                mock.patch.object(mgr, "start", return_value={"ok": True}),
+                mock.patch.object(mgr, "_wait_for_instance_id", return_value="cafe9999"),
+                mock.patch.object(mgr, "restore_vault_snapshot", return_value={"ok": True}),
+                mock.patch.object(mgr, "_active_pids", return_value=[]),
+                mock.patch.object(mgr, "get_status", return_value={"ok": True, "has_display": False}),
+            ):
+                # 真实调用 stop()：若仍传入已移除的 save_vault 参数会抛 TypeError。
+                res = mgr.sync_from_bridge(db, idle_release=True)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["instance_id"], "cafe9999")
+
+    def test_sync_from_bridge_buyer_calls_real_stop_without_type_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "miao.sqlite3"
+            mgr = browser.ManagedBrowserManager(role="buyer")
+            with (
+                mock.patch.object(browser, "_discover_online_bridge_instances", return_value=["abcd1234"]),
+                mock.patch.object(browser, "_run_bridge_account_cmd", return_value=(0, "ok")),
+                mock.patch.object(mgr, "start", return_value={"ok": True}),
+                mock.patch.object(mgr, "_wait_for_instance_id", return_value="cafe9999"),
+                mock.patch.object(mgr, "_active_pids", return_value=[]),
+                mock.patch.object(mgr, "get_status", return_value={"ok": True, "has_display": False}),
+                mock.patch.object(browser.time, "sleep", return_value=None),
+            ):
+                res = mgr.sync_from_bridge(db, idle_release=True)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["instance_id"], "cafe9999")
+            cfg = browser.get_browser_config(db, role="buyer")
+            self.assertTrue(cfg["enabled"])
             self.assertEqual(cfg["bind_instance"], "cafe9999")
 
     def test_headless_linux_with_virtual_display_starts_novnc_and_passes_display(self):

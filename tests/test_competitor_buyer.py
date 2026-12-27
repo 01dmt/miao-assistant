@@ -752,7 +752,11 @@ class BuyerApiTests(BuyerBase):
                                side_effect=AssertionError("probe")):
             status, payload = self.request("GET", "/api/auth/competitor-buyer")
         self.assertEqual(status, 200)
-        self.assertEqual(set(payload), {"binding", "coverage"})
+        self.assertEqual(set(payload), {"binding", "coverage", "browser"})
+        self.assertTrue({
+            "supported", "visible", "running", "enabled",
+            "virtual_display_available", "cft",
+        } <= set(payload["browser"]))
         self.assertEqual(set(payload["binding"]), {
             "instance_id", "label", "status", "verified_at", "last_error",
         })

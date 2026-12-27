@@ -196,6 +196,49 @@ def _buyer_browser_status(
     return dict(status) if isinstance(status, Mapping) else {}
 
 
+def _buyer_browser_summary(db_path: Path, status: Mapping | None = None) -> dict:
+    """Lightweight read-only summary of the managed buyer browser for buyer views."""
+    status = status if isinstance(status, Mapping) else {}
+    cfg = _buyer_browser_config(db_path)
+    cfg = cfg if isinstance(cfg, Mapping) else {}
+    enabled = bool(cfg.get("enabled"))
+    status_cfg = status.get("config")
+    if isinstance(status_cfg, Mapping) and "enabled" in status_cfg:
+        enabled = bool(status_cfg.get("enabled"))
+    elif "enabled" in status:
+        enabled = bool(status.get("enabled"))
+    if "supported" in status:
+        supported = status.get("supported")
+    else:
+        try:
+            supported = bool(browser.is_supported("buyer", db_path=db_path))
+        except Exception:
+            supported = False
+    if "virtual_display_available" in status:
+        virtual_available = bool(status.get("virtual_display_available"))
+    else:
+        try:
+            virtual_available = bool(
+                sys.platform.startswith("linux")
+                and not browser._has_linux_display()
+                and browser.virtual_display.is_available()
+            )
+        except Exception:
+            virtual_available = False
+    cft = status.get("cft")
+    return {
+        "role": status.get("role") or "buyer",
+        "supported": supported,
+        "visible": bool(status.get("visible")),
+        "running": bool(status.get("running")),
+        "enabled": enabled,
+        "virtual_display_available": virtual_available,
+        "cft": dict(cft) if isinstance(cft, Mapping) else {},
+        "effective_binding": str(status.get("effective_binding") or ""),
+        "detected_instance_id": str(status.get("detected_instance_id") or ""),
+    }
+
+
 def _normalize_instance_id(value: object) -> str:
     return value.strip().lower() if isinstance(value, str) else ""
 
@@ -1623,11 +1666,17 @@ class CompetitorService:
             "coverage": coverage,
         }
         if skip_disabled_browser:
-            status = _buyer_browser_status(self.db_path, skip_if_disabled=True)
+            status = _buyer_browser_status(
+                self.db_path, nonblocking=True, max_age=2.0, skip_if_disabled=True,
+            )
             if status:
                 payload["buyer_browser"] = status
         else:
-            payload["buyer_browser"] = _buyer_browser_status(self.db_path)
+            status = _buyer_browser_status(
+                self.db_path, nonblocking=True, max_age=2.0,
+            )
+            payload["buyer_browser"] = status
+        payload["browser"] = _buyer_browser_summary(self.db_path, status)
         return payload
 
     def buyer_status(self) -> dict:

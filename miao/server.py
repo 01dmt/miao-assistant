@@ -527,6 +527,80 @@ def _buyer_browser_status(
     return dict(status) if isinstance(status, dict) else {}
 
 
+def _browser_manager_is_running(mgr, db_path: Path) -> bool:
+    """Read whether the managed browser process is running, tolerating test doubles."""
+    checker = getattr(mgr, "is_running", None)
+    if not callable(checker):
+        return True
+    try:
+        return bool(checker(db_path))
+    except Exception:
+        logging.getLogger(__name__).warning("读取专用浏览器运行状态失败", exc_info=True)
+        return True
+
+
+def _buyer_profile_instance_candidates(db_path: Path) -> tuple[str, str]:
+    """Return ``(detected_profile_instance, configured_bind_instance)`` for the buyer Profile."""
+    detected = ""
+    detector = getattr(browser, "detect_profile_instance_id", None)
+    if callable(detector):
+        try:
+            detected = str(detector(_browser_profile_dir(db_path, "buyer")) or "").strip()
+        except Exception:
+            logging.getLogger(__name__).warning("读取买家 Profile 实例编号失败", exc_info=True)
+            detected = ""
+    configured = ""
+    try:
+        cfg = browser.get_browser_config(db_path, role="buyer")
+    except Exception:
+        cfg = {}
+    if isinstance(cfg, dict):
+        configured = str(cfg.get("bind_instance") or "").strip()
+    return detected, configured
+
+
+def _enable_stopped_buyer_browser(db_path: Path, mgr) -> dict[str, Any] | None:
+    """Enable buyer wake mode from an already-closed browser window.
+
+    Returns a hide-like success payload when the buyer Profile exposes a valid
+    non-conflicting instance id, a conflict error payload when it conflicts with
+    the shop role, or ``None`` when no local instance can be identified so the
+    caller can keep the legacy sync_from_bridge / hide error paths.
+    """
+    detected, configured = _buyer_profile_instance_candidates(db_path)
+    candidate = detected or configured
+    if not candidate:
+        return None
+    try:
+        status = mgr.get_status(db_path)
+    except Exception:
+        status = {}
+    status = dict(status) if isinstance(status, dict) else {}
+    if competitors._buyer_instance_conflict(db_path, candidate):
+        return {
+            "ok": False,
+            "error": "买家浏览器实例与店铺专用浏览器实例冲突，已拒绝开启按需唤醒；请为买家浏览器单独加载取数桥插件并重新登录",
+            "status": status,
+        }
+    config_payload: dict[str, Any] = {"enabled": True}
+    # Only rewrite a stale persisted binding; an empty binding already resolves to
+    # the freshly detected Profile instance via get_effective_binding().
+    if detected and configured and detected != configured:
+        config_payload["bind_instance"] = detected
+    _save_browser_config_for_role(db_path, config_payload, "buyer")
+    if not str(status.get("effective_binding") or "").strip():
+        status["effective_binding"] = candidate
+    return {
+        "ok": True,
+        "already_stopped": True,
+        "affected_windows": 0,
+        "closed_tabs": 0,
+        "instance_id": candidate,
+        "message": "买家专用浏览器已关闭，已启用无感后台并按需唤醒",
+        "status": status,
+    }
+
+
 def _verify_buyer_hide_binding(
     db_path: Path, mgr, res: dict[str, Any],
 ) -> dict[str, Any]:
@@ -2662,19 +2736,35 @@ def make_handler(
                                     db_path, mgr, res, competitor_service)
                         elif action == "hide":
                             enable = bool(body.get("enable"))
-                            if (sys.platform.startswith("linux")
+                            sync_binding = bool(body.get("sync_binding"))
+                            mgr_running = _browser_manager_is_running(mgr, db_path)
+                            buyer_handled = False
+                            res = {}
+                            if (role == "buyer" and enable and sync_binding
+                                    and not mgr_running):
+                                stopped_res = _enable_stopped_buyer_browser(db_path, mgr)
+                                if stopped_res is not None:
+                                    buyer_handled = True
+                                    res = stopped_res
+                                    if res.get("ok"):
+                                        res = _sync_buyer_binding_after_hide(
+                                            db_path, mgr, res, competitor_service)
+                            if (not buyer_handled
+                                    and sys.platform.startswith("linux")
                                     and not browser._has_linux_display()
-                                    and not mgr.is_running(db_path)):
+                                    and not mgr_running
+                                    and not (role == "buyer"
+                                             and browser.virtual_display.is_available())):
                                 res = mgr.sync_from_bridge(
                                     db_path,
                                     source_instance=str(body.get("source_instance") or "").strip(),
                                     idle_release=idle_release_value if role == "shop" else True,
                                 )
                                 if (role == "buyer" and enable and res.get("ok")
-                                        and bool(body.get("sync_binding"))):
+                                        and sync_binding):
                                     res = _sync_buyer_binding_after_hide(
                                         db_path, mgr, res, competitor_service)
-                            else:
+                            elif not buyer_handled:
                                 previous_idle_release: bool | None = None
                                 idle_release_saved = False
                                 if role == "shop" and idle_release_value is not None:
@@ -2725,7 +2815,7 @@ def make_handler(
                                         db_path, config_payload, role)
                                     res["status"] = mgr.get_status(db_path)
                                 if (role == "buyer" and enable and res.get("ok")
-                                        and bool(body.get("sync_binding"))):
+                                        and sync_binding):
                                     res = _sync_buyer_binding_after_hide(
                                         db_path, mgr, res, competitor_service)
                         elif action == "stop":

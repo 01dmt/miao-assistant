@@ -2989,7 +2989,7 @@ class ManagedBrowserManager:
                     save_browser_config(db_path, {"bind_instance": local_inst}, role="shop")
                     self.restore_vault_snapshot(db_path, instance_id=local_inst)
                 if effective_idle:
-                    self.stop(db_path, reason="idle", save_vault=False)
+                    self.stop(db_path, reason="idle")
                 return {
                     "ok": True,
                     "synced_from": src_inst,
@@ -3019,7 +3019,7 @@ class ManagedBrowserManager:
             local_inst = self._wait_for_instance_id(db_path, timeout=8.0)
             if not local_inst:
                 if effective_idle:
-                    self.stop(db_path, reason="idle", save_vault=False)
+                    self.stop(db_path, reason="idle")
                 return {
                     "ok": False,
                     "error": "内置无头买家浏览器未识别到取数桥实例编号",
@@ -3033,7 +3033,7 @@ class ManagedBrowserManager:
                 pass
             if rc_use != 0:
                 if effective_idle:
-                    self.stop(db_path, reason="idle", save_vault=False)
+                    self.stop(db_path, reason="idle")
                 return {
                     "ok": False,
                     "error": str(out_use or "").strip() or f"导入买家登录态到内置浏览器失败（rc={rc_use}）",
@@ -3046,7 +3046,7 @@ class ManagedBrowserManager:
                 role="buyer",
             )
             if effective_idle:
-                self.stop(db_path, reason="idle", save_vault=False)
+                self.stop(db_path, reason="idle")
             return {
                 "ok": True,
                 "synced_from": src_inst,
