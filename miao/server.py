@@ -808,13 +808,9 @@ def _sync_buyer_binding_after_hide(
     binding = existing.get("binding") if isinstance(existing, dict) else {}
     existing_instance = ""
     old_label = ""
-    existing_status = ""
-    existing_last_error = ""
     if isinstance(binding, dict):
         existing_instance = str(binding.get("instance_id") or "").strip()
         old_label = str(binding.get("label") or "").strip()
-        existing_status = str(binding.get("status") or "").strip()
-        existing_last_error = str(binding.get("last_error") or "").strip()
 
     if existing_instance and not allow_switch:
         if effective_binding.strip().lower() != existing_instance.strip().lower():
@@ -822,11 +818,14 @@ def _sync_buyer_binding_after_hide(
                 res, "buyer_changed", _BUYER_CHANGED_ERROR,
             )
         fingerprint_state = _buyer_binding_fingerprint_state(db_path)
-        needs_fingerprint_backfill = (
-            fingerprint_state is False
-            or existing_status == "buyer_identity_required"
-            or existing_last_error == "buyer_identity_required"
-        )
+        if fingerprint_state is None:
+            return _buyer_binding_sync_failure(
+                res, "internal_error",
+                "无法读取买家绑定指纹，已拒绝更新买家绑定，请稍后重试",
+            )
+        # 仅当数据库行明确存在同实例绑定且指纹为空时才允许首次补录；
+        # 已有指纹（即使状态文案残留）或读库异常都必须走严格核验。
+        needs_fingerprint_backfill = fingerprint_state is False
         if not needs_fingerprint_backfill:
             try:
                 reverified = competitors.reverify_buyer(
@@ -2922,6 +2921,19 @@ def make_handler(
                         elif action == "start_hidden":
                             res = mgr.start(db_path, visible=False)
                         elif action == "sync_from_bridge":
+                            allow_switch = False
+                            if role == "buyer" and "allow_switch" in body:
+                                raw_allow_switch = body.get("allow_switch")
+                                if not isinstance(raw_allow_switch, bool):
+                                    self._send_json(
+                                        {"ok": False, "error": "allow_switch 必须为布尔值",
+                                         "code": "invalid_request",
+                                         "message": "allow_switch 必须为布尔值"},
+                                        HTTPStatus.BAD_REQUEST,
+                                    )
+                                    return
+                                allow_switch = raw_allow_switch
+                            prev_role_cfg = _browser_config_snapshot(db_path, role)
                             res = mgr.sync_from_bridge(
                                 db_path,
                                 source_instance=str(body.get("source_instance") or "").strip(),
@@ -2929,8 +2941,10 @@ def make_handler(
                             )
                             if (role == "buyer" and res.get("ok")
                                     and bool(body.get("sync_binding", True))):
-                                res = _sync_buyer_binding_after_hide(
-                                    db_path, mgr, res, competitor_service)
+                                res = _apply_buyer_hide_binding_sync(
+                                    db_path, mgr, res, competitor_service,
+                                    prev_cfg=prev_role_cfg, allow_switch=allow_switch,
+                                )
                         elif action == "hide":
                             enable = bool(body.get("enable"))
                             sync_binding = bool(body.get("sync_binding"))

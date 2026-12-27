@@ -1,6 +1,7 @@
 """Tests for Linux desktop and headless container browser support."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import sqlite3
@@ -427,6 +428,112 @@ class LinuxBrowserSupportTests(unittest.TestCase):
             cfg = browser.get_browser_config(db, role="buyer")
             self.assertFalse(cfg.get("enabled"))
             self.assertEqual(cfg.get("bind_instance"), "")
+
+    def test_sync_from_bridge_buyer_identity_probe_fails_closed_on_table_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "miao.sqlite3"
+            browser.save_browser_config(db, {"enabled": False}, role="buyer")
+            mgr = browser.ManagedBrowserManager(role="buyer")
+            real_read_connection = browser.read_connection
+            calls = {"n": 0}
+
+            @contextmanager
+            def flaky_read_connection(path, **kwargs):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    # 第一次是预检读取，必须正常通过。
+                    with real_read_connection(path, **kwargs) as conn:
+                        yield conn
+                    return
+                raise sqlite3.OperationalError("synthetic merchant table failure")
+
+            with (
+                mock.patch.object(
+                    browser, "read_connection", side_effect=flaky_read_connection,
+                ),
+                mock.patch.object(
+                    browser, "_discover_online_bridge_instances",
+                    return_value=["abcd1234"],
+                ),
+                mock.patch.object(browser, "_run_bridge_account_cmd") as cmd_mock,
+                mock.patch.object(mgr, "start") as start_mock,
+                mock.patch.object(mgr, "get_status", return_value={"ok": True}),
+            ):
+                res = mgr.sync_from_bridge(db, idle_release=True)
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["code"], "internal_error")
+            self.assertEqual(
+                res["error"], "无法读取商家账号信息以完成隔离核验，已拒绝导入"
+            )
+            self.assertGreaterEqual(calls["n"], 2)
+            cmd_mock.assert_not_called()
+            start_mock.assert_not_called()
+
+    def test_collect_merchant_instances_strict_raises_on_table_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "miao.sqlite3"
+            browser.save_browser_config(db, {"enabled": False}, role="buyer")
+            with mock.patch.object(
+                browser, "read_connection",
+                side_effect=sqlite3.OperationalError("synthetic db failure"),
+            ):
+                self.assertEqual(browser.collect_merchant_instances(db), set())
+                with self.assertRaises(sqlite3.OperationalError):
+                    browser.collect_merchant_instances(db, strict=True)
+
+    def test_sync_from_bridge_buyer_post_import_conflict_purges_written_cookies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "miao.sqlite3"
+            mgr = browser.ManagedBrowserManager(role="buyer")
+            profile_dir = browser.get_profile_dir(db, role="buyer")
+            cookie_files = [
+                profile_dir / "Default" / "Cookies",
+                profile_dir / "Default" / "Cookies-journal",
+                profile_dir / "Default" / "Cookies-wal",
+                profile_dir / "Default" / "Cookies-shm",
+                profile_dir / "Default" / "Network" / "Cookies",
+                profile_dir / "Default" / "Network" / "Cookies-journal",
+                profile_dir / "Default" / "Network" / "Cookies-wal",
+                profile_dir / "Default" / "Network" / "Cookies-shm",
+            ]
+            for path in cookie_files:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"rejected merchant cookie")
+            keep_file = profile_dir / "Default" / "Preferences"
+            keep_file.write_text("{}", encoding="utf-8")
+
+            def fake_identity(_db, inst):
+                if inst == "abcd1234":
+                    return None
+                return {
+                    "code": "buyer_identity_conflict",
+                    "error": "导入后发现商家账号",
+                }
+
+            with (
+                mock.patch.object(
+                    browser, "_discover_online_bridge_instances",
+                    return_value=["abcd1234"],
+                ),
+                mock.patch.object(
+                    browser, "_buyer_sync_source_identity_error",
+                    side_effect=fake_identity,
+                ),
+                mock.patch.object(browser, "_run_bridge_account_cmd", return_value=(0, "ok")),
+                mock.patch.object(mgr, "start", return_value={"ok": True}),
+                mock.patch.object(mgr, "_wait_for_instance_id", return_value="cafe9999"),
+                mock.patch.object(mgr, "stop", return_value={"ok": True}) as stop_mock,
+                mock.patch.object(mgr, "get_status", return_value={"ok": True}),
+                mock.patch.object(browser.time, "sleep", return_value=None),
+            ):
+                res = mgr.sync_from_bridge(db, idle_release=False)
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["code"], "buyer_identity_conflict")
+            stop_mock.assert_called_once_with(db, reason="sync_cleanup", save_vault=False)
+            for path in cookie_files:
+                self.assertFalse(path.exists(), f"cookie file not purged: {path}")
+            self.assertTrue(keep_file.is_file())
+            self.assertNotIn("cleanup_error", res)
 
     def test_sync_from_bridge_buyer_stop_failure_rolls_back_config(self):
         with tempfile.TemporaryDirectory() as tmp:

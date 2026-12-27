@@ -1298,9 +1298,13 @@ class CompetitorService:
         return uid, fingerprint
 
     def _known_merchant_identities(
-        self, conn: sqlite3.Connection | None = None,
+        self, conn: sqlite3.Connection | None = None, *, strict: bool = False,
     ) -> tuple[set[str], set[str]]:
-        """Return merchant-bound browser instances and seller UIDs from local state."""
+        """Return merchant-bound browser instances and seller UIDs from local state.
+
+        When ``strict`` is true, local state read failures are re-raised instead
+        of being treated as "no merchant bindings", so callers can fail closed.
+        """
         instances: set[str] = set()
         uids: set[str] = set()
 
@@ -1342,7 +1346,8 @@ class CompetitorService:
                     add_instance(instance_id)
                     add_uid(uid)
             except sqlite3.Error:
-                pass
+                if strict:
+                    raise
             current_source_key = f"account_sources:{auth.current_platform()}"
             for key, raw in db.execute("SELECT key, value_json FROM miao_settings"):
                 if not isinstance(key, str):
@@ -1351,6 +1356,8 @@ class CompetitorService:
                     try:
                         data = json.loads(raw) if isinstance(raw, str) else {}
                     except (ValueError, TypeError):
+                        if strict:
+                            raise
                         continue
                     shops = data.get("shops") if isinstance(data, dict) else None
                     if not isinstance(shops, dict):
@@ -1371,6 +1378,8 @@ class CompetitorService:
                 try:
                     data = json.loads(raw) if isinstance(raw, str) else {}
                 except (ValueError, TypeError):
+                    if strict:
+                        raise
                     continue
                 walk(data)
                 if base == "auth_account_checks" and isinstance(data, dict):
@@ -1381,20 +1390,29 @@ class CompetitorService:
             try:
                 collect(conn)
             except sqlite3.Error:
-                pass
+                if strict:
+                    raise
+            return instances, uids
+        if strict and not Path(self.db_path).is_file():
+            # 尚未初始化数据库时不存在任何本地商家身份记录。
             return instances, uids
         try:
             with read_connection(self.db_path) as own:
                 own.execute("BEGIN")
                 collect(own)
         except (OSError, sqlite3.Error):
-            pass
+            if strict:
+                raise
         return instances, uids
 
     def _known_merchant_names(
-        self, conn: sqlite3.Connection | None = None,
+        self, conn: sqlite3.Connection | None = None, *, strict: bool = False,
     ) -> set[str]:
-        """Return local seller nick/shop labels that identify a merchant account."""
+        """Return local seller nick/shop labels that identify a merchant account.
+
+        When ``strict`` is true, local state read failures are re-raised instead
+        of being treated as "no merchant labels", so callers can fail closed.
+        """
         names: set[str] = set()
 
         def add_name(value: object) -> None:
@@ -1421,7 +1439,8 @@ class CompetitorService:
                 for (shop,) in db.execute("SELECT shop FROM review_shop_bindings"):
                     add_name(shop)
             except sqlite3.Error:
-                pass
+                if strict:
+                    raise
             current_source_key = f"account_sources:{auth.current_platform()}"
             for key, raw in db.execute("SELECT key, value_json FROM miao_settings"):
                 if not isinstance(key, str):
@@ -1430,6 +1449,8 @@ class CompetitorService:
                     try:
                         data = json.loads(raw) if isinstance(raw, str) else {}
                     except (ValueError, TypeError):
+                        if strict:
+                            raise
                         continue
                     shops = data.get("shops") if isinstance(data, dict) else None
                     if not isinstance(shops, dict):
@@ -1447,6 +1468,8 @@ class CompetitorService:
                 try:
                     data = json.loads(raw) if isinstance(raw, str) else {}
                 except (ValueError, TypeError):
+                    if strict:
+                        raise
                     continue
                 walk(data)
 
@@ -1454,14 +1477,19 @@ class CompetitorService:
             try:
                 collect(conn)
             except sqlite3.Error:
-                pass
+                if strict:
+                    raise
+            return names
+        if strict and not Path(self.db_path).is_file():
+            # 尚未初始化数据库时不存在任何本地商家身份记录。
             return names
         try:
             with read_connection(self.db_path) as own:
                 own.execute("BEGIN")
                 collect(own)
         except (OSError, sqlite3.Error):
-            pass
+            if strict:
+                raise
         return names
 
     def _runtime_identity_conflict(

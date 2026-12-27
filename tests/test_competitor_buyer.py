@@ -7,6 +7,7 @@ from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 import json
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -961,6 +962,28 @@ class BuyerApiTests(BuyerBase):
         self.assertEqual(status, 200)
         self.assertEqual(view["binding"]["instance_id"], "buyer-1")
         self.assertEqual(view["binding"]["label"], "买家甲")
+
+
+class MerchantIdentityStrictReadTests(BuyerBase):
+    def test_strict_known_merchant_reads_raise_on_sqlite_error(self):
+        with mock.patch(
+            "miao.competitors.read_connection",
+            side_effect=sqlite3.OperationalError("synthetic db failure"),
+        ):
+            self.assertEqual(self.service._known_merchant_identities(), (set(), set()))
+            with self.assertRaises(sqlite3.OperationalError):
+                self.service._known_merchant_identities(strict=True)
+            self.assertEqual(self.service._known_merchant_names(), set())
+            with self.assertRaises(sqlite3.OperationalError):
+                self.service._known_merchant_names(strict=True)
+
+    def test_strict_known_merchant_reads_allow_missing_database(self):
+        missing = Path(self.tmp.name) / "missing.sqlite"
+        service = competitors.CompetitorService(
+            missing, source=self.source, clock=self.clock, scheduler_enabled=False,
+        )
+        self.assertEqual(service._known_merchant_identities(strict=True), (set(), set()))
+        self.assertEqual(service._known_merchant_names(strict=True), set())
 
 
 if __name__ == "__main__":

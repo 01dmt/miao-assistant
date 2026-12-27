@@ -531,6 +531,60 @@ class UnifiedBrowserApiTests(unittest.TestCase):
         self.assertTrue(fingerprint)
         self.assertIn("buyer-legacy", self.source.probe_calls)
 
+    def test_buyer_hide_does_not_backfill_when_fingerprint_state_unreadable(self) -> None:
+        self.seed_buyer("buyer-1", label="旧备注")
+        self.buyer_mgr.effective_binding = "buyer-1"
+        self.source.probe_calls.clear()
+        with (
+            mock.patch.object(server, "_buyer_binding_fingerprint_state", return_value=None),
+            mock.patch.object(competitors, "save_buyer") as save_buyer,
+        ):
+            status, payload = self.post(
+                "/api/browser/action",
+                {"role": "buyer", "action": "hide", "enable": True, "sync_binding": True},
+            )
+
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload["ok"])
+        self.assertFalse(payload["binding_synced"])
+        self.assertEqual(payload["binding_error_code"], "internal_error")
+        save_buyer.assert_not_called()
+        self.assertEqual(self.config_state["buyer"]["enabled"], False)
+        self.assertEqual(self.source.probe_calls, [])
+
+    def test_buyer_hide_reverifies_when_fingerprint_present_despite_stale_status(self) -> None:
+        self.seed_buyer("buyer-1", label="旧备注")
+        self.buyer_mgr.effective_binding = "buyer-1"
+        self.source.probe_calls.clear()
+        stale_view = {
+            "binding": {
+                "instance_id": "buyer-1",
+                "label": "旧备注",
+                "status": "buyer_identity_required",
+                "last_error": "buyer_identity_required",
+            },
+        }
+        with (
+            mock.patch.object(server, "_buyer_binding_fingerprint_state", return_value=True),
+            mock.patch.object(competitors, "get_buyer", return_value=stale_view),
+            mock.patch.object(
+                self.source, "probe_buyer_identity",
+                return_value={"uid": "other-personal-uid", "nick": ""},
+            ) as probe_mock,
+            mock.patch.object(competitors, "save_buyer") as save_buyer,
+        ):
+            status, payload = self.post(
+                "/api/browser/action",
+                {"role": "buyer", "action": "hide", "enable": True, "sync_binding": True},
+            )
+
+        self.assertEqual(status, 200, payload)
+        self.assertFalse(payload["binding_synced"])
+        self.assertEqual(payload["binding_error_code"], "buyer_changed")
+        save_buyer.assert_not_called()
+        probe_mock.assert_called_once_with("buyer-1")
+        self.assertEqual(self.config_state["buyer"]["enabled"], False)
+
     def test_buyer_hide_rejects_non_bool_allow_switch(self) -> None:
         for bad in ("true", 1, None, [], {}):
             with self.subTest(allow_switch=bad):
@@ -664,6 +718,62 @@ class UnifiedBrowserApiTests(unittest.TestCase):
                 "SELECT next_run_at FROM competitor_states WHERE item_id=?", (ITEM,)
             ).fetchone()
             self.assertIsNotNone(state["next_run_at"])
+
+    def test_buyer_sync_from_bridge_action_rolls_back_on_verification_failure(self) -> None:
+        self.seed_buyer("buyer-1", label="原个人号")
+        self.config_state["buyer"] = {"enabled": False, "bind_instance": "buyer-old"}
+
+        def fake_sync(db_path, **kwargs):
+            self.config_state["buyer"] = {"enabled": True, "bind_instance": "buyer-1"}
+            return {"ok": True, "instance_id": "buyer-1", "status": {"role": "buyer"}}
+
+        def dynamic_status(db_path, *, include_memory=False):
+            self.buyer_mgr.status_calls.append(Path(db_path))
+            cfg = dict(self.config_state.get("buyer") or {})
+            return {
+                "role": "buyer",
+                "config": {
+                    "enabled": bool(cfg.get("enabled", False)),
+                    "bind_instance": str(cfg.get("bind_instance") or ""),
+                },
+                "effective_binding": self.buyer_mgr.effective_binding,
+            }
+
+        with (
+            mock.patch.object(self.buyer_mgr, "sync_from_bridge", side_effect=fake_sync),
+            mock.patch.object(self.buyer_mgr, "get_status", side_effect=dynamic_status),
+            mock.patch.object(
+                self.source, "probe_buyer_identity",
+                return_value={"uid": "other-personal-uid", "nick": ""},
+            ),
+        ):
+            status, payload = self.post(
+                "/api/browser/action",
+                {"role": "buyer", "action": "sync_from_bridge", "sync_binding": True},
+            )
+
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload["ok"])
+        self.assertFalse(payload["binding_synced"])
+        self.assertEqual(payload["binding_error_code"], "buyer_changed")
+        self.assertEqual(self.config_state["buyer"], {
+            "enabled": False, "bind_instance": "buyer-old",
+        })
+        self.assertFalse(payload["status"]["config"]["enabled"])
+        self.assertEqual(payload["status"]["config"]["bind_instance"], "buyer-old")
+        self.assertTrue(self.buyer_mgr.status_calls)
+
+    def test_buyer_sync_from_bridge_action_rejects_non_bool_allow_switch(self) -> None:
+        for bad in ("true", 1, None, [], {}):
+            with self.subTest(allow_switch=bad):
+                status, payload = self.post(
+                    "/api/browser/action",
+                    {"role": "buyer", "action": "sync_from_bridge",
+                     "allow_switch": bad},
+                )
+                self.assertEqual(status, 400)
+                self.assertEqual(payload["code"], "invalid_request")
+        self.assertEqual(self.buyer_mgr.sync_calls, [])
 
     # ---- 2. shop CfT install and idle_release ----
 
