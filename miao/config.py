@@ -10,9 +10,19 @@ DATA_DIR = ROOT / "data"
 DEFAULT_DB = Path(os.environ.get("MIAO_DB") or (DATA_DIR / "miao.sqlite3")).expanduser().resolve()
 LOG_DIR = DATA_DIR / "logs"
 
-# 底层只读取数引擎目录（可通过环境变量覆盖）
-ALIMAMA_ROOT = Path(os.environ.get("MIAO_ALIMAMA_ROOT") or (ROOT.parent / "alimama")).expanduser().resolve()
-SYCM_ROOT = Path(os.environ.get("MIAO_SYCM_ROOT") or (ROOT.parent / "sycm-cli")).expanduser().resolve()
+# 底层只读取数引擎目录（优先环境变量，其次仓内 vendor/，最后兼容同级目录）
+def _resolve_engine_root(env_name: str, folder: str) -> Path:
+    raw = os.environ.get(env_name)
+    if raw:
+        return Path(raw).expanduser().resolve()
+    vendored = ROOT / "vendor" / folder
+    if vendored.is_dir():
+        return vendored.resolve()
+    return (ROOT.parent / folder).expanduser().resolve()
+
+
+ALIMAMA_ROOT = _resolve_engine_root("MIAO_ALIMAMA_ROOT", "alimama")
+SYCM_ROOT = _resolve_engine_root("MIAO_SYCM_ROOT", "sycm-cli")
 ALIMAMA_FIELDS_PATH = ALIMAMA_ROOT / "tb" / "platforms" / "alimama" / "fields.json"
 
 DEFAULT_EXTENSION_ID = os.environ.get("MIAO_EXTENSION_ID") or "gifdenhgccikkfbodclkdbohicghfhco"

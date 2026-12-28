@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>店铺全量数据看板</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">店</div>
+        <div>
+          <div class="brand-title" id="shopTitle">店铺数据看板</div>
+          <div class="brand-sub">SQLite 本地实时只读</div>
+        </div>
+      </div>
+
+      <nav class="nav" id="mainNav">
+        <button class="nav-item active" data-tab="overview">
+          <span class="nav-dot"></span>经营总览
+        </button>
+        <button class="nav-item" data-tab="live">
+          <span class="nav-dot"></span>盘中实时
+        </button>
+        <button class="nav-item" data-tab="hourly">
+          <span class="nav-dot"></span>关注商品（小时）
+        </button>
+        <button class="nav-item" data-tab="watched_ads">
+          <span class="nav-dot"></span>关注商品（投流）
+        </button>
+        <button class="nav-item" data-tab="products">
+          <span class="nav-dot"></span>商品全览
+        </button>
+        <button class="nav-item" data-tab="campaigns">
+          <span class="nav-dot"></span>广告投放
+        </button>
+        <button class="nav-item" data-tab="explorer">
+          <span class="nav-dot"></span>全量数据浏览器
+        </button>
+        <button class="nav-item" data-tab="health">
+          <span class="nav-dot"></span>数据质量与采集
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="meta-line"><span>最新入库</span><strong id="latestTs">—</strong></div>
+        <div class="meta-line"><span>历史范围</span><strong id="historyRange">—</strong></div>
+        <button class="btn btn-ghost full" id="themeToggle">切换深色 / 浅色</button>
+      </div>
+    </aside>
+
+    <div class="main-area">
+      <header class="topbar">
+        <div class="topbar-left">
+          <h1 id="pageTitle">经营总览</h1>
+          <span class="badge" id="shopBadge">加载中...</span>
+        </div>
+        <div class="topbar-controls">
+          <div class="preset-group" id="datePresets">
+            <button class="pill" data-days="7">近 7 天</button>
+            <button class="pill" data-days="14">近 14 天</button>
+            <button class="pill active" data-days="all">全部历史</button>
+          </div>
+          <label class="date-input">
+            <span>起</span>
+            <input type="date" id="startDate" />
+          </label>
+          <label class="date-input">
+            <span>止</span>
+            <input type="date" id="endDate" />
+          </label>
+          <button class="btn btn-primary" id="refreshBtn">重新读取数据库</button>
+        </div>
+      </header>
+
+      <main class="content" id="viewRoot">
+        <div class="empty-state">正在读取本地 SQLite 数据...</div>
+      </main>
+    </div>
+  </div>
+
+  <!-- Product Detail Drawer -->
+  <div class="drawer-backdrop hidden" id="drawerBackdrop"></div>
+  <aside class="drawer hidden" id="detailDrawer">
+    <div class="drawer-header">
+      <div>
+        <div class="drawer-title" id="drawerTitle">商品详情</div>
+        <div class="drawer-sub" id="drawerSub"></div>
+      </div>
+      <button class="btn btn-ghost" id="drawerClose">关闭</button>
+    </div>
+    <div class="drawer-body" id="drawerBody"></div>
+  </aside>
+
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -5,9 +5,15 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PARENT="${MIAO_PARENT_DIR:-$(cd "$ROOT/.." && pwd)}"
-if [[ ! -d "$PARENT/alimama" || ! -d "$PARENT/sycm-cli" ]]; then
-  if [[ -d "/Users/liman/Developer/alimama" && -d "/Users/liman/Developer/sycm-cli" ]]; then
-    PARENT="/Users/liman/Developer"
+ALIMAMA_SRC="${MIAO_ALIMAMA_ROOT:-$ROOT/vendor/alimama}"
+SYCM_SRC="${MIAO_SYCM_ROOT:-$ROOT/vendor/sycm-cli}"
+if [[ ! -d "$ALIMAMA_SRC" || ! -d "$SYCM_SRC" ]]; then
+  if [[ -d "$PARENT/alimama" && -d "$PARENT/sycm-cli" ]]; then
+    ALIMAMA_SRC="$PARENT/alimama"
+    SYCM_SRC="$PARENT/sycm-cli"
+  elif [[ -d "/Users/liman/Developer/alimama" && -d "/Users/liman/Developer/sycm-cli" ]]; then
+    ALIMAMA_SRC="/Users/liman/Developer/alimama"
+    SYCM_SRC="/Users/liman/Developer/sycm-cli"
   fi
 fi
 OUT_DIR="${1:-$PARENT}"
@@ -78,12 +84,12 @@ done
 # Remove dist-info clutter? Keep dist-info so importlib.metadata works!
 
 echo "3/5 复制纯净代码（不含任何个人 data/ 数据与日志）..."
-rsync -a --exclude='.git' --exclude='data' --exclude='.cache' --exclude='__pycache__' --exclude='*.pyc' --exclude='.DS_Store' \
+rsync -a --exclude='.git' --exclude='data' --exclude='.cache' --exclude='vendor' --exclude='__pycache__' --exclude='*.pyc' --exclude='.DS_Store' \
   "$ROOT/" "$PKG/miao-assistant/"
 rsync -a --exclude='.git' --exclude='data' --exclude='.runtime' --exclude='.python-packages' --exclude='reports' --exclude='__pycache__' --exclude='*.pyc' --exclude='.DS_Store' \
-  "$PARENT/alimama/" "$PKG/alimama/"
+  "$ALIMAMA_SRC/" "$PKG/alimama/"
 rsync -a --exclude='.git' --exclude='data' --exclude='.runtime' --exclude='.python-packages' --exclude='reports' --exclude='__pycache__' --exclude='*.pyc' --exclude='.DS_Store' \
-  "$PARENT/sycm-cli/" "$PKG/sycm-cli/"
+  "$SYCM_SRC/" "$PKG/sycm-cli/"
 
 # Patch alimama/sycm-cli tb.cmd so they also prefer bundled runtime\python\python.exe first
 python3 - "$PKG/alimama/scripts/tb.cmd" "$PKG/sycm-cli/scripts/tb.cmd" <<'PY'
