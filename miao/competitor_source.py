@@ -49,15 +49,17 @@ COMPETITOR_PAGE_HTML_MIN_VERSION = (0, 10, 5)
 COMPETITOR_DESCRIPTION_MIN_VERSION = (0, 10, 9)
 COMPETITOR_MI_ID_MIN_VERSION = (0, 10, 10)
 COMPETITOR_MI_ID_REFRESH_MIN_VERSION = (0, 10, 11)
+COMPETITOR_SKU_SWEEP_MIN_VERSION = (0, 10, 12)
 DEFAULT_COMPETITOR_MI_ID = "00007bElPdjOOaWLc88ekGF5KhhMNwNqEPo2gJpr0kLtBVo"
 _MI_ID_RE = re.compile(r"^[0-9A-Za-z_-]{16,128}$")
 _MI_ID_CACHE_TTL_SECONDS = 6 * 3600
 _MI_ID_CACHE_LOCK = threading.Lock()
 _MI_ID_CACHE: dict[str, object] = {"value": None, "updated_at": 0.0}
-COMPETITOR_PAGE_MAX_REQUESTS = 16
-COMPETITOR_PAGE_MAX_FOLLOWUPS = 14
-COMPETITOR_PAGE_MAX_SECONDS = 45.0
+COMPETITOR_PAGE_MAX_REQUESTS = 32
+COMPETITOR_PAGE_MAX_FOLLOWUPS = 30
+COMPETITOR_PAGE_MAX_SECONDS = 120.0
 COMPETITOR_PAGE_REQUEST_SECONDS = 15.0
+COMPETITOR_PAGE_SWEEP_REQUEST_SECONDS = 75.0
 COMPETITOR_PAGE_CLOSE_SECONDS = 1.0
 COMPETITOR_PAGE_MIN_INTERVAL = 0.5
 _ALLOWED_ITEM_HOSTS = frozenset({"item.taobao.com", "detail.tmall.com"})
@@ -68,7 +70,7 @@ _FAILURE_CODES = frozenset({
     "invalid_url", "identity_unverified", "login", "risk", "permission_denied",
     "not_found", "bridge_unavailable", "bridge_upgrade_required", "fetch_failed",
     "parse_failed", "source_conflict", "timeout", "page_unavailable",
-    "invalid_request", "internal_error",
+    "invalid_request", "internal_error", "sku_prices_truncated",
 })
 
 _COMPETITOR_PAGE_SECURITY_CODES = frozenset({
@@ -2011,7 +2013,8 @@ def _validate_item_id(item: dict | None, detail: dict | None, item_id: str) -> N
         raise CompetitorSourceError("parse_failed")
 
 
-_CATEGORY_ID_KEYS = ("categoryId", "catId", "cateId", "leafCatId", "category_id")
+_CATEGORY_ID_KEYS = ("categoryId", "catId", "cateId", "leafCatId", "leafCategory", "category_id")
+_NESTED_LEAF_CATEGORY_KEYS = ("leafCategory", "leafCatId")
 _CATEGORY_ID_RE = re.compile(r"[0-9]{1,20}")
 
 
@@ -2030,6 +2033,33 @@ def _category_id_text(value) -> str | None:
     if int(text) <= 0:
         return None
     return text
+
+
+def _find_nested_leaf_category_id(root, *, max_depth: int = 4) -> str | None:
+    """Search known safe nested SSR containers for explicit leaf-category keys.
+
+    Never searches generic ``categoryId`` keys so service/warranty sub-objects
+    (e.g. ``services.allServices[].categoryId``) are never mistaken for the
+    product's own leaf category.
+    """
+    if not isinstance(root, dict):
+        return None
+    stack: list[tuple[dict, int]] = [(root, 0)]
+    seen: set[int] = {id(root)}
+    while stack:
+        node, depth = stack.pop()
+        for key in _NESTED_LEAF_CATEGORY_KEYS:
+            if key in node:
+                category_id = _category_id_text(node.get(key))
+                if category_id is not None:
+                    return category_id
+        if depth >= max_depth:
+            continue
+        for value in node.values():
+            if isinstance(value, dict) and id(value) not in seen:
+                seen.add(id(value))
+                stack.append((value, depth + 1))
+    return None
 
 
 def _extract_category_id(item, detail) -> str | None:
@@ -2052,7 +2082,59 @@ def _extract_category_id(item, detail) -> str | None:
             category_id = _category_id_text(node.get(key))
             if category_id is not None:
                 return category_id
+    # Tmall SSR places the item leaf category inside componentsVO
+    # (e.g. componentsVO.xsRedPacketParamVO.xsRedPocketParams.leafCategory).
+    for root in (detail, item):
+        if not isinstance(root, dict):
+            continue
+        components_vo = root.get("componentsVO")
+        if isinstance(components_vo, dict):
+            xs_vo = components_vo.get("xsRedPacketParamVO")
+            if isinstance(xs_vo, dict):
+                xs_params = xs_vo.get("xsRedPocketParams")
+                if isinstance(xs_params, dict):
+                    category_id = _category_id_text(xs_params.get("leafCategory"))
+                    if category_id is not None:
+                        return category_id
+            category_id = _find_nested_leaf_category_id(components_vo, max_depth=3)
+            if category_id is not None:
+                return category_id
     return None
+
+
+def _extract_shop_info(item: dict | None, detail: dict | None) -> tuple[str, str]:
+    """Extract seller shop name and verified Alibaba CDN shop icon URL from SSR payload."""
+    sources: list[dict] = []
+    seen: set[int] = set()
+    for root in (detail, item):
+        if not isinstance(root, dict):
+            continue
+        for key in ("seller", "shop"):
+            node = root.get(key)
+            if isinstance(node, dict) and id(node) not in seen:
+                seen.add(id(node))
+                sources.append(node)
+        if id(root) not in seen:
+            seen.add(id(root))
+            sources.append(root)
+    shop_name = ""
+    shop_icon = ""
+    for node in sources:
+        if not shop_name:
+            for key in ("shopName", "shopTitle", "sellerNick", "shop_name", "shop_title"):
+                candidate = _label_text(node.get(key), limit=120)
+                if candidate:
+                    shop_name = candidate
+                    break
+        if not shop_icon:
+            for key in ("shopIcon", "shopLogo", "shop_icon", "shop_logo"):
+                candidate = _media_url(node.get(key), "image")
+                if candidate:
+                    shop_icon = candidate
+                    break
+        if shop_name and shop_icon:
+            break
+    return shop_name, shop_icon
 
 
 def _build_result(item: dict | None, detail: dict | None, item_id: str, *,
@@ -2131,8 +2213,11 @@ def _build_result(item: dict | None, detail: dict | None, item_id: str, *,
     for token in ("sku_image_url", "sku_price", "sku_sale_price"):
         if token in sku_missing:
             missing.append(token)
+    shop_name, shop_icon = _extract_shop_info(item, detail)
     return {
         "title": title or "",
+        "shop_name": shop_name,
+        "shop_icon": shop_icon,
         "main_images_1x1": one,
         "main_images_3x4": three,
         "main_video_url": video,
@@ -2787,13 +2872,23 @@ def _description_url(item: dict | None, item_id: str) -> str | None:
         return None
     params = parse_qs(parts.query, keep_blank_values=True)
     fields = {"id": re.escape(item_id), "descVersion": r"\d{1,4}(?:\.\d{1,4})?",
-              "type": r"\d{1,2}", "f": r"desc/[a-zA-Z0-9_-]{1,128}", "sellerType": r"[A-Z]{1,2}"}
+              "type": r"\d{1,2}",
+              "f": r"(?:desc/[a-zA-Z0-9_-]{1,128}|icoss![a-zA-Z0-9_-]{1,64}![a-zA-Z0-9_-]{1,64})",
+              "sellerType": r"[A-Z]{1,2}"}
     if set(params) != fields.keys() or any(
         len(params[key]) != 1 or not re.fullmatch(pattern, params[key][0], flags=re.ASCII)
         for key, pattern in fields.items()
     ):
         return None
     return url
+
+
+def _desc_url_v6_fallback(desc_url: str) -> str | None:
+    """Return a ``descVersion=6.0`` variant of a verified Taobao desc URL, or ``None``."""
+    if not isinstance(desc_url, str) or "descVersion=" not in desc_url:
+        return None
+    updated = re.sub(r"([?&])descVersion=[^&]+", r"\g<1>descVersion=6.0", desc_url, count=1)
+    return updated if updated != desc_url else None
 
 
 def _description_image_url(raw) -> str | None:
@@ -2892,6 +2987,12 @@ def _bridge_supports_mi_id_refresh(bridge) -> bool:
     """True only when this bridge handshake explicitly reported >= 0.10.11."""
     parts = _bridge_version_parts(bridge)
     return parts is not None and parts >= COMPETITOR_MI_ID_REFRESH_MIN_VERSION
+
+
+def _bridge_supports_competitor_sku_sweep(bridge) -> bool:
+    """True only when this bridge handshake explicitly reported >= 0.10.12."""
+    parts = _bridge_version_parts(bridge)
+    return parts is not None and parts >= COMPETITOR_SKU_SWEEP_MIN_VERSION
 
 
 def extract_mi_id(raw_url: str) -> str | None:
@@ -3422,6 +3523,10 @@ def _merge_html_probe_prices(result: dict, html_result: dict) -> None:
         category_id = _category_id_text(html_result.get("category_id"))
         if category_id is not None:
             result["category_id"] = category_id
+    if not result.get("shop_name") and isinstance(html_result.get("shop_name"), str) and html_result["shop_name"]:
+        result["shop_name"] = html_result["shop_name"]
+    if not result.get("shop_icon") and isinstance(html_result.get("shop_icon"), str) and html_result["shop_icon"]:
+        result["shop_icon"] = html_result["shop_icon"]
     if not html_skus:
         return
     changed = False
@@ -4067,6 +4172,7 @@ def _enrich_competitor_page(
     state = {"jobs": 0}
     page_session_supported = _bridge_supports_competitor_page_session(bridge)
     html_supported = _bridge_supports_competitor_page_html(bridge)
+    sweep_supported = _bridge_supports_competitor_sku_sweep(bridge)
     session_id: str | None = None
     page_attempted = False
     html_attempted = False
@@ -4094,8 +4200,9 @@ def _enrich_competitor_page(
         session = get_session_id()
         state["jobs"] += 1
         remaining = max(0.0, deadline - time.monotonic())
-        timeout = min(
-            remaining, max(0.0, float(COMPETITOR_PAGE_REQUEST_SECONDS)))
+        req_limit = (COMPETITOR_PAGE_SWEEP_REQUEST_SECONDS
+                     if page.get("sweepSkus") else COMPETITOR_PAGE_REQUEST_SECONDS)
+        timeout = min(remaining, max(0.0, float(req_limit)))
         page_attempted = True
         try:
             reply = _submit_bridge_job(
@@ -4190,7 +4297,16 @@ def _enrich_competitor_page(
             # and every required media field (the detail-page square is
             # sufficient): no background probe or rendered tab is needed.
             return result
-        if (html_supported and skus
+        # On >= 0.10.12, when a multi-SKU item already has 0/N priced SKUs in
+        # SSR, a single sku_html probe can only yield 1/N anyway — skip that
+        # redundant request and go straight to the single-tab in-page sweep.
+        skip_redundant_html_probe = (
+            sweep_supported
+            and len(skus) > 1
+            and all(sku.get("price") is None and sku.get("sale_price") is None
+                    for sku in skus)
+        )
+        if (html_supported and skus and not skip_redundant_html_probe
                 and any(sku.get("price") is None
                         or sku.get("sale_price") is None for sku in skus)):
             first_sku = (preferred_sku_id
@@ -4217,15 +4333,21 @@ def _enrich_competitor_page(
                     return result
                 if rendered and html_attempted and not can_start_next():
                     return result
-        # The ordinary path ends here even if optional media or prices are
-        # absent. Never turn a partial response into a sequence of navigations.
-        if not rendered:
+        # The ordinary path ends here on older bridges (< 0.10.12). On >= 0.10.12,
+        # if any SKU still lacks both price and sale_price, run ONE in-page click
+        # sweep (single tab load, no per-SKU full-page reloads) to fill all SKUs.
+        need_sweep = (
+            sweep_supported
+            and skus
+            and any(sku.get("price") is None and sku.get("sale_price") is None
+                    for sku in skus)
+        )
+        if not rendered and not need_sweep:
             return result
         if skus:
             # The first call uses one known real SKU link to read the page's
-            # structured all_prices.  A top-level value is considered only as
-            # an exact, same-item/same-host SKU-scoped candidate for the
-            # requested SKU; display/aggregate values are never attributed.
+            # structured all_prices (and, on >= 0.10.12, sweeps remaining SKUs
+            # in-page by clicking SKU buttons without reloading the page).
             first_sku = (preferred_sku_id
                          if preferred_sku_id in known_ids else _first_page_sku(skus))
             attempted_skus = {first_sku}
@@ -4236,6 +4358,8 @@ def _enrich_competitor_page(
             }
             if mi_id:
                 first_item_page["miId"] = mi_id
+            if sweep_supported and len(skus) > 1:
+                first_item_page["sweepSkus"] = True
             first_page, soft = submit_page(first_item_page)
             if soft is None and _valid_item_page(
                     first_page, item_id, host, first_sku):
@@ -4255,7 +4379,13 @@ def _enrich_competitor_page(
                             _apply_exact_price_candidate(first_target, candidate)
                 shop_target = _update_shop_target_from_item_page(
                     shop_target, first_page, item_id)
+                in_page_desc = first_page.get("desc_images")
+                if isinstance(in_page_desc, list) and in_page_desc:
+                    result["_description_urls"] = in_page_desc
                 _refresh_missing(result)
+
+                if not rendered:
+                    return result
 
                 followups = 0
                 for sku in skus:
@@ -4263,6 +4393,13 @@ def _enrich_competitor_page(
                         continue
                     if (sku.get("price") is not None
                             and sku.get("sale_price") is not None):
+                        continue
+                    if (sweep_supported
+                            and (sku.get("price") is not None
+                                 or sku.get("sale_price") is not None)):
+                        # In-page click sweep already read this SKU's rendered
+                        # price; if it has no separate promo price, don't reload
+                        # the whole page for it.
                         continue
                     if followups >= int(COMPETITOR_PAGE_MAX_FOLLOWUPS):
                         break
@@ -4307,15 +4444,25 @@ def _enrich_competitor_page(
                         _apply_exact_price_candidate(sku, candidate)
                     _refresh_missing(result)
             _refresh_missing(result)
+        if not rendered:
+            return result
         try_shop()
         _refresh_missing(result)
         return result
 
     try:
         enrich_product()
-        if rendered and desc_url and expect_uid:
+        if ((rendered or sweep_supported)
+                and not result.get("_description_urls")
+                and desc_url and expect_uid):
+            v6_url = _desc_url_v6_fallback(desc_url)
+            prefer_v6 = bool(v6_url and "f=icoss!" in desc_url)
+            primary_url = v6_url if prefer_v6 else desc_url
             deadline = time.monotonic() + COMPETITOR_PAGE_REQUEST_SECONDS
-            page, soft = submit_page({"kind": "desc", "itemId": item_id, "descUrl": desc_url})
+            page, soft = submit_page({"kind": "desc", "itemId": item_id, "descUrl": primary_url})
+            if (soft == "parse_failed" and not prefer_v6 and v6_url):
+                deadline = time.monotonic() + COMPETITOR_PAGE_REQUEST_SECONDS
+                page, soft = submit_page({"kind": "desc", "itemId": item_id, "descUrl": v6_url})
             if (soft is None and page.get("kind") == "desc" and page.get("item_id") == item_id
                     and isinstance(page.get("images"), list)):
                 result["_description_urls"] = page["images"]
@@ -4324,9 +4471,22 @@ def _enrich_competitor_page(
         close_page_session()
 
 
+def _sku_prices_truncated(result: dict) -> bool:
+    """True when a multi-SKU product (>=3 SKUs) suddenly yields <=1 priced SKU."""
+    skus = _result_skus(result)
+    if len(skus) < 3:
+        return False
+    priced = sum(
+        1 for sku in skus
+        if sku.get("price") is not None or sku.get("sale_price") is not None
+    )
+    return priced <= 1
+
+
 def fetch_competitor(canonical_url: str, *, buyer_instance: str,
                      expected_buyer_fingerprint: str, rendered: bool = False,
                      had_five_portraits: bool = False,
+                     had_multi_sku_prices: bool = False,
                      mi_id: str | None = None,
                      known_detail_hashes: dict[str, str] | None = None,
                      known_image_ratios: dict[str, str] | None = None) -> dict:
@@ -4415,6 +4575,8 @@ def fetch_competitor(canonical_url: str, *, buyer_instance: str,
                     preflight_uid,
                     preferred_sku_id=_url_known_sku(canonical_url, known_ids),
                     rendered=rendered, mi_id=effective_mi_id)
+                if had_multi_sku_prices and _sku_prices_truncated(result):
+                    raise CompetitorSourceError("sku_prices_truncated")
                 break
             except CompetitorSourceError as exc:
                 if (attempt == 0 and exc.code == "risk"
@@ -4425,6 +4587,13 @@ def fetch_competitor(canonical_url: str, *, buyer_instance: str,
                         logging.getLogger(__name__).info("竞品入口凭证已自动刷新，重试一次")
                         effective_mi_id = refreshed
                         continue
+                if attempt == 0 and exc.code == "sku_prices_truncated":
+                    if pinned_mi_id is None and _bridge_supports_mi_id_refresh(bridge):
+                        refreshed = _refresh_mi_id_via_bridge(bridge)
+                        if refreshed:
+                            effective_mi_id = refreshed
+                    logging.getLogger(__name__).info("竞品 SKU 价格疑似未下发完整，自动重试一次")
+                    continue
                 raise
     urls = result.pop("_description_urls", None)
     if urls is not None:

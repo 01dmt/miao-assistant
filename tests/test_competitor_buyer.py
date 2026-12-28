@@ -7,6 +7,7 @@ from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 import json
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -14,7 +15,7 @@ import threading
 import unittest
 from unittest import mock
 
-from miao import auth, competitor_source, competitors, schema, server
+from miao import auth, browser, competitor_source, competitors, schema, server
 from miao.collection_lock import CollectionBusy, collection_lock
 from miao.config import CN
 from miao.db import immediate_transaction, read_connection, write_connection
@@ -752,7 +753,11 @@ class BuyerApiTests(BuyerBase):
                                side_effect=AssertionError("probe")):
             status, payload = self.request("GET", "/api/auth/competitor-buyer")
         self.assertEqual(status, 200)
-        self.assertEqual(set(payload), {"binding", "coverage"})
+        self.assertEqual(set(payload), {"binding", "coverage", "browser"})
+        self.assertTrue({
+            "supported", "visible", "running", "enabled",
+            "virtual_display_available", "cft",
+        } <= set(payload["browser"]))
         self.assertEqual(set(payload["binding"]), {
             "instance_id", "label", "status", "verified_at", "last_error",
         })
@@ -766,6 +771,71 @@ class BuyerApiTests(BuyerBase):
         serialized = json.dumps(payload, ensure_ascii=False)
         self.assertNotIn(self.source.uid_for("buyer-1"), serialized)
         self.assertNotIn(self.fingerprint("buyer-1"), serialized)
+
+    def test_http_get_disabled_browser_summary_skips_sync_probes(self):
+        with (
+            mock.patch.object(
+                browser, "get_browser_config", return_value={"enabled": False},
+            ),
+            mock.patch.object(
+                browser, "is_supported",
+                side_effect=AssertionError("must not probe in GET thread"),
+            ),
+            mock.patch.object(
+                browser.virtual_display, "is_available",
+                side_effect=AssertionError("must not probe in GET thread"),
+            ),
+        ):
+            status, payload = self.request("GET", "/api/auth/competitor-buyer")
+        self.assertEqual(status, 200)
+        self.assertNotIn("buyer_browser", payload)
+        summary = payload["browser"]
+        self.assertFalse(summary["enabled"])
+        self.assertTrue(summary["pending"])
+        self.assertIsNone(summary["supported"])
+        self.assertIsNone(summary["virtual_display_available"])
+
+    def test_http_get_pending_browser_keeps_real_enabled_and_marks_pending(self):
+        class PendingManager:
+            def get_status(self, db_path, **kwargs):
+                return {
+                    "role": "buyer",
+                    "pending": True,
+                    "supported": None,
+                    "visible": False,
+                    "running": False,
+                    # Cold placeholder falls back to the default disabled config.
+                    "config": {"enabled": False},
+                    "virtual_display_available": False,
+                    "cft": {},
+                    "effective_binding": "",
+                    "detected_instance_id": "",
+                }
+
+        with (
+            mock.patch.object(
+                browser, "get_browser_config", return_value={"enabled": True},
+            ),
+            mock.patch.object(
+                browser, "get_buyer_manager", return_value=PendingManager(), create=True,
+            ),
+            mock.patch.object(
+                browser, "is_supported",
+                side_effect=AssertionError("must not probe in GET thread"),
+            ),
+            mock.patch.object(
+                browser.virtual_display, "is_available",
+                side_effect=AssertionError("must not probe in GET thread"),
+            ),
+        ):
+            status, payload = self.request("GET", "/api/auth/competitor-buyer")
+        self.assertEqual(status, 200)
+        summary = payload["browser"]
+        self.assertTrue(summary["enabled"])
+        self.assertTrue(summary["pending"])
+        self.assertIsNone(summary["supported"])
+        self.assertIsNone(summary["virtual_display_available"])
+        self.assertTrue(payload["buyer_browser"]["config"]["enabled"])
 
     def test_http_discover_same_origin_and_manual_flow(self):
         origin = f"http://127.0.0.1:{self.port}"
@@ -892,6 +962,28 @@ class BuyerApiTests(BuyerBase):
         self.assertEqual(status, 200)
         self.assertEqual(view["binding"]["instance_id"], "buyer-1")
         self.assertEqual(view["binding"]["label"], "买家甲")
+
+
+class MerchantIdentityStrictReadTests(BuyerBase):
+    def test_strict_known_merchant_reads_raise_on_sqlite_error(self):
+        with mock.patch(
+            "miao.competitors.read_connection",
+            side_effect=sqlite3.OperationalError("synthetic db failure"),
+        ):
+            self.assertEqual(self.service._known_merchant_identities(), (set(), set()))
+            with self.assertRaises(sqlite3.OperationalError):
+                self.service._known_merchant_identities(strict=True)
+            self.assertEqual(self.service._known_merchant_names(), set())
+            with self.assertRaises(sqlite3.OperationalError):
+                self.service._known_merchant_names(strict=True)
+
+    def test_strict_known_merchant_reads_allow_missing_database(self):
+        missing = Path(self.tmp.name) / "missing.sqlite"
+        service = competitors.CompetitorService(
+            missing, source=self.source, clock=self.clock, scheduler_enabled=False,
+        )
+        self.assertEqual(service._known_merchant_identities(strict=True), (set(), set()))
+        self.assertEqual(service._known_merchant_names(strict=True), set())
 
 
 if __name__ == "__main__":

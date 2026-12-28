@@ -2513,58 +2513,13 @@ test("watched reviews account setup redirects to account center (probe/bind with
   await ui.node("reviewsEmptyActionBtn").handlers.click();
   await new Promise((r) => setImmediate(r));
   assert.equal(ui.state.tab, "auth");
-  assert.match(ui.html(), /id="authQianniuBtn"/);
+  // 千牛与店铺四平台共用账号自动绑定，账号页不再展示多余的手动「配置千牛」按钮与弹窗。
+  assert.doesNotMatch(ui.html(), /id="authQianniuBtn"|id="reviewBindDialog"/);
   assert.equal(ui.requests.some((r) => r.endpoint === "/api/reviews/bind/probe"), false);
-  const timersBefore = ui.pendingTimers.length;
-  const probing = ui.node("authQianniuBtn").handlers.click();
-  assert.match(ui.node("reviewBindDialogBody").innerHTML, /正在检测取数桥（最长约 30 秒）/);
-  assert.equal(ui.node("reviewBindConfirmBtn").disabled, true);
-  assert.equal(ui.pendingTimers.length, timersBefore);
-  releaseFirstProbe();
-  await probing;
-  assert.equal(ui.node("reviewBindDialog").open, true);
-  assert.match(ui.node("reviewBindDialogBody").innerHTML, /1\.2\.0/);
-  assert.match(ui.node("reviewBindDialogBody").innerHTML, /其他测试店/);
-  assert.doesNotMatch(ui.node("reviewBindDialogBody").innerHTML, /检测到登录账号/);
-  assert.match(ui.node("reviewBindDialogBody").innerHTML, /与看板店铺不一致/);
-  assert.doesNotMatch(ui.node("reviewBindDialogBody").innerHTML, /shop_mismatch/);
-  assert.equal(ui.node("reviewBindConfirmBtn").disabled, true);
-
-  bridgeBusy = true;
-  await ui.node("reviewBindReprobeBtn").handlers.click();
-  assert.match(ui.node("reviewBindDialogBody").innerHTML, /取数桥正被其他采集任务占用/);
-  assert.doesNotMatch(ui.node("reviewBindDialogBody").innerHTML, /bridge_busy/);
-  bridgeBusy = false;
-
-  // Re-probe after switching Qianniu shop -> matched: true enables confirm button
-  probeMatched = true;
-  await ui.node("reviewBindReprobeBtn").handlers.click();
-  assert.match(ui.node("reviewBindDialogBody").innerHTML, /22…5579/);
-  assert.match(ui.node("reviewBindDialogBody").innerHTML, /检测到登录账号[\s\S]*测试店铺:十月/);
-  assert.match(ui.node("reviewBindDialogBody").innerHTML, /校验通过/);
-  assert.equal(ui.node("reviewBindConfirmBtn").disabled, false);
-
-  bindConflict = true;
-  await ui.node("reviewBindConfirmBtn").handlers.click();
-  assert.match(ui.node("reviewBindDialogBody").innerHTML, /与现有店铺配置冲突/);
-  assert.match(ui.node("reviewBindDialogBody").innerHTML, /测试店铺:新账号/);
-  assert.doesNotMatch(ui.node("reviewBindDialogBody").innerHTML, /binding_conflict|测试店铺:十月/);
-  assert.equal(ui.node("reviewBindConfirmBtn").disabled, true);
-  assert.ok(!ui.requests.some((r) => r.endpoint === "/api/reviews/fetch"));
-
-  // Confirmation stays in the account center and never triggers a refresh.
-  bindConflict = false;
-  await ui.node("reviewBindReprobeBtn").handlers.click();
-  await ui.node("reviewBindConfirmBtn").handlers.click();
-  assert.equal(ui.node("reviewBindDialog").open, false);
-  assert.equal(ui.state.tab, "auth");
-  assert.match(ui.html(), /id="authQianniuBtn"/);
-  assert.ok(ui.requests.some((r) => r.endpoint === "/api/reviews/bind" && r.method === "POST"));
-  assert.ok(!ui.requests.some((r) => r.endpoint === "/api/reviews/fetch"));
-  ui.state.tab = "watched_reviews";
-  assert.ok(ui.toasts.some((t) => t.className.includes("is-success") && t.html.includes("绑定成功")));
 
   // Bound empty card has primary refresh button that calls POST /api/reviews/fetch
+  bound = true;
+  ui.state.tab = "watched_reviews";
   ui.state.reviewsFetching = false;
   ui.state.reviewsSync = { ...ui.state.reviewsSync, running: false, bound: true, binding: { uid_masked: "22…5579" } };
   await ui.renderWatchedReviews();
@@ -2579,7 +2534,7 @@ test("watched reviews account setup redirects to account center (probe/bind with
   assert.equal(ui.requests.filter((r) => r.endpoint === "/api/reviews/fetch").length, fetchCountBefore + 1);
   assert.equal(ui.state.reviewsFetching, false);
   assert.doesNotMatch(ui.html(), /id="reviewBindDialog"/);
-  assert.ok(ui.toasts.some((t) => t.className.includes("is-error") && t.html.includes("尚未绑定千牛取数账号")));
+  assert.ok(ui.toasts.some((t) => t.className.includes("is-error") && t.html.includes("尚未完成千牛账号核验")));
   assert.ok(!ui.toasts.some((t) => t.html.includes("binding_required")));
 });
 
@@ -3270,7 +3225,7 @@ test("watched reviews: 409 binding_required with taobao_available:false points t
   // 409 表示未受理：引导到账号与连接，且不能出现「已开始刷新 / 已采集」类成功提示
   assert.doesNotMatch(ui.html(), /id="reviewBindDialog"/);
   assert.ok(!ui.toasts.some((t) => /已开始刷新|已采集|已刷新|走淘宝官网采集/.test(t.html)));
-  assert.ok(ui.toasts.some((t) => t.html.includes("未绑定千牛")));
+  assert.ok(ui.toasts.some((t) => t.html.includes("尚未完成千牛账号核验")));
   // 409 的 taobao_available:false 覆盖了旧缓存 true，页面不再声称可走官网
   assert.equal(ui.state.reviewsSync.taobao_available, false);
   assert.doesNotMatch(ui.html(), /id="reviewsTaobaoScopeNote"/);
@@ -5471,7 +5426,7 @@ test("sidebar index.html places 买家秀 under 素材管理 nav-group and rende
   assert.match(ui.html(), /id="raModeSeg"[\s\S]*?买家秀素材库/);
 });
 
-test("account center competitor buyer: explicit discovery, save/verify, coverage, manual fallback, clear and capability table stay local-only", async () => {
+test("account center competitor buyer: browser login, hide sync, coverage, label, clear and capability table stay local-only", async () => {
   const coverage = {
     item_id: "1088705488446",
     captured_at: "2026-12-19T08:30:00+08:00",
@@ -5488,6 +5443,20 @@ test("account center competitor buyer: explicit discovery, save/verify, coverage
     coverage: null,
   };
   let buyerState = unconfigured;
+  let browser = {
+    role: "buyer",
+    supported: true,
+    config: { enabled: false, idle_release: true, idle_minutes: 10, bind_instance: "" },
+    extension_installed: true,
+    extension_enabled: true,
+    extension_auto_loaded: false,
+    cft: null,
+    detected_instance_id: "",
+    effective_binding: "",
+    running: false,
+    visible: false,
+    last_error: "",
+  };
   const posts = [];
   const ui = app({
     interactiveDom: true,
@@ -5505,28 +5474,47 @@ test("account center competitor buyer: explicit discovery, save/verify, coverage
       if (endpoint === "/api/auth/competitor-buyer" && method === "GET") {
         return { ok: true, status: 200, json: async () => buyerState };
       }
-      if (endpoint === "/api/auth/competitor-buyer/discover" && method === "POST") {
-        assert.deepEqual(body, {});
-        return { ok: true, status: 200, json: async () => ({ instances: [
-          { instance_id: "2", label: "买家小号 A", logged_in: true },
-          { instance_id: "3", label: "未登录 Chrome", logged_in: false },
-        ] }) };
+      if (endpoint === "/api/browser/status" && method === "GET") {
+        return { ok: true, status: 200, json: async () => browser };
       }
-      if (endpoint === "/api/auth/competitor-buyer" && method === "POST") {
-        posts.push(body);
-        if (body.buyer_instance === "") {
-          buyerState = unconfigured;
-        } else {
+      if (endpoint === "/api/browser/action" && method === "POST") {
+        if (body.action === "login") {
+          browser = { ...browser, running: true, visible: true };
+          return { ok: true, status: 200, json: async () => ({ ok: true, message: "已打开买家登录窗口", status: browser }) };
+        }
+        if (body.action === "hide") {
+          assert.deepEqual(body, { role: "buyer", action: "hide", enable: true, sync_binding: true });
           buyerState = {
             binding: {
-              instance_id: body.buyer_instance,
-              label: body.buyer_label || body.buyer_instance,
+              instance_id: "buyer-inst-2",
+              label: "买家小号 A",
+              profile_key: "a".repeat(32),
+              uid_masked: "42…0506",
               status: "verified",
               verified_at: "2026-12-19T09:00:00+08:00",
               last_error: null,
             },
             coverage,
           };
+          browser = {
+            ...browser,
+            config: { ...browser.config, enabled: true },
+            running: false,
+            visible: false,
+            effective_binding: "buyer-inst-2",
+          };
+          return { ok: true, status: 200, json: async () => ({
+            ok: true, message: "已切回后台", binding_synced: true, buyer: buyerState, status: browser,
+          }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true, status: browser }) };
+      }
+      if (endpoint === "/api/auth/competitor-buyer" && method === "POST") {
+        posts.push(body);
+        if (body.buyer_instance === "") {
+          buyerState = unconfigured;
+        } else {
+          buyerState = { ...buyerState, binding: { ...buyerState.binding, label: body.buyer_label } };
         }
         return { ok: true, status: 200, json: async () => ({ ok: true, ...buyerState }) };
       }
@@ -5541,10 +5529,8 @@ test("account center competitor buyer: explicit discovery, save/verify, coverage
   const initial = ui.html();
   assert.match(initial, /竞品监控 · 淘宝商品页/);
   assert.match(initial, /尚未绑定买家账号/);
-  assert.match(initial, /发现买家账号/);
-  assert.match(initial, /手动填写实例 ID/);
-  assert.match(initial, /账号备注（可选）/);
-  assert.match(initial, /保存并核验/);
+  assert.match(initial, /data-buyer-browser-action="login"[^>]*>打开浏览器登录/);
+  assert.doesNotMatch(initial, /发现买家账号|手动填写实例 ID|data-cb-discover|data-cb-manual|data-cb-instance|保存并核验|无感后台浏览器（隔离 Profile）/);
   assert.match(initial, /各渠道可取数据/);
   assert.match(initial, /实际可取字段取决于账号权限和页面返回/);
   assert.equal(initial.match(/data-capability="/g).length, 5);
@@ -5565,37 +5551,21 @@ test("account center competitor buyer: explicit discovery, save/verify, coverage
       "/api/auth/competitor-buyer", "/api/auth/sources"].includes(request.endpoint)));
   assert.match(initial, /data-capability-live>暂无实测记录</);
 
-  // Discovery is explicit, read-only and never auto-selects or auto-binds an account.
-  await card.querySelector("[data-cb-discover]").onclick();
+  // Unbound first use only opens the built-in browser; no discovery or instance selection exists.
+  await card.querySelector('[data-buyer-browser-action="login"]').onclick();
+  assert.match(card.innerHTML, /浏览器窗口已打开，完成登录后点击「我已登录完成」/);
+  assert.doesNotMatch(card.innerHTML, /下方按钮/);
+  assert.match(card.innerHTML, /data-buyer-browser-action="hide"[^>]*>我已登录完成/);
+  assert.equal(posts.length, 0);
+
+  // Completing login hides the browser and syncs the verified binding, coverage and capability summary.
+  await card.querySelector('[data-buyer-browser-action="hide"]').onclick();
   assert.ok(ui.requests.some((request) =>
-    request.endpoint === "/api/auth/competitor-buyer/discover" && request.method === "POST"));
-  assert.match(card.innerHTML, /买家小号 A/);
-  assert.match(card.innerHTML, /未登录 Chrome/);
-  assert.match(card.innerHTML, /未登录/);
-  const radios = card.querySelectorAll("[data-cb-instance]");
-  assert.equal(radios.length, 2);
-  assert.ok(radios.every((radio) => !radio.checked));
-  assert.equal(posts.length, 0);
-
-  // Saving without choosing or typing an instance is rejected locally.
-  await card.querySelector("[data-cb-save]").onclick();
-  assert.equal(posts.length, 0);
-  assert.match(card.innerHTML, /请先从「发现买家账号」中选择，或手动填写浏览器实例 ID/);
-
-  const radio = card.querySelector('[data-cb-instance="2"]');
-  radio.checked = true;
-  radio.onchange();
-  const note = card.querySelector("[data-cb-label]");
-  note.value = "买家小号 A";
-  note.oninput();
-  await card.querySelector("[data-cb-save]").onclick();
-  assert.deepEqual(posts, [{ buyer_instance: "2", buyer_label: "买家小号 A" }]);
-  assert.ok(ui.requests.filter((request) =>
-    request.endpoint === "/api/auth/competitor-buyer" && request.method === "GET").length >= 2);
+    request.endpoint === "/api/browser/action" && request.method === "POST" && request.body.sync_binding === true));
   const saved = card.innerHTML;
-  assert.match(saved, /已核验/);
+  assert.match(saved, /data-cb-status>已就绪</);
   assert.match(saved, /买家小号 A/);
-  assert.match(saved, /实例 2/);
+  assert.match(saved, /42…0506/);
   assert.match(saved, /上次核验 2026-12-19 09:00:00/);
   assert.match(saved, /商品 1088705488446/);
   assert.match(saved, /1:1 主图[\s\S]*?3 张/);
@@ -5605,9 +5575,19 @@ test("account center competitor buyer: explicit discovery, save/verify, coverage
   assert.match(saved, /SKU 图[\s\S]*?3 张/);
   assert.match(saved, /优惠前价[\s\S]*?4 项/);
   assert.match(saved, /券后价[\s\S]*?2 项/);
-  assert.match(saved, /已保存并核验买家账号/);
+  assert.match(saved, /已登录并完成核验，后续将在后台自动运行/);
+  assert.doesNotMatch(saved, /buyer-inst-2|浏览器实例|data-cb-discover|data-cb-manual/);
   assert.match(view.querySelector("[data-capability-live]").textContent, /最近实测 2026-12-19 08:30:00/);
   assert.match(view.querySelector("[data-capability-live]").textContent, /1:1 3 张/);
+
+  // Label management posts only the existing binding and label, never the instance id in the UI.
+  const note = card.querySelector("[data-cb-label]");
+  note.value = "买家小号 A2";
+  note.oninput();
+  await card.querySelector("[data-cb-save]").onclick();
+  assert.deepEqual(posts.at(-1), { buyer_instance: "buyer-inst-2", buyer_label: "买家小号 A2" });
+  assert.match(card.innerHTML, /买家小号 A2/);
+  assert.doesNotMatch(card.innerHTML, /buyer-inst-2|浏览器实例/);
 
   // Clearing sends the explicit empty instance and resets the card and coverage.
   await card.querySelector("[data-cb-clear]").onclick();
@@ -5616,31 +5596,34 @@ test("account center competitor buyer: explicit discovery, save/verify, coverage
   assert.match(card.innerHTML, /已清空买家账号绑定/);
   assert.doesNotMatch(card.innerHTML, /cb-current is-bound|data-cb-clear|data-cb-reverify/);
   assert.match(view.querySelector("[data-capability-live]").textContent, /暂无实测记录/);
-
-  // Manual instance fallback still works without discovery results.
-  const manual = card.querySelector("[data-cb-manual]");
-  manual.value = "9";
-  manual.oninput();
-  const manualNote = card.querySelector("[data-cb-label]");
-  manualNote.value = "手填买家";
-  manualNote.oninput();
-  await card.querySelector("[data-cb-save]").onclick();
-  assert.deepEqual(posts.at(-1), { buyer_instance: "9", buyer_label: "手填买家" });
-  assert.match(card.innerHTML, /实例 9/);
-  assert.match(card.innerHTML, /手填买家/);
 });
 
 test("competitor buyer errors are Chinese, and other system previews neither expose local controls nor write local config", async () => {
-  let discoverPayload = { instances: [] };
-  let saveStatus = 200;
-  let savePayload = { ok: true };
   const buyerState = {
     binding: { instance_id: "", label: "", status: "unconfigured", verified_at: null, last_error: null },
     coverage: null,
   };
+  let browser = {
+    role: "buyer",
+    supported: true,
+    config: { enabled: true, idle_release: true, idle_minutes: 10, bind_instance: "" },
+    extension_installed: true,
+    extension_enabled: true,
+    extension_auto_loaded: false,
+    cft: null,
+    detected_instance_id: "",
+    effective_binding: "",
+    running: false,
+    visible: false,
+    last_error: "",
+  };
+  let hideResult = {
+    ok: true, binding_synced: false, binding_error_code: "not_logged_in",
+    binding_error: "not_logged_in", status: { ...browser, running: false, visible: false },
+  };
   const ui = app({
     interactiveDom: true,
-    fetchOverride: ({ endpoint, method }) => {
+    fetchOverride: ({ endpoint, method, body }) => {
       if (endpoint === "/api/auth/config") {
         return { ok: true, status: 200, json: async () => ({
           current_platform: "macos", profiles: { macos: { mode: "extension" }, windows: { mode: "extension" } },
@@ -5657,11 +5640,18 @@ test("competitor buyer errors are Chinese, and other system previews neither exp
       if (endpoint === "/api/auth/competitor-buyer" && method === "GET") {
         return { ok: true, status: 200, json: async () => buyerState };
       }
-      if (endpoint === "/api/auth/competitor-buyer/discover" && method === "POST") {
-        return { ok: true, status: 200, json: async () => discoverPayload };
+      if (endpoint === "/api/browser/status" && method === "GET") {
+        return { ok: true, status: 200, json: async () => browser };
       }
-      if (endpoint === "/api/auth/competitor-buyer" && method === "POST") {
-        return { ok: saveStatus < 400, status: saveStatus, json: async () => savePayload };
+      if (endpoint === "/api/browser/action" && method === "POST") {
+        if (body.action === "login") {
+          browser = { ...browser, running: true, visible: true };
+          return { ok: true, status: 200, json: async () => ({
+            ok: true, message: "已打开买家登录窗口", status: browser,
+          }) };
+        }
+        browser = { ...browser, running: false, visible: false };
+        return { ok: true, status: 200, json: async () => hideResult };
       }
       return null;
     },
@@ -5670,27 +5660,25 @@ test("competitor buyer errors are Chinese, and other system previews neither exp
   await ui.renderAuth();
   const view = ui.node("viewRoot");
   const card = () => view.querySelector("#competitorBuyerCard");
+  await card().querySelector('[data-buyer-browser-action="login"]').onclick();
+  assert.match(card().innerHTML, /data-buyer-browser-action="hide"[^>]*>我已登录完成/);
 
-  discoverPayload = {
-    ok: false, instances: [], code: "bridge_unavailable",
-    message: "取数桥未连接，请检查浏览器与取数桥", error: "取数桥未连接，请检查浏览器与取数桥",
+  hideResult = {
+    ok: true, binding_synced: false, binding_error_code: "not_logged_in",
+    binding_error: "not_logged_in", status: { ...browser, running: false, visible: false },
   };
-  await card().querySelector("[data-cb-discover]").onclick();
-  assert.match(card().innerHTML, /未检测到取数桥/);
-  assert.doesNotMatch(card().innerHTML, /bridge_unavailable/);
+  await card().querySelector('[data-buyer-browser-action="hide"]').onclick();
+  assert.match(card().innerHTML, /尚未在浏览器中完成登录，请重新打开浏览器窗口登录个人淘宝号后再点「我已登录完成」/);
+  assert.doesNotMatch(card().innerHTML, /not_logged_in|实例 ID|发现买家账号|data-cb-manual/);
 
-  const manual = card().querySelector("[data-cb-manual]");
-  manual.value = "7";
-  manual.oninput();
-  saveStatus = 409;
-  savePayload = {
-    error: "该浏览器实例或账号已用于商家店铺绑定，请使用独立买家身份",
-    code: "buyer_identity_conflict",
-    message: "该浏览器实例或账号已用于商家店铺绑定，请使用独立买家身份",
+  hideResult = {
+    ok: true, binding_synced: false, binding_error_code: "buyer_identity_conflict",
+    binding_error: "buyer_identity_conflict", status: { ...browser, running: false, visible: false },
   };
-  await card().querySelector("[data-cb-save]").onclick();
-  assert.match(card().innerHTML, /该 Chrome 已用于店铺账号或店铺取数/);
-  assert.doesNotMatch(card().innerHTML, /buyer_identity_conflict/);
+  await card().querySelector('[data-buyer-browser-action="login"]').onclick();
+  await card().querySelector('[data-buyer-browser-action="hide"]').onclick();
+  assert.match(card().innerHTML, /该浏览器已用于店铺账号，请改用只登录个人淘宝号的浏览器窗口后再点「我已登录完成」/);
+  assert.doesNotMatch(card().innerHTML, /buyer_identity_conflict|实例 ID|data-cb-manual/);
 
   const requestsBeforePreview = ui.requests.length;
   await view.querySelector('[data-platform="windows"]').onclick();
@@ -5699,7 +5687,7 @@ test("competitor buyer errors are Chinese, and other system previews neither exp
   assert.match(preview, /Edge 152/);
   assert.match(preview, /仅本机配置/);
   assert.match(preview, /不会读取或修改本机配置/);
-  assert.doesNotMatch(preview, /data-cb-discover|data-cb-save|data-cb-manual|data-cb-clear|data-cb-reverify/);
+  assert.doesNotMatch(preview, /data-cb-discover|data-cb-save|data-cb-manual|data-cb-clear|data-cb-reverify|data-buyer-browser-action/);
   assert.match(preview, /各渠道可取数据/);
   assert.equal(preview.match(/data-capability="/g).length, 5);
   assert.match(preview, /data-capability="buyer"[\s\S]*详情图变化/);
@@ -5708,7 +5696,7 @@ test("competitor buyer errors are Chinese, and other system previews neither exp
   assert.equal(previewRequests.some((request) => request.method === "POST"), false);
 
   await view.querySelector('[data-platform="macos"]').onclick();
-  assert.match(ui.html(), /data-cb-discover/);
+  assert.match(ui.html(), /data-buyer-browser-action="login"/);
   assert.match(ui.html(), /尚未绑定买家账号/);
 });
 
@@ -5742,22 +5730,18 @@ test("paused competitor buyer status uses the last error in Chinese and hides an
   await ui.renderAuth();
   const html = ui.html();
   assert.match(html, /data-cb-status>需登录</);
-  assert.match(html, /该 Chrome 尚未登录淘宝买家账号/);
-  assert.match(html, /实例 5/);
+  assert.match(html, /个人淘宝号登录已失效，请在新打开的浏览器窗口中重新登录/);
+  assert.match(html, /data-buyer-browser-action="login"[^>]*>打开窗口重新登录/);
+  assert.doesNotMatch(html, /实例 5|浏览器实例|data-cb-discover|data-cb-manual/);
   assert.match(html, /暂无竞品实测记录/);
   assert.doesNotMatch(html, /<strong>5<\/strong>/);
 });
 
-test("compatibility save response with GET failure clears old evidence, shows pending read and retries", async () => {
+test("label save with a compatibility response and GET failure preserves existing verified evidence", async () => {
   const oldCoverage = {
     item_id: "12345678999",
     captured_at: "2026-12-19T09:00:00+08:00",
     skus: 7,
-  };
-  const newCoverage = {
-    item_id: "1088705488446",
-    captured_at: "2026-12-19T09:30:00+08:00",
-    skus: 4,
   };
   const oldState = {
     binding: {
@@ -5765,13 +5749,6 @@ test("compatibility save response with GET failure clears old evidence, shows pe
       verified_at: "2026-12-18T10:00:00+08:00", last_error: null,
     },
     coverage: oldCoverage,
-  };
-  const newState = {
-    binding: {
-      instance_id: "buyer-new", label: "新买家", status: "verified",
-      verified_at: "2026-12-19T09:30:00+08:00", last_error: null,
-    },
-    coverage: newCoverage,
   };
   let saved = false;
   let getMode = "fail";
@@ -5787,13 +5764,14 @@ test("compatibility save response with GET failure clears old evidence, shows pe
       if (endpoint === "/api/system/status" || endpoint === "/api/auth/status") return json(null);
       if (endpoint === "/api/auth/competitor-buyer" && method === "POST") {
         saved = true;
-        return json({ ok: true, buyer_instance: "buyer-new" });
+        // Compatibility projection only echoes the instance, with no binding/coverage.
+        return json({ ok: true, buyer_instance: "buyer-old" });
       }
       if (endpoint === "/api/auth/competitor-buyer" && method === "GET") {
         if (!saved) return json(oldState);
         if (getMode === "fail") return json({ error: "读取失败" }, 503);
         if (getMode === "malformed") return json({ ok: true });
-        return json(newState);
+        return json({ ...oldState, binding: { ...oldState.binding, label: "新备注" } });
       }
       return null;
     },
@@ -5804,41 +5782,27 @@ test("compatibility save response with GET failure clears old evidence, shows pe
   const card = view.querySelector("#competitorBuyerCard");
   assert.match(ui.html(), /12345678999/);
   assert.match(ui.html(), /上次核验 2026-12-18 10:00:00/);
-  const manual = card.querySelector("[data-cb-manual]");
-  manual.value = "buyer-new";
-  manual.oninput();
+  const note = card.querySelector("[data-cb-label]");
+  note.value = "新备注";
+  note.oninput();
   await card.querySelector("[data-cb-save]").onclick();
 
-  assert.match(card.innerHTML, /实例 buyer-new/);
-  assert.doesNotMatch(card.innerHTML, /12345678999/);
-  assert.doesNotMatch(card.innerHTML, /2026-12-18 10:00:00/);
-  assert.match(card.innerHTML, /data-cb-status>待读取</);
-  assert.match(card.innerHTML, /核验时间待读取/);
-  assert.match(card.innerHTML, /暂无竞品实测记录/);
-  assert.match(card.innerHTML, /data-cb-read-retry/);
-  assert.match(card.innerHTML, /重试读取/);
-  assert.match(card.innerHTML, /状态待读取/);
-  assert.match(view.querySelector("[data-capability-live]").textContent, /暂无实测记录/);
+  assert.match(card.innerHTML, /data-cb-status>已就绪</);
+  assert.match(card.innerHTML, /新备注/);
+  assert.match(card.innerHTML, /12345678999/);
+  assert.match(card.innerHTML, /上次核验 2026-12-18 10:00:00/);
+  assert.match(card.innerHTML, /已保存账号备注/);
+  assert.doesNotMatch(card.innerHTML, /buyer-old|浏览器实例|data-cb-read-retry/);
 
-  // A malformed GET is also not authoritative; the pending state and cleared evidence stay.
+  // A malformed GET is also not authoritative; the existing binding and evidence stay intact.
   getMode = "malformed";
-  await card.querySelector("[data-cb-read-retry]").onclick();
-  assert.match(card.innerHTML, /data-cb-status>待读取</);
-  assert.match(card.innerHTML, /data-cb-read-retry/);
-  assert.doesNotMatch(card.innerHTML, /12345678999/);
-  assert.doesNotMatch(card.innerHTML, /2026-12-18 10:00:00/);
-
-  // Retrying after GET recovers applies the new authoritative binding and coverage.
-  getMode = "full";
-  await card.querySelector("[data-cb-read-retry]").onclick();
-  assert.match(card.innerHTML, /data-cb-status>已核验</);
-  assert.match(card.innerHTML, /实例 buyer-new/);
-  assert.match(card.innerHTML, /上次核验 2026-12-19 09:30:00/);
-  assert.match(card.innerHTML, /商品 1088705488446/);
-  assert.doesNotMatch(card.innerHTML, /12345678999/);
-  assert.doesNotMatch(card.innerHTML, /data-cb-read-retry/);
-  assert.match(card.innerHTML, /已读取买家账号状态/);
-  assert.match(view.querySelector("[data-capability-live]").textContent, /商品 1088705488446/);
+  note.value = "再次保存";
+  note.oninput();
+  await card.querySelector("[data-cb-save]").onclick();
+  assert.match(card.innerHTML, /data-cb-status>已就绪</);
+  assert.match(card.innerHTML, /12345678999/);
+  assert.match(card.innerHTML, /2026-12-18 10:00:00/);
+  assert.doesNotMatch(card.innerHTML, /buyer-old|浏览器实例|data-cb-read-retry/);
 });
 
 test("same-instance compatibility empty response is not authoritative", async () => {
@@ -5882,21 +5846,19 @@ test("same-instance compatibility empty response is not authoritative", async ()
   const view = ui.node("viewRoot");
   const card = view.querySelector("#competitorBuyerCard");
   assert.match(ui.html(), /12345678999/);
-  const manual = card.querySelector("[data-cb-manual]");
-  manual.value = "buyer-same";
-  manual.oninput();
+  const note = card.querySelector("[data-cb-label]");
+  note.value = "新备注";
+  note.oninput();
   await card.querySelector("[data-cb-save]").onclick();
-  assert.match(card.innerHTML, /实例 buyer-same/);
-  assert.match(card.innerHTML, /data-cb-status>待读取</);
-  assert.match(card.innerHTML, /核验时间待读取/);
-  assert.match(card.innerHTML, /暂无竞品实测记录/);
-  assert.match(card.innerHTML, /data-cb-read-retry/);
-  assert.doesNotMatch(card.innerHTML, /12345678999/);
-  assert.doesNotMatch(card.innerHTML, /2026-12-18 10:00:00/);
-  assert.match(view.querySelector("[data-capability-live]").textContent, /暂无实测记录/);
+  assert.match(card.innerHTML, /data-cb-status>已就绪</);
+  assert.match(card.innerHTML, /新备注/);
+  assert.match(card.innerHTML, /12345678999/);
+  assert.match(card.innerHTML, /2026-12-18 10:00:00/);
+  assert.match(card.innerHTML, /已保存账号备注/);
+  assert.doesNotMatch(card.innerHTML, /buyer-same|浏览器实例|data-cb-read-retry/);
 });
 
-test("full POST save projection remains authoritative when the follow-up GET fails", async () => {
+test("full POST label projection remains authoritative when the follow-up GET fails", async () => {
   const oldState = {
     binding: {
       instance_id: "buyer-old", label: "旧买家", status: "verified",
@@ -5906,7 +5868,7 @@ test("full POST save projection remains authoritative when the follow-up GET fai
   };
   const newCoverage = { item_id: "1088705488446", captured_at: "2026-12-19T09:30:00+08:00", skus: 4 };
   const newBinding = {
-    instance_id: "buyer-new", label: "新买家", status: "verified",
+    instance_id: "buyer-old", label: "新买家", status: "verified",
     verified_at: "2026-12-19T09:30:00+08:00", last_error: null,
   };
   let saved = false;
@@ -5935,16 +5897,16 @@ test("full POST save projection remains authoritative when the follow-up GET fai
   await ui.renderAuth();
   const view = ui.node("viewRoot");
   const card = view.querySelector("#competitorBuyerCard");
-  const manual = card.querySelector("[data-cb-manual]");
-  manual.value = "buyer-new";
-  manual.oninput();
+  const note = card.querySelector("[data-cb-label]");
+  note.value = "新买家";
+  note.oninput();
   await card.querySelector("[data-cb-save]").onclick();
-  assert.match(card.innerHTML, /data-cb-status>已核验</);
-  assert.match(card.innerHTML, /实例 buyer-new/);
+  assert.match(card.innerHTML, /data-cb-status>已就绪</);
+  assert.match(card.innerHTML, /新买家/);
   assert.match(card.innerHTML, /商品 1088705488446/);
-  assert.doesNotMatch(card.innerHTML, /12345678999/);
+  assert.match(card.innerHTML, /上次核验 2026-12-19 09:30:00/);
+  assert.doesNotMatch(card.innerHTML, /12345678999|buyer-old|浏览器实例|data-cb-read-retry/);
   assert.doesNotMatch(card.innerHTML, /2026-12-18 10:00:00/);
-  assert.doesNotMatch(card.innerHTML, /data-cb-read-retry/);
   assert.match(view.querySelector("[data-capability-live]").textContent, /商品 1088705488446/);
 });
 
@@ -5991,12 +5953,12 @@ test("account cards keep seller platform failures separate from personal identit
   assert.match(ui.html(), /data-shop-status[^>]*>取数桥未连接/);
   assert.match(ui.html(), /已配置缓存 · 店铺采集/);
   assert.doesNotMatch(ui.html(), /需重登|data-auth-action="relogin"|未缓存/);
-  assert.match(ui.html(), /data-cb-status>已核验/);
+  assert.match(ui.html(), /data-cb-status>已就绪/);
   assert.match(ui.html(), /上次采集 · 商品页面解析失败/);
   const buyer = ui.node("viewRoot").querySelector("#competitorBuyerCard");
   await buyer.querySelector("[data-cb-reverify]").onclick();
   assert.match(buyer.innerHTML, /data-cb-status>账号不符/);
-  assert.doesNotMatch(buyer.innerHTML, /data-cb-status>已核验|id="competitorBuyerCard"/);
+  assert.doesNotMatch(buyer.innerHTML, /data-cb-status>已就绪|id="competitorBuyerCard"/);
   assert.deepEqual(ui.requests.filter(r => r.method === "POST").map(r => r.endpoint), ["/api/auth/competitor-buyer/check"]);
   info.connections = { alimama: ok, sycm: ok };
   info.last_check.platform_checks = { checked_at: stamp, platforms: {
@@ -6010,7 +5972,7 @@ test("account cards keep seller platform failures separate from personal identit
   await ui.renderAuth();
   assert.match(ui.html(), /data-shop-status[^>]*>上次检测正常/);
   assert.match(ui.html(), /data-cb-status>状态未知/);
-  assert.doesNotMatch(ui.html(), /data-cb-status>已核验/);
+  assert.doesNotMatch(ui.html(), /data-cb-status>已就绪/);
 });
 
 test("account cards show distinct masked IDs and only the avatars of their bound identities", async () => {
@@ -6029,7 +5991,8 @@ test("account cards show distinct masked IDs and only the avatars of their bound
   ui.state.tab = "auth";
   await ui.renderAuth();
   assert.match(ui.html(), /主账号 ID [^]*87…3210[^]*操作员 ID [^]*12…0123/);
-  assert.match(ui.html(), /淘宝 ID [^]*42…0506[^]*浏览器实例 23/);
+  assert.match(ui.html(), /淘宝 ID [^]*42…0506/);
+  assert.doesNotMatch(ui.html(), /浏览器实例 23|实例 23|data-cb-manual/);
   assert.ok(ui.html().includes('src="' + seller.avatar_url + '"'));
   assert.ok(ui.html().includes('src="' + binding.avatar_url + '"'));
   assert.doesNotMatch(ui.html(), /1234567890123/);
@@ -6341,6 +6304,7 @@ test("multi-shop account sources: non-local preview is read-only and unavailable
     last_check: { current_account: "原店铺", current_logged_in: true, saved_accounts: [{ name: "原店铺", active: true }] },
   };
   let sourcesStatus = 404;
+  let sourcesBody = { bad: true };
   const json = (data, status = 200) => ({ ok: status >= 200 && status < 300, status, json: async () => data });
   const ui = app({
     interactiveDom: true,
@@ -6348,7 +6312,7 @@ test("multi-shop account sources: non-local preview is read-only and unavailable
       if (endpoint === "/api/auth/config") return json(info);
       if (endpoint === "/api/auth/competitor-buyer") return json({ binding: {}, coverage: null });
       if (endpoint === "/api/auth/sources") {
-        return sourcesStatus === 404 ? json({ error: "Not Found" }, 404) : json({ bad: true }, 200);
+        return sourcesStatus === 404 ? json({ error: "Not Found" }, 404) : json(sourcesBody, 200);
       }
       return json(null);
     },
@@ -6373,13 +6337,19 @@ test("multi-shop account sources: non-local preview is read-only and unavailable
   assert.match(ui.html(), /不能视为未绑定|不会视为未绑定/);
   assert.doesNotMatch(ui.html(), /暂无多店授权记录/);
 
-  // Non-local OS preview does not fetch /api/auth/sources or show edit controls
+  // Non-local OS preview does not fetch /api/auth/sources or show multi-shop controls
   ui.requests.length = 0;
   const winTab = ui.node("viewRoot").querySelector('[data-platform="windows"]');
   await winTab.onclick();
   assert.ok(!ui.requests.some((r) => r.endpoint === "/api/auth/sources"));
-  assert.match(ui.html(), /仅本机管理/);
-  assert.doesNotMatch(ui.html(), /data-ss-add|data-ss-disable|data-ss-reverify/);
+  assert.doesNotMatch(ui.html(), /class="auth-sources"|data-ss-add|data-ss-disable|data-ss-reverify/);
+
+  // Single-shop local mode (0 multi-shop bindings) hides multi-shop section & add-account button
+  sourcesStatus = 200;
+  sourcesBody = { platform: "macos", shops: [] };
+  const macTab = ui.node("viewRoot").querySelector('[data-platform="macos"]');
+  await macTab.onclick();
+  assert.doesNotMatch(ui.html(), /class="auth-sources"|data-auth-action="add"/);
 });
 
 test("watched page and add-watch flow show owning shop and honest backend account state (bound, disabled, legacy, unavailable)", async () => {
@@ -6566,7 +6536,9 @@ test("connection overview separates defaults, shared login, individual failures 
   assert.match(ui.html(), /data-mode="cookies" disabled/);
   assert.match(ui.html(), /data-shop-status[^>]*>上次检测正常/);
   assert.match(ui.html(), /data-cb-status>取数桥未连接/);
-  assert.match(ui.html(), /未检测到取数桥，请先安装/);
+  assert.match(ui.html(), /内置浏览器尚未就绪或登录态已失效，请在新打开的浏览器窗口中重新登录个人淘宝号/);
+  assert.match(ui.html(), /data-buyer-browser-action="login"[^>]*>打开窗口重新登录/);
+  assert.doesNotMatch(ui.html(), /实例 ID|发现买家账号|data-cb-manual|未检测到取数桥，请先安装/);
   platforms.sycm = { ok: false, status: "login", summary: "需重新登录", method: "取数桥" };
   await ui.renderAuth();
   assert.match(ui.html(), /data-shop-status[^>]*>部分平台需登录/);

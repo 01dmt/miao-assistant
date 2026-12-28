@@ -202,10 +202,25 @@ class TestBuyerManagedBrowser(unittest.TestCase):
             cft = browser.build_launch_args(
                 "/fake/chrome", buyer_dir, browser_id="cft", visible=False, role="buyer"
             )
-            for launch in (hidden, visible, inferred, cft):
-                self.assertFalse(any(a.startswith("--user-agent=") for a in launch))
-                self.assertFalse(any("AutomationControlled" in a for a in launch))
+            for launch in (hidden, inferred, cft):
+                self.assertTrue(any(a.startswith("--user-agent=") for a in launch))
+                self.assertIn("--disable-blink-features=AutomationControlled", launch)
+            self.assertFalse(any(a.startswith("--user-agent=") for a in visible))
+            self.assertNotIn("--disable-blink-features=AutomationControlled", visible)
 
+            # 与商家账号的 CfT 无头浏览器使用完全相同的特殊参数。
+            shop_cft = browser.build_launch_args(
+                "/fake/chrome",
+                browser.get_profile_dir(self.db),
+                browser_id="cft",
+                visible=False,
+                role="shop",
+            )
+            special_args = lambda args: [
+                arg for arg in args
+                if arg.startswith("--user-agent=") or "AutomationControlled" in arg
+            ]
+            self.assertEqual(special_args(hidden), special_args(shop_cft))
 
             # 店铺角色保持既有行为（不启用 headless），确保 tests/test_browser.py 向后兼容
             shop_hidden = browser.build_launch_args(
@@ -760,6 +775,34 @@ class TestBuyerManagedBrowser(unittest.TestCase):
         status = manager.get_status(self.db)
         self.assertTrue(status["conflict"])
         self.assertEqual(status["effective_binding"], "")
+
+    def test_buyer_conflict_responses_include_identity_conflict_code(self) -> None:
+        manager = browser.ManagedBrowserManager(role="buyer")
+        buyer_dir = browser.get_profile_dir(self.db, role="buyer")
+        _write_instance_id(buyer_dir, "deadbeef")
+        with sqlite3.connect(self.db) as conn:
+            conn.execute(
+                "INSERT INTO review_shop_bindings(platform, shop, tenant_id, instance_id) VALUES(?, ?, ?, ?)",
+                (browser._platform_name(), "店A", "tenant-1", "deadbeef"),
+            )
+        browser.save_browser_config(self.db, {"enabled": True}, role="buyer")
+
+        with mock.patch.object(manager, "_spawn_process") as mock_spawn:
+            start_res = manager.start(self.db, visible=False)
+        self.assertFalse(start_res["ok"])
+        self.assertEqual(start_res.get("code"), "buyer_identity_conflict")
+        mock_spawn.assert_not_called()
+
+        with mock.patch.object(manager, "_active_pids", return_value=[432100]):
+            hide_res = manager.hide(self.db, auto_bind=True)
+        self.assertFalse(hide_res["ok"])
+        self.assertEqual(hide_res.get("code"), "buyer_identity_conflict")
+
+        with mock.patch.object(manager, "_spawn_process") as mock_spawn:
+            ready_res = manager.ensure_ready_for_collection(self.db)
+        self.assertFalse(ready_res["ready"])
+        self.assertEqual(ready_res.get("code"), "buyer_identity_conflict")
+        mock_spawn.assert_not_called()
 
     def test_stop_reaps_processes_and_reports_failure_if_still_alive(self) -> None:
         if browser.os.name == "nt":

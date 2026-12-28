@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import base64
 import binascii
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -1990,56 +1990,65 @@ class ReviewService:
         batch: list[str] = []
         next_cursor = 0
         covered_all = True
-        if valid_binding:
-            anchors = {tuple(key) for key in json.loads(start_state["anchors_json"])}
-            def read_seller():
-                with self.transport_factory(binding) as transport:
-                    return _scan(transport, binding, anchors, start_state["baseline_at"] is not None,
-                                   cancel_check=cancel_check)
-            try:
-                result = login_recovery.run(self.db_path, shop, SOURCE_QIANNIU, read_seller,
-                                            ReviewFailure, cancel_check)
-            except login_recovery.Paused as exc:
-                raise ReviewFailure("risk" if exc.reason in ("risk", "challenge") else "login") from None
-            except ReviewFailure as exc:
-                # 登录失效 / 普通取数失败（含取数桥不可用）才能改走官网；风控与身份核验不回退。
-                if exc.code in TAOBAO_FALLBACK_CODES and targets and scanner is not None:
-                    fallback_code = exc.code
+        is_live_run = self.transport_factory is open_live_transport or scanner is _scan_taobao_live
+        with _managed_shop_browser_session(self.db_path if is_live_run else None) as managed_ready:
+            if not valid_binding and managed_ready and self.transport_factory is open_live_transport:
+                if auto_bind_shop_if_matched(self.db_path, shop, probe_if_missing=True):
+                    with read_connection(self.db_path, row_factory=sqlite3.Row) as conn:
+                        binding = _read_binding(conn, shop)
+                        valid_binding = _valid_binding(binding)
+                        if valid_binding and binding.uid is not None:
+                            _require_single_shop(conn, shop)
+            if valid_binding:
+                anchors = {tuple(key) for key in json.loads(start_state["anchors_json"])}
+                def read_seller():
+                    with self.transport_factory(binding) as transport:
+                        return _scan(transport, binding, anchors, start_state["baseline_at"] is not None,
+                                       cancel_check=cancel_check)
+                try:
+                    result = login_recovery.run(self.db_path, shop, SOURCE_QIANNIU, read_seller,
+                                                ReviewFailure, cancel_check)
+                except login_recovery.Paused as exc:
+                    raise ReviewFailure("risk" if exc.reason in ("risk", "challenge") else "login") from None
+                except ReviewFailure as exc:
+                    # 登录失效 / 普通取数失败（含取数桥不可用）才能改走官网；风控与身份核验不回退。
+                    if exc.code in TAOBAO_FALLBACK_CODES and targets and scanner is not None:
+                        fallback_code = exc.code
+                        result = None
+                    else:
+                        raise
+                if (result is not None and not result.scanned_first_page and not result.reviews
+                        and targets and scanner is not None):
+                    # 千牛第一页无效、一条数据都没拿到：不当作“部分成功”，按普通取数失败改走官网。
+                    fallback_code = "fetch_failed"
                     result = None
-                else:
-                    raise
-            if (result is not None and not result.scanned_first_page and not result.reviews
-                    and targets and scanner is not None):
-                # 千牛第一页无效、一条数据都没拿到：不当作“部分成功”，按普通取数失败改走官网。
-                fallback_code = "fetch_failed"
-                result = None
-        elif not targets or scanner is None:
-            raise ReviewFailure("binding_required")
-        else:
-            fallback_code = "binding_required"
-        if result is None:
-            source = SOURCE_TAOBAO
-            context.update(source=SOURCE_TAOBAO, fallback_attempted=bool(valid_binding),
-                           fallback_reason=fallback_code)
-            batch, next_cursor, covered_all = _taobao_batch(targets, start_state["taobao_cursor"])
-            token = collection_check.set(cancel_check)
-            try:
-                check_cancel(cancel_check)
-                def read_buyer():
-                    shared = login_recovery.selected(self.db_path, shop)
-                    if shared and scanner is _scan_taobao_live:
-                        from .review_taobao import scan_taobao
-                        return scan_taobao(batch, instance_id=shared.instance_id, expected_uid=shared.uid)
-                    return scanner(batch, instance_id=binding.instance_id if valid_binding else None)
-                result = login_recovery.run(self.db_path, shop, SOURCE_TAOBAO, read_buyer,
-                                            ReviewFailure, cancel_check)
-            except login_recovery.Paused as exc:
-                raise TaobaoFallbackFailure("risk" if exc.reason in ("risk", "challenge") else "login",
-                                            fallback_code) from None
-            except ReviewFailure as exc:
-                raise TaobaoFallbackFailure(exc.code, fallback_code) from None
-            finally:
-                collection_check.reset(token)
+            elif not targets or scanner is None:
+                raise ReviewFailure("binding_required")
+            else:
+                fallback_code = "binding_required"
+            if result is None:
+                source = SOURCE_TAOBAO
+                context.update(source=SOURCE_TAOBAO, fallback_attempted=bool(valid_binding),
+                               fallback_reason=fallback_code)
+                batch, next_cursor, covered_all = _taobao_batch(targets, start_state["taobao_cursor"])
+                token = collection_check.set(cancel_check)
+                try:
+                    check_cancel(cancel_check)
+                    def read_buyer():
+                        shared = login_recovery.selected(self.db_path, shop)
+                        if shared and scanner is _scan_taobao_live:
+                            from .review_taobao import scan_taobao
+                            return scan_taobao(batch, instance_id=shared.instance_id, expected_uid=shared.uid)
+                        return scanner(batch, instance_id=binding.instance_id if valid_binding else None)
+                    result = login_recovery.run(self.db_path, shop, SOURCE_TAOBAO, read_buyer,
+                                                ReviewFailure, cancel_check)
+                except login_recovery.Paused as exc:
+                    raise TaobaoFallbackFailure("risk" if exc.reason in ("risk", "challenge") else "login",
+                                                fallback_code) from None
+                except ReviewFailure as exc:
+                    raise TaobaoFallbackFailure(exc.code, fallback_code) from None
+                finally:
+                    collection_check.reset(token)
 
         check_cancel(cancel_check)
         at = self.clock()
@@ -2387,9 +2396,99 @@ def _probe_bridge(shop: str) -> tuple[dict | None, dict]:
     return (facts if code is None else None), payload
 
 
-def probe_binding(shop: str) -> dict:
+@contextmanager
+def _managed_shop_browser_session(db_path: Path | None):
+    """按需唤醒已启用的店铺内置无感后台浏览器，用完刷新活跃时间。"""
+    if db_path is None:
+        yield False
+        return
+    from . import browser as managed_browser
+
+    try:
+        cfg = managed_browser.get_browser_config(db_path, role="shop")
+    except Exception:
+        yield False
+        return
+    if not cfg.get("enabled"):
+        yield False
+        return
+    mgr = managed_browser.get_manager()
+    wake = mgr.ensure_ready_for_collection(db_path)
+    try:
+        yield bool(wake.get("ready"))
+    finally:
+        mgr.mark_activity()
+
+
+def _facts_from_listed(shop: str, listed: object) -> dict[str, str] | None:
+    if not isinstance(listed, dict):
+        return None
+    current = listed.get("current")
+    if not isinstance(current, dict) or not current.get("loggedIn"):
+        return None
+    uid = str(current.get("uid") or "").strip()
+    nick = str(current.get("nick") or "").strip()
+    instance = str(listed.get("browser_binding") or "").strip()
+    if not uid or not instance or not _shop_matches(shop, nick):
+        return None
+    return {"uid": uid, "nick": nick, "instance": instance}
+
+
+def auto_bind_shop_if_matched(
+    db_path: Path,
+    shop: str,
+    *,
+    listed: object = None,
+    probe_if_missing: bool = False,
+) -> dict | None:
+    """四平台共用店铺账号时，静默完成或刷新千牛店铺防串店绑定；任何不匹配/冲突一律 fail-closed 不写入。"""
+    shop_name = str(shop or "").strip()
+    if not shop_name:
+        return None
+    from . import login_recovery
+    try:
+        if login_recovery.status(db_path)["enabled"]:
+            return None
+        with read_connection(db_path, row_factory=sqlite3.Row) as conn:
+            existing = _read_binding(conn, shop_name)
+        valid_existing = _valid_binding(existing)
+    except Exception:
+        return None
+
+    facts = _facts_from_listed(shop_name, listed)
+    if facts is not None:
+        if (valid_existing
+                and existing is not None
+                and existing.uid == facts["uid"]
+                and existing.instance_id == facts["instance"]):
+            return None
+    elif not valid_existing and probe_if_missing:
+        probed, _ = _probe_bridge(shop_name)
+        if probed is None:
+            return None
+        facts = probed
+    else:
+        return None
+
+    try:
+        bind_shop(
+            db_path,
+            shop=shop_name,
+            uid=facts["uid"],
+            single_shop=True,
+            instance_id=facts["instance"],
+        )
+        with write_connection(db_path, row_factory=sqlite3.Row) as conn, immediate_transaction(conn):
+            _clear_binding_error(conn, shop_name)
+            return _binding_view(conn, shop_name)
+    except ValueError:
+        return None
+
+
+def probe_binding(shop: str, *, db_path: Path | None = None) -> dict:
     """页面一键检测：只读握手探测当前浏览器里的取数桥与登录店铺，不写库。"""
-    return _probe_bridge(_key(shop, "shop"))[1]
+    with _managed_shop_browser_session(db_path):
+        return _probe_bridge(_key(shop, "shop"))[1]
 
 
 def _clear_binding_error(conn: sqlite3.Connection, shop: str) -> None:
@@ -2412,7 +2511,8 @@ def bind_shop_from_bridge(db_path: Path, shop: str) -> dict:
     from . import login_recovery
     if login_recovery.status(db_path)["enabled"]:
         raise ValueError("重新绑定前，请先在账号与连接关闭共享登录")
-    facts, payload = _probe_bridge(shop)
+    with _managed_shop_browser_session(db_path):
+        facts, payload = _probe_bridge(shop)
     if facts is None:
         raise BindingRefused({
             "ok": False, "code": payload["code"], "error": payload["message"], "message": payload["message"],

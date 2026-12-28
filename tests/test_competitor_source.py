@@ -418,7 +418,8 @@ class ParsingTests(unittest.TestCase):
         self.assertIn("sku_price", result["missing"])
         self.assertIn("sku_sale_price", result["missing"])
         self.assertEqual(set(result), {
-            "title", "main_images_1x1", "main_images_3x4", "main_video_url", "skus",
+            "title", "shop_name", "shop_icon",
+            "main_images_1x1", "main_images_3x4", "main_video_url", "skus",
             "category_id", "missing",
         })
         blob = json.dumps(result, ensure_ascii=False)
@@ -2260,6 +2261,99 @@ class CompetitorPageProtocolTests(unittest.TestCase):
         self.assertEqual(desc["competitorPage"]["sessionId"], close["competitorPage"]["sessionId"])
         self.assertNotIn(detail_url, json.dumps(result))
         self.assertIsNone(cs._description_url({"pcADescUrl": detail_url + "&id=1234"}, ITEM_ID))
+        # New Tmall icoss!<id>!<hash> format is also accepted, while junk is rejected.
+        icoss_url = (f"//market.m.taobao.com/app/detail-project/desc/index.html?id={ITEM_ID}"
+                     f"&descVersion=7.0&type=1&f=icoss!0{ITEM_ID}!11260778426&sellerType=B")
+        self.assertEqual(
+            cs._description_url({"pcADescUrl": icoss_url}, ITEM_ID),
+            "https:" + icoss_url,
+        )
+        self.assertIsNone(
+            cs._description_url(
+                {"pcADescUrl": icoss_url.replace("icoss!", "../etc!")}, ITEM_ID)
+        )
+
+    def test_v01012_default_fetch_sweeps_skus_in_single_tab_and_fetches_description(self):
+        data = ice_payload()
+        data["loaderData"]["home"]["data"]["res"]["skuBase"]["skus"] = [
+            {"skuId": "201", "propPath": "1:11"},
+            {"skuId": "202", "propPath": "1:12"},
+            {"skuId": "203", "propPath": "1:13"},
+        ]
+        data["loaderData"]["home"]["data"]["res"]["skuBase"]["props"] = [
+            {"pid": "1", "name": "颜色", "values": [
+                {"vid": "11", "name": "红"},
+                {"vid": "12", "name": "蓝"},
+                {"vid": "13", "name": "绿"},
+            ]},
+        ]
+        data["loaderData"]["home"]["data"]["res"]["skuCore"]["sku2info"] = {
+            "0": {"quantity": 100},
+            "201": {"quantity": 100},
+            "202": {"quantity": 100},
+            "203": {"quantity": 100},
+        }
+        icoss_url = (f"https://market.m.taobao.com/app/detail-project/desc/index.html?id={ITEM_ID}"
+                     f"&descVersion=7.0&type=1&f=icoss!0{ITEM_ID}!11260778426&sellerType=B")
+        data["loaderData"]["home"]["data"]["res"]["item"]["pcADescUrl"] = icoss_url
+        desc_img = "https://img.alicdn.com/imgextra/i1/123/desc.jpg"
+        images = [{"url": desc_img, "sha256": "b" * 64}]
+        swept_page = item_page(
+            sku_ids=["201", "202", "203"],
+            selected_sku_id="203",
+            price="199.00",
+            sale_price="129.00",
+            all_prices=[
+                {"sku_id": "201", "name": "红", "price": "188.00", "sale_price": "108.80", "source": "page_data"},
+                {"sku_id": "202", "name": "蓝", "price": "198.00", "sale_price": None, "source": "page_data"},
+                {"sku_id": "203", "name": "绿", "price": "199.00", "sale_price": "129.00", "source": "page_data"},
+            ],
+        )
+        fake = page_bridge(
+            [
+                page_reply(swept_page),       # single item page with sweepSkus=True (skips redundant html probe)
+                page_reply({"kind": "desc", "item_id": ITEM_ID, "images": [desc_img]}),
+                page_reply(),                 # close session
+            ],
+            html=html_with(data),
+            version="0.10.12",
+        )
+        with patch.object(cs, "_download_description_images", return_value=images) as download, \
+                patch.object(cs, "_resolve_mi_id", return_value="00007bElPdjOOaWLc88ekGF5KhhMNwNqEPo2gJpr0kLtBVo"):
+            result = fetch_against(fake, rendered=False)
+        comp_calls = [j["competitorPage"] for j in fake.calls if "competitorPage" in j]
+        self.assertEqual([c["kind"] for c in comp_calls], ["item", "desc", "close"])
+        item_call = comp_calls[0]
+        self.assertTrue(item_call.get("sweepSkus"))
+        self.assertEqual(item_call["sessionId"], comp_calls[1]["sessionId"])
+        # icoss! desc URLs directly use descVersion=6.0 so renderDescV6 populates images.
+        self.assertIn("descVersion=6.0", comp_calls[1]["descUrl"])
+        by_id = {s["sku_id"]: s for s in result["skus"]}
+        self.assertEqual(by_id["201"]["sale_price"], "108.80")
+        self.assertEqual(by_id["202"]["price"], "198.00")
+        self.assertIsNone(by_id["202"]["sale_price"])
+        self.assertEqual(by_id["203"]["sale_price"], "129.00")
+        self.assertEqual(result["detail_images"], images)
+        download.assert_called_once_with([desc_img])
+
+        # When the item page itself already extracts desc_images in-page (v0.10.13),
+        # no separate desc tab navigation is needed at all (1 page load total).
+        swept_with_desc = {**swept_page, "desc_images": [desc_img]}
+        fake2 = page_bridge(
+            [
+                page_reply(swept_with_desc),
+                page_reply(),
+            ],
+            html=html_with(data),
+            version="0.10.13",
+        )
+        with patch.object(cs, "_download_description_images", return_value=images) as download2, \
+                patch.object(cs, "_resolve_mi_id", return_value="00007bElPdjOOaWLc88ekGF5KhhMNwNqEPo2gJpr0kLtBVo"):
+            result2 = fetch_against(fake2, rendered=False)
+        comp_calls2 = [j["competitorPage"] for j in fake2.calls if "competitorPage" in j]
+        self.assertEqual([c["kind"] for c in comp_calls2], ["item", "close"])
+        self.assertEqual(result2["detail_images"], images)
+        download2.assert_called_once_with([desc_img])
 
     def test_bridge_version_gates_page_protocol_and_job_shape(self):
         html = html_with(complete_payload())

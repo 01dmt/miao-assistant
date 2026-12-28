@@ -11,6 +11,10 @@
     ["item_page", "打开商品页"], ["shop_page", "打开店铺页"], ["desc_page", "打开图文详情"],
     ["degraded", "商品页提示访问异常"],
   ]);
+  const BUYER_VERIFY_CODES = new Set(["risk", "identity_unverified"]);
+  const BUYER_RELOGIN_CODES = new Set([
+    "login", "buyer_changed", "buyer_identity_conflict", "bridge_unavailable", "buyer_identity_required",
+  ]);
   const ERROR_HINTS = Object.freeze({
     invalid_request: "请求内容无效，请刷新页面后重试",
     invalid_url: "商品链接无效，请输入淘宝或天猫商品链接",
@@ -18,26 +22,27 @@
     invalid_enabled: "启停状态无效，请刷新列表后重试",
     invalid_interval: "采集间隔须为 15–1440 分钟的整数",
     invalid_item_id: "商品编号无效，请刷新列表后重试",
-    invalid_buyer_instance: "浏览器实例 ID 不能包含空白字符，且不超过 128 个字符，请前往「账号与连接」修改",
-    buyer_instance_required: "请先在「账号与连接」选择并核验竞品买家账号，再抓取",
-    buyer_identity_required: "请前往「账号与连接」重新保存并核验竞品买家账号",
-    buyer_changed: "个人账号与绑定不符，请登录原账号后重新核验",
-    buyer_identity_conflict: "该浏览器实例或账号已绑定商家店铺，请换用独立的买家浏览器实例",
-    identity_unverified: "买家身份核验失败，请前往「账号与连接」重新保存并核验，并确认买家浏览器已登录",
-    login: "买家浏览器未登录，请先登录买家账号，再重新抓取或保存",
-    risk: "买家浏览器遇到平台验证，请先在浏览器中人工处理验证，再重新抓取或保存",
+    invalid_buyer_instance: "买家账号设置格式不正确，请重新登录买家账号后再试",
+    buyer_instance_required: "请先打开浏览器登录竞品买家账号，再抓取",
+    buyer_identity_required: "请先打开浏览器登录竞品买家账号，完成身份核验",
+    buyer_changed: "当前登录的买家账号与原账号不一致，请打开窗口重新登录原账号",
+    buyer_identity_conflict: "当前买家账号已绑定商家店铺，请改用独立的买家账号登录",
+    identity_unverified: "买家身份核验未通过，请打开浏览器重新登录买家账号并完成验证",
+    login: "买家账号尚未登录，请打开浏览器登录后再试",
+    risk: "买家账号遇到平台验证，请打开窗口完成验证后再试",
     permission_denied: "买家浏览器无权访问该商品页面，请检查买家账号权限或商品链接",
     not_found: "商品页面不存在或已下架，请检查商品链接",
-    bridge_unavailable: "取数桥未连接，请检查独立买家浏览器与取数桥是否已启动",
-    bridge_upgrade_required: "取数桥版本过低，请更新取数桥后重试",
+    bridge_unavailable: "买家浏览器未就绪，请打开窗口重新登录后再试",
+    bridge_upgrade_required: "买家浏览器版本过低，请更新后重试",
     source_conflict: "商品页面跳转到了其他商品，请确认商品链接后重试",
     parse_failed: "商品页面解析失败，请稍后重试；若持续失败，请检查商品页是否可正常访问",
-    fetch_failed: "请稍后重试；若持续失败，请检查买家浏览器与取数桥连接",
+    sku_prices_truncated: "疑似页面价格未下发完整（多数 SKU 缺失价格），本次未覆盖上次快照，请重试或点击「打开页面补充」",
+    fetch_failed: "请稍后重试；若持续失败，请重新打开买家浏览器后再试",
     competitor_not_found: "该竞品监控不存在，请刷新列表",
     source_unavailable: "竞品采集组件暂不可用，请确认本机服务已更新并重启",
     config_changed: "配置已变更，本次采集结果已放弃，请刷新后重试",
     not_due: "尚未到下次采集时间",
-    identity_paused: "买家身份已暂停，请重新保存取数桥编号或登录买家账号",
+    identity_paused: "买家账号验证已暂停，请打开窗口重新登录后再试",
     scheduler_disabled: "本机未启用定时调度，请使用「立即抓取」",
     invalid_featured_sku: "请选择当前快照中的 SKU",
     rank_timeout: "生意参谋榜单排名查询超时",
@@ -66,9 +71,13 @@
       loading: false,
       loaded: false,
       error: "",
-      binding: { instance_id: "", label: "", status: "", verified_at: "", last_error: "" },
+      binding: {
+        instance_id: "", label: "", status: "", verified_at: "", last_error: "", paused_reason: "",
+      },
       coverage: null,
+      browser: null,
     },
+    buyerAction: { busy: false, windowOpen: false, feedback: "", feedbackTone: "", remoteUrl: "" },
     selectedId: "",
     screen: "list",
     filter: "all",
@@ -129,6 +138,14 @@
     if (Number.isNaN(d.getTime())) return raw.slice(0, 40);
     const pad = (n) => String(n).padStart(2, "0");
     return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+
+  function formatShortTime(value) {
+    const full = formatTime(value);
+    if (!full) return "";
+    const nowYear = String(new Date().getFullYear());
+    if (full.startsWith(`${nowYear}-`)) return full.slice(5);
+    return full;
   }
 
   function safeExternalUrl(raw) {
@@ -378,6 +395,9 @@
       item_id: id,
       url: asText(raw.url),
       label: asText(raw.label),
+      shop_name: asText(raw.shop_name),
+      shop_icon: asText(raw.shop_icon),
+      created_at: asText(raw.created_at) || null,
       featured_sku_id: asText(raw.featured_sku_id),
       enabled: Boolean(raw.enabled),
       interval_minutes: toNumberOrNull(raw.interval_minutes),
@@ -478,6 +498,9 @@
     return {
       ...item,
       url: item.url || current.url,
+      shop_name: item.shop_name || current.shop_name || "",
+      shop_icon: item.shop_icon || current.shop_icon || "",
+      created_at: item.created_at || current.created_at || null,
       cate_id: cateIdProvided ? item.cate_id : (item.cate_id || current.cate_id || ""),
       cate_name: cateNameProvided ? item.cate_name : (item.cate_name || current.cate_name || ""),
       market_rank: rankProvided ? item.market_rank : (item.market_rank || current.market_rank || null),
@@ -581,7 +604,11 @@
           error: errorText(buyerError, "读取买家账号状态失败"),
         };
       } else {
-        state.buyer = { loading: false, loaded: true, error: "", ...parseBuyerStatus(buyerData) };
+        const parsedBuyer = parseBuyerStatus(buyerData);
+        state.buyer = { loading: false, loaded: true, error: "", ...parsedBuyer };
+        if (parsedBuyer.browser?.visible === true) {
+          state.buyerAction.windowOpen = true;
+        }
       }
       const parsed = parseListResponse(data);
       state.items = parsed.items;
@@ -721,36 +748,34 @@
     };
     const needle = state.query.trim().toLowerCase();
     const result = state.items.filter((item) => filters[state.filter][1](item)
-      && `${itemTitle(item)} ${item.latest?.title || ""} ${item.item_id} ${item.url}`.toLowerCase().includes(needle));
+      && `${itemTitle(item)} ${item.shop_name || ""} ${item.latest?.title || ""} ${item.item_id} ${item.url}`.toLowerCase().includes(needle));
     function sortTime(item) {
       if (state.sort === "changed") return lastChange(item)?.captured_at || "";
       return item.last_success_at || "";
     }
     if (state.sort !== "original") result.sort((left, right) =>
       sortTime(right).localeCompare(sortTime(left)) || (right.last_success_at || "").localeCompare(left.last_success_at || ""));
-    const summary = ["all", "changed", "active", "attention"];
     return `<section class="card comp-list-card" aria-label="多链接总览">
         <header class="comp-card-head">
-          <div class="card-title">多链接总览 <span class="comp-count">${state.items.length} 条</span></div>
+          <div class="comp-head-title-wrap">
+            <div class="card-title">多链接总览 <span class="comp-count">${state.items.length} 条</span></div>
+          </div>
           <div class="comp-overview-actions">
             <button type="button" class="btn btn-ghost" data-comp-refresh data-comp-focus="refresh-list" ${state.refreshing ? "disabled" : ""}>${state.refreshing ? "刷新中…" : "刷新"}</button>
-            <button type="button" class="btn btn-primary" data-comp-focus-add>添加链接</button>
+            <button type="button" class="btn btn-primary" data-comp-focus-add>${state.addOpen ? "收起添加" : "+ 添加链接"}</button>
           </div>
         </header>
         ${buildTopGrid()}
         ${state.listError ? `<div class="comp-alert is-error" role="alert">刷新失败：${esc(state.listError)}</div>` : ""}
         <div class="comp-overview-tools">
-          <input type="text" inputmode="search" class="input" placeholder="搜索名称、商品 ID 或链接" aria-label="搜索监控对象" value="${esc(state.query)}" data-comp-search data-comp-focus="search">
+          <input type="text" inputmode="search" class="input" placeholder="搜索商品名称、店铺名、ID 或链接" aria-label="搜索监控对象" value="${esc(state.query)}" data-comp-search data-comp-focus="search">
           <div class="comp-filters" aria-label="筛选监控对象">${Object.entries(filters).map(([id, [label, match]]) =>
-            `<button type="button" data-comp-filter="${id}" data-comp-focus="filter:${id}" aria-pressed="${state.filter === id}">${label} ${state.items.filter(match).length}</button>`).join("")}</div>
+            `<button type="button" data-comp-filter="${id}" data-comp-focus="filter:${id}" aria-pressed="${state.filter === id}">${label} <span class="comp-filter-num">${state.items.filter(match).length}</span></button>`).join("")}</div>
           <label class="comp-sort">排序 <select data-comp-sort data-comp-focus="sort" aria-label="监控对象排序">
             ${Object.entries({ changed: "最近有变化", captured: "最近抓取", original: "添加顺序" }).map(([id, label]) =>
               `<option value="${id}" ${state.sort === id ? "selected" : ""}>${label}</option>`).join("")}</select></label>
         </div>
-        ${state.items.length ? `<div class="comp-overview-metrics">${summary.map((id) =>
-          `<div><span>${filters[id][0] === "全部" ? "监控链接" : filters[id][0]}</span><strong>${state.items.filter(filters[id][1]).length}</strong></div>`).join("")}</div>` : ""}
-        ${result.length ? `<div class="comp-overview-columns" aria-hidden="true"><span>商品与主图</span><span>主推价 / SKU</span><span>最近变化</span><span>抓取 / 设置</span></div>
-          <div class="comp-list">${result.map(buildItemCard).join("")}</div>` :
+        ${result.length ? `<div class="comp-list">${result.map(buildItemCard).join("")}</div>` :
           `<div class="empty-state">${state.items.length ? "没有符合条件的监控对象" : "暂无监控对象，请添加淘宝或天猫商品链接"}</div>`}
       </section>`;
   }
@@ -767,6 +792,9 @@
     const b = raw.binding && typeof raw.binding === "object" ? raw.binding : {};
     const instance = asText(b.instance_id);
     const label = asText(b.label);
+    const browserRaw = raw.browser && typeof raw.browser === "object"
+      ? raw.browser
+      : (raw.buyer_browser && typeof raw.buyer_browser === "object" ? raw.buyer_browser : null);
     return {
       binding: {
         instance_id: instance,
@@ -774,9 +802,31 @@
         status: asText(b.status),
         verified_at: asText(b.verified_at),
         last_error: asText(b.last_error),
+        paused_reason: asText(b.paused_reason),
       },
       coverage: raw.coverage && typeof raw.coverage === "object" ? raw.coverage : null,
+      browser: browserRaw
+        ? { visible: browserRaw.visible === true, running: browserRaw.running === true }
+        : null,
     };
+  }
+
+  function buyerAccountState(binding) {
+    const bound = Boolean(asText(binding?.instance_id));
+    if (!bound) return "unbound";
+    const codes = [binding?.last_error, binding?.status, binding?.paused_reason]
+      .map((value) => asText(value).toLowerCase())
+      .filter(Boolean);
+    if (codes.some((code) => BUYER_VERIFY_CODES.has(code))) return "needsVerify";
+    if (codes.some((code) => BUYER_RELOGIN_CODES.has(code))) return "needsRelogin";
+    return "healthy";
+  }
+
+  function buyerDisplayLabel(binding) {
+    const label = asText(binding?.label);
+    const instance = asText(binding?.instance_id);
+    if (!label || (instance && label.includes(instance))) return "买家账号";
+    return label;
   }
 
   function buyerStatusInfo(binding) {
@@ -805,8 +855,8 @@
       paused: ["amber", "已暂停"],
       unconfigured: ["", "未绑定"],
       risk: ["amber", "需人工验证"],
-      bridge_unavailable: ["red", "取数桥未连接"],
-      bridge_upgrade_required: ["amber", "取数桥需更新"],
+      bridge_unavailable: ["red", "买家窗口未连接"],
+      bridge_upgrade_required: ["amber", "买家窗口需更新"],
       source_unavailable: ["red", "组件不可用"],
       error: ["red", "核验失败"],
       failed: ["red", "核验失败"],
@@ -823,10 +873,20 @@
   function buyerSummary() {
     const buyer = state.buyer;
     const binding = buyer.binding || {};
-    const bound = Boolean(binding.instance_id);
+    const bound = Boolean(asText(binding.instance_id));
     const status = buyerStatusInfo(binding);
     if (buyer.loading && !buyer.loaded) {
       return { tone: "", label: "读取中...", hint: "正在读取竞品买家账号状态" };
+    }
+    if (state.buyerAction?.windowOpen === true) {
+      const needsVerify = bound && buyerAccountState(binding) === "needsVerify";
+      return {
+        tone: status.tone,
+        label: status.label,
+        hint: needsVerify
+          ? "浏览器窗口已打开，完成验证后点击「已完成验证，恢复监控」"
+          : "浏览器窗口已打开，完成登录后点击「我已登录完成」",
+      };
     }
     if (buyer.error) {
       return { tone: "amber", label: "状态暂不可读", hint: "请前往账号与连接查看买家账号状态" };
@@ -837,25 +897,70 @@
         label: status.label,
         hint: buyer.error
           ? "状态刷新失败，请前往账号与连接查看买家账号状态"
-          : "在账号与连接中选择独立 Chrome 买家账号并保存核验",
+          : "尚未登录买家账号，点击「打开浏览器登录」完成登录",
       };
     }
-    const parts = [binding.label || "独立买家账号", `实例 ${binding.instance_id}`];
+    const parts = [buyerDisplayLabel(binding)];
     if (binding.verified_at) parts.push(`上次核验 ${formatTime(binding.verified_at)}`);
     else parts.push("尚无核验时间");
     if (buyer.error) parts.push("状态刷新失败");
-    else if (binding.last_error) {
-      const last = /[\u4e00-\u9fff]/.test(binding.last_error)
-        ? sanitizeMessage(binding.last_error, "上次核验未通过，请重新保存并核验")
-        : describeErrorCode(binding.last_error, "上次核验未通过，请重新保存并核验");
+    else if (binding.last_error || binding.paused_reason) {
+      const rawError = binding.last_error || binding.paused_reason;
+      const last = /[\u4e00-\u9fff]/.test(rawError)
+        ? sanitizeMessage(rawError, "买家账号需要重新登录后再试")
+        : describeErrorCode(rawError, "买家账号需要重新登录后再试");
       parts.push(last);
     }
     return { tone: status.tone, label: status.label, hint: parts.join(" · ") };
   }
 
+  function buildBuyerActionButtons(accountState) {
+    const action = state.buyerAction || {};
+    const busy = Boolean(action.busy);
+    const disabled = busy ? " disabled" : "";
+    const button = (attrs, label, primary) =>
+      `<button type="button" class="btn${primary ? " btn-primary" : ""}" ${attrs}${disabled}>${label}</button>`;
+    const goAuth = button('data-comp-go-auth data-comp-focus="go-auth"', "账号设置", false);
+    const loginLabel = accountState === "needsVerify"
+      ? "打开窗口处理验证"
+      : accountState === "needsRelogin" ? "打开窗口重新登录" : "打开浏览器登录";
+    const hideLabel = accountState === "needsVerify" ? "已完成验证，恢复监控" : "我已登录完成";
+    const loginBtn = button(
+      'data-comp-buyer-action="login" data-comp-focus="buyer-login"', loginLabel, true,
+    );
+    const reopenBtn = button(
+      'data-comp-buyer-action="login" data-comp-focus="buyer-login"', "重新打开窗口", false,
+    );
+    const hideBtn = button(
+      'data-comp-buyer-action="hide" data-comp-focus="buyer-hide"', hideLabel, true,
+    );
+    if (action.windowOpen) {
+      if (accountState === "healthy") return `${hideBtn}${goAuth}`;
+      return `${hideBtn}${reopenBtn}`;
+    }
+    if (accountState === "healthy") return goAuth;
+    if (accountState === "unbound") return `${loginBtn}${goAuth}`;
+    return loginBtn;
+  }
+
+  function buildBuyerFeedback() {
+    const action = state.buyerAction || {};
+    const text = asText(action.feedback);
+    if (!text) return "";
+    const tone = action.feedbackTone === "error" ? "error"
+      : action.feedbackTone === "info" ? "info" : "success";
+    const remoteUrl = asText(action.remoteUrl);
+    const link = remoteUrl
+      ? ` <a class="comp-buyer-remote-link" href="${esc(remoteUrl)}" target="_blank" rel="noopener noreferrer">打开远程窗口</a>`
+      : "";
+    return `<div class="comp-buyer-feedback is-${tone}" data-comp-buyer-feedback role="${tone === "error" ? "alert" : "status"}">
+      <span>${esc(text)}</span>${link}</div>`;
+  }
+
   function buildTopGrid() {
     const sched = schedulerInfo();
     const buyer = buyerSummary();
+    const buyerState = buyerAccountState(state.buyer?.binding || {});
     return `<div class="comp-top-grid">
       <section class="card comp-config-card" aria-label="竞品监控设置">
         <div class="comp-config-row">
@@ -871,15 +976,16 @@
             <span class="badge ${esc(buyer.tone)}">${esc(buyer.label)}</span>
             <span class="comp-hint">${esc(buyer.hint)}</span>
           </div>
-          <button type="button" class="btn" data-comp-go-auth data-comp-focus="go-auth">前往账号与连接</button>
+          <div class="comp-buyer-actions">${buildBuyerActionButtons(buyerState)}</div>
         </div>
+        ${buildBuyerFeedback()}
       </section>
-      <section class="card comp-add-card${state.addOpen ? " is-add-open" : ""}" aria-label="添加竞品">
+      <section class="card comp-add-card${state.addOpen || !state.items.length ? " is-add-open" : ""}" aria-label="添加竞品">
         <form class="comp-add-form" id="compAddForm" novalidate>
           <div class="comp-add-head">
             <span class="card-title">添加竞品</span>
-            <span class="card-sub">首次添加默认暂停</span>
-            <button type="button" class="btn btn-ghost comp-add-close" data-comp-close-add>收起</button>
+            <span class="card-sub">首次添加默认暂停，可按需开启定时</span>
+            ${state.items.length ? `<button type="button" class="btn btn-ghost comp-add-close" data-comp-close-add>收起</button>` : ""}
           </div>
           <div class="comp-add-fields">
             <label class="comp-field comp-field-url" for="compAddUrl"><span>淘宝 / 天猫商品链接</span>
@@ -967,14 +1073,14 @@
     ranked: "已上榜",
     unranked: "未上榜",
     timeout: "超时",
-    not_authorized: "无权限",
+    not_authorized: "未开通此类目",
     no_category: "未识别类目",
     unavailable: "未登录",
     error: "获取失败",
     missing: "未获取",
   };
   const MARKET_RANK_REASON_HINTS = {
-    not_authorized: "类目无市场排行权限",
+    not_authorized: "店铺未开通该类目市场排行，点击重新查询",
     no_category: "未识别类目",
     unavailable: "生意参谋未登录",
     timeout: "生意参谋榜单排名查询超时",
@@ -1047,9 +1153,17 @@
     return latest;
   }
 
+  function formatRankCatePrefix(cateName) {
+    const clean = asText(cateName);
+    if (!clean) return "";
+    return clean.endsWith("类目") ? clean : `${clean}类目`;
+  }
+
   function marketRankPill(item) {
     const mr = itemMarketRank(item);
     const status = asText(mr?.status);
+    const cateName = asText(mr?.cate_name) || asText(item?.cate_name);
+    const catePrefix = formatRankCatePrefix(cateName);
     if (!mr || !status || status === "missing") {
       const cateId = asText(item?.cate_id);
       const title = asText(mr?.error)
@@ -1062,16 +1176,18 @@
         return `<span class="comp-rank-pill is-unranked" title="榜单排名数据缺失">榜单 -</span>`;
       }
       const meta = [
-        mr.cate_name ? `类目 ${mr.cate_name}` : "",
+        cateName ? `类目 ${cateName}` : "",
         mr.update_time
           ? `更新 ${mr.update_time}`
           : (mr.checked_at ? `检测 ${mr.checked_at}` : ""),
       ].filter(Boolean).join(" · ");
       const title = `生意参谋类目交易总量榜（实时 Top 300）${meta ? ` · ${meta}` : ""}`;
-      return `<span class="comp-rank-pill is-ranked" title="${esc(title)}">榜单 #${rank}</span>`;
+      const label = catePrefix ? `${catePrefix} #${rank}` : `榜单 #${rank}`;
+      return `<span class="comp-rank-pill is-ranked" title="${esc(title)}">${esc(label)}</span>`;
     }
     if (status === "unranked") {
-      return `<span class="comp-rank-pill is-unranked" title="未进入类目实时 Top 300">榜单 -</span>`;
+      const label = catePrefix ? `${catePrefix} #未上榜` : "榜单 #未上榜";
+      return `<span class="comp-rank-pill is-unranked" title="未进入类目实时 Top 300">${esc(label)}</span>`;
     }
     if (status === "timeout") {
       return `<span class="badge red comp-rank-pill is-timeout" title="${esc(mr.error || "生意参谋榜单排名查询超时")}">榜单超时</span>`;
@@ -1079,7 +1195,13 @@
     if (status === "error") {
       return `<span class="badge red comp-rank-pill is-error" title="${esc(mr.error || "榜单排名获取失败")}">榜单异常</span>`;
     }
-    if (status === "not_authorized" || status === "no_category" || status === "unavailable") {
+    if (status === "not_authorized") {
+      const id = asText(item?.item_id);
+      const rankBusy = Boolean(state.busy[id]?.rank);
+      const tip = "店铺未开通此类目市场排行，后续抓取将跳过查榜；点击可重新查询";
+      return `<button type="button" class="comp-rank-pill is-not-authorized" data-comp-refresh-rank="${esc(id)}" title="${esc(tip)}" ${rankBusy ? "disabled" : ""}>${rankBusy ? "查询中…" : "未开通此类目"}</button>`;
+    }
+    if (status === "no_category" || status === "unavailable") {
       return `<span class="comp-rank-pill is-unranked" title="${esc(mr.error || marketRankReason(status))}">榜单 -</span>`;
     }
     return "";
@@ -1126,10 +1248,13 @@
     return `<section class="comp-panel comp-rank-panel" aria-label="市场榜单排名" data-comp-rank-panel="${esc(id)}">
       <header class="comp-section-head">
         <h3>市场榜单排名</h3>
-        <span class="badge${tone ? ` ${tone}` : ""} comp-rank-status">${esc(marketRankStatusLabel(status))}</span>
+        ${status === "not_authorized"
+          ? `<button type="button" class="badge amber comp-rank-status comp-rank-status-btn" data-comp-refresh-rank="${esc(id)}" title="点击重新检测该类目权限并查询排名" ${rankBusy ? "disabled" : ""}>${rankBusy ? "查询中…" : esc(marketRankStatusLabel(status))}</button>`
+          : `<span class="badge${tone ? ` ${tone}` : ""} comp-rank-status">${esc(marketRankStatusLabel(status))}</span>`}
         <button type="button" class="btn comp-rank-refresh" data-comp-refresh-rank="${esc(id)}" data-comp-focus="refresh-rank:${esc(id)}" ${rankBusy ? "disabled" : ""}>${rankBusy ? "刷新中..." : "刷新排名"}</button>
       </header>
       ${errorAlert ? `<div class="comp-alert is-error comp-rank-alert" role="alert"><span>${esc(errorAlert)}</span></div>` : ""}
+      ${status === "not_authorized" ? `<div class="comp-hint">当前店铺未开通该类目市场排行，后续抓取将自动跳过查榜；开通后点击「未开通」或「刷新排名」即可恢复查询。</div>` : ""}
       <div class="comp-rank-body">
         <div class="comp-rank-main"><span class="comp-rank-label">当前排名</span>${rankHtml}</div>
         <div class="comp-rank-meta">${metaParts.length ? metaParts.join("") : `<span class="comp-muted">尚未识别类目，可填写类目 ID 后刷新排名</span>`}</div>
@@ -1182,11 +1307,32 @@
         : group === "market_rank" ? marketRankEventCaption(first)
         : events.length === 1 ? ({ updated: "已更新", moved: "换序", added: "新增", removed: "移除" }[first.kind] || "有变化")
         : `${events.length} 项`;
+      const shortTag = group === "main_video_url" ? "▶"
+        : group === "market_rank" ? "榜单"
+        : (group === "sku_prices" || group === "price" || group === "sale_price") ? "价格"
+        : group === "detail_images" ? "详情"
+        : group.startsWith("main_images") ? "主图"
+        : label.slice(0, 2);
       return `<span class="comp-change-tile">
-        ${thumbnail ? listThumb(thumbnail, "", "comp-diff-thumb") : `<span class="comp-change-type">${group === "main_video_url" ? "▶" : esc(group === "market_rank" ? "榜单" : label.slice(0, 3))}</span>`}
+        ${thumbnail ? listThumb(thumbnail, "", "comp-diff-thumb") : `<span class="comp-change-type">${esc(shortTag)}</span>`}
         <span><strong>${esc(label)}</strong><small>${esc(caption)}</small></span>
       </span>`;
     });
+  }
+
+  function buildShopChip(item) {
+    const name = asText(item?.shop_name);
+    const iconUrl = safeMediaUrl(item?.shop_icon);
+    if (!name) {
+      return `<span class="comp-shop-chip is-empty" title="下次抓取后自动识别店铺"><span class="comp-shop-fallback">店</span><span class="comp-shop-name">待识别店铺</span></span>`;
+    }
+    const initial = name.slice(0, 1);
+    return `<span class="comp-shop-chip" title="${esc(name)}">
+      <span class="comp-shop-avatar">${iconUrl
+        ? `<img class="comp-shop-icon" src="${esc(iconUrl)}" alt="" loading="lazy" referrerpolicy="no-referrer" data-comp-shop-icon><span class="comp-shop-fallback" data-comp-shop-fallback hidden>${esc(initial)}</span>`
+        : `<span class="comp-shop-fallback">${esc(initial)}</span>`}</span>
+      <span class="comp-shop-name">${esc(name)}</span>
+    </span>`;
   }
 
   function buildItemCard(item) {
@@ -1204,47 +1350,71 @@
     const title = itemTitle(item);
     const cardError = itemErrorText(item);
     const rankPill = marketRankPill(item);
+    const createdFull = formatTime(item.created_at);
+    const createdShort = formatShortTime(item.created_at);
+    const pullRaw = item.last_success_at || item.last_checked_at;
+    const pullFull = formatTime(pullRaw);
+    const pullShort = formatShortTime(pullRaw);
     return `<article class="comp-item comp-overview-row${id === state.selectedId ? " is-selected" : ""}" data-comp-item-card="${esc(id)}">
-      <button type="button" class="comp-item-select" data-comp-select="${esc(id)}" data-comp-focus="select:${esc(id)}" aria-label="查看商品详情 ${esc(title)}">
-        <span class="comp-item-main">
-          <span class="comp-item-heading">
-            <strong class="comp-item-name" title="${esc(title)}">${esc(title)}</strong>
-            ${item.label && latest?.title ? `<span class="comp-item-title" title="${esc(latest.title)}">${esc(latest.title)}</span>` : ""}
+      <div class="comp-card-main">
+        <div class="comp-card-meta-bar">
+          ${buildShopChip(item)}
+          <button type="button" class="comp-id-pill" data-comp-copy-id="${esc(id)}" title="点击复制商品 ID ${esc(id)}">ID ${esc(id)}</button>
+          ${rankPill ? `<span class="comp-rank-pill-wrap">${rankPill}</span>` : ""}
+          <span class="comp-meta-times">
+            ${createdShort ? `<span class="comp-time-chip" title="添加关注：${esc(createdFull)}">添加 ${esc(createdShort)}</span>` : ""}
+            <span class="comp-time-chip" title="最近拉取：${esc(pullFull || "尚未拉取")}">拉取 ${esc(pullShort || "未拉取")}</span>
           </span>
-          ${cardError ? `<span class="comp-item-error" data-comp-item-error="${esc(id)}">${esc(cardError)}</span>` : ""}
-        </span>
-        <span class="comp-thumb-gallery">
-          ${onlySquareGallery
-            ? squares.map((url, index) =>
-              listThumb(url, index === 0 ? "1:1" : "", "comp-thumb-square")).join("")
-            : `${listThumb(squares[0], "1:1", "comp-thumb-square")}
-          ${portraits.length ? portraits.map((url, index) =>
-            listThumb(url, index === 0 ? "3:4" : "", "comp-thumb-tall")).join("")
-            : listThumb("", "3:4", "comp-thumb-tall")}`}
-        </span>
-      </button>
-      <div class="comp-row-price">
-        <strong>${esc(formatMoney(price?.value))}</strong>
-        ${price ? `<span class="comp-price-source${price.label.includes("优惠前") ? " is-regular" : ""}">${esc(price.label)}</span>` : ""}
-        <span>${price?.sku.name ? `${esc(price.sku.name)} · ` : ""}SKU ${latest ? `${latest.skus.length} 个` : "未获取"}</span>
-        ${rankPill ? `<span class="comp-rank-pill-wrap">${rankPill}</span>` : ""}
+        </div>
+        <button type="button" class="comp-item-select" data-comp-select="${esc(id)}" data-comp-focus="select:${esc(id)}" aria-label="查看商品详情 ${esc(title)}">
+          <span class="comp-item-main">
+            <span class="comp-item-heading">
+              <strong class="comp-item-name" title="${esc(title)}">${esc(title)}</strong>
+              ${item.label && latest?.title ? `<span class="comp-item-title" title="${esc(latest.title)}">${esc(latest.title)}</span>` : ""}
+            </span>
+            ${cardError ? `<span class="comp-item-error" data-comp-item-error="${esc(id)}">${esc(cardError)}</span>` : ""}
+          </span>
+          <span class="comp-thumb-gallery">
+            ${onlySquareGallery
+              ? squares.map((url, index) =>
+                listThumb(url, index === 0 ? "1:1" : "", "comp-thumb-square")).join("")
+              : `${listThumb(squares[0], "1:1", "comp-thumb-square")}
+            ${portraits.length ? portraits.map((url, index) =>
+              listThumb(url, index === 0 ? "3:4" : "", "comp-thumb-tall")).join("")
+              : listThumb("", "3:4", "comp-thumb-tall")}`}
+          </span>
+        </button>
       </div>
-      <div class="comp-row-changes">
-        ${change ? `<button type="button" class="comp-change-button" data-comp-item-history="${esc(id)}" data-comp-focus="change:${esc(id)}">
-          <span class="comp-row-change-title">${changeBadge(`${change.events.length} 项变化`)} <small>${esc(formatTime(change.captured_at))}</small></span>
-          <span class="comp-compact-tiles">${tiles.slice(0, 4).join("")}</span>
-        </button>` : `<span class="comp-muted">${latest ? "暂无已确认的变化" : "等待首次抓取"}</span>`}
+      <div class="comp-card-insight">
+        <div class="comp-row-price">
+          <span class="comp-price-top">
+            <strong>${esc(formatMoney(price?.value))}</strong>
+            ${price ? `<span class="comp-price-source${price.label.includes("优惠前") ? " is-regular" : ""}">${esc(price.label)}</span>` : ""}
+          </span>
+          ${price?.sku.name ? `<span class="comp-price-sku-name" title="${esc(price.sku.name)}">${esc(price.sku.name)}</span>` : ""}
+          <span class="comp-price-sub-row">
+            <span class="comp-sku-count-pill">SKU ${latest ? `${latest.skus.length} 个` : "未获取"}</span>
+          </span>
+        </div>
+        <div class="comp-row-changes">
+          ${change ? `<button type="button" class="comp-change-button" data-comp-item-history="${esc(id)}" data-comp-focus="change:${esc(id)}">
+            <span class="comp-row-change-title">${changeBadge(`${change.events.length} 项变化`)} <small>${esc(formatShortTime(change.captured_at))}</small></span>
+            <span class="comp-compact-tiles">${tiles.slice(0, 3).join("")}</span>
+          </button>` : `<span class="comp-no-change-tag">${latest ? "暂无已确认的变化" : "等待首次抓取"}</span>`}
+        </div>
       </div>
       <div class="comp-item-controls">
-        <div class="comp-row-status">${statusBadges(item, fetching)} <span>最近抓取 ${esc(formatTime(item.last_success_at) || "未获取")}</span></div>
-        <div class="comp-row-actions">
-          <label class="ios-switch comp-enable${busy.toggle ? " is-busy" : ""}">
+        <div class="comp-row-status">
+          <span class="comp-status-badges">${statusBadges(item, fetching)}</span>
+          <label class="ios-switch comp-enable${busy.toggle ? " is-busy" : ""}" title="${item.enabled ? "已开启定时监控" : "定时监控已暂停"}">
             <input type="checkbox" class="ios-switch-input" data-comp-enabled="${esc(id)}" data-comp-focus="toggle:${esc(id)}" aria-label="自动监控（${esc(title)}）"
               aria-disabled="${busy.toggle ? "true" : "false"}" ${item.enabled ? "checked" : ""}>
             <span class="ios-switch-track" aria-hidden="true"></span>
           </label>
-          <button type="button" class="btn btn-ghost comp-fetch-btn" data-comp-fetch="${esc(id)}" data-comp-focus="fetch:${esc(id)}" ${busy.fetch || fetching ? "disabled" : ""}>${fetching ? "抓取中…" : "立即抓取"}</button>
-          <button type="button" class="btn btn-primary" data-comp-select="${esc(id)}" data-comp-focus="open:${esc(id)}">查看详情</button>
+        </div>
+        <div class="comp-row-actions">
+          <button type="button" class="btn comp-fetch-btn" data-comp-fetch="${esc(id)}" data-comp-focus="fetch:${esc(id)}" ${busy.fetch || fetching ? "disabled" : ""}>${fetching ? "抓取中…" : "立即抓取"}</button>
+          <button type="button" class="btn comp-detail-btn" data-comp-select="${esc(id)}" data-comp-focus="open:${esc(id)}">详情 ›</button>
         </div>
         <form class="comp-interval-form" data-comp-interval-form="${esc(id)}" novalidate>
           <label>每 <input class="input comp-interval-input" type="number" inputmode="numeric" min="${MIN_INTERVAL}" max="${MAX_INTERVAL}" step="1" value="${esc(interval)}"
@@ -1273,8 +1443,10 @@
         <div class="comp-detail-title-wrap">
           <h2 class="comp-detail-title" title="${esc(title)}">${esc(title)}</h2>
           <div class="comp-detail-meta">
-            <span>ID ${esc(id)}</span>
+            ${buildShopChip(item)}
+            <button type="button" class="comp-id-pill" data-comp-copy-id="${esc(id)}" title="点击复制商品 ID ${esc(id)}">ID ${esc(id)}</button>
             ${item.label ? `<span>名称 ${esc(item.label)}</span>` : ""}
+            ${item.created_at ? `<span>添加于 ${esc(formatTime(item.created_at))}</span>` : ""}
             ${productLink
               ? `<a class="comp-product-link" href="${esc(productLink)}" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">打开商品页 ↗</a>`
               : `<span class="comp-muted">链接无效</span>`}
@@ -1826,6 +1998,7 @@
     state.itemErrors = {};
     state.rankErrors = {};
     state.cateDrafts = {};
+    state.buyerAction = { busy: false, windowOpen: false, feedback: "", feedbackTone: "", remoteUrl: "" };
     if (hasFreshList) {
       state.loading = false;
       if (!findItem(state.selectedId)) {
@@ -1870,20 +2043,26 @@
       loading: true,
       loaded: false,
       error: "",
-      binding: { instance_id: "", label: "", status: "", verified_at: "", last_error: "" },
+      binding: {
+        instance_id: "", label: "", status: "", verified_at: "", last_error: "", paused_reason: "",
+      },
       coverage: null,
+      browser: null,
     };
     ensureRootBound();
     paint();
     await loadList({ silent: true });
   }
 
-  async function refresh() {
+  async function refresh(options = {}) {
     if (!isActive()) return;
-    state.itemErrors = {};
-    state.listLoadedAt = 0;
-    state.detailLoadedAt = 0;
-    const ok = await loadList({ silent: false });
+    const silent = Boolean(options && options.silent);
+    if (!silent) {
+      state.itemErrors = {};
+      state.listLoadedAt = 0;
+      state.detailLoadedAt = 0;
+    }
+    const ok = await loadList({ silent });
     if (!ok || !isActive()) return;
     if (state.screen !== "list" && state.selectedId) await loadDetail(state.selectedId, { silent: true });
   }
@@ -2216,15 +2395,35 @@
       const payload = normalizeMarketRank(res?.market_rank);
       const returned = extractItemResponse(res);
       if (returned && payload && !returned.market_rank) {
-        mergeItem({ ...returned, market_rank: payload });
+        mergeItem({
+          ...returned,
+          cate_name: payload.cate_name || returned.cate_name,
+          market_rank: payload,
+        });
       } else if (!returned && payload) {
-        mergeItem({ ...item, market_rank: payload });
+        mergeItem({
+          ...item,
+          cate_name: payload.cate_name || item.cate_name,
+          market_rank: payload,
+        });
       }
       state.busy[key] = { ...(state.busy[key] || {}), rank: false };
       delete state.rankErrors[key];
       paint();
-      const latestRank = marketRankNumber(itemMarketRank(getItemById(key) || item));
-      showToast(latestRank ? `榜单排名已刷新：#${latestRank}` : "榜单排名已刷新", "success");
+      const updatedMr = itemMarketRank(getItemById(key) || item);
+      const latestRank = marketRankNumber(updatedMr);
+      if (updatedMr?.status === "not_authorized") {
+        showToast("当前店铺未开通该类目市场排行，后续抓取将跳过查榜", "info");
+      } else if (latestRank) {
+        showToast(`榜单排名已刷新：#${latestRank}`, "success");
+      } else if (updatedMr?.status === "unranked") {
+        showToast(
+          updatedMr.cate_name ? `已开通「${updatedMr.cate_name}」，当前暂未进入实时 Top 300` : "榜单排名已刷新（暂未上榜）",
+          "success",
+        );
+      } else {
+        showToast("榜单排名已刷新", "success");
+      }
     } catch (err) {
       if (!isActive()) return;
       state.busy[key] = { ...(state.busy[key] || {}), rank: false };
@@ -2442,9 +2641,96 @@
     }
   }
 
+  function buyerRemoteDisplayUrl(res) {
+    const port = asText(res?.remote_display_port);
+    const path = asText(res?.remote_display_url_path);
+    if (!port || !path) return "";
+    const host = asText(globalThis.location?.hostname)
+      || asText(globalThis.window?.location?.hostname)
+      || "127.0.0.1";
+    return `http://${host}:${port}${path}`;
+  }
+
+  async function runBuyerAction(action) {
+    const st = state.buyerAction;
+    if (!st || st.busy) return;
+    if (action !== "login" && action !== "hide") return;
+    st.busy = true;
+    st.feedback = "";
+    st.feedbackTone = "";
+    if (action === "login") st.remoteUrl = "";
+    paint();
+    try {
+      if (action === "login") {
+        const res = await requestJson("POST", "/api/browser/action", { role: "buyer", action: "login" });
+        if (!isActive()) return;
+        const remoteUrl = buyerRemoteDisplayUrl(res);
+        if (remoteUrl) {
+          try {
+            if (typeof globalThis.window?.open === "function") {
+              globalThis.window.open(remoteUrl, "_blank", "noopener");
+            }
+          } catch (_) {}
+          st.remoteUrl = remoteUrl;
+          st.feedback = `${asText(res?.message) || "已打开买家浏览器窗口"}（远程画面：${remoteUrl}）`;
+        } else {
+          st.remoteUrl = "";
+          st.feedback = asText(res?.message)
+            || "已打开买家浏览器窗口，请在窗口中完成操作后点击「我已登录完成」";
+        }
+        st.feedbackTone = "success";
+        st.windowOpen = true;
+        return;
+      }
+      const res = await requestJson("POST", "/api/browser/action", {
+        role: "buyer", action: "hide", enable: true, sync_binding: true,
+      });
+      if (!isActive()) return;
+      if (res?.ok === true && res?.binding_synced !== false) {
+        st.windowOpen = false;
+        st.remoteUrl = "";
+        st.feedback = asText(res?.message) || "已切回后台并恢复监控";
+        st.feedbackTone = "success";
+        if (res?.buyer && typeof res.buyer === "object") {
+          const parsedBuyer = parseBuyerStatus(res.buyer);
+          state.buyer = { loading: false, loaded: true, error: "", ...parsedBuyer };
+          if (parsedBuyer.browser?.visible === true) st.windowOpen = true;
+        }
+        paint();
+        await refresh({ silent: true });
+        return;
+      }
+      const rawDetail = asText(res?.binding_error) || asText(res?.message) || asText(res?.error);
+      const detailCode = asText(res?.binding_error_code)
+        || (isRawErrorCode(rawDetail) ? rawDetail : "");
+      const detail = detailCode
+        ? describeErrorCode(detailCode, rawDetail)
+        : sanitizeMessage(rawDetail, "");
+      if (res?.binding_synced === false) {
+        st.feedback = `买家账号绑定未同步${detail ? `：${detail}` : "，请稍后重试"}`;
+      } else {
+        st.feedback = detail || "恢复监控失败，请稍后重试";
+      }
+      st.feedbackTone = "error";
+    } catch (err) {
+      if (!isActive()) return;
+      st.feedback = errorText(err, action === "login"
+        ? "打开买家浏览器窗口失败，请稍后重试"
+        : "恢复监控失败，请稍后重试");
+      st.feedbackTone = "error";
+    } finally {
+      st.busy = false;
+      if (isActive()) paint();
+    }
+  }
+
   function onClick(e) {
     const t = e.target instanceof Element ? e.target : null;
     if (!t) return;
+    const buyerActionBtn = t.closest("[data-comp-buyer-action]");
+    if (buyerActionBtn) {
+      return runBuyerAction(buyerActionBtn.getAttribute("data-comp-buyer-action"));
+    }
     if (t.closest("[data-comp-go-auth]")) {
       if (typeof state.host?.goAuth === "function") state.host.goAuth();
       else document.querySelector('#mainNav [data-tab="auth"]')?.click();
@@ -2467,12 +2753,30 @@
       refreshMarketRank(refreshRankBtn.getAttribute("data-comp-refresh-rank"));
       return;
     }
+    const copyIdBtn = t.closest("[data-comp-copy-id]");
+    if (copyIdBtn) {
+      e.stopPropagation();
+      const copyId = asText(copyIdBtn.getAttribute("data-comp-copy-id"));
+      if (copyId) {
+        if (globalThis.navigator?.clipboard?.writeText) {
+          globalThis.navigator.clipboard.writeText(copyId).then(
+            () => showToast(`已复制商品 ID ${copyId}`, "success", 2000),
+            () => showToast(`商品 ID：${copyId}`, "info", 2200),
+          );
+        } else {
+          showToast(`商品 ID：${copyId}`, "info", 2200);
+        }
+      }
+      return;
+    }
     if (t.closest("[data-comp-focus-add]")) {
-      state.addOpen = true;
+      state.addOpen = !state.addOpen;
       paint();
-      const input = state.root?.querySelector("#compAddUrl");
-      input?.focus?.();
-      input?.scrollIntoView?.({ block: "center" });
+      if (state.addOpen) {
+        const input = state.root?.querySelector("#compAddUrl");
+        input?.focus?.();
+        input?.scrollIntoView?.({ block: "center" });
+      }
       return;
     }
     if (t.closest("[data-comp-close-add]")) {
@@ -2671,6 +2975,11 @@
       t.hidden = true;
       const wrap = t.closest(".comp-thumb");
       const fallback = wrap?.querySelector("[data-comp-thumb-fallback]");
+      if (fallback) fallback.hidden = false;
+    } else if (t.matches("img[data-comp-shop-icon]")) {
+      t.hidden = true;
+      const wrap = t.closest(".comp-shop-avatar");
+      const fallback = wrap?.querySelector("[data-comp-shop-fallback]");
       if (fallback) fallback.hidden = false;
     } else if (t.matches("video[data-comp-video]")) {
       const card = t.closest(".comp-media-card");

@@ -1545,6 +1545,54 @@ class ReviewTests(unittest.TestCase):
                 self.assertEqual(http(path, raw=b"{broken")[0], 400)
         self.assertEqual(self.bridge.opens, [])
 
+    def test_auto_bind_shop_if_matched_binds_and_refreshes_instance_fail_closed(self):
+        with write_connection(self.path) as conn, immediate_transaction(conn):
+            conn.execute("DELETE FROM review_shop_bindings")
+            conn.execute("DELETE FROM watched_items WHERE shop='shop-b'")
+        # Unmatched shop nick must never bind.
+        mismatched = {
+            "browser_binding": "inst-cft-1",
+            "current": {"loggedIn": True, "uid": "2200000000005579", "nick": "other-shop:sub"},
+        }
+        self.assertIsNone(reviews.auto_bind_shop_if_matched(self.path, "shop-a", listed=mismatched))
+        self.assertEqual(self.binding_rows(), [])
+
+        # Matched sub-account silently binds shop-a.
+        matched = {
+            "browser_binding": "inst-cft-1",
+            "current": {"loggedIn": True, "uid": "2200000000005579", "nick": "shop-a:十月"},
+        }
+        bound = reviews.auto_bind_shop_if_matched(self.path, "shop-a", listed=matched)
+        self.assertIsNotNone(bound)
+        self.assertEqual(self.binding_rows(), [("shop-a", None, "inst-cft-1", "2200000000005579")])
+
+        # Same shop migrated to new managed browser instance updates instance_id cleanly.
+        migrated = {
+            "browser_binding": "inst-cft-2",
+            "current": {"loggedIn": True, "uid": "2200000000005579", "nick": "shop-a:十月"},
+        }
+        updated = reviews.auto_bind_shop_if_matched(self.path, "shop-a", listed=migrated)
+        self.assertIsNotNone(updated)
+        self.assertEqual(self.binding_rows(), [("shop-a", None, "inst-cft-2", "2200000000005579")])
+
+    def test_probe_binding_wakes_managed_shop_browser_when_enabled(self):
+        events = []
+
+        class FakeMgr:
+            def ensure_ready_for_collection(self, db_path):
+                events.append(("wake", db_path))
+                return {"ready": True, "managed": True}
+
+            def mark_activity(self):
+                events.append(("activity",))
+
+        with patch("miao.browser.get_browser_config", return_value={"enabled": True}), \
+             patch("miao.browser.get_manager", return_value=FakeMgr()), \
+             patch("miao.review_bridge.probe_bridge", return_value=self.probe_facts()):
+            payload = reviews.probe_binding("shop-a", db_path=self.path)
+        self.assertTrue(payload["matched"])
+        self.assertEqual(events, [("wake", self.path), ("activity",)])
+
 
 class ReviewBridgeProbeTests(unittest.TestCase):
     """取数桥只读探测：走真实本机 HTTP 协议，但插件是离线替身，不联网、不开页面。"""

@@ -262,6 +262,25 @@ class CompetitorBuyerWakeTests(WakeBase):
         self.assertEqual(self.source.fetch_calls, [])
         self.assertNotIn("fetch", self.log)
 
+    def test_check_buyer_not_ready_conflict_passes_through_buyer_identity_conflict(self):
+        self.bind("buyer-1")
+        self.enable_managed_buyer("buyer-1")
+        self.mgr.wake_result = {
+            "managed": True,
+            "ready": False,
+            "code": "buyer_identity_conflict",
+            "error": "买家浏览器实例与店铺专用浏览器实例冲突",
+        }
+        self.source.probe_calls.clear()
+        self.log.clear()
+
+        result = self.service.check_buyer({"buyer_instance": "buyer-1"})
+
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["code"], "buyer_identity_conflict")
+        self.assertEqual(self.source.probe_calls, [])
+        self.assertNotIn("probe", self.log)
+
     def test_discover_buyers_not_ready_returns_safe_failure_payload(self):
         self.enable_managed_buyer("buyer-1")
         self.mgr.wake_result = {"managed": True, "ready": False, "error": "未就绪"}
@@ -518,6 +537,7 @@ class BrowserRoleApiTests(unittest.TestCase):
             )
         self.assertEqual(status, 400)
         self.assertFalse(payload["ok"])
+        self.assertEqual(payload["code"], "buyer_identity_conflict")
         self.assertIn("冲突", payload["error"])
         self.assertEqual(self.save_calls, [])
 
@@ -529,6 +549,33 @@ class BrowserRoleApiTests(unittest.TestCase):
         self.assertIn("login_recovery", payload)
         self.assertEqual(payload["buyer_browser"]["role"], "buyer")
         self.assertTrue(self.buyer_mgr.status_calls)
+
+    def test_competitor_buyer_get_includes_readonly_browser_summary(self):
+        self.buyer_mgr._status = {
+            "role": "buyer",
+            "supported": True,
+            "visible": False,
+            "running": True,
+            "config": {"enabled": True},
+            "virtual_display_available": False,
+            "cft": {"installed": True, "installing": False},
+            "effective_binding": "buyer-instance",
+            "detected_instance_id": "buyer-instance",
+        }
+        with mock.patch.object(
+            browser, "get_browser_config", return_value={"enabled": True},
+        ):
+            status, payload = self.request("GET", "/api/auth/competitor-buyer")
+        self.assertEqual(status, 200)
+        summary = payload["browser"]
+        self.assertTrue({
+            "supported", "visible", "running", "enabled",
+            "virtual_display_available", "cft",
+        } <= set(summary))
+        self.assertTrue(summary["supported"])
+        self.assertTrue(summary["running"])
+        self.assertTrue(summary["enabled"])
+        self.assertEqual(summary["cft"]["installed"], True)
 
     def test_invalid_role_is_rejected(self):
         status, payload = self.request("GET", "/api/browser/status?role=unknown")

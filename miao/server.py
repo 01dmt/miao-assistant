@@ -527,6 +527,81 @@ def _buyer_browser_status(
     return dict(status) if isinstance(status, dict) else {}
 
 
+def _browser_manager_is_running(mgr, db_path: Path) -> bool:
+    """Read whether the managed browser process is running, tolerating test doubles."""
+    checker = getattr(mgr, "is_running", None)
+    if not callable(checker):
+        return True
+    try:
+        return bool(checker(db_path))
+    except Exception:
+        logging.getLogger(__name__).warning("读取专用浏览器运行状态失败", exc_info=True)
+        return True
+
+
+def _buyer_profile_instance_candidates(db_path: Path) -> tuple[str, str]:
+    """Return ``(detected_profile_instance, configured_bind_instance)`` for the buyer Profile."""
+    detected = ""
+    detector = getattr(browser, "detect_profile_instance_id", None)
+    if callable(detector):
+        try:
+            detected = str(detector(_browser_profile_dir(db_path, "buyer")) or "").strip()
+        except Exception:
+            logging.getLogger(__name__).warning("读取买家 Profile 实例编号失败", exc_info=True)
+            detected = ""
+    configured = ""
+    try:
+        cfg = browser.get_browser_config(db_path, role="buyer")
+    except Exception:
+        cfg = {}
+    if isinstance(cfg, dict):
+        configured = str(cfg.get("bind_instance") or "").strip()
+    return detected, configured
+
+
+def _enable_stopped_buyer_browser(db_path: Path, mgr) -> dict[str, Any] | None:
+    """Enable buyer wake mode from an already-closed browser window.
+
+    Returns a hide-like success payload when the buyer Profile exposes a valid
+    non-conflicting instance id, a conflict error payload when it conflicts with
+    the shop role, or ``None`` when no local instance can be identified so the
+    caller can keep the legacy sync_from_bridge / hide error paths.
+    """
+    detected, configured = _buyer_profile_instance_candidates(db_path)
+    candidate = detected or configured
+    if not candidate:
+        return None
+    try:
+        status = mgr.get_status(db_path)
+    except Exception:
+        status = {}
+    status = dict(status) if isinstance(status, dict) else {}
+    if competitors._buyer_instance_conflict(db_path, candidate):
+        return {
+            "ok": False,
+            "code": "buyer_identity_conflict",
+            "error": "买家浏览器实例与店铺专用浏览器实例冲突，已拒绝开启按需唤醒；请为买家浏览器单独加载取数桥插件并重新登录",
+            "status": status,
+        }
+    config_payload: dict[str, Any] = {"enabled": True}
+    # Only rewrite a stale persisted binding; an empty binding already resolves to
+    # the freshly detected Profile instance via get_effective_binding().
+    if detected and configured and detected != configured:
+        config_payload["bind_instance"] = detected
+    _save_browser_config_for_role(db_path, config_payload, "buyer")
+    if not str(status.get("effective_binding") or "").strip():
+        status["effective_binding"] = candidate
+    return {
+        "ok": True,
+        "already_stopped": True,
+        "affected_windows": 0,
+        "closed_tabs": 0,
+        "instance_id": candidate,
+        "message": "买家专用浏览器已关闭，已启用无感后台并按需唤醒",
+        "status": status,
+    }
+
+
 def _verify_buyer_hide_binding(
     db_path: Path, mgr, res: dict[str, Any],
 ) -> dict[str, Any]:
@@ -542,18 +617,27 @@ def _verify_buyer_hide_binding(
         except Exception:
             status = {}
     binding = str(status.get("effective_binding") or "").strip()
+    detected_binding = str(status.get("detected_instance_id") or "").strip()
+    conflict = bool(status.get("conflict"))
+    if not conflict:
+        for candidate in (binding, detected_binding):
+            if candidate and competitors._buyer_instance_conflict(db_path, candidate):
+                conflict = True
+                break
+    if conflict:
+        return {
+            **res,
+            "ok": False,
+            "code": "buyer_identity_conflict",
+            "error": "买家浏览器实例与店铺专用浏览器实例冲突，已拒绝开启按需唤醒；请为买家浏览器单独加载取数桥插件并重新登录",
+            "status": status,
+        }
     if not binding:
         return {
             **res,
             "ok": False,
+            "code": "identity_unverified",
             "error": "未识别到有效的买家浏览器实例编号，未开启按需唤醒；请先在买家专用浏览器中加载取数桥插件并重新登录买家账号",
-            "status": status,
-        }
-    if competitors._buyer_instance_conflict(db_path, binding):
-        return {
-            **res,
-            "ok": False,
-            "error": "买家浏览器实例与店铺专用浏览器实例冲突，已拒绝开启按需唤醒；请为买家浏览器单独加载取数桥插件并重新登录",
             "status": status,
         }
     return {**res, "status": status}
@@ -573,8 +657,147 @@ def _buyer_hide_effective_binding(res: dict[str, Any]) -> str:
     return ""
 
 
+_BUYER_CHANGED_ERROR = (
+    "当前登录的个人账号与原绑定不符，请登录原账号，或在「管理个人账号」中点击「切换个人号」"
+)
+
+
+def _browser_config_snapshot(db_path: Path, role: str = "buyer") -> dict[str, Any]:
+    """Capture the persisted browser enabled/bind_instance state."""
+    try:
+        raw = browser.get_browser_config(db_path, role=role)
+    except Exception:
+        raw = {}
+    cfg = dict(raw) if isinstance(raw, dict) else {}
+    return {
+        "enabled": bool(cfg.get("enabled", False)),
+        "bind_instance": str(cfg.get("bind_instance") or "").strip(),
+    }
+
+
+def _rollback_browser_config(
+    db_path: Path, mgr, prev: dict[str, Any], role: str = "buyer",
+) -> dict[str, Any]:
+    """Restore browser bind_instance after a failed hide/sync step without re-enabling."""
+    try:
+        raw = browser.get_browser_config(db_path, role=role)
+    except Exception:
+        raw = {}
+    cur = dict(raw) if isinstance(raw, dict) else {}
+    prev = dict(prev) if isinstance(prev, dict) else {}
+    prev_enabled = bool(prev.get("enabled", False))
+    prev_bind = str(prev.get("bind_instance") or "").strip()
+    cur_enabled = bool(cur.get("enabled", False))
+    cur_bind = str(cur.get("bind_instance") or "").strip()
+    rollback: dict[str, Any] = {}
+    if not prev_enabled and cur_enabled:
+        rollback["enabled"] = False
+    if cur_bind != prev_bind:
+        rollback["bind_instance"] = prev_bind
+    if rollback:
+        try:
+            _save_browser_config_for_role(db_path, rollback, role)
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "回滚专用浏览器配置失败", exc_info=True
+            )
+            # 回滚写库失败时绝不能留下 enabled=True：买家角色或当前已启用都强制安全禁用。
+            if str(role).strip() == "buyer" or cur_enabled:
+                try:
+                    _save_browser_config_for_role(
+                        db_path, {"enabled": False}, role,
+                    )
+                except Exception:
+                    logging.getLogger(__name__).warning(
+                        "兜底回滚专用浏览器启用状态失败", exc_info=True
+                    )
+    try:
+        return mgr.get_status(db_path)
+    except Exception:
+        return {}
+
+
+def _rollback_buyer_browser_config(
+    db_path: Path, mgr, prev: dict[str, Any],
+) -> dict[str, Any]:
+    """Restore buyer enabled/bind_instance after a failed post-hide binding sync."""
+    return _rollback_browser_config(db_path, mgr, prev, "buyer")
+
+
+def _finalize_hide_failure(
+    db_path: Path, mgr, res: Any, prev_cfg: dict[str, Any], role: str = "buyer",
+) -> dict[str, Any]:
+    """Roll back written config and refresh status for a failed hide/sync response."""
+    base = res if isinstance(res, dict) else {
+        "ok": False,
+        "error": "专用浏览器隐藏失败",
+    }
+    if base.get("ok"):
+        return base
+    return {**base, "status": _rollback_browser_config(db_path, mgr, prev_cfg, role)}
+
+
+def _finalize_buyer_hide_sync(
+    db_path: Path, mgr, res: Any, prev_cfg: dict[str, Any],
+) -> Any:
+    """Roll back config and refresh status when post-hide binding sync failed."""
+    if not isinstance(res, dict) or res.get("binding_synced") is not False:
+        return res
+    return {**res, "status": _rollback_buyer_browser_config(db_path, mgr, prev_cfg)}
+
+
+def _apply_buyer_hide_binding_sync(
+    db_path: Path, mgr, res: Any, competitor_service,
+    prev_cfg: dict[str, Any], *, allow_switch: bool,
+) -> Any:
+    """Sync the buyer binding after hide and roll back config on any failure."""
+    try:
+        synced = _sync_buyer_binding_after_hide(
+            db_path, mgr, res, competitor_service, allow_switch=allow_switch,
+        )
+    except Exception as exc:
+        base = res if isinstance(res, dict) else {}
+        synced = _buyer_binding_sync_failure(
+            base, str(getattr(exc, "code", "") or ""),
+            str(exc) or "同步买家绑定失败",
+        )
+    return _finalize_buyer_hide_sync(db_path, mgr, synced, prev_cfg)
+
+
+def _buyer_binding_sync_failure(
+    res: dict[str, Any], code: str, error: str,
+) -> dict[str, Any]:
+    """Build a stable binding-sync failure payload (conflict keeps its fixed code)."""
+    payload: dict[str, Any] = {
+        **res,
+        "binding_synced": False,
+        "binding_error": error,
+        "binding_error_code": code,
+    }
+    if code == "buyer_identity_conflict":
+        payload["code"] = "buyer_identity_conflict"
+    return payload
+
+
+def _buyer_binding_fingerprint_state(db_path: Path) -> bool | None:
+    """Whether the stored buyer binding has a verified fingerprint.
+
+    ``None`` means the state could not be read, so callers stay on the strict
+    re-verification path instead of treating it as a legacy fingerprint-less row.
+    """
+    try:
+        with read_connection(db_path, row_factory=sqlite3.Row) as conn:
+            conn.execute("BEGIN")
+            _instance, fingerprint, _generation, _paused = competitors._read_config(conn)
+    except Exception:
+        logging.getLogger(__name__).warning("读取买家绑定指纹失败", exc_info=True)
+        return None
+    return bool(str(fingerprint or "").strip())
+
+
 def _sync_buyer_binding_after_hide(
     db_path: Path, mgr, res: dict[str, Any], competitor_service,
+    *, allow_switch: bool = False,
 ) -> dict[str, Any]:
     """Save the hidden buyer browser instance as the competitor buyer binding.
 
@@ -582,16 +805,80 @@ def _sync_buyer_binding_after_hide(
     are reported on the response without turning the action into a failure.
     ``collection_lock`` is re-entrant on the same thread, so ``save_buyer`` can
     safely take its own lease while the caller holds one.
+
+    When a binding already exists and ``allow_switch`` is false, the current
+    account is re-verified against the stored fingerprint instead of silently
+    replacing the binding with a different personal account.
     """
     effective_binding = _buyer_hide_effective_binding(res)
     if not effective_binding:
         return res
     try:
         existing = competitors.get_buyer(db_path, service=competitor_service)
-        binding = existing.get("binding") if isinstance(existing, dict) else {}
-        old_label = ""
-        if isinstance(binding, dict):
-            old_label = str(binding.get("label") or "").strip()
+    except Exception as exc:
+        return _buyer_binding_sync_failure(
+            res, str(getattr(exc, "code", "") or ""),
+            str(exc) or "同步买家绑定失败",
+        )
+    binding = existing.get("binding") if isinstance(existing, dict) else {}
+    existing_instance = ""
+    old_label = ""
+    if isinstance(binding, dict):
+        existing_instance = str(binding.get("instance_id") or "").strip()
+        old_label = str(binding.get("label") or "").strip()
+
+    if existing_instance and not allow_switch:
+        if effective_binding.strip().lower() != existing_instance.strip().lower():
+            return _buyer_binding_sync_failure(
+                res, "buyer_changed", _BUYER_CHANGED_ERROR,
+            )
+        fingerprint_state = _buyer_binding_fingerprint_state(db_path)
+        if fingerprint_state is None:
+            return _buyer_binding_sync_failure(
+                res, "internal_error",
+                "无法读取买家绑定指纹，已拒绝更新买家绑定，请稍后重试",
+            )
+        # 仅当数据库行明确存在同实例绑定且指纹为空时才允许首次补录；
+        # 已有指纹（即使状态文案残留）或读库异常都必须走严格核验。
+        needs_fingerprint_backfill = fingerprint_state is False
+        if not needs_fingerprint_backfill:
+            try:
+                reverified = competitors.reverify_buyer(
+                    db_path,
+                    {"buyer_instance": effective_binding},
+                    service=competitor_service,
+                )
+            except Exception as exc:
+                code = str(getattr(exc, "code", "") or "buyer_changed")
+                error = (
+                    _BUYER_CHANGED_ERROR if code == "buyer_changed"
+                    else (str(exc) or "核验买家身份失败")
+                )
+                return _buyer_binding_sync_failure(res, code, error)
+            if not isinstance(reverified, dict) or not reverified.get("ok"):
+                code = str(
+                    reverified.get("code") if isinstance(reverified, dict) else ""
+                ) or "buyer_changed"
+                error = (
+                    _BUYER_CHANGED_ERROR if code == "buyer_changed"
+                    else str(
+                        (reverified or {}).get("error")
+                        if isinstance(reverified, dict) else ""
+                    ) or "核验买家身份失败"
+                )
+                return _buyer_binding_sync_failure(res, code, error)
+            try:
+                status = mgr.get_status(db_path)
+            except Exception:
+                status = res.get("status")
+            return {
+                **res,
+                "binding_synced": True,
+                "buyer": reverified,
+                "status": status,
+            }
+
+    try:
         save_payload: dict[str, Any] = {"buyer_instance": effective_binding}
         if old_label:
             save_payload["buyer_label"] = old_label
@@ -599,12 +886,10 @@ def _sync_buyer_binding_after_hide(
             db_path, save_payload, service=competitor_service,
         )
     except Exception as exc:
-        return {
-            **res,
-            "binding_synced": False,
-            "binding_error": str(exc) or "同步买家绑定失败",
-            "binding_error_code": getattr(exc, "code", ""),
-        }
+        return _buyer_binding_sync_failure(
+            res, str(getattr(exc, "code", "") or ""),
+            str(exc) or "同步买家绑定失败",
+        )
     try:
         status = mgr.get_status(db_path)
     except Exception:
@@ -1487,6 +1772,21 @@ def make_handler(
                     except competitors.CompetitorError as exc:
                         self._send_json(exc.payload(), exc.status)
                     return
+                if path == "/api/competitors/shop-icon":
+                    key = (_first(qs, "key") or "").strip().lower()
+                    hit = competitors.read_cached_shop_icon(db_path, key)
+                    if hit is None:
+                        self.send_error(HTTPStatus.NOT_FOUND, "Shop icon not found")
+                        return
+                    img_bytes, content_type = hit
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", content_type)
+                    self.send_header("Content-Length", str(len(img_bytes)))
+                    self.send_header("Cache-Control", "private, max-age=86400")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.end_headers()
+                    self.wfile.write(img_bytes)
+                    return
                 if path in ("/api/reviews", "/api/reviews/config"):
                     try:
                         # 评价列表 GET 的 7 个允许参数：shop / item_id / filter / handled / limit / cursor / hide_default。
@@ -2188,7 +2488,7 @@ def make_handler(
                                         HTTPStatus.ACCEPTED)
                     elif path == "/api/reviews/bind/probe":
                         fields = reviews.body_fields(body, {"shop"})
-                        self._send_json(reviews.probe_binding(fields["shop"]))
+                        self._send_json(reviews.probe_binding(fields["shop"], db_path=db_path))
                     elif path == "/api/reviews/bind":
                         fields = reviews.body_fields(body, {"shop"})
                         self._send_json(reviews.bind_shop_from_bridge(db_path, fields["shop"]))
@@ -2651,6 +2951,19 @@ def make_handler(
                         elif action == "start_hidden":
                             res = mgr.start(db_path, visible=False)
                         elif action == "sync_from_bridge":
+                            allow_switch = False
+                            if role == "buyer" and "allow_switch" in body:
+                                raw_allow_switch = body.get("allow_switch")
+                                if not isinstance(raw_allow_switch, bool):
+                                    self._send_json(
+                                        {"ok": False, "error": "allow_switch 必须为布尔值",
+                                         "code": "invalid_request",
+                                         "message": "allow_switch 必须为布尔值"},
+                                        HTTPStatus.BAD_REQUEST,
+                                    )
+                                    return
+                                allow_switch = raw_allow_switch
+                            prev_role_cfg = _browser_config_snapshot(db_path, role)
                             res = mgr.sync_from_bridge(
                                 db_path,
                                 source_instance=str(body.get("source_instance") or "").strip(),
@@ -2658,23 +2971,66 @@ def make_handler(
                             )
                             if (role == "buyer" and res.get("ok")
                                     and bool(body.get("sync_binding", True))):
-                                res = _sync_buyer_binding_after_hide(
-                                    db_path, mgr, res, competitor_service)
+                                res = _apply_buyer_hide_binding_sync(
+                                    db_path, mgr, res, competitor_service,
+                                    prev_cfg=prev_role_cfg, allow_switch=allow_switch,
+                                )
                         elif action == "hide":
                             enable = bool(body.get("enable"))
-                            if (sys.platform.startswith("linux")
+                            sync_binding = bool(body.get("sync_binding"))
+                            allow_switch = False
+                            if role == "buyer" and "allow_switch" in body:
+                                raw_allow_switch = body.get("allow_switch")
+                                if not isinstance(raw_allow_switch, bool):
+                                    self._send_json(
+                                        {"ok": False, "error": "allow_switch 必须为布尔值",
+                                         "code": "invalid_request",
+                                         "message": "allow_switch 必须为布尔值"},
+                                        HTTPStatus.BAD_REQUEST,
+                                    )
+                                    return
+                                allow_switch = raw_allow_switch
+                            prev_role_cfg = _browser_config_snapshot(db_path, role)
+                            mgr_running = _browser_manager_is_running(mgr, db_path)
+                            buyer_handled = False
+                            res = {}
+                            if (role == "buyer" and enable and sync_binding
+                                    and not mgr_running):
+                                stopped_res = _enable_stopped_buyer_browser(db_path, mgr)
+                                if stopped_res is not None:
+                                    buyer_handled = True
+                                    res = stopped_res
+                                    if res.get("ok"):
+                                        res = _apply_buyer_hide_binding_sync(
+                                            db_path, mgr, res, competitor_service,
+                                            prev_role_cfg, allow_switch=allow_switch,
+                                        )
+                                    else:
+                                        res = _finalize_hide_failure(
+                                            db_path, mgr, res, prev_role_cfg, role,
+                                        )
+                            if (not buyer_handled
+                                    and sys.platform.startswith("linux")
                                     and not browser._has_linux_display()
-                                    and not mgr.is_running(db_path)):
+                                    and not mgr_running
+                                    and not (role == "buyer"
+                                             and browser.virtual_display.is_available())):
                                 res = mgr.sync_from_bridge(
                                     db_path,
                                     source_instance=str(body.get("source_instance") or "").strip(),
                                     idle_release=idle_release_value if role == "shop" else True,
                                 )
-                                if (role == "buyer" and enable and res.get("ok")
-                                        and bool(body.get("sync_binding"))):
-                                    res = _sync_buyer_binding_after_hide(
-                                        db_path, mgr, res, competitor_service)
-                            else:
+                                if not res.get("ok"):
+                                    res = _finalize_hide_failure(
+                                        db_path, mgr, res, prev_role_cfg, role,
+                                    )
+                                elif (role == "buyer" and enable
+                                        and sync_binding):
+                                    res = _apply_buyer_hide_binding_sync(
+                                        db_path, mgr, res, competitor_service,
+                                        prev_role_cfg, allow_switch=allow_switch,
+                                    )
+                            elif not buyer_handled:
                                 previous_idle_release: bool | None = None
                                 idle_release_saved = False
                                 if role == "shop" and idle_release_value is not None:
@@ -2704,6 +3060,9 @@ def make_handler(
                                         except Exception:
                                             logging.getLogger(__name__).warning(
                                                 "隐藏异常后回滚 idle_release 配置失败", exc_info=True)
+                                    _rollback_browser_config(
+                                        db_path, mgr, prev_role_cfg, role,
+                                    )
                                     raise
                                 if not res.get("ok") and idle_release_saved:
                                     try:
@@ -2715,19 +3074,30 @@ def make_handler(
                                     except Exception:
                                         logging.getLogger(__name__).warning(
                                             "隐藏失败后回滚 idle_release 配置失败", exc_info=True)
-                                if role == "buyer" and enable:
-                                    res = _verify_buyer_hide_binding(db_path, mgr, res)
-                                if res.get("ok") and enable:
-                                    config_payload: dict[str, Any] = {"enabled": True}
-                                    if role == "shop" and idle_release_value is not None:
-                                        config_payload["idle_release"] = idle_release_value
-                                    _save_browser_config_for_role(
-                                        db_path, config_payload, role)
-                                    res["status"] = mgr.get_status(db_path)
-                                if (role == "buyer" and enable and res.get("ok")
-                                        and bool(body.get("sync_binding"))):
-                                    res = _sync_buyer_binding_after_hide(
-                                        db_path, mgr, res, competitor_service)
+                                if not res.get("ok"):
+                                    res = _finalize_hide_failure(
+                                        db_path, mgr, res, prev_role_cfg, role,
+                                    )
+                                else:
+                                    if role == "buyer" and enable:
+                                        res = _verify_buyer_hide_binding(db_path, mgr, res)
+                                        if not res.get("ok"):
+                                            res = _finalize_hide_failure(
+                                                db_path, mgr, res, prev_role_cfg, role,
+                                            )
+                                    if res.get("ok") and enable:
+                                        config_payload: dict[str, Any] = {"enabled": True}
+                                        if role == "shop" and idle_release_value is not None:
+                                            config_payload["idle_release"] = idle_release_value
+                                        _save_browser_config_for_role(
+                                            db_path, config_payload, role)
+                                        res["status"] = mgr.get_status(db_path)
+                                    if (role == "buyer" and enable and res.get("ok")
+                                            and sync_binding):
+                                        res = _apply_buyer_hide_binding_sync(
+                                            db_path, mgr, res, competitor_service,
+                                            prev_role_cfg, allow_switch=allow_switch,
+                                        )
                         elif action == "stop":
                             res = mgr.stop(db_path, reason="manual")
                         elif action == "refresh_binding":

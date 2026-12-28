@@ -126,18 +126,25 @@ def ensure_started(
         started: list[subprocess.Popen] = []
         try:
             if shutil.which("Xvnc"):
-                # TigerVNC Xvnc 原生支持 ExtendedClipboard (UTF-8 中文剪贴板) 与动态分辨率 (resize=remote)
+                # TigerVNC Xvnc 原生支持 ExtendedClipboard (UTF-8 中文剪贴板)、动态分辨率 (resize=remote) 与 DRI3 硬件渲染
+                xvnc_cmd = [
+                    "Xvnc", display,
+                    "-rfbport", str(vnc_port),
+                    "-localhost", "yes",
+                    "-SecurityTypes", "None",
+                    "-geometry", f"{width}x{height}",
+                    "-depth", "24",
+                    "-AlwaysShared",
+                    "-AcceptSetDesktopSize", "1",
+                    "-FrameRate", "60",
+                ]
+                dri_dir = Path("/dev/dri")
+                if dri_dir.is_dir():
+                    render_nodes = sorted(dri_dir.glob("renderD*"))
+                    if render_nodes:
+                        xvnc_cmd.extend(["-rendernode", str(render_nodes[0])])
                 xvnc = subprocess.Popen(
-                    [
-                        "Xvnc", display,
-                        "-rfbport", str(vnc_port),
-                        "-localhost", "yes",
-                        "-SecurityTypes", "None",
-                        "-geometry", f"{width}x{height}",
-                        "-depth", "24",
-                        "-AlwaysShared",
-                        "-AcceptSetDesktopSize", "1",
-                    ],
+                    xvnc_cmd,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )
