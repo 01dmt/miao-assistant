@@ -125,6 +125,37 @@ class CategoryExtractionTests(unittest.TestCase):
                 {"categoryId": "50002889"}),
             "350213")
 
+    def test_extracts_tmall_ssr_nested_leaf_category_and_ignores_service_category_id(self):
+        detail = {
+            "services": {
+                "allServices": [
+                    {"categoryId": "201358439", "name": "只换不修"},
+                ],
+            },
+            "pcTrade": {"pcBuyParams": {"rootCatId": "50002768"}},
+            "componentsVO": {
+                "xsRedPacketParamVO": {
+                    "xsRedPocketParams": {
+                        "rootCategory": "50002768",
+                        "leafCategory": "350213",
+                    }
+                }
+            },
+        }
+        self.assertEqual(
+            source._extract_category_id({"itemId": ITEM_ID}, detail),
+            "350213",
+        )
+        # Without leafCategory, service categoryId must never be treated as the item category.
+        detail_only_services = {
+            "services": {
+                "allServices": [{"categoryId": "201358439"}],
+            }
+        }
+        self.assertIsNone(
+            source._extract_category_id({"itemId": ITEM_ID}, detail_only_services)
+        )
+
     def test_build_result_includes_category_id_without_touching_missing(self):
         item = {"itemId": ITEM_ID, "title": "合成暖手宝", "categoryId": 350213}
         result = source._build_result(item, {"item": item}, ITEM_ID)

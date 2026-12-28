@@ -575,6 +575,8 @@ CREATE TABLE IF NOT EXISTS competitor_monitors (
     enabled_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
+    shop_name TEXT NOT NULL DEFAULT '',
+    shop_icon TEXT NOT NULL DEFAULT '',
     cate_id TEXT NOT NULL DEFAULT '',
     cate_name TEXT NOT NULL DEFAULT '',
     latest_rank_json TEXT CHECK(json_valid(latest_rank_json)),
@@ -760,6 +762,12 @@ def _ensure_competitor_schema(conn: sqlite3.Connection) -> None:
     if "cate_id" not in monitor_cols:
         conn.execute("ALTER TABLE competitor_monitors ADD COLUMN cate_id TEXT NOT NULL DEFAULT ''")
         monitor_cols.add("cate_id")
+    if "shop_name" not in monitor_cols:
+        conn.execute("ALTER TABLE competitor_monitors ADD COLUMN shop_name TEXT NOT NULL DEFAULT ''")
+        monitor_cols.add("shop_name")
+    if "shop_icon" not in monitor_cols:
+        conn.execute("ALTER TABLE competitor_monitors ADD COLUMN shop_icon TEXT NOT NULL DEFAULT ''")
+        monitor_cols.add("shop_icon")
     if "cate_name" not in monitor_cols:
         conn.execute("ALTER TABLE competitor_monitors ADD COLUMN cate_name TEXT NOT NULL DEFAULT ''")
         monitor_cols.add("cate_name")
@@ -1016,6 +1024,8 @@ def ensure_miao_schema(conn: sqlite3.Connection) -> None:
         competitor_incomplete = (
             competitor_missing
             or "featured_sku_id" not in monitor_cols
+            or "shop_name" not in monitor_cols
+            or "shop_icon" not in monitor_cols
             or "cate_id" not in monitor_cols
             or "cate_name" not in monitor_cols
             or "latest_rank_json" not in monitor_cols

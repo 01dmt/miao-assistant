@@ -1772,6 +1772,21 @@ def make_handler(
                     except competitors.CompetitorError as exc:
                         self._send_json(exc.payload(), exc.status)
                     return
+                if path == "/api/competitors/shop-icon":
+                    key = (_first(qs, "key") or "").strip().lower()
+                    hit = competitors.read_cached_shop_icon(db_path, key)
+                    if hit is None:
+                        self.send_error(HTTPStatus.NOT_FOUND, "Shop icon not found")
+                        return
+                    img_bytes, content_type = hit
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", content_type)
+                    self.send_header("Content-Length", str(len(img_bytes)))
+                    self.send_header("Cache-Control", "private, max-age=86400")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.end_headers()
+                    self.wfile.write(img_bytes)
+                    return
                 if path in ("/api/reviews", "/api/reviews/config"):
                     try:
                         # 评价列表 GET 的 7 个允许参数：shop / item_id / filter / handled / limit / cursor / hide_default。
@@ -2473,7 +2488,7 @@ def make_handler(
                                         HTTPStatus.ACCEPTED)
                     elif path == "/api/reviews/bind/probe":
                         fields = reviews.body_fields(body, {"shop"})
-                        self._send_json(reviews.probe_binding(fields["shop"]))
+                        self._send_json(reviews.probe_binding(fields["shop"], db_path=db_path))
                     elif path == "/api/reviews/bind":
                         fields = reviews.body_fields(body, {"shop"})
                         self._send_json(reviews.bind_shop_from_bridge(db_path, fields["shop"]))

@@ -22,6 +22,7 @@ class LinuxBrowserSupportTests(unittest.TestCase):
                 mock.patch.object(browser.sys, "platform", "linux"),
                 mock.patch.object(browser.os, "name", "posix"),
                 mock.patch.object(browser, "_is_linux_container_or_root", return_value=True),
+                mock.patch.object(browser, "_has_linux_headless_egl_gpu", return_value=False),
             ):
                 args = browser.build_launch_args(
                     "/data/cft/chrome",
@@ -32,6 +33,7 @@ class LinuxBrowserSupportTests(unittest.TestCase):
                     load_extension_dir=ext,
                 )
             self.assertIn("--headless=new", args)
+            self.assertIn("--screen-info={1600x960}", args)
             self.assertIn("--disable-gpu", args)
             self.assertIn("--lang=zh-CN", args)
             self.assertIn("--password-store=basic", args)
@@ -39,6 +41,29 @@ class LinuxBrowserSupportTests(unittest.TestCase):
             self.assertIn("--disable-dev-shm-usage", args)
             self.assertNotIn("--use-mock-keychain", args)
             self.assertIn(f"--load-extension={ext}", args)
+
+    def test_linux_headless_uses_angle_egl_when_dri_gpu_available(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            prof = Path(tmp) / "browser_profile_buyer"
+            with (
+                mock.patch.object(browser.sys, "platform", "linux"),
+                mock.patch.object(browser.os, "name", "posix"),
+                mock.patch.object(browser, "_is_linux_container_or_root", return_value=True),
+                mock.patch.object(browser, "_has_linux_headless_egl_gpu", return_value=True),
+            ):
+                args = browser.build_launch_args(
+                    "/data/cft/chrome",
+                    prof,
+                    browser_id="cft",
+                    visible=False,
+                    role="buyer",
+                )
+            self.assertIn("--headless=new", args)
+            self.assertIn("--screen-info={1600x960}", args)
+            self.assertNotIn("--disable-gpu", args)
+            self.assertIn("--use-gl=angle", args)
+            self.assertIn("--use-angle=gl-egl", args)
+            self.assertIn("--ignore-gpu-blocklist", args)
 
     def test_linux_desktop_non_container_omits_no_sandbox(self):
         with tempfile.TemporaryDirectory() as tmp:

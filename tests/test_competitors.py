@@ -596,6 +596,74 @@ class ServiceTests(CompetitorBase):
         self.assertEqual(len(item["history"]), 2)
         self.assertIsNone(self.service.retry_token(ITEM))
 
+    def test_sku_prices_truncated_preserves_full_snapshot_without_global_pause(self):
+        self.save({"url": RAW})
+        self.configure()
+        full_skus = [
+            {"sku_id": "101", "name": "SKU 1", "price": "188.00", "sale_price": "108.80"},
+            {"sku_id": "102", "name": "SKU 2", "price": "210.00", "sale_price": "127.50"},
+            {"sku_id": "103", "name": "SKU 3", "price": "234.00", "sale_price": "147.90"},
+        ]
+        self.source.result.update(skus=full_skus, missing=[])
+        before = self.service.execute_fetch(self.service.fetch_token(ITEM))
+        self.assertTrue(before["ok"])
+        self.clock.advance(minutes=1)
+        degraded_skus = [
+            {"sku_id": "101", "name": "SKU 1", "price": "188.00", "sale_price": "108.80"},
+            {"sku_id": "102", "name": "SKU 2", "price": None, "sale_price": None},
+            {"sku_id": "103", "name": "SKU 3", "price": None, "sale_price": None},
+        ]
+        self.source.result.update(skus=degraded_skus, missing=["sku_price", "sku_sale_price"])
+        result = self.service.execute_fetch(self.service.fetch_token(ITEM))
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["code"], "sku_prices_truncated")
+        item = self.service.list_competitors(ITEM)["items"][0]
+        self.assertEqual(item["last_error"], "sku_prices_truncated")
+        self.assertEqual(item["last_success_at"], before["captured_at"])
+        self.assertEqual(len(item["history"]), 1)
+        self.assertEqual([s["price"] for s in item["latest"]["skus"]], ["188.00", "210.00", "234.00"])
+        # Item-level degradation must not globally pause the buyer config.
+        buyer = self.service.buyer_status()
+        self.assertFalse(buyer.get("paused_reason"))
+
+    def test_shop_name_icon_cache_reused_across_same_shop_items_and_exposes_created_at(self):
+        self.save({"url": RAW})
+        self.save({"url": "https://detail.tmall.com/item.htm?id=222222222"})
+        self.configure()
+        png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+        downloads = []
+
+        class FakeResp:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self, n=-1): return png_bytes
+
+        def fake_urlopen(req, timeout=6):
+            downloads.append(req.full_url)
+            return FakeResp()
+
+        icon_url = "https://img.alicdn.com/imgextra/i3/shop/icon.png"
+        self.source.result.update(shop_name="光速博士旗舰店", shop_icon=icon_url)
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            res1 = self.service.execute_fetch(self.service.fetch_token(ITEM))
+            self.assertTrue(res1["ok"])
+            self.clock.advance(minutes=1)
+            # Second item from the SAME shop_name must hit local cache directly (0 extra downloads)
+            self.source.result.update(shop_name="光速博士旗舰店", shop_icon="")
+            res2 = self.service.execute_fetch(self.service.fetch_token("222222222"))
+            self.assertTrue(res2["ok"])
+
+        self.assertEqual(len(downloads), 1)
+        items = {it["item_id"]: it for it in self.service.list_competitors()["items"]}
+        key = competitors.shop_icon_cache_key("光速博士旗舰店")
+        expected_icon = f"/api/competitors/shop-icon?key={key}"
+        for item_id in (ITEM, "222222222"):
+            self.assertEqual(items[item_id]["shop_name"], "光速博士旗舰店")
+            self.assertEqual(items[item_id]["shop_icon"], expected_icon)
+            self.assertTrue(items[item_id]["created_at"])
+        cached = competitors.read_cached_shop_icon(self.service.db_path, key)
+        self.assertEqual(cached, (png_bytes, "image/png"))
+
     def test_shorter_gallery_with_video_and_sale_price_loss_is_ambiguous(self):
         self.save({"url": RAW})
         self.configure()
@@ -2023,7 +2091,8 @@ class ApiTests(CompetitorBase):
         self.assertEqual(listing["config"], {"buyer_instance": "buyer-9", "scheduler_enabled": False})
         self.assertEqual(len(listing["items"]), 1)
         self.assertEqual(set(listing["items"][0]), {
-            "item_id", "url", "label", "enabled", "interval_minutes",
+            "item_id", "url", "label", "shop_name", "shop_icon", "created_at",
+            "enabled", "interval_minutes",
             "last_checked_at", "last_success_at", "next_run_at", "last_error", "latest",
             "featured_sku_id", "last_change", "cate_id", "cate_name", "market_rank",
         })

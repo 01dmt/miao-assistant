@@ -202,10 +202,25 @@ class TestBuyerManagedBrowser(unittest.TestCase):
             cft = browser.build_launch_args(
                 "/fake/chrome", buyer_dir, browser_id="cft", visible=False, role="buyer"
             )
-            for launch in (hidden, visible, inferred, cft):
-                self.assertFalse(any(a.startswith("--user-agent=") for a in launch))
-                self.assertFalse(any("AutomationControlled" in a for a in launch))
+            for launch in (hidden, inferred, cft):
+                self.assertTrue(any(a.startswith("--user-agent=") for a in launch))
+                self.assertIn("--disable-blink-features=AutomationControlled", launch)
+            self.assertFalse(any(a.startswith("--user-agent=") for a in visible))
+            self.assertNotIn("--disable-blink-features=AutomationControlled", visible)
 
+            # 与商家账号的 CfT 无头浏览器使用完全相同的特殊参数。
+            shop_cft = browser.build_launch_args(
+                "/fake/chrome",
+                browser.get_profile_dir(self.db),
+                browser_id="cft",
+                visible=False,
+                role="shop",
+            )
+            special_args = lambda args: [
+                arg for arg in args
+                if arg.startswith("--user-agent=") or "AutomationControlled" in arg
+            ]
+            self.assertEqual(special_args(hidden), special_args(shop_cft))
 
             # 店铺角色保持既有行为（不启用 headless），确保 tests/test_browser.py 向后兼容
             shop_hidden = browser.build_launch_args(

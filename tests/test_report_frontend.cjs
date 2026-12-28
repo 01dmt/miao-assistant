@@ -2513,58 +2513,13 @@ test("watched reviews account setup redirects to account center (probe/bind with
   await ui.node("reviewsEmptyActionBtn").handlers.click();
   await new Promise((r) => setImmediate(r));
   assert.equal(ui.state.tab, "auth");
-  assert.match(ui.html(), /id="authQianniuBtn"/);
+  // 千牛与店铺四平台共用账号自动绑定，账号页不再展示多余的手动「配置千牛」按钮与弹窗。
+  assert.doesNotMatch(ui.html(), /id="authQianniuBtn"|id="reviewBindDialog"/);
   assert.equal(ui.requests.some((r) => r.endpoint === "/api/reviews/bind/probe"), false);
-  const timersBefore = ui.pendingTimers.length;
-  const probing = ui.node("authQianniuBtn").handlers.click();
-  assert.match(ui.node("reviewBindDialogBody").innerHTML, /正在检测取数桥（最长约 30 秒）/);
-  assert.equal(ui.node("reviewBindConfirmBtn").disabled, true);
-  assert.equal(ui.pendingTimers.length, timersBefore);
-  releaseFirstProbe();
-  await probing;
-  assert.equal(ui.node("reviewBindDialog").open, true);
-  assert.match(ui.node("reviewBindDialogBody").innerHTML, /1\.2\.0/);
-  assert.match(ui.node("reviewBindDialogBody").innerHTML, /其他测试店/);
-  assert.doesNotMatch(ui.node("reviewBindDialogBody").innerHTML, /检测到登录账号/);
-  assert.match(ui.node("reviewBindDialogBody").innerHTML, /与看板店铺不一致/);
-  assert.doesNotMatch(ui.node("reviewBindDialogBody").innerHTML, /shop_mismatch/);
-  assert.equal(ui.node("reviewBindConfirmBtn").disabled, true);
-
-  bridgeBusy = true;
-  await ui.node("reviewBindReprobeBtn").handlers.click();
-  assert.match(ui.node("reviewBindDialogBody").innerHTML, /取数桥正被其他采集任务占用/);
-  assert.doesNotMatch(ui.node("reviewBindDialogBody").innerHTML, /bridge_busy/);
-  bridgeBusy = false;
-
-  // Re-probe after switching Qianniu shop -> matched: true enables confirm button
-  probeMatched = true;
-  await ui.node("reviewBindReprobeBtn").handlers.click();
-  assert.match(ui.node("reviewBindDialogBody").innerHTML, /22…5579/);
-  assert.match(ui.node("reviewBindDialogBody").innerHTML, /检测到登录账号[\s\S]*测试店铺:十月/);
-  assert.match(ui.node("reviewBindDialogBody").innerHTML, /校验通过/);
-  assert.equal(ui.node("reviewBindConfirmBtn").disabled, false);
-
-  bindConflict = true;
-  await ui.node("reviewBindConfirmBtn").handlers.click();
-  assert.match(ui.node("reviewBindDialogBody").innerHTML, /与现有店铺配置冲突/);
-  assert.match(ui.node("reviewBindDialogBody").innerHTML, /测试店铺:新账号/);
-  assert.doesNotMatch(ui.node("reviewBindDialogBody").innerHTML, /binding_conflict|测试店铺:十月/);
-  assert.equal(ui.node("reviewBindConfirmBtn").disabled, true);
-  assert.ok(!ui.requests.some((r) => r.endpoint === "/api/reviews/fetch"));
-
-  // Confirmation stays in the account center and never triggers a refresh.
-  bindConflict = false;
-  await ui.node("reviewBindReprobeBtn").handlers.click();
-  await ui.node("reviewBindConfirmBtn").handlers.click();
-  assert.equal(ui.node("reviewBindDialog").open, false);
-  assert.equal(ui.state.tab, "auth");
-  assert.match(ui.html(), /id="authQianniuBtn"/);
-  assert.ok(ui.requests.some((r) => r.endpoint === "/api/reviews/bind" && r.method === "POST"));
-  assert.ok(!ui.requests.some((r) => r.endpoint === "/api/reviews/fetch"));
-  ui.state.tab = "watched_reviews";
-  assert.ok(ui.toasts.some((t) => t.className.includes("is-success") && t.html.includes("绑定成功")));
 
   // Bound empty card has primary refresh button that calls POST /api/reviews/fetch
+  bound = true;
+  ui.state.tab = "watched_reviews";
   ui.state.reviewsFetching = false;
   ui.state.reviewsSync = { ...ui.state.reviewsSync, running: false, bound: true, binding: { uid_masked: "22…5579" } };
   await ui.renderWatchedReviews();
@@ -2579,7 +2534,7 @@ test("watched reviews account setup redirects to account center (probe/bind with
   assert.equal(ui.requests.filter((r) => r.endpoint === "/api/reviews/fetch").length, fetchCountBefore + 1);
   assert.equal(ui.state.reviewsFetching, false);
   assert.doesNotMatch(ui.html(), /id="reviewBindDialog"/);
-  assert.ok(ui.toasts.some((t) => t.className.includes("is-error") && t.html.includes("尚未绑定千牛取数账号")));
+  assert.ok(ui.toasts.some((t) => t.className.includes("is-error") && t.html.includes("尚未完成千牛账号核验")));
   assert.ok(!ui.toasts.some((t) => t.html.includes("binding_required")));
 });
 
@@ -3270,7 +3225,7 @@ test("watched reviews: 409 binding_required with taobao_available:false points t
   // 409 表示未受理：引导到账号与连接，且不能出现「已开始刷新 / 已采集」类成功提示
   assert.doesNotMatch(ui.html(), /id="reviewBindDialog"/);
   assert.ok(!ui.toasts.some((t) => /已开始刷新|已采集|已刷新|走淘宝官网采集/.test(t.html)));
-  assert.ok(ui.toasts.some((t) => t.html.includes("未绑定千牛")));
+  assert.ok(ui.toasts.some((t) => t.html.includes("尚未完成千牛账号核验")));
   // 409 的 taobao_available:false 覆盖了旧缓存 true，页面不再声称可走官网
   assert.equal(ui.state.reviewsSync.taobao_available, false);
   assert.doesNotMatch(ui.html(), /id="reviewsTaobaoScopeNote"/);
@@ -6349,6 +6304,7 @@ test("multi-shop account sources: non-local preview is read-only and unavailable
     last_check: { current_account: "原店铺", current_logged_in: true, saved_accounts: [{ name: "原店铺", active: true }] },
   };
   let sourcesStatus = 404;
+  let sourcesBody = { bad: true };
   const json = (data, status = 200) => ({ ok: status >= 200 && status < 300, status, json: async () => data });
   const ui = app({
     interactiveDom: true,
@@ -6356,7 +6312,7 @@ test("multi-shop account sources: non-local preview is read-only and unavailable
       if (endpoint === "/api/auth/config") return json(info);
       if (endpoint === "/api/auth/competitor-buyer") return json({ binding: {}, coverage: null });
       if (endpoint === "/api/auth/sources") {
-        return sourcesStatus === 404 ? json({ error: "Not Found" }, 404) : json({ bad: true }, 200);
+        return sourcesStatus === 404 ? json({ error: "Not Found" }, 404) : json(sourcesBody, 200);
       }
       return json(null);
     },
@@ -6381,13 +6337,19 @@ test("multi-shop account sources: non-local preview is read-only and unavailable
   assert.match(ui.html(), /不能视为未绑定|不会视为未绑定/);
   assert.doesNotMatch(ui.html(), /暂无多店授权记录/);
 
-  // Non-local OS preview does not fetch /api/auth/sources or show edit controls
+  // Non-local OS preview does not fetch /api/auth/sources or show multi-shop controls
   ui.requests.length = 0;
   const winTab = ui.node("viewRoot").querySelector('[data-platform="windows"]');
   await winTab.onclick();
   assert.ok(!ui.requests.some((r) => r.endpoint === "/api/auth/sources"));
-  assert.match(ui.html(), /仅本机管理/);
-  assert.doesNotMatch(ui.html(), /data-ss-add|data-ss-disable|data-ss-reverify/);
+  assert.doesNotMatch(ui.html(), /class="auth-sources"|data-ss-add|data-ss-disable|data-ss-reverify/);
+
+  // Single-shop local mode (0 multi-shop bindings) hides multi-shop section & add-account button
+  sourcesStatus = 200;
+  sourcesBody = { platform: "macos", shops: [] };
+  const macTab = ui.node("viewRoot").querySelector('[data-platform="macos"]');
+  await macTab.onclick();
+  assert.doesNotMatch(ui.html(), /class="auth-sources"|data-auth-action="add"/);
 });
 
 test("watched page and add-watch flow show owning shop and honest backend account state (bound, disabled, legacy, unavailable)", async () => {

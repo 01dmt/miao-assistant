@@ -1108,6 +1108,16 @@ def prepare_dedicated_profile(
     if isinstance(bg_cfg, dict):
         bg_cfg["enabled"] = True
 
+    if sys.platform.startswith("linux"):
+        intl_cfg = prefs.setdefault("intl", {})
+        if isinstance(intl_cfg, dict):
+            cur_accept = str(intl_cfg.get("accept_languages") or "").strip().lower()
+            if not cur_accept or cur_accept.startswith("en"):
+                intl_cfg["accept_languages"] = "zh-CN,zh"
+            cur_selected = str(intl_cfg.get("selected_languages") or "").strip().lower()
+            if not cur_selected or cur_selected.startswith("en"):
+                intl_cfg["selected_languages"] = "zh-CN,zh"
+
     try:
         pref_path.write_text(json.dumps(prefs, ensure_ascii=False), encoding="utf-8")
     except OSError:
@@ -1138,6 +1148,34 @@ def _has_linux_display() -> bool:
     if not sys.platform.startswith("linux"):
         return True
     return bool((os.environ.get("DISPLAY") or "").strip() or (os.environ.get("WAYLAND_DISPLAY") or "").strip())
+
+
+def _has_linux_headless_egl_gpu() -> bool:
+    """Return True on Linux when a DRI render node and native libEGL.so.1 are available for headless WebGL."""
+    if not sys.platform.startswith("linux"):
+        return False
+    dri_dir = Path("/dev/dri")
+    try:
+        render_nodes = sorted(dri_dir.glob("renderD*")) if dri_dir.is_dir() else []
+    except OSError:
+        render_nodes = []
+    if not any(os.access(node, os.R_OK | os.W_OK) for node in render_nodes):
+        return False
+    egl_candidates = (
+        "/usr/lib/x86_64-linux-gnu/libEGL.so.1",
+        "/usr/lib/aarch64-linux-gnu/libEGL.so.1",
+        "/usr/lib64/libEGL.so.1",
+        "/usr/lib/libEGL.so.1",
+        "/lib/x86_64-linux-gnu/libEGL.so.1",
+        "/lib/aarch64-linux-gnu/libEGL.so.1",
+    )
+    if any(Path(p).is_file() for p in egl_candidates):
+        return True
+    try:
+        import ctypes.util
+        return bool(ctypes.util.find_library("EGL"))
+    except Exception:
+        return False
 
 
 def build_launch_args(
@@ -1176,9 +1214,19 @@ def build_launch_args(
     args.append("--window-size=1120,760")
     if headless:
         args.append("--headless=new")
-        args.append("--disable-gpu")
-    # 买家浏览器保留 Chrome 自带的版本信息和自动化标志，避免与真实环境不一致。
-    if headless and role == "shop":
+        # 显式指定虚拟屏幕分辨率大于窗口尺寸，避免默认 800x600 屏幕 < 1120x760 窗口触发风控异常几何特征。
+        args.append("--screen-info={1600x960}")
+        if _has_linux_headless_egl_gpu():
+            args.extend([
+                "--use-gl=angle",
+                "--use-angle=gl-egl",
+                "--ignore-gpu-blocklist",
+            ])
+        else:
+            args.append("--disable-gpu")
+    # 个人和商家账号的无头浏览器统一使用相同的反自动化参数与 User-Agent，
+    # 避免 HeadlessChrome 标记及 Sec-CH-UA 信息不一致。
+    if headless:
         args.append("--disable-blink-features=AutomationControlled")
         # 去掉 --headless=new 默认的 HeadlessChrome UA 标记，保持与实际内核主版本一致避免 Sec-CH-UA 冲突。
         major = "136"

@@ -327,11 +327,12 @@ class ExecuteFetchRankTests(RankBase):
         self.assertEqual(item["latest"]["market_rank"]["status"], "unranked")
 
     def test_non_blocking_statuses_keep_capture_but_show_dash_silently(self):
-        self.source.result["category_id"] = "50002889"
-        for status in ("not_authorized", "no_category", "unavailable"):
+        for idx, status in enumerate(("not_authorized", "no_category", "unavailable")):
             with self.subTest(status=status):
                 self.clock.advance(minutes=1)
-                self.rank_fetcher.result = _rank(status=status, rank=None, error="原因")
+                self.source.result["category_id"] = str(50002889 + idx)
+                self.rank_fetcher.result = _rank(
+                    cate_id=str(50002889 + idx), status=status, rank=None, error="原因")
                 result = self.fetch()
                 self.assertEqual(result["status"], "ok")
                 self.assertEqual(result["market_rank_status"], status)
@@ -342,6 +343,64 @@ class ExecuteFetchRankTests(RankBase):
                 config = self.db_row(
                     "SELECT paused_reason FROM competitor_config WHERE id=1")
                 self.assertIsNone(config["paused_reason"])
+
+    def test_not_authorized_skips_subsequent_fetches_until_clicked_and_authorized(self):
+        calls = []
+
+        def fake_fetcher(db_path, item_id, cate_id, *, cate_name="", force_refresh_cates=False):
+            calls.append((item_id, cate_id, cate_name, force_refresh_cates))
+            return dict(self.rank_fetcher.result)
+
+        self.service.market_rank_fetcher = fake_fetcher
+        self.source.result["category_id"] = "350213"
+        self.rank_fetcher.result = _rank(
+            cate_id="350213", cate_name="", status="not_authorized", rank=None,
+            error="类目无市场排行权限")
+
+        # 1. First capture checks SYCM and caches not_authorized.
+        first = self.fetch()
+        self.assertEqual(first["market_rank_status"], "not_authorized")
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(calls[-1][3])
+
+        # 2. Subsequent capture for the same category skips SYCM rank lookup entirely.
+        self.clock.advance(minutes=1)
+        second = self.fetch()
+        self.assertEqual(second["status"], "ok")
+        self.assertEqual(second["market_rank_status"], "not_authorized")
+        self.assertEqual(len(calls), 1)
+
+        # 3. Clicking "未开通" triggers manual refresh with force_refresh_cates=True;
+        #    if still not_authorized, subsequent captures keep skipping.
+        still_unauth = self.service.refresh_market_rank(ITEM)
+        self.assertEqual(still_unauth["market_rank"]["status"], "not_authorized")
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(calls[-1][3])
+
+        self.clock.advance(minutes=1)
+        third = self.fetch()
+        self.assertEqual(third["market_rank_status"], "not_authorized")
+        self.assertEqual(len(calls), 2)
+
+        # 4. Once the shop authorizes the category, clicking "未开通" refreshes
+        #    authorized cates, gets cate_name + rank, and resumes normal fetches.
+        self.rank_fetcher.result = _rank(
+            cate_id="350213", cate_name="电吹风", status="ranked", rank=19, error="")
+        opened = self.service.refresh_market_rank(ITEM)
+        self.assertEqual(opened["market_rank"]["status"], "ranked")
+        self.assertEqual(opened["market_rank"]["rank"], 19)
+        self.assertEqual(opened["market_rank"]["cate_name"], "电吹风")
+        self.assertEqual(len(calls), 3)
+        self.assertTrue(calls[-1][3])
+
+        self.clock.advance(minutes=1)
+        self.rank_fetcher.result = _rank(
+            cate_id="350213", cate_name="电吹风", status="ranked", rank=15, error="")
+        fourth = self.fetch()
+        self.assertEqual(fourth["market_rank_status"], "ranked")
+        self.assertEqual(fourth["market_rank"]["rank"], 15)
+        self.assertEqual(len(calls), 4)
+        self.assertFalse(calls[-1][3])
 
     def test_timeout_still_saves_snapshot_and_reports_rank_error(self):
         self.source.result["category_id"] = "50002889"

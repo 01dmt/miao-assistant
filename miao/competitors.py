@@ -18,18 +18,21 @@ from __future__ import annotations
 from collections.abc import Mapping
 from contextlib import contextmanager
 from datetime import datetime, timedelta
+import hashlib
 import inspect
 import json
 import logging
 import os
 from pathlib import Path
+import random
 import re
 import sqlite3
 import sys
 import threading
 import time
-import uuid
 from typing import Any, Callable
+from urllib.parse import urlsplit
+import uuid
 
 from . import browser
 from .collection_lock import CollectionBusy, collection_lock
@@ -50,6 +53,11 @@ MAX_INSTANCE_LENGTH = 128
 MAX_ITEM_ID_LENGTH = 128
 TASK_JOB_ID = "competitor_fetch"
 TASK_NAME = "竞品采集"
+CROSS_ITEM_COOLDOWN_MIN_SECONDS = 16.0
+CROSS_ITEM_COOLDOWN_MAX_SECONDS = 24.0
+_LAST_BUYER_FETCH_LOCK = threading.Lock()
+_LAST_BUYER_FETCH_AT: float = 0.0
+_LAST_BUYER_FETCH_ITEM: str = ""
 _RISK_STAGES = ("identity", "item_html", "sku_html", "item_page", "shop_page", "desc_page", "degraded", "gallery_truncated")
 _PAUSE_CODES = frozenset({
     "login", "identity_unverified", "risk", "buyer_identity_conflict",
@@ -80,6 +88,7 @@ _MESSAGES = {
     "bridge_upgrade_required": "取数桥版本过低，请更新后重试",
     "source_conflict": "商品页面跳转到了其他商品，已放弃本次采集",
     "parse_failed": "商品页面解析失败",
+    "sku_prices_truncated": "疑似页面价格未下发完整（多数 SKU 缺失价格），本次未覆盖上次快照，请重试或点击「打开页面补充」",
     "competitor_not_found": "竞品监控不存在",
     "source_unavailable": "竞品采集组件暂不可用",
     "config_changed": "配置已变更，已放弃本次采集结果",
@@ -739,6 +748,153 @@ def _normalize_missing(value: object) -> list:
     return [str(entry) for entry in value if isinstance(entry, str)]
 
 
+_SHOP_ICON_KEY_RE = re.compile(r"^[0-9a-f]{24}$")
+_SHOP_ICON_MAX_BYTES = 512 * 1024
+_SHOP_ICON_MIME_BY_EXT = {
+    ".jpg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+}
+_SHOP_ICON_ALLOWED_HOSTS = frozenset({
+    "img.alicdn.com", "gw.alicdn.com", "img1.alicdn.com", "img2.alicdn.com",
+    "img3.alicdn.com", "img4.alicdn.com", "gd1.alicdn.com", "gd2.alicdn.com",
+    "gd3.alicdn.com", "gd4.alicdn.com", "cbu01.alicdn.com",
+})
+
+
+def _detect_shop_icon_ext(raw: bytes) -> tuple[str, str] | None:
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png", "image/png"
+    if raw.startswith(b"\xff\xd8\xff"):
+        return ".jpg", "image/jpeg"
+    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return ".webp", "image/webp"
+    if raw.startswith((b"GIF87a", b"GIF89a")):
+        return ".gif", "image/gif"
+    return None
+
+
+def _clean_shop_name(value: object) -> str:
+    if not isinstance(value, str):
+        return ""
+    text = re.sub(r"\s+", " ", value).strip()
+    return text[:120]
+
+
+def _clean_shop_icon_url(value: object) -> str:
+    if not isinstance(value, str):
+        return ""
+    raw = value.strip()
+    if not raw or len(raw) > 2048:
+        return ""
+    if raw.startswith("//"):
+        raw = "https:" + raw
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return ""
+    if parsed.scheme not in ("https", "http"):
+        return ""
+    host = (parsed.hostname or "").lower()
+    if host not in _SHOP_ICON_ALLOWED_HOSTS:
+        return ""
+    return "https://" + raw.split("://", 1)[1] if parsed.scheme == "http" else raw
+
+
+def shop_icon_cache_key(shop_name: str) -> str:
+    clean = _clean_shop_name(shop_name).lower()
+    if not clean:
+        return ""
+    return hashlib.sha256(clean.encode("utf-8")).hexdigest()[:24]
+
+
+def get_shop_icons_dir(db_path: Path) -> Path:
+    return db_path.parent / "competitor_shop_icons"
+
+
+def read_cached_shop_icon(db_path: Path, key: str) -> tuple[bytes, str] | None:
+    clean_key = str(key or "").strip().lower()
+    if not _SHOP_ICON_KEY_RE.fullmatch(clean_key):
+        return None
+    icons_dir = get_shop_icons_dir(db_path)
+    for ext, mime in _SHOP_ICON_MIME_BY_EXT.items():
+        candidate = icons_dir / f"{clean_key}{ext}"
+        if candidate.is_file():
+            try:
+                with candidate.open("rb") as fh:
+                    raw = fh.read(_SHOP_ICON_MAX_BYTES + 1)
+                if len(raw) <= _SHOP_ICON_MAX_BYTES and _detect_shop_icon_ext(raw) == (ext, mime):
+                    return raw, mime
+            except OSError:
+                return None
+    return None
+
+
+def cache_shop_icon(db_path: Path, shop_name: str, icon_url: str = "") -> str:
+    """Cache competitor shop icon keyed by shop_name; same shop_name reuses local cache directly."""
+    key = shop_icon_cache_key(shop_name)
+    if not key:
+        return ""
+    if read_cached_shop_icon(db_path, key) is not None:
+        return f"/api/competitors/shop-icon?key={key}"
+    clean_url = _clean_shop_icon_url(icon_url)
+    if not clean_url:
+        return ""
+    from urllib.request import Request, urlopen
+    req = Request(clean_url, headers={"User-Agent": "Mozilla/5.0"})
+    try:
+        with urlopen(req, timeout=6) as resp:
+            raw = resp.read(_SHOP_ICON_MAX_BYTES + 1)
+    except Exception:
+        return ""
+    if not raw or len(raw) > _SHOP_ICON_MAX_BYTES:
+        return ""
+    detected = _detect_shop_icon_ext(raw)
+    if not detected:
+        return ""
+    ext, _ = detected
+    try:
+        icons_dir = get_shop_icons_dir(db_path)
+        icons_dir.mkdir(parents=True, exist_ok=True)
+        for old_ext in _SHOP_ICON_MIME_BY_EXT:
+            if old_ext != ext:
+                old_file = icons_dir / f"{key}{old_ext}"
+                if old_file.exists():
+                    old_file.unlink()
+        target = icons_dir / f"{key}{ext}"
+        tmp_path = icons_dir / f".{key}{ext}.tmp"
+        tmp_path.write_bytes(raw)
+        tmp_path.replace(target)
+        return f"/api/competitors/shop-icon?key={key}"
+    except OSError:
+        return ""
+
+
+def _resolve_shop_icon_url(
+    conn: sqlite3.Connection,
+    shop_name: str,
+    own_icon: str,
+    db_path: Path | None,
+) -> str:
+    clean_name = _clean_shop_name(shop_name)
+    if clean_name and db_path is not None:
+        key = shop_icon_cache_key(clean_name)
+        if key and read_cached_shop_icon(db_path, key) is not None:
+            return f"/api/competitors/shop-icon?key={key}"
+    clean_own = _clean_shop_icon_url(own_icon)
+    if clean_own:
+        return clean_own
+    if clean_name:
+        peer = conn.execute(
+            "SELECT shop_icon FROM competitor_monitors WHERE shop_name=? AND shop_icon!='' LIMIT 1",
+            (clean_name,),
+        ).fetchone()
+        if peer is not None:
+            return _clean_shop_icon_url(peer[0])
+    return ""
+
+
 def _normalize_snapshot(payload: Mapping) -> dict:
     title = payload.get("title")
     video = payload.get("main_video_url")
@@ -752,6 +908,8 @@ def _normalize_snapshot(payload: Mapping) -> dict:
     market_rank = payload.get("market_rank")
     return {
         "title": title if isinstance(title, str) else "",
+        "shop_name": _clean_shop_name(payload.get("shop_name")),
+        "shop_icon": _clean_shop_icon_url(payload.get("shop_icon")),
         "main_images_1x1": _normalize_media_list(payload.get("main_images_1x1")),
         "main_images_3x4": _normalize_media_list(payload.get("main_images_3x4")),
         "main_video_url": video if isinstance(video, str) else None,
@@ -817,6 +975,7 @@ def _default_market_rank_fetcher(
     cate_id: str,
     *,
     cate_name: str = "",
+    force_refresh_cates: bool = False,
 ) -> dict:
     """Default live SYCM rank lookup for a single competitor item."""
     from . import market_rank
@@ -832,7 +991,10 @@ def _default_market_rank_fetcher(
     cates = None
     if cate_id:
         try:
-            cates = market_rank.get_authorized_cates(db_path, shop)
+            if force_refresh_cates:
+                cates = market_rank.get_authorized_cates(db_path, shop, force=True)
+            else:
+                cates = market_rank.get_authorized_cates(db_path, shop)
         except TaskCancelled:
             raise
         except Exception as exc:
@@ -925,7 +1087,8 @@ def _snapshot_rank_matches_category(snapshot_rank: object, monitor_cate_id: obje
 
 
 def _item_view(conn: sqlite3.Connection, row: sqlite3.Row, latest: sqlite3.Row | None,
-               state: sqlite3.Row | None, last_change: sqlite3.Row | None) -> dict:
+               state: sqlite3.Row | None, last_change: sqlite3.Row | None,
+               *, db_path: Path | None = None) -> dict:
     last_success = _state_value(state, "last_success_at")
     # A removed capture may leave the state timestamp ahead of all retained
     # snapshots. Never attribute another buyer's capture to this account.
@@ -937,6 +1100,8 @@ def _item_view(conn: sqlite3.Connection, row: sqlite3.Row, latest: sqlite3.Row |
         last_success = retained["captured_at"] if retained else None
     latest_view = _snapshot_view(latest) if latest is not None else None
     monitor_cate_id = _row_value(row, "cate_id", "") or ""
+    shop_name = _clean_shop_name(_row_value(row, "shop_name", ""))
+    shop_icon = _resolve_shop_icon_url(conn, shop_name, _row_value(row, "shop_icon", ""), db_path)
     market_rank = _json_dict_value(_row_value(row, "latest_rank_json"))
     if market_rank is None and latest_view is not None:
         snapshot_rank = latest_view.get("market_rank")
@@ -946,6 +1111,9 @@ def _item_view(conn: sqlite3.Connection, row: sqlite3.Row, latest: sqlite3.Row |
         "item_id": row["item_id"],
         "url": row["url"],
         "label": row["label"] or "",
+        "shop_name": shop_name,
+        "shop_icon": shop_icon,
+        "created_at": _row_value(row, "created_at"),
         "cate_id": monitor_cate_id,
         "cate_name": _row_value(row, "cate_name", "") or "",
         "market_rank": market_rank,
@@ -1165,22 +1333,29 @@ class CompetitorService:
         return None
 
     def _call_rank_fetcher(self, fetcher, item_id: str, cate_id: str,
-                           cate_name: str) -> object:
+                           cate_name: str, *,
+                           force_refresh_cates: bool = False) -> object:
         try:
             params = inspect.signature(fetcher).parameters
         except (TypeError, ValueError):
             return fetcher(self.db_path, item_id, cate_id, cate_name=cate_name)
-        accepts_name = "cate_name" in params or any(
+        has_var_kw = any(
             p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-        if accepts_name:
-            return fetcher(self.db_path, item_id, cate_id, cate_name=cate_name)
-        return fetcher(self.db_path, item_id, cate_id)
+        kwargs: dict[str, Any] = {}
+        if "cate_name" in params or has_var_kw:
+            kwargs["cate_name"] = cate_name
+        if force_refresh_cates and ("force_refresh_cates" in params or has_var_kw):
+            kwargs["force_refresh_cates"] = True
+        return fetcher(self.db_path, item_id, cate_id, **kwargs)
 
     def _lookup_rank(self, fetcher, item_id: str, cate_id: str,
-                     cate_name: str) -> dict:
+                     cate_name: str, *,
+                     force_refresh_cates: bool = False) -> dict:
         """Run the rank lookup and always return a normalized rank dict."""
         try:
-            result = self._call_rank_fetcher(fetcher, item_id, cate_id, cate_name)
+            result = self._call_rank_fetcher(
+                fetcher, item_id, cate_id, cate_name,
+                force_refresh_cates=force_refresh_cates)
         except TaskCancelled:
             raise
         except Exception as exc:
@@ -1210,6 +1385,41 @@ class CompetitorService:
             if not normalized.get("error"):
                 normalized["error"] = _rank_timeout_text()
         return normalized
+
+    def _cached_not_authorized_rank(self, item_id: str, cate_id: str) -> dict | None:
+        """Return cached ``not_authorized`` rank when this item's category is already known unauthorized.
+
+        Subsequent captures skip SYCM rank lookups for unauthorized categories
+        until the user explicitly triggers a manual rank refresh (or the item's
+        category changes).
+        """
+        if not cate_id:
+            return None
+        with read_connection(self.db_path, row_factory=sqlite3.Row) as conn:
+            conn.execute("BEGIN")
+            row = conn.execute(
+                "SELECT cate_id, cate_name, latest_rank_json FROM competitor_monitors WHERE item_id=?",
+                (item_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        stored_cate_id = str(row["cate_id"] or "").strip()
+        if stored_cate_id != cate_id:
+            return None
+        cached = _json_dict_value(row["latest_rank_json"])
+        if not isinstance(cached, dict) or cached.get("status") != "not_authorized":
+            return None
+        cached_cate_id = str(cached.get("cate_id") or "").strip()
+        if cached_cate_id and cached_cate_id != cate_id:
+            return None
+        return _rank_result(
+            item_id,
+            cate_id,
+            str(cached.get("cate_name") or row["cate_name"] or "").strip(),
+            status="not_authorized",
+            error=str(cached.get("error") or "类目无市场排行权限"),
+            checked_at=str(cached.get("checked_at") or stamp()),
+        )
 
     def _resolve_rank_category(self, item_id: str, snapshot: Mapping) -> tuple[str, str]:
         """Prefer the freshly captured category, else the stored monitor category."""
@@ -1541,7 +1751,11 @@ class CompetitorService:
             for row in rows:
                 latest = _latest_snapshot_row(conn, row["item_id"], fingerprint)
                 state = _read_state(conn, row["item_id"], fingerprint)
-                view = _item_view(conn, row, latest, state, _last_change_row(conn, row["item_id"], fingerprint))
+                view = _item_view(
+                    conn, row, latest, state,
+                    _last_change_row(conn, row["item_id"], fingerprint),
+                    db_path=self.db_path,
+                )
                 items.append(view)
                 if item_id is not None and row["item_id"] == item_id:
                     found = view
@@ -1569,7 +1783,11 @@ class CompetitorService:
         _, fingerprint, _, _ = _read_config(conn)
         latest = _latest_snapshot_row(conn, item_id, fingerprint)
         state = _read_state(conn, item_id, fingerprint)
-        view = _item_view(conn, row, latest, state, _last_change_row(conn, item_id, fingerprint))
+        view = _item_view(
+            conn, row, latest, state,
+            _last_change_row(conn, item_id, fingerprint),
+            db_path=self.db_path,
+        )
         return {**view, "item": view}
 
     # --- writes -----------------------------------------------------------
@@ -2230,6 +2448,46 @@ class CompetitorService:
         ).fetchone() is not None
 
     @staticmethod
+    def _had_multi_sku_prices(conn, item_id: str) -> bool:
+        rows = conn.execute(
+            "SELECT skus_json FROM competitor_snapshots WHERE item_id=? "
+            "ORDER BY snapshot_id DESC LIMIT 5",
+            (item_id,),
+        ).fetchall()
+        for row in rows:
+            raw = row["skus_json"] if isinstance(row, sqlite3.Row) else row[0]
+            if not isinstance(raw, str) or not raw:
+                continue
+            try:
+                skus = json.loads(raw)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(skus, list):
+                continue
+            priced = sum(
+                1 for sku in skus
+                if isinstance(sku, dict)
+                and (_has_evidence_value(sku.get("price"))
+                     or _has_evidence_value(sku.get("sale_price")))
+            )
+            if priced >= 2:
+                return True
+        return False
+
+    @staticmethod
+    def _snapshot_sku_prices_truncated(snapshot: Mapping) -> bool:
+        skus = snapshot.get("skus")
+        if not isinstance(skus, list) or len(skus) < 3:
+            return False
+        priced = sum(
+            1 for sku in skus
+            if isinstance(sku, dict)
+            and (_has_evidence_value(sku.get("price"))
+                 or _has_evidence_value(sku.get("sale_price")))
+        )
+        return priced <= 1
+
+    @staticmethod
     def _known_media_hints(conn, item_id: str) -> tuple[dict[str, str], dict[str, str]]:
         """Load known detail image sha256 hashes and main image ratios from DB."""
         def _load_list(raw) -> list:
@@ -2369,6 +2627,10 @@ class CompetitorService:
                     and self._had_five_portraits(conn, token["item_id"])):
                 return self._record_failure_txn(
                     conn, token, "risk", captured_at, now, risk_stage="gallery_truncated")
+            if (self._snapshot_sku_prices_truncated(snapshot)
+                    and self._had_multi_sku_prices(conn, token["item_id"])):
+                return self._record_failure_txn(
+                    conn, token, "sku_prices_truncated", captured_at, now)
             previous = _latest_snapshot_row(conn, token["item_id"], fingerprint)
             changes = compare_snapshots(snapshot_values(previous) if previous else None, snapshot)
             if snapshot["detail_images"]:
@@ -2446,6 +2708,23 @@ class CompetitorService:
                     "UPDATE competitor_monitors SET latest_rank_json=? WHERE item_id=?",
                     (market_rank_json, token["item_id"]),
                 )
+            shop_name = _clean_shop_name(snapshot.get("shop_name"))
+            shop_icon = _clean_shop_icon_url(snapshot.get("shop_icon"))
+            if shop_name and shop_icon:
+                conn.execute(
+                    "UPDATE competitor_monitors SET shop_name=?, shop_icon=? WHERE item_id=?",
+                    (shop_name, shop_icon, token["item_id"]),
+                )
+            elif shop_name:
+                conn.execute(
+                    "UPDATE competitor_monitors SET shop_name=? WHERE item_id=?",
+                    (shop_name, token["item_id"]),
+                )
+            elif shop_icon:
+                conn.execute(
+                    "UPDATE competitor_monitors SET shop_icon=? WHERE item_id=?",
+                    (shop_icon, token["item_id"]),
+                )
             next_run = (_next_run(now, int(row["interval_minutes"]))
                         if row["enabled"] else None)
             conn.execute(
@@ -2485,6 +2764,37 @@ class CompetitorService:
             return self._record_failure_txn(
                 conn, token, failure_code, checked_at, now, risk_stage=risk_stage)
 
+    def _wait_buyer_cooldown(self, item_id: str, *, cancel_check=None) -> None:
+        """Enforce a gentle cooldown between live buyer fetches to avoid Taobao risk triggers."""
+        if self.source is not None:
+            return
+        with _LAST_BUYER_FETCH_LOCK:
+            last_at = _LAST_BUYER_FETCH_AT
+        if last_at <= 0:
+            return
+        target_gap = random.uniform(
+            CROSS_ITEM_COOLDOWN_MIN_SECONDS, CROSS_ITEM_COOLDOWN_MAX_SECONDS)
+        remaining = (last_at + target_gap) - time.monotonic()
+        if remaining <= 0:
+            return
+        LOG.info("竞品 %s 抓取前冷却 %.1f 秒（防风控错峰）", item_id, remaining)
+        end = time.monotonic() + remaining
+        while True:
+            if cancel_check is not None:
+                cancel_check()
+            left = end - time.monotonic()
+            if left <= 0:
+                break
+            time.sleep(min(0.5, left))
+
+    def _record_buyer_fetch_finished(self, item_id: str) -> None:
+        if self.source is not None:
+            return
+        global _LAST_BUYER_FETCH_AT, _LAST_BUYER_FETCH_ITEM
+        with _LAST_BUYER_FETCH_LOCK:
+            _LAST_BUYER_FETCH_AT = time.monotonic()
+            _LAST_BUYER_FETCH_ITEM = str(item_id or "")
+
     def execute_fetch(self, token: Mapping, *, trigger: str | None = None,
                       cancel_check=None) -> dict:
         trigger = trigger or token.get("trigger") or "manual"
@@ -2502,6 +2812,7 @@ class CompetitorService:
             # read; the same check runs again inside the snapshot transaction.
             return self._commit_failure(
                 token, "buyer_identity_conflict", trigger, self.current_time())
+        self._wait_buyer_cooldown(token["item_id"], cancel_check=cancel_check)
         try:
             with _buyer_browser_guard(self.db_path, token["buyer_instance"]):
                 module = self._source_module()
@@ -2522,15 +2833,20 @@ class CompetitorService:
                 except (TypeError, ValueError):
                     sig_params = {}
                     accepts_kw = False
-                if accepts_kw or "known_detail_hashes" in sig_params or "known_image_ratios" in sig_params:
+                if (accepts_kw or "known_detail_hashes" in sig_params
+                        or "known_image_ratios" in sig_params
+                        or "had_multi_sku_prices" in sig_params):
                     with read_connection(self.db_path, row_factory=sqlite3.Row) as conn:
                         known_detail_hashes, known_image_ratios = self._known_media_hints(
                             conn, token["item_id"]
                         )
+                        had_multi_sku_prices = self._had_multi_sku_prices(conn, token["item_id"])
                     if known_detail_hashes and (accepts_kw or "known_detail_hashes" in sig_params):
                         options["known_detail_hashes"] = known_detail_hashes
                     if known_image_ratios and (accepts_kw or "known_image_ratios" in sig_params):
                         options["known_image_ratios"] = known_image_ratios
+                    if had_multi_sku_prices and (accepts_kw or "had_multi_sku_prices" in sig_params):
+                        options["had_multi_sku_prices"] = True
                 payload = fetcher(
                     token["url"],
                     buyer_instance=token["buyer_instance"],
@@ -2544,11 +2860,15 @@ class CompetitorService:
         except Exception as exc:
             return self._commit_failure(token, _source_error_code(exc), trigger,
                                         self.current_time(), risk_stage=getattr(exc, "risk_stage", None))
+        finally:
+            self._record_buyer_fetch_finished(token["item_id"])
         if cancel_check is not None:
             cancel_check()
         if not isinstance(payload, Mapping):
             return self._commit_failure(token, "fetch_failed", trigger, self.current_time())
         snapshot = _normalize_snapshot(payload)
+        if snapshot.get("shop_name"):
+            cache_shop_icon(self.db_path, snapshot["shop_name"], snapshot.get("shop_icon") or "")
         # The buyer capture is already complete and _buyer_browser_guard has
         # been released above, so the shop SYCM rank lookup never holds the
         # buyer browser lease.
@@ -2556,8 +2876,12 @@ class CompetitorService:
         rank_fetcher = self._rank_fetcher()
         if rank_fetcher is not None:
             cate_id, cate_name = self._resolve_rank_category(token["item_id"], snapshot)
-            market_rank = self._lookup_rank(
-                rank_fetcher, token["item_id"], cate_id, cate_name)
+            cached_unauth = self._cached_not_authorized_rank(token["item_id"], cate_id)
+            if cached_unauth is not None:
+                market_rank = cached_unauth
+            else:
+                market_rank = self._lookup_rank(
+                    rank_fetcher, token["item_id"], cate_id, cate_name)
             snapshot["market_rank"] = market_rank
         result = self._commit_success(token, snapshot, trigger, self.current_time(),
                                       cancel_check=cancel_check)
@@ -2704,7 +3028,8 @@ class CompetitorService:
             if stale is not None:
                 return stale
             return {"ok": True, "item_id": item_id, "market_rank": result}
-        result = self._lookup_rank(fetcher, item_id, cate_id, cate_name)
+        result = self._lookup_rank(
+            fetcher, item_id, cate_id, cate_name, force_refresh_cates=True)
         stale = self._persist_rank_result(item_id, result, **expected)
         if result.get("status") == "timeout":
             error = result.get("error") or _rank_timeout_text()

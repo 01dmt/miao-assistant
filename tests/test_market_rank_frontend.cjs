@@ -701,15 +701,15 @@ test("competitor list card renders rank pills for ranked, unranked, timeout and 
     ...baseCompetitor,
     market_rank: rankedMarketRank,
   }));
-  const rankedPrice = ranked.match(/<div class="comp-row-price">[\s\S]*?<\/div>/)?.[0] || "";
-  assert.match(rankedPrice, /<span class="comp-rank-pill is-ranked"[^>]*>榜单 #27<\/span>/);
-  assert.match(rankedPrice, /title="生意参谋类目交易总量榜（实时 Top 300） · 类目 连衣裙 · 更新 2026-12-27 10:00"/);
+  const rankedMeta = ranked.match(/<div class="comp-card-meta-bar">[\s\S]*?<\/div>/)?.[0] || "";
+  assert.match(rankedMeta, /ID 1001<\/button>[\s\S]*?<span class="comp-rank-pill is-ranked"[^>]*>连衣裙类目 #27<\/span>/);
+  assert.match(rankedMeta, /title="生意参谋类目交易总量榜（实时 Top 300） · 类目 连衣裙 · 更新 2026-12-27 10:00"/);
 
   const unranked = api.buildItemCard(api.normalizeItem({
     ...baseCompetitor,
     market_rank: { status: "unranked", rank: null, cate_name: "连衣裙" },
   }));
-  assert.match(unranked, /<span class="comp-rank-pill is-unranked" title="未进入类目实时 Top 300">榜单 -<\/span>/);
+  assert.match(unranked, /<span class="comp-rank-pill is-unranked" title="未进入类目实时 Top 300">连衣裙类目 #未上榜<\/span>/);
 
   const timeout = api.buildItemCard(api.normalizeItem({
     ...baseCompetitor,
@@ -721,7 +721,7 @@ test("competitor list card renders rank pills for ranked, unranked, timeout and 
     ...baseCompetitor,
     market_rank: { status: "not_authorized", rank: null, error: "类目无市场排行权限" },
   }));
-  assert.match(noAuth, /<span class="comp-rank-pill is-unranked" title="类目无市场排行权限">榜单 -<\/span>/);
+  assert.match(noAuth, /<button type="button" class="comp-rank-pill is-not-authorized" data-comp-refresh-rank="1001"[^>]*>未开通此类目<\/button>/);
 
   const missing = api.buildItemCard(api.normalizeItem({ ...baseCompetitor, market_rank: null }));
   assert.match(missing, /<span class="comp-rank-pill is-unranked" title="尚未识别类目，暂无榜单排名">榜单 -<\/span>/);

@@ -1175,6 +1175,15 @@ def _check_auth_status(db_path: Path, shop: str, account=None) -> dict[str, Any]
         pre_checks = get_account_checks(db_path)
         active_hint = (listed.get("current") or {}) if (listed.get("current") or {}).get("loggedIn") else {"name": cfg["shop"] or "当前浏览器"}
         avatar_meta = _ensure_account_avatar(db_path, active_hint, pre_checks, env)
+    if wake.get("ready") and not challenged and not cookies:
+        from . import reviews
+        from ._base_query import _default_shop
+        target_shop = shop or cfg["shop"]
+        if not target_shop and db_path.is_file():
+            with read_connection(db_path) as conn:
+                target_shop = _default_shop(conn, "")
+        if target_shop:
+            reviews.auto_bind_shop_if_matched(db_path, target_shop, listed=listed)
     diagnostics = platform_checks.check_platforms(
         db_path, shop or cfg["shop"], doctors, env, wake.get("ready") and not challenged, listed)
     stamp = datetime.now(CN).isoformat()

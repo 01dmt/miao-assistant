@@ -9977,6 +9977,7 @@
     const rows = entries.map(({ key, label, entry, status, browser, newer }) => {
       const tone = status?.ok ? "green" : !status || status.status === "skipped" ? "" :
         ["unbound", "no_item", "fetch_failed", "bridge_unavailable"].includes(status.status) ? "amber" : "red";
+      const tileToneClass = tone === "red" ? " is-error" : tone === "amber" ? " is-warn" : "";
       const summary = newer ? (status.ok ? "登录有效" : ({ login: "登录失效", risk: "需人工验证", bridge: "取数桥未连接" }[status.category] || "连接异常"))
         : entry?.summary || "待检测";
       const detail = [newer ? status.summary : entry?.detail, entry?.uid_masked && ("账号 " + entry.uid_masked),
@@ -9984,7 +9985,7 @@
       const icon = key === "taobao" ? "taobao.ico" : key + ".png";
       const tag = links ? "a" : "div";
       const target = links ? `target="_blank" rel="noopener noreferrer" href="${esc(links[key])}"` : "";
-      return `<${tag} class="auth-platform" data-platform-check="${key}" ${target}
+      return `<${tag} class="auth-platform${tileToneClass}" data-platform-check="${key}" ${target}
           title="${esc(detail || (links ? "打开" + label : label))}">
         <span class="auth-platform-icon"><img src="/icons/${icon}" width="24" height="24" alt="" /></span>
         <span class="auth-platform-info">
@@ -10003,160 +10004,6 @@
       <div class="auth-platform-grid">${rows}</div>
       ${entries.map(({key, status}) => authIssueHint(key, status)).join("")}
     </section>`;
-  }
-
-  function wireQianniuBinding(shop) {
-    const dialog = $("reviewBindDialog");
-    const selectedShop = state.shop;
-    let probing = false;
-    let saving = false;
-    let probeData = null;
-    const current = () => state.tab === "auth" && state.shop === selectedShop
-      && $("reviewBindDialog") === dialog;
-
-    function closeReviewBindDialog() {
-      if (saving) return;
-      if (typeof dialog.close === "function") dialog.close();
-      else dialog.open = false;
-    }
-
-    function renderReviewBindDialogContent({ loading = false, probe = null, errorCode = "", errorMessage = "" } = {}) {
-      const bodyEl = $("reviewBindDialogBody");
-      const confirmBtn = $("reviewBindConfirmBtn");
-      const reprobeBtn = $("reviewBindReprobeBtn");
-      if (reprobeBtn) reprobeBtn.disabled = Boolean(loading || saving);
-      if (!bodyEl) return;
-
-      if (loading) {
-        if (confirmBtn) {
-          confirmBtn.disabled = true;
-          confirmBtn.textContent = "确认绑定";
-        }
-        bodyEl.innerHTML = `
-          <div class="review-bind-status-box is-loading">
-            <span class="badge blue">检测中</span>
-            <span>正在检测取数桥（最长约 30 秒），核验店铺「${esc(shop || "当前店铺")}」的千牛登录状态。</span>
-          </div>`;
-        return;
-      }
-
-      const version = probe?.bridge_version || probe?.extension_version || probe?.version || "";
-      const detectedShop = probe?.detected_shop || probe?.shop_name || probe?.qianniu_shop || probe?.login_shop || probe?.binding?.shop_name || "";
-      const detectedAccount = String(probe?.detected_account || "").trim();
-      const uidMasked = probe?.uid_masked || probe?.account_masked || probe?.binding?.uid_masked || "";
-      const matched = Boolean(probe?.matched);
-
-      let guideText = "";
-      if (!matched) {
-        const code = String(errorCode || probe?.code || probe?.reason || "").trim();
-        const rawMsg = String(errorMessage || probe?.message || probe?.error || "").trim();
-        const translatedCode = code ? reviewStatusMessage(code, "") : "";
-        const translatedRaw = rawMsg ? reviewStatusMessage(rawMsg, "") : "";
-        if (translatedCode && translatedRaw && translatedRaw !== translatedCode && !/^[a-z0-9_.-]+$/i.test(rawMsg)) {
-          guideText = `${translatedCode}（${translatedRaw}）`;
-        } else {
-          guideText = translatedCode || translatedRaw || reviewStatusMessage("probe_failed");
-        }
-      }
-
-      if (confirmBtn) {
-        confirmBtn.disabled = !matched || saving;
-        confirmBtn.textContent = saving ? "绑定中..." : "确认绑定";
-      }
-
-      bodyEl.innerHTML = `
-        <div class="review-bind-kv">
-          <div class="review-bind-kv-row"><span>看板目标店铺</span><strong>${esc(shop || "—")}</strong></div>
-          <div class="review-bind-kv-row"><span>取数桥扩展版本</span><strong>${esc(version || "未检测到")}</strong></div>
-          <div class="review-bind-kv-row"><span>检测到登录店铺</span><strong>${esc(detectedShop || "未检测到")}</strong></div>
-          ${detectedAccount && detectedAccount !== detectedShop
-            ? `<div class="review-bind-kv-row"><span>检测到登录账号</span><strong>${esc(detectedAccount)}</strong></div>`
-            : ""}
-          <div class="review-bind-kv-row"><span>脱敏账号</span><strong>${esc(uidMasked || "—")}</strong></div>
-        </div>
-        ${matched
-          ? `<div class="review-bind-status-box is-matched">
-               <span class="badge green">校验通过</span>
-               <span>已匹配当前店铺「${esc(detectedShop || shop || "目标店铺")}」，确认后会保存当前浏览器的账号绑定。</span>
-             </div>`
-          : `<div class="review-bind-status-box is-error">
-               <span class="badge red">未就绪</span>
-               <span>${esc(guideText)}</span>
-             </div>`}`;
-    }
-
-    async function probeReviewBinding() {
-      if (!current() || probing || saving) return;
-      probing = true;
-      probeData = null;
-      renderReviewBindDialogContent({ loading: true });
-      try {
-        const res = await postJson("/api/reviews/bind/probe", { shop });
-        if (!current()) return;
-        probeData = res || {};
-        renderReviewBindDialogContent({ probe: probeData });
-      } catch (err) {
-        if (!current()) return;
-        const fallbackProbe = err?.data && typeof err.data === "object" ? err.data : {};
-        probeData = { ...fallbackProbe, matched: false };
-        renderReviewBindDialogContent({
-          probe: probeData,
-          errorCode: err?.code || fallbackProbe.code || fallbackProbe.reason || "probe_failed",
-          errorMessage: fallbackProbe.message || fallbackProbe.error || err?.message || "",
-        });
-      } finally {
-        if (current()) {
-          probing = false;
-          const reprobeBtn = $("reviewBindReprobeBtn");
-          if (reprobeBtn) reprobeBtn.disabled = saving;
-        }
-      }
-    }
-
-    async function openReviewBindDialog() {
-      if (!current()) return;
-      if (typeof dialog.showModal === "function") {
-        if (!dialog.open) dialog.showModal();
-      } else dialog.open = true;
-      await probeReviewBinding();
-    }
-
-    async function confirmReviewBinding() {
-      if (!current() || !dialog.open || saving || !probeData?.matched) return;
-      saving = true;
-      renderReviewBindDialogContent({ probe: probeData });
-      try {
-        await postJson("/api/reviews/bind", { shop });
-      } catch (err) {
-        if (!current()) return;
-        saving = false;
-        const code = err?.code || err?.data?.code || "probe_failed";
-        const msg = reviewStatusMessage(code, reviewStatusMessage(err?.data?.error || err?.message || "", "绑定失败，请稍后重试"));
-        probeData = { ...probeData, ...err?.data, matched: false };
-        renderReviewBindDialogContent({
-          probe: probeData,
-          errorCode: code,
-          errorMessage: err?.data?.message || err?.data?.error || "",
-        });
-        showToast("绑定千牛店铺失败：" + msg, "error");
-        return;
-      }
-      if (!current()) return;
-      saving = false;
-      closeReviewBindDialog();
-      showToast("千牛店铺绑定成功，可点击一键检测核对登录状态", "success");
-      await renderAuth();
-    }
-
-    $("authQianniuBtn").addEventListener("click", openReviewBindDialog);
-    $("reviewBindCancelBtn").addEventListener("click", closeReviewBindDialog);
-    $("reviewBindCancelTop").addEventListener("click", closeReviewBindDialog);
-    dialog.addEventListener("cancel", (event) => { if (saving) event.preventDefault(); });
-    dialog.addEventListener("click", (event) => {
-      if (event.target === dialog) closeReviewBindDialog();
-    });
-    $("reviewBindReprobeBtn").addEventListener("click", probeReviewBinding);
-    $("reviewBindConfirmBtn").addEventListener("click", confirmReviewBinding);
   }
 
   function sharedLoginControl(recovery) {
@@ -10515,6 +10362,7 @@
   }
 
   function shopSourceBannerHtml(shop, { compact = false, showAction = true, contextLabel = "" } = {}) {
+    if (shopSourcesState.loaded && !shopSourcesState.shops.length) return "";
     const info = shopSourceAccountSummary(shop);
     const metaParts = [info.accountText, compact ? "" : info.detailText].filter(Boolean);
     const tipParts = [info.accountText, info.detailText, contextLabel].filter(Boolean);
@@ -11138,7 +10986,7 @@
     if (reason && Object.hasOwn(map, reason) && !["verified", "ready", "valid", "ok"].includes(reason)) {
       return { label: map[reason][0], tone: map[reason][1] };
     }
-    if (reason && !["permission_denied", "not_found", "parse_failed", "source_conflict"].includes(reason)) {
+    if (reason && !["permission_denied", "not_found", "parse_failed", "source_conflict", "sku_prices_truncated"].includes(reason)) {
       return { label: "待核验", tone: "amber" };
     }
     if (["verified", "ok", "ready", "valid"].includes(key) && !binding.verified_at) return { label: "待核验", tone: "amber" };
@@ -11255,7 +11103,7 @@
     { id: "alimama", name: "万相台", role: "店铺账号", data: "推广计划与单元、花费、曝光、点击、直接成交与总归因成交",
       requirement: "需有该店推广账户的访问权限" },
     { id: "qianniu", name: "千牛后台", role: "店铺账号", data: "本店评价、追评、图片和视频",
-      requirement: "需绑定千牛店铺，仅保存关注商品的评价" },
+      requirement: "共用店铺账号，仅保存关注商品的评价" },
     { id: "taobao", name: "淘宝官网", role: "官网登录", data: "关注商品的公开评价",
       requirement: "需验证官网登录，仅补查已启用商品的最新一页" },
     { id: "orders", name: "千牛订单", role: "店铺账号", tab: "watched_supplements",
@@ -11265,28 +11113,30 @@
       requirement: "价格以页面标签为准，需完整采集才能比较详情图" },
   ];
 
-  function accountCapabilityTableHtml(isLocal) {
+  function accountCapabilityTableHtml(isLocal, open = false) {
     const channels = accountChannels.filter(row => !row.tab || document.querySelector(`[data-tab="${row.tab}"]`));
-    return `<section class="card auth-section auth-capability" id="accountCapabilityTable" aria-labelledby="capabilityTitle">
-      <header class="card-header">
-        <div class="card-title" id="capabilityTitle">各渠道可取数据</div>
-        <span class="card-sub">实际可取字段取决于账号权限和页面返回</span>
-      </header>
-      <div class="capability-table-wrap">
-        <table class="capability-table">
-          <thead><tr>
-            <th scope="col">渠道</th><th scope="col">使用账号</th><th scope="col">可取数据</th><th scope="col">使用条件</th>
-          </tr></thead>
-          <tbody>${channels.map(row => `<tr data-capability="${esc(row.id)}">
-            <th scope="row" data-label="渠道">${esc(row.name)}</th>
-            <td data-label="使用账号">${esc(row.role)}</td>
-            <td data-label="可取数据">${esc(row.data)}</td>
-            <td data-label="使用条件">${esc(row.requirement)}</td>
-          </tr>`).join("")}</tbody>
-        </table>
+    return `<details class="auth-capability" id="accountCapabilityTable" aria-labelledby="capabilityTitle"${open ? " open" : ""}>
+      <summary>
+        <span class="auth-acc-title" id="capabilityTitle">各渠道可取数据</span>
+        <span class="auth-acc-meta">实际可取字段取决于账号权限和页面返回</span>
+      </summary>
+      <div class="auth-capability-body">
+        <div class="capability-table-wrap">
+          <table class="capability-table">
+            <thead><tr>
+              <th scope="col">渠道</th><th scope="col">使用账号</th><th scope="col">可取数据</th><th scope="col">使用条件</th>
+            </tr></thead>
+            <tbody>${channels.map(row => `<tr data-capability="${esc(row.id)}">
+              <th scope="row" data-label="渠道">${esc(row.name)}</th>
+              <td data-label="使用账号">${esc(row.role)}</td>
+              <td data-label="可取数据">${esc(row.data)}</td>
+              <td data-label="使用条件">${esc(row.requirement)}</td>
+            </tr>`).join("")}</tbody>
+          </table>
+        </div>
+        ${isLocal ? `<div class="capability-foot">竞品商品页 · <span data-capability-live>${esc(competitorBuyerCoverageBrief(competitorBuyerState.coverage))}</span></div>` : ""}
       </div>
-      ${isLocal ? `<div class="capability-foot">竞品商品页 · <span data-capability-live>${esc(competitorBuyerCoverageBrief(competitorBuyerState.coverage))}</span></div>` : ""}
-    </section>`;
+    </details>`;
   }
 
   function buyerBrowserPendingSectionHtml() {
@@ -11387,7 +11237,7 @@
       </section>`;
   }
 
-  function buyerInterventionSectionHtml(st, { intervention, windowOpen, supported }) {
+  function buyerInterventionSectionHtml(st, { intervention, windowOpen, supported, headerStatusLabel = "" }) {
     const busy = buyerBrowserBusy(st);
     const cft = buyerBrowserCftInfo(st);
     const needsVerify = intervention.needsVerify;
@@ -11402,7 +11252,8 @@
       : (intervention.needsRelogin ? "需要重新登录个人账号" : "请在浏览器窗口中完成登录");
     const badgeTone = needsVerify ? "amber" : (intervention.needsRelogin ? "red" : "blue");
     const badgeLabel = needsVerify ? "需人工验证" : (intervention.needsRelogin ? "需重新登录" : "等待确认");
-    const duplicateBadge = competitorBuyerStatusInfo(st.binding).label === badgeLabel;
+    const duplicateBadge = competitorBuyerStatusInfo(st.binding).label === badgeLabel
+      || headerStatusLabel === badgeLabel;
     const badgeHtml = duplicateBadge ? "" : `<span class="badge ${badgeTone}" data-cb-browser-status>${esc(badgeLabel)}</span>`;
     const loginDisabled = busy || cft.installing || !supported;
     let actions;
@@ -11427,7 +11278,7 @@
       </section>`;
   }
 
-  function buyerBrowserSectionHtml(st) {
+  function buyerBrowserSectionHtml(st, { headerStatusLabel = "" } = {}) {
     if (!st.isLocal) return "";
     if (st.buyerBrowser?.pending === true) return buyerBrowserPendingSectionHtml();
     const browser = st.buyerBrowser && typeof st.buyerBrowser === "object" ? st.buyerBrowser : {};
@@ -11438,7 +11289,7 @@
     const windowOpen = st.windowOpened === true || browser.visible === true;
     if (!bound) return buyerFirstUseSectionHtml(st, { supported, windowOpen });
     if (intervention.needsIntervention || windowOpen) {
-      return buyerInterventionSectionHtml(st, { intervention, windowOpen, supported });
+      return buyerInterventionSectionHtml(st, { intervention, windowOpen, supported, headerStatusLabel });
     }
     return "";
   }
@@ -11472,9 +11323,12 @@
     const windowOpen = st.windowOpened === true || st.buyerBrowser?.visible === true;
     const needsIntervention = bound && (intervention.needsIntervention || windowOpen);
     const status = st.error ? { label: "状态未知", tone: "amber" }
-      : st.checking ? { label: "核验中", tone: "blue" } : competitorBuyerStatusInfo(binding);
+      : st.checking ? { label: "核验中", tone: "blue" }
+      : (bound && windowOpen && !intervention.needsIntervention) ? { label: "等待确认", tone: "blue" }
+      : competitorBuyerStatusInfo(binding);
     const itemErrors = { permission_denied: "商品访问受限", not_found: "商品不存在或已下架",
-      parse_failed: "商品页面解析失败", source_conflict: "商品页面发生跳转" };
+      parse_failed: "商品页面解析失败", source_conflict: "商品页面发生跳转",
+      sku_prices_truncated: "部分 SKU 价格未下发完整" };
     const itemError = Object.hasOwn(itemErrors, binding.last_error) && itemErrors[binding.last_error];
     const silentBridge = st.buyerBrowser?.config?.enabled === true && binding.status === "bridge_unavailable";
     const statusHint = Object.hasOwn(COMPETITOR_BUYER_ERRORS, binding.status)
@@ -11500,7 +11354,7 @@
       : (bound && !needsIntervention
         ? `<div class="cb-current-actions"><button type="button" class="btn" data-cb-reverify ${busy ? "disabled" : ""}>${st.checking ? "核验中..." : "重新核验"}</button></div>`
         : "");
-    const settingsHtml = bound ? `<details class="cb-settings" ${editing ? "open" : ""}>
+    const settingsHtml = bound ? `<details class="cb-settings"${editing ? " open" : ""}>
         <summary>管理个人账号</summary>
         <div class="cb-form">
           <label class="auth-field cb-field" for="cbBuyerLabel">账号备注（可选）
@@ -11516,6 +11370,12 @@
           </div>
         </div>
       </details>` : "";
+    const buyerReadyStrip = bound && !needsIntervention && browserSupported && !st.buyerBrowser?.pending ? `
+      <div class="cb-ready-strip">
+        <span class="cb-ready-dot ${cfg.enabled ? (browser.running ? "is-green" : "is-blue") : ""}" aria-hidden="true"></span>
+        <span class="cb-ready-text">${cfg.enabled ? (browser.running ? "内置浏览器 · 后台运行中" : "内置浏览器 · 无感待命") : "内置浏览器 · 按需打开"}</span>
+        <span class="cb-ready-sub">与店铺账号隔离运行</span>
+      </div>` : "";
     return `<header class="card-header">
         <div class="auth-heading">
           <div class="card-title" id="competitorBuyerTitle">个人账号</div>
@@ -11540,14 +11400,17 @@
         ${accountActions}
       </div>` : ""}
 
-      ${buyerBrowserSectionHtml(st)}
+      ${buyerReadyStrip}
+      ${buyerBrowserSectionHtml(st, { headerStatusLabel: status.label })}
       <div class="cb-feedback ${st.feedbackTone ? "is-" + st.feedbackTone : ""}" data-cb-feedback
         role="${st.feedbackTone === "error" ? "alert" : "status"}" ${st.feedback ? "" : "hidden"}>${esc(st.feedback)}</div>
-      ${settingsHtml}
-      ${bound ? `<details class="cb-coverage">
-        <summary class="cb-section-title">最近实测</summary>
-        ${competitorBuyerCoverageHtml(st.coverage)}
-      </details>` : ""}
+      ${bound ? `<div class="cb-footer-accordions">
+        ${settingsHtml}
+        <details class="cb-coverage">
+          <summary class="cb-section-title">最近实测</summary>
+          ${competitorBuyerCoverageHtml(st.coverage)}
+        </details>
+      </div>` : ""}
     `;
   }
 
@@ -12254,7 +12117,7 @@
       </section>`;
   }
 
-  function shopBrowserSectionHtml() {
+  function shopBrowserSectionHtml(shopNeedsAttention = shopBrowserState.needsAttention === true) {
     const st = shopBrowserState;
     if (!st.isLocal || !st.loaded) return "";
     if (st.pending === true) return shopBrowserPendingSectionHtml();
@@ -12267,31 +12130,36 @@
     const error = !installing && cft.error ? cft.error : "";
     const percent = competitorBuyerCftPercent(cft);
     const busy = st.busy;
+    const windowVisible = st.visible === true;
     let statusLabel;
     let statusTone = "";
     if (installing) {
       statusLabel = `正在准备内置浏览器 ${percent}%`;
       statusTone = "blue";
     } else if (error && !installed) {
-      statusLabel = "内置浏览器准备失败";
+      statusLabel = "准备失败";
       statusTone = "red";
     } else if (!installed) {
       statusLabel = "未准备内置浏览器";
+    } else if (windowVisible) {
+      statusLabel = "登录窗已打开";
+      statusTone = "blue";
     } else if (!cfg.enabled) {
-      statusLabel = "未启用无感后台";
+      statusLabel = "未启用无感";
     } else if (st.running) {
-      statusLabel = "无感后台运行中";
+      statusLabel = "无感运行中";
       statusTone = "green";
     } else {
-      statusLabel = "无感待命（采集时自动后台唤醒）";
+      statusLabel = "无感待命";
       statusTone = "blue";
     }
-    const badge = installing
-      ? `<span class="badge blue" data-shop-cft-progress>正在准备内置浏览器 ${percent}%</span>`
-      : installed
-        ? `<span class="badge green" data-shop-cft-ready>已内置自动加载取数桥</span>`
-        : "";
     const headlessLinux = st.has_display === false && st.virtual_display_available !== true;
+    const metaParts = [];
+    if (installing) {
+      metaParts.push(`<span class="auth-engine-cft-tag is-blue" data-shop-cft-progress>正在准备内置浏览器 ${percent}%</span>`);
+    } else if (installed) {
+      metaParts.push(`<span class="auth-engine-cft-tag" data-shop-cft-ready>已内置自动加载取数桥</span>`);
+    }
     const notes = [];
     if (installing) {
       const downloaded = competitorBuyerCftMb(cft.downloaded_mb);
@@ -12303,16 +12171,21 @@
     } else if (error && !installed) {
       notes.push(`内置浏览器自动准备失败：${error}`);
     } else if (headlessLinux && installed) {
-      notes.push("当前为无桌面 Linux/NAS 环境，请先在 4321 端口网页版 Chrome 完成登录或过滑块，再点「同步登录态并启用无感」，同步后可停掉 4321 释放内存。");
-    } else if (installed) {
-      notes.push("已内置自动加载取数桥，打开店铺登录窗扫码登录后切回后台即可无感待命。");
-    } else {
-      notes.push("尚未准备内置浏览器，点击「打开店铺登录窗」会自动下载并加载取数桥。");
+      notes.push("无桌面 Linux/NAS 环境：请先在 4321 端口网页版 Chrome 登录，再点「同步登录态并启用无感」。");
+    } else if (!installed) {
+      notes.push("点击「打开店铺登录窗」将自动准备内置浏览器并加载取数桥。");
+    } else if (windowVisible) {
+      notes.push("完成扫码登录后，点击「切回后台并启用无感」即可在后台自动运行。");
+    } else if (!cfg.enabled) {
+      notes.push("采集时自动后台唤醒，无需常开日常浏览器。");
     }
     const vaultText = shopBrowserVaultHint();
     if (vaultText) notes.push(vaultText);
-    if (st.effective_binding) notes.push(`已识别实例 ${st.effective_binding}`);
     if (st.last_error) notes.push(st.last_error);
+    const hoverTitle = [
+      "采集时自动后台唤醒",
+      st.effective_binding ? `已识别实例 ${st.effective_binding}` : "",
+    ].filter(Boolean).join(" · ");
     const loginLabel = installing
       ? `正在准备内置浏览器 ${percent}%...`
       : (headlessLinux && installed ? "打开网页浏览器登录 ↗" : "打开店铺登录窗");
@@ -12320,18 +12193,23 @@
     const hideLabel = headlessLinux ? "同步登录态并启用无感" : "切回后台并启用无感";
     const loginDisabled = busy || installing;
     const hideDisabled = busy || installing;
-    return `<section class="cb-current" data-shop-browser aria-label="店铺无感后台浏览器">
+    const loginPrimary = !windowVisible && Boolean(shopNeedsAttention || error);
+    const hidePrimary = windowVisible;
+    const stripTone = error && !installed ? " is-error"
+      : windowVisible ? " is-waiting"
+      : "";
+    return `<section class="cb-current auth-engine-strip${stripTone}" data-shop-browser aria-label="店铺无感后台浏览器" title="${esc(hoverTitle)}">
         <div class="cb-current-main">
           <div class="cb-current-head">
+            <span class="auth-engine-dot ${statusTone}" aria-hidden="true"></span>
             <strong>店铺无感后台浏览器</strong>
             <span class="badge ${statusTone}" data-shop-browser-status>${esc(statusLabel)}</span>
-            ${badge}
           </div>
-          <div class="cb-current-meta" data-shop-browser-note style="display:flex;flex-wrap:wrap;gap:2px 8px">${notes.map((note) => `<span>${esc(note)}</span>`).join("")}</div>
+          ${metaParts.length || notes.length ? `<div class="cb-current-meta auth-engine-meta" data-shop-browser-note>${metaParts.join("")}${notes.map((note) => `<span>${esc(note)}</span>`).join("")}</div>` : ""}
         </div>
         <div class="cb-current-actions">
-          <button type="button" class="btn btn-primary" data-shop-browser-action="${loginAction}" ${loginDisabled ? "disabled" : ""}>${esc(loginLabel)}</button>
-          <button type="button" class="btn" data-shop-browser-action="hide" ${hideDisabled ? "disabled" : ""}>${esc(hideLabel)}</button>
+          <button type="button" class="btn${loginPrimary ? " btn-primary" : ""}" data-shop-browser-action="${loginAction}" ${loginDisabled ? "disabled" : ""}>${esc(loginLabel)}</button>
+          <button type="button" class="btn${hidePrimary ? " btn-primary" : " btn-ghost"}" data-shop-browser-action="hide" ${hideDisabled ? "disabled" : ""}>${esc(hideLabel)}</button>
         </div>
       </section>
       <div class="cb-feedback ${st.feedbackTone ? "is-" + st.feedbackTone : ""}" data-shop-browser-feedback
@@ -12824,7 +12702,6 @@
     const snapshot = isLocal ? last?.platform_checks : info.platform_history?.[platform];
     const checkShop = String((isLocal && (state.shop || state.meta?.active_shop)) || cfg.shop || snapshot?.shop || "").trim();
     const recovery = isLocal ? info.login_recovery : null;
-    const canConfigureQianniu = isLocal && checkShop && !recovery?.enabled;
     const checkPlatforms = () => postJson("/api/auth/check", { shop: checkShop });
     const loginUrl = "https://login.taobao.com/";
     const disabled = isLocal ? "" : ' disabled title="仅在本机运行系统生效"';
@@ -13109,14 +12986,18 @@
     const recordTitle = defaultForOtherShop || sourceOnly || !shopMatches || !accountMatches ? "默认连接记录（不代表当前店铺）" : "万相台与生意参谋连接记录";
     const recordOpen = background && $("viewRoot").querySelector(".auth-record-summary")?.parentElement?.open;
     const editing = background && $("viewRoot").querySelector(".cb-settings")?.open;
+    const capabilityOpen = Boolean(background && $("viewRoot").querySelector("#accountCapabilityTable")?.open);
     const buyerCard = `<section class="card auth-section cb-card" id="competitorBuyerCard" aria-labelledby="competitorBuyerTitle">
       ${buyerCardContent(isLocal, editing)}</section>`;
     const shopSourcesCard = `<section class="card auth-section ss-card" id="shopSourcesCard" aria-labelledby="shopSourcesTitle">
       ${shopSourcesCardContent(isLocal, meta[platform]?.name || platform, rows)}</section>`;
-    const shopBrowserHtml = shopBrowserSectionHtml();
+    const shopNeedsAttention = Boolean(primaryHealth?.unhealthy || (!owner && !showChecks));
+    shopBrowserState.needsAttention = shopNeedsAttention;
+    const shopBrowserHtml = shopBrowserSectionHtml(shopNeedsAttention);
     const shopBrowserMount = shopBrowserHtml ? `<div id="shopBrowserMount">${shopBrowserHtml}</div>` : "";
-    const capabilityTable = accountCapabilityTableHtml(isLocal);
+    const capabilityTable = accountCapabilityTableHtml(isLocal, capabilityOpen);
     const sourceRows = isLocal ? shopSourcesState.shops : [];
+    const showShopSources = isLocal && (sourceRows.length > 0 || !shopSourcesState.loaded || openShopSourcesOnEntry);
     const enabledCount = sourceRows.filter(row => row.enabled).length;
     const sourcesLabel = !isLocal ? "仅本机管理" : !shopSourcesState.loaded ? "无法确认授权，请重试"
       : sourceRows.length ? `已启用 ${enabledCount} 家 · 停用 ${sourceRows.length - enabledCount} 家` : "为不同店铺指定账号";
@@ -13137,10 +13018,11 @@
         : cfg.mode === "auto" ? "通常先读 Chrome，必要时尝试取数桥" : "在店铺浏览器中启用取数桥",
       cfg.account && !chromeOnly && "已设置固定采集账号",
     ].filter(Boolean).join(" · ");
+    const shopCheckPrimary = (primaryHealth?.healthy || (Boolean(shopBrowserHtml) && shopNeedsAttention)) ? "" : "btn-primary";
     $("viewRoot").innerHTML = `
       <section class="auth-section" id="authView">
-        <header class="card-header">
-          <div class="auth-heading"><div class="card-title">采集账号</div><span class="card-sub">${isLocal ? "以最近检测为准，缓存不代表在线" : "系统预览"}</span></div>
+        <header class="card-header auth-page-head">
+          <div class="auth-heading"><div class="card-title">采集账号</div><span class="card-sub">${isLocal ? "双账号隔离运行 · 以最近检测为准" : "系统预览"}</span></div>
           <div class="auth-tabs" role="group" aria-label="查看系统配置">
             ${Object.entries(meta).map(([key, data]) => `<button type="button" aria-pressed="${key === platform}"
               data-auth-action="platform" data-platform="${key}">${esc(data.name)}${key === local ? '<small>本机</small>' : ""}</button>`).join("")}
@@ -13155,7 +13037,6 @@
                 : ""}</div>
             <span class="card-sub">店铺经营与评价</span>
           </header>
-        ${shopBrowserMount}
         ${currentCard || showChecks ? `<div class="auth-account-grid">${currentCard || `<article class="notify-ch-card auth-account">
             <div class="notify-ch-top"><strong>${esc(snapshot.shop || "当前店铺")}</strong></div>
             ${platformCheckPanel(snapshot, checkShop, isLocal ? links : null)}
@@ -13166,13 +13047,12 @@
              ${button("guide", "查看首次使用指南", "btn-ghost")}</div>`}
         ${isLocal && !shopSourcesState.loaded ? '<div class="auth-issue">多店授权读取失败，无法确认当前店铺的采集账号。请展开「多店授权」重试。</div>' : ""}
         ${recovery?.paused ? `<div class="auth-issue" role="alert">${esc(recovery.shop || "店铺")} · ${esc(recovery.platform || "共享登录")} · ${esc(recovery.message || "采集已暂停")}。处理后点「一键检测」。</div>` : ""}
+        ${shopBrowserMount}
         <div class="toolbar auth-card-actions">
           <div class="toolbar">${sourceOnly || defaultForOtherShop
             ? '<button class="btn btn-primary" type="button" data-current-source>管理当前店铺授权</button>'
-            : button("check", "一键检测", "btn-primary", true)}
-            <button data-auth-action="add" class="btn" type="button" aria-label="添加店铺账号"${disabled}>+ 添加账号</button>
-            ${canConfigureQianniu ? '<button class="btn" type="button" id="authQianniuBtn" aria-haspopup="dialog" aria-controls="reviewBindDialog">配置千牛</button>' : ""}
-            ${!chromeOnly && rows.filter(row => row.saved !== false).length > 1 ? button("probe", "批量查活", "", true) : ""}</div>
+            : button("check", "一键检测", shopCheckPrimary, true)}
+            ${!chromeOnly && rows.filter(row => row.saved !== false).length > 1 ? button("probe", "批量查活", "btn-ghost", true) : ""}</div>
           ${isLocal ? "" : `<div class="toolbar">${link(links.alimama, "万相台")}${link(links.sycm, "生意参谋")}</div>`}
         </div>
         <div class="auth-feedback" id="authFeedback" role="status"></div>
@@ -13181,38 +13061,23 @@
           <div class="auth-account-grid">${cached.join("")}</div>
           ${sourceOnly ? button("check", "检测默认连接", "", true) : ""}
         </details>` : ""}
-        ${canConfigureQianniu ? `
-      <dialog class="review-confirm-dialog review-bind-dialog" id="reviewBindDialog" aria-labelledby="reviewBindDialogTitle">
-        <div class="review-confirm-dialog-head">
-          <div class="review-confirm-dialog-title" id="reviewBindDialogTitle">连接并绑定当前千牛店铺</div>
-          <button type="button" class="btn btn-ghost" id="reviewBindCancelTop" aria-label="关闭">关闭</button>
-        </div>
-        <div class="review-confirm-dialog-body" id="reviewBindDialogBody">
-          <div class="review-bind-status-box is-loading">准备检测当前 Chrome 千牛取数桥状态...</div>
-        </div>
-        <div class="review-confirm-dialog-foot">
-          <button type="button" class="btn btn-ghost" id="reviewBindCancelBtn">取消</button>
-          <button type="button" class="btn" id="reviewBindReprobeBtn">重新检测</button>
-          <button type="button" class="btn btn-primary" id="reviewBindConfirmBtn" disabled>确认绑定</button>
-        </div>
-      </dialog>` : ""}
         </section>
         ${buyerCard}
         </div>
       </section>
       <section class="card auth-section auth-routing">
-        <header class="card-header"><div class="card-title">连接方式</div>
-          <span class="card-sub">${esc(meta[platform].name)} · ${isLocal ? "本机" : "预览"}</span>
+        <header class="card-header auth-routing-head">
+          <div class="auth-heading">
+            <div class="card-title">连接与高级配置</div>
+            <span class="card-sub">${esc(meta[platform].name)} · ${isLocal ? "本机" : "预览"}</span>
+          </div>
+          <div class="auth-route-pills">
+            <span class="auth-route-pill" title="${esc(methods.length && !activeSource && !sharedHere && cfg.mode === "auto" ? "最近检测 · " + methods.join(" / ") : "万相台、生意参谋")}">店铺经营 <strong data-shop-route>${esc(route)}</strong></span>
+            <span class="auth-route-pill" title="千牛与淘宝官网共用店铺账号自动核验">店铺评价 <strong>${sharedHere ? "共享店铺登录" : "共用店铺账号"}</strong></span>
+            <span class="auth-route-pill" title="与店铺账号分开登录">个人账号 <strong>内置浏览器</strong></span>
+          </div>
         </header>
-        <div class="auth-route-list">
-          <div><span>店铺经营</span><strong data-shop-route>${esc(route)}</strong>
-            <span>${methods.length && !activeSource && !sharedHere && cfg.mode === "auto"
-              ? "最近检测 · " + esc(methods.join(" / ")) : "万相台、生意参谋"}</span></div>
-          <div><span>店铺评价</span><strong>${sharedHere ? "取数桥 · 共享店铺登录" : "取数桥 · 千牛店铺绑定"}</strong>
-            <span>${sharedHere ? "千牛、淘宝官网共用店铺登录" : "千牛需单独绑定，官网需验证登录"}</span></div>
-          <div><span>个人账号</span><strong>取数桥 · 内置浏览器</strong>
-            <span>与店铺账号分开登录</span></div>
-        </div>
+        <div class="auth-acc-list">
         <details class="auth-config"${openBefore(".auth-config")}>
           <summary>连接设置<span>默认 · ${esc(mode)}${recovery?.enabled ? "（共享登录期间不生效）" : ""}</span></summary>
           <p class="card-sub">${esc(routeNote)}。缓存可供取数桥按需调用，失效后需重新登录。</p>
@@ -13221,10 +13086,10 @@
           ${connectionCard}
           ${keepAwakeCard}
         </details>
-        <details class="auth-sources"${openShopSourcesOnEntry ? " open" : openBefore(".auth-sources")}>
+        ${showShopSources ? `<details class="auth-sources"${openShopSourcesOnEntry ? " open" : openBefore(".auth-sources")}>
           <summary>多店授权<span${isLocal && !shopSourcesState.loaded ? ' class="auth-route-error"' : ""}>${esc(sourcesLabel)}</span></summary>
           ${shopSourcesCard}
-        </details>
+        </details>` : ""}
         <div class="auth-check-record">
         <details${recordOpen ? " open" : ""}><summary class="ai-details-summary auth-record-summary">
           <strong>${recordTitle}</strong>
@@ -13238,8 +13103,9 @@
             ${record[key]?.detail ? `<pre>${esc(record[key].detail)}</pre>` : ""}</div>`).join("")}
         </div></details>
         </div>
-      </section>
-      ${capabilityTable}`;
+        ${capabilityTable}
+        </div>
+      </section>`;
     openShopSourcesOnEntry = false;
     renderedAuthConnections = JSON.stringify(connections);
     renderedRecovery = JSON.stringify(info.login_recovery);
@@ -13248,7 +13114,6 @@
     const view = $("viewRoot");
     bindCompetitorBuyerCard(view.querySelector("#competitorBuyerCard"));
     bindShopBrowserSection(view);
-    if (canConfigureQianniu) wireQianniuBinding(checkShop);
 
     const knownShopNames = [...new Set([
       checkShop,
@@ -18602,7 +18467,7 @@
     login: "千牛登录已失效，请重新登录后手动刷新",
     risk: "千牛触发风控，请确认页面状态后重试",
     identity_unverified: "店铺身份未核验，请确认账号绑定后重试",
-    binding_required: "当前店铺尚未绑定千牛取数账号，请到「账号与连接」配置后再刷新评价",
+    binding_required: "当前店铺尚未完成千牛账号核验，请到「账号与连接」点击「一键检测」后再刷新评价",
     binding_conflict: "千牛绑定与现有店铺配置冲突，请核对当前店铺和已有绑定后重试",
     bridge_busy: "本机取数桥正被其他采集任务占用，请稍后再试",
     bridge_unavailable: "未检测到 Chrome 千牛取数桥连接，请确认浏览器已打开并启用喵助理取数扩展",

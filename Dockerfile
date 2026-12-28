@@ -12,7 +12,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       tzdata locales curl bash ca-certificates unzip procps \
       libnss3 libnspr4 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 \
       libdbus-1-3 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 \
-      libxrandr2 libgbm1 libpango-1.0-0 libcairo2 libglib2.0-0 \
+      libxrandr2 libgbm1 libegl1 libegl-mesa0 libpango-1.0-0 libcairo2 libglib2.0-0 \
       fonts-wqy-zenhei tigervnc-standalone-server novnc websockify openbox \
     && (apt-get install -y --no-install-recommends libasound2t64 || apt-get install -y --no-install-recommends libasound2) \
     && sed -i 's/^# *zh_CN.UTF-8 UTF-8/zh_CN.UTF-8 UTF-8/' /etc/locale.gen \

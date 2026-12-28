@@ -7,7 +7,9 @@ services:
     container_name: miao-assistant
     init: true
     restart: unless-stopped
-    shm_size: "1gb"
+    shm_size: "2gb"
+    devices:
+      - /dev/dri:/dev/dri
     ports:
       - "4320:4320" # 喵助理 Web 看板（内置 CfT 无头浏览器按需唤醒，闲置 0 进程）
       - "4321:3001" # 按需启动 miao-chromium 时的网页版 Chrome HTTPS 端口

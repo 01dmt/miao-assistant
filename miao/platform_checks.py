@@ -14,7 +14,7 @@ from .db import read_connection
 _MESSAGES = {
     "ok": "登录有效", "login": "需重新登录", "risk": "触发风控",
     "identity_unverified": "账号不匹配", "bridge_unavailable": "取数桥未连接",
-    "bridge_upgrade_required": "需更新取数桥", "unbound": "请先绑定千牛",
+    "bridge_upgrade_required": "需更新取数桥", "unbound": "待校验店铺",
     "no_item": "需先关注商品", "skipped": "暂未检测", "fetch_failed": "未能验证",
 }
 
