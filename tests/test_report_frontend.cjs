@@ -303,6 +303,7 @@ function app({
   MockURL.revokeObjectURL = noOp;
   const context = vm.createContext({
     Blob,
+    AbortController,
     URLSearchParams,
     URL: MockURL,
     window: { location: { hostname: "localhost" }, ...(appWindow || {}) },
@@ -824,6 +825,93 @@ test("sync center renders scheduled + manual jobs, watched reorder cards, and pa
   rejectBackfill = true;
   await ui.node("syncBackfillDailyBtn").handlers.click();
   assert.ok(ui.toasts.some((t) => t.className.includes("is-error") && t.html.includes("当前正在采集中")));
+});
+
+function watchAddDialog(fetchOverride) {
+  const ui = app({ fetchOverride });
+  const grid = makeMockElement();
+  const error = makeMockElement();
+  const dialog = ui.node("watchAddDialog");
+  const form = ui.node("watchAddForm");
+  const submit = makeMockElement();
+  ui.node("watchedCards").querySelector = (sel) => sel === ".watched-card-grid" ? grid : null;
+  form.querySelector = (sel) => sel === ".watch-form-error" ? error : null;
+  dialog.querySelectorAll = () => [submit];
+  ui.state.shop = "测试店铺";
+  ui.bindWatchedCards({ items: [] }, ui.state.shop, () => {});
+  dialog.showModal();
+  ui.node("watchItemIdInput").value = "200002";
+  ui.node("watchAliasInput").value = " 酒红色 ";
+  return { ui, grid, error, dialog, submit, add: () => form.handlers.submit({ preventDefault() {} }) };
+}
+
+test("watch add waits through NAS startup, blocks duplicate clicks and keeps other writes at 15 seconds", async () => {
+  let finish;
+  const { ui, grid, dialog, submit, add } = watchAddDialog(() => new Promise(resolve => { finish = resolve; }));
+  const pending = add();
+  await add();
+  assert.equal(submit.disabled, true);
+  assert.equal(ui.requests.length, 1);
+  assert.deepEqual(ui.requests[0].body, { action: "add", shop: "测试店铺", item_id: "200002", alias: "酒红色" });
+  assert.equal(await ui.flushNextTimer(15000), false);
+  assert.ok(ui.pendingTimers.some(t => t.ms === 180000));
+  finish({ ok: true, json: async () => ({ shop: "测试店铺", items: [{ item_id: "200002", alias: "酒红色" }] }) });
+  await pending;
+  assert.equal(dialog.open, false);
+  assert.equal(submit.disabled, false);
+  assert.match(grid.innerHTML, /酒红色/);
+  assert.ok(!ui.pendingTimers.some(t => t.ms === 180000));
+  const other = ui.postJson("/api/watched", { action: "remove", item_id: "200002" });
+  assert.ok(await ui.flushNextTimer(15000));
+  await assert.rejects(other, { name: "TimeoutError" });
+});
+
+test("watch add timeout reads back only the requested shop, item and alias without replaying the POST", async () => {
+  const saved = { item_id: "200002", alias: "酒红色", enabled: 1 };
+  for (const [shop, items, confirmed] of [
+    ["测试店铺", [saved], true],
+    ["其他店铺", [saved], false],
+    ["测试店铺", [{ ...saved, enabled: 0 }], false],
+    ["测试店铺", [{ ...saved, alias: "其他备注" }], false],
+    ["测试店铺", [{ ...saved, item_id: "100001" }], false],
+    ["测试店铺", [], false],
+  ]) {
+    const { ui, dialog, grid, error, submit, add } = watchAddDialog(({ method }) => method === "POST"
+      ? new Promise(() => {})
+      : { ok: true, json: async () => ({ shop, items, candidates: [] }) });
+    const pending = add();
+    assert.ok(await ui.flushNextTimer(180000));
+    await pending;
+    assert.deepEqual(ui.requests.map(r => [r.method, r.endpoint]), [["POST", "/api/watched"], ["GET", "/api/watched"]]);
+    assert.equal(new URL(ui.requests[1].url, "http://localhost").searchParams.get("shop"), "测试店铺");
+    assert.equal(dialog.open, !confirmed);
+    assert.equal(submit.disabled, false);
+    if (confirmed) assert.match(grid.innerHTML, /酒红色/);
+    else assert.match(error.textContent, /未能确认.*刷新/);
+  }
+});
+
+test("watch add checks the list on a lost response and stays unconfirmed if the lookup is unavailable", async () => {
+  for (const canRead of [true, false]) {
+    const { ui, error, dialog, add } = watchAddDialog(({ method }) => {
+      if (method === "POST" || !canRead) throw new TypeError("Failed to fetch");
+      return { ok: true, json: async () => ({ shop: "测试店铺", items: [{ item_id: "200002", alias: "酒红色" }] }) };
+    });
+    await add();
+    assert.deepEqual(ui.requests.map(r => r.method), ["POST", "GET"]);
+    assert.equal(dialog.open, !canRead);
+    if (!canRead) assert.match(error.textContent, /未能确认.*刷新/);
+  }
+});
+
+test("watch add preserves a definitive server rejection without a readback", async () => {
+  const { ui, error, dialog, add } = watchAddDialog(() => ({
+    ok: false, status: 409, json: async () => ({ code: "collection_busy" }),
+  }));
+  await add();
+  assert.equal(ui.requests.length, 1);
+  assert.equal(dialog.open, true);
+  assert.match(error.textContent, /当前正在采集中/);
 });
 
 test("HTTP 409 collection_busy produces friendly message and IME search defers during composition", async () => {

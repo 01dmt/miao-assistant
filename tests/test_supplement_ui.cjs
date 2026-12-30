@@ -2855,6 +2855,10 @@ test("editing input during add-watch ignores the stale watch response", async ()
   const watchClick = click(watchBtn);
   await settle(2);
   assert.equal(watchPending.length, 1);
+  assert.ok(ui.pendingTimers.some(timer => timer.ms === 180000));
+  assert.ok(!ui.pendingTimers.some(timer => timer.ms === 15000));
+  assert.match(ui.previewHtml(), /校验中…/);
+  assert.equal(preview(ui).querySelector("#supplementWatchAdd-0-0").disabled, true);
 
   const input = ui.node("supplementLookupOrderId");
   input.value = "ORD-WATCH-2";

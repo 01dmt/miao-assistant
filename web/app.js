@@ -4027,7 +4027,7 @@
       needsAuth: Boolean(options.needsAuth),
       halted: false,
       submitting: false,
-      watchSubmitting: false,
+      watchSubmittingId: "",
       watchErrors: {},
       rowErrors: {},
       // buyer_tag 只允许存在于本次批次的内存里，绝不写入 DOM/日志/本地存储/登记请求。
@@ -5290,7 +5290,7 @@
     const selected = Boolean(draft.selected) && selectable;
     const sameBuyerGroup = ctx.buyerGroups?.orderGroup?.get(orderId) || 0;
     const unidentifiedBuyer = entry?.status === "ready" && !supplementBuyerTagOf(entry);
-    const submitting = Boolean(entry.submitting || entry.watchSubmitting || ctx.submitting);
+    const submitting = Boolean(entry.submitting || entry.watchSubmittingId || ctx.submitting);
     const rowClasses = ["supplement-result-row", `is-${rowState}`];
     if (selected) rowClasses.push("is-selected");
     if (sameBuyerGroup) rowClasses.push("is-same-buyer");
@@ -5363,7 +5363,7 @@
     } else if (!watched) {
       const watchError = entry.watchErrors?.[itemIndex] || "";
       statusCell = `<span class="supplement-status-text is-unwatched">未关注</span>
-        <button type="button" class="btn btn-ghost supplement-watch-btn" id="supplementWatchAdd-${key}" data-supplement-watch-add="${key}"${(!ctx.canWrite || submitting) ? " disabled" : ""}>添加关注</button>
+        <button type="button" class="btn btn-ghost supplement-watch-btn" id="supplementWatchAdd-${key}" data-supplement-watch-add="${key}"${(!ctx.canWrite || submitting) ? " disabled" : ""}>${entry.watchSubmittingId === itemId ? "校验中…" : "添加关注"}</button>
         ${watchError ? `<span class="supplement-form-error">${esc(watchError)}</span>` : ""}`;
     } else {
       const expanded = Boolean(draft.expanded);
@@ -5425,7 +5425,7 @@
     const selected = Boolean(leaderDraft.selected) && selectionState.selectable;
     const checkDisabled = (!selectionState.selectable || Boolean(ctx.submitting)) ? " disabled" : "";
     const expanded = Boolean(leaderDraft.expanded);
-    const submitting = Boolean(leader.entry?.submitting || leader.entry?.watchSubmitting || ctx.submitting);
+    const submitting = Boolean(leader.entry?.submitting || leader.entry?.watchSubmittingId || ctx.submitting);
     const lookupShop = String(group.shop || ctx.effectiveShop || "");
     const rowState = state.conflict
       ? "conflict"
@@ -5513,7 +5513,7 @@
         <button type="button" class="supplement-link-btn" data-supplement-row-edit-toggle="${key}" data-supplement-group-toggle="${key}" aria-expanded="${expanded ? "true" : "false"}">${expanded ? "收起原单" : "查看原单"}</button>`;
     } else if (!state.watched) {
       statusCell = `<span class="supplement-status-text is-unwatched">未关注</span>
-        <button type="button" class="btn btn-ghost supplement-watch-btn" id="supplementWatchAdd-${key}" data-supplement-watch-add="${key}"${(!ctx.canWrite || submitting) ? " disabled" : ""}>添加关注</button>
+        <button type="button" class="btn btn-ghost supplement-watch-btn" id="supplementWatchAdd-${key}" data-supplement-watch-add="${key}"${(!ctx.canWrite || submitting) ? " disabled" : ""}>${leader.entry?.watchSubmittingId === itemId ? "校验中…" : "添加关注"}</button>
         <button type="button" class="supplement-link-btn" data-supplement-row-edit-toggle="${key}" data-supplement-group-toggle="${key}" aria-expanded="${expanded ? "true" : "false"}">${expanded ? "收起原单" : "展开原单"}</button>
         ${watchError ? `<span class="supplement-form-error">${esc(watchError)}</span>` : ""}`;
     } else {
@@ -7249,7 +7249,7 @@
       paintSupplementLookup();
       return false;
     }
-    if (entry.watchSubmitting || batch.submitting) return false;
+    if (entry.watchSubmittingId || batch.submitting) return false;
     if (!supplementEntryStillCurrent(entry, batch)) {
       entry.watchErrors = { ...(entry.watchErrors || {}), [itemIndex]: "订单号已变更，请重新查询后再添加关注" };
       paintSupplementLookup();
@@ -7262,7 +7262,7 @@
       return false;
     }
     captureLookupDrafts();
-    entry.watchSubmitting = true;
+    entry.watchSubmittingId = itemId;
     entry.watchErrors = { ...(entry.watchErrors || {}), [itemIndex]: "" };
     paintSupplementLookup();
     const activeBatch = batch;
@@ -7275,32 +7275,21 @@
       && supplementEntryStillCurrent(entry, activeBatch)
     );
     try {
-      const res = await postJson("/api/watched", { action: "add", shop: effectiveShop, item_id: itemId });
-      if (!stillCurrent()) {
-        entry.watchSubmitting = false;
-        return false;
-      }
-      if (Array.isArray(res?.items)) state.supplementsWatched = res.items;
-      else if (!(state.supplementsWatched || []).some((w) => String(w.item_id) === itemId)) {
-        state.supplementsWatched = [...(state.supplementsWatched || []), { item_id: itemId, title: item.title || itemId }];
-      }
+      const res = await addWatchedItem(effectiveShop, itemId);
+      if (!stillCurrent()) return false;
+      state.supplementsWatched = res.items;
       if (Array.isArray(res?.candidates)) state.supplementsCandidates = res.candidates;
-      entry.watchSubmitting = false;
-      entry.watchErrors = { ...(entry.watchErrors || {}), [itemIndex]: "" };
-      if (stillCurrent()) paintSupplementLookup();
       showToast(`已添加关注商品 ${itemId}`, "success");
       return true;
     } catch (err) {
-      if (!stillCurrent()) {
-        entry.watchSubmitting = false;
-        return false;
-      }
-      entry.watchSubmitting = false;
-      const message = `添加关注失败：${formatApiError(err, "添加关注失败")}`;
+      if (!stillCurrent()) return false;
+      const message = formatApiError(err, "添加关注失败");
       entry.watchErrors = { ...(entry.watchErrors || {}), [itemIndex]: message };
-      paintSupplementLookup();
       showToast(message, "error");
       return false;
+    } finally {
+      entry.watchSubmittingId = "";
+      if (stillCurrent()) paintSupplementLookup();
     }
   }
 
@@ -8974,6 +8963,31 @@
     bindShopSourceLinks($("viewRoot"));
   }
 
+  // 主档外的商品需要唤醒后台浏览器、核验店铺并查询生意参谋。仅添加关注延长等待。
+  const WATCH_ADD_TIMEOUT_MS = 180000;
+
+  async function addWatchedItem(shop, itemId, alias) {
+    const confirmed = (data) => (!shop || data?.shop === shop) && Array.isArray(data?.items)
+      && data.items.some(item => String(item.item_id) === itemId && Number(item.enabled ?? 1) === 1
+        && (!alias || item.alias === alias));
+    try {
+      const result = await postJson("/api/watched", {
+        action: "add", shop, item_id: itemId, alias,
+      }, {}, { timeoutMs: WATCH_ADD_TIMEOUT_MS });
+      if (confirmed(result)) return result;
+    } catch (err) {
+      // 仅在回执丢失时核对列表，保留店铺校验失败、采集忙等明确的服务端提示。
+      if (err?.name !== "TimeoutError" && err?.name !== "TypeError" && ![408, 502, 504].includes(err?.status)) throw err;
+    }
+
+    // 断开请求不会取消服务端写入。只读回一次，避免重发添加或使用提交前的列表。
+    if (shop) {
+      const latest = await api("/api/watched", { shop, include_candidates: "1" }, { cache: false }).catch(() => null);
+      if (confirmed(latest)) return latest;
+    }
+    throw new Error("未能确认是否已关注，请稍后刷新关注列表，避免重复添加。");
+  }
+
   function watchedCardsMarkup() {
     return `
       <section class="card watched-cards" id="watchedCards" aria-labelledby="watchedCardsTitle">
@@ -9010,6 +9024,7 @@
           </label>
           <div class="toolbar">
             <button class="btn btn-primary" type="submit">添加关注商品</button>
+            <span class="card-sub watch-form-progress" role="status" hidden>正在校验商品，可能需要几分钟…</span>
             <span class="watch-form-error" role="alert"></span>
           </div>
         </form>
@@ -9026,6 +9041,7 @@
     const select = $("watchCandidateSel");
     const idInput = $("watchItemIdInput");
     const aliasInput = $("watchAliasInput");
+    const progress = form?.querySelector(".watch-form-progress");
     const formError = form?.querySelector(".watch-form-error");
     if (!section || !title || !grid) return null;
 
@@ -9234,15 +9250,11 @@
       const controls = [...(dialog?.querySelectorAll("input, select, button") || [])];
       busy = true;
       controls.forEach((node) => { node.disabled = true; });
-      if (formError) formError.textContent = "正在校验商品…";
+      if (formError) formError.textContent = "";
+      if (progress) progress.hidden = false;
       try {
-        const res = await postJson("/api/watched", {
-          action: "add",
-          shop: resolveShop(),
-          item_id: iid,
-          alias: (aliasInput?.value || "").trim(),
-        });
-        if (!state.shop && res?.added?.shop) state.shop = res.added.shop;
+        const res = await addWatchedItem(resolveShop(), iid, (aliasInput?.value || "").trim());
+        if (!state.shop && res.shop) state.shop = res.shop;
         updateData(res);
         if (section.isConnected !== false) state.hourlyFocusItemId = iid;
         dialog?.close?.();
@@ -9252,6 +9264,7 @@
         if (formError) formError.textContent = formatApiError(err);
       } finally {
         busy = false;
+        if (progress) progress.hidden = true;
         controls.forEach((node) => { node.disabled = false; });
         if (!dialog?.open) renderCards(iid, "edit");
       }
