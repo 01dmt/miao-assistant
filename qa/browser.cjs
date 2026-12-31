@@ -78,21 +78,15 @@ function snapshot(mode) {
     : rows.find(row => row.innerText.includes("10:00")) || rows.at(-1);
   const headerCells = Array.from(table?.querySelectorAll("thead tr:first-child th") || []);
   const values = Array.from(current?.cells || [], cell => cell.innerText.trim());
-  const extract = (cells, values) => Object.fromEntries(cells.map((cell, idx) => {
-    let key = cell.innerText.replace(/\s+/g, "").trim();
-    if (key.includes("ROI")) {
-      if (key.includes("直通车") || key.includes("直通")) key = "直通车ROI";
-      else if (key.includes("人群")) key = "人群ROI";
-      else if (key.includes("全站")) key = "全站ROI";
-      else key = "ROI";
-    } else if (key.includes("费比")) key = "费比";
-    return [key, values[idx] || ""];
-  }));
+  // Preserve the full channel name so a new column (e.g. 短视频ROI) cannot replace ROI.
+  const extract = (cells, values) => Object.fromEntries(cells.map((cell, idx) => [
+    cell.innerText.replace(/\s+/g, ""), values[idx],
+  ]));
   const scopedRow = root.querySelector(mode === "daily"
     ? 'tr[data-daily-paid-date="2026-11-26"]' : 'tr[data-paid-hour="10:00"]');
   const paidHeaders = Array.from(scopedRow?.closest("table").querySelectorAll("thead tr:first-child th") || []);
   const paidValues = Array.from(scopedRow?.cells || [], cell => cell.innerText.trim());
-  const headers = {...extract(headerCells, values), ...extract(paidHeaders, paidValues)};
+  const headers = {...extract(paidHeaders, paidValues), ...extract(headerCells, values)};
   return {
     item: root.querySelector(".item-head .card-sub")?.innerText || "",
     text: root.innerText,

@@ -1,6 +1,6 @@
 import contextlib
 import csv
-from datetime import datetime
+from datetime import datetime, timedelta
 import errno
 import http.client
 import json
@@ -486,7 +486,7 @@ def assess_reports(out, backend, browser, check):
     ]:
         b, day, hour, _, page, record = evidence(name)
         tab_rows = [page.get(mode, {}).get("headers", {}) for mode in ("daily", "cumulative", "delta")]
-        roi_cells = [[cells.get(k, "") for k in ("直通车ROI", "人群ROI", "ROI")] for cells in tab_rows]
+        roi_cells = [[cells.get(k) for k in ("直通车ROI", "人群ROI", "ROI")] for cells in tab_rows]
         csv_roi = tuple(record.get(k, "") for k in ("直通车ROI", "人群ROI", "ROI"))
         def roi_text(message):
             return "\n".join(str(p) for p in message[:3])
@@ -494,10 +494,9 @@ def assess_reports(out, backend, browser, check):
         if label == "standard":
             msg.extend(roi_text((e["title"], e.get("subtitle", ""), e["body"])) for e in b["sent"]
                        if e["channel"] == "brief")
-        for idx, mode in enumerate(("daily", "cumulative", "delta")):
-            fields = roi_cells[idx]
-            check(f"R-{label}-{mode}", fields, expected,
-                  all((v in cell if v else cell in ("", "—", "-")) for v, cell in zip(expected, fields)))
+        expected_dom = [expected[0], expected[1] or "—", expected[2] + "x"]
+        for mode, fields in zip(("daily", "cumulative", "delta"), roi_cells):
+            check(f"R-{label}-{mode}", fields, expected_dom, fields == expected_dom)
         check("R-" + label + "-daily-csv", csv_roi, expected, csv_roi == expected)
         check("R-" + label + "-message-total", msg, expected[2],
               all(re.search(r"ROI\s*[:：]?\s*" + re.escape(expected[2]) + r"(?!\d)", text) for text in msg))
@@ -548,8 +547,9 @@ def assess_reports(out, backend, browser, check):
               and (name != "missing_one_field" or record.get("直通车ROI") == "4.00"))
         dom_missing = [{key: page.get(mode, {}).get("headers", {}).get(key) for key in cols}
                        for mode in ("daily", "cumulative", "delta")]
-        check("R-" + name + "-DOM", dom_missing, "affected cells are present and show a missing indicator",
-              all(all(x in ("", "—", "-", "缺失") for x in row.values()) for row in dom_missing))
+        daily_label = "—\n字段缺失" if name in ("missing_field", "missing_one_field") else "—"
+        expected_missing = [dict.fromkeys(cols, value) for value in (daily_label, "—", "—")]
+        check("R-" + name + "-DOM", dom_missing, expected_missing, dom_missing == expected_missing)
         check("R-" + name + "-displays",
               {"dom": [page.get(mode, {}).get("headers", {}) for mode in ("daily", "cumulative", "delta")],
                "daily_message": b["daily_message"], "hourly_message": b["hourly_message"]},
@@ -585,8 +585,8 @@ def assess_reports(out, backend, browser, check):
                                         "cells": roi_cells, "kpis": kpis, "message": text},
               "250/80; channel and aggregate 3.13; matching message increment",
               [dv.get(k) for k in ("ztc_gmv", "ztc_spend", "ztc_roi")] == [250, 80, 3.13]
-              and "3.13" in roi_cells.get("直通车ROI", "")
-              and "3.13" in roi_cells.get("ROI", "")
+              and roi_cells.get("直通车ROI") == "3.13"
+              and roi_cells.get("ROI") == "3.13x"
               and bool(re.search(r"ROI\s+3\.13\b", text)))
         if name == "cross_source":
             displayed_fee = roi_cells.get("费比")
@@ -630,7 +630,9 @@ def assess_reports(out, backend, browser, check):
         message = " ".join(str(part) for part in b["hourly_message" if view == "delta" else "daily_message"][:3])
         raw = tuple(metrics.get(k) for k in ("ztc_spend", "ztc_gmv", "crowd_spend", "crowd_gmv", "ztc_roi"))
         expected_raw = (-30, -20, 30, 60, None)
-        displayed_blank = all(headers.get(k) == "—" for k in ("ROI", "直通车ROI", "费比"))
+        channel_label = "—\n含负值" if view == "daily" else "—"
+        displayed_blank = (headers.get("ROI") == headers.get("费比") == "—"
+                           and headers.get("直通车ROI") == channel_label)
         if view == "delta":
             # The hourly notification shows fee ratio in the cumulative section only.
             message_blank = "本时 ▸ 花费¥0 · ROI — · 实付0人" in message
@@ -682,6 +684,17 @@ def assess_reports(out, backend, browser, check):
 def pagination(out, check):
     folder = out / "pagination"
     folder.mkdir()
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            # DAY stays in the lookback, past the special retry window for an empty yesterday.
+            return cls.fromisoformat(DAY).replace(hour=10, tzinfo=tz) + timedelta(days=2)
+
+    items = [{"item": {"itemId": str(200000000000 + n)}, "payAmt": 40} for n in range(50)]
+    items.append({"item": {"itemId": ITEM}, "payAmt": 1000})
+    campaigns = [{"campaignId": str(n), "charge": 1, "alipayInshopAmt": 1} for n in range(100)]
+    campaigns.append({"campaignId": "100", "charge": 5})
     for mode in ("truncated", "turn", "repeat", "undeclared", "empty"):
         db = folder / (mode + ".sqlite")
         with sqlite3.connect(db) as conn:
@@ -706,45 +719,59 @@ def pagination(out, check):
                 raise RuntimeError("QA pagination request cap exceeded")
             if page > 1 and mode == "truncated":
                 raise RuntimeError("QA upstream truncated the result and cannot serve the next page")
-            if command == "item-list":
-                first = [{"item": {"itemId": str(200000000000 + n)}, "payAmt": 40} for n in range(50)]
-                payload = first if page == 1 or mode != "turn" else [{"item": {"itemId": ITEM}, "payAmt": 1000}]
+            if command in ("item-list", "report-campaign"):
+                if command == "item-list":
+                    rows, key, count_key = items, "data", "recordCount"
+                else:
+                    rows, key, count_key = campaigns, "list", "count"
                 if mode == "empty":
-                    return {"data": {"recordCount": 0, "data": []}}
-                return {"data": {"data": payload, **({} if mode == "undeclared" else {"recordCount": 51})}}
-            if command == "report-campaign":
-                first = [{"campaignId": str(n), "charge": 1, "alipayInshopAmt": 1} for n in range(100)]
-                payload = first if page == 1 or mode != "turn" else [{"campaignId": "100", "charge": 5}]
-                if mode == "empty":
-                    return {"data": {"count": 0, "list": []}}
-                return {"data": {"list": payload, **({} if mode == "undeclared" else {"count": 101})}}
+                    rows = []
+                limit = int(args[args.index("--limit") + 1])
+                start = 0 if mode == "repeat" else (page - 1) * limit
+                data = {key: rows[start:start + limit]}
+                if mode != "undeclared":
+                    data[count_key] = len(rows)
+                return {"data": data}
             return {"code": 0, "data": {"recordCount": 0, "data": []}}
 
-        with fake_integrations(fetch=fake):
+        with fake_integrations(fetch=fake), patch.object(collector, "datetime", Clock):
             filled = collector.backfill_daily_settled(db, shop=SHOP, dates=[DAY], delay=0)
             missing = collector.find_missing_daily_dates(db, SHOP, lookback_days=30)
         with sqlite3.connect(db) as conn:
             batches = conn.execute("SELECT dataset,row_count,source_count,status FROM warehouse_batch ORDER BY dataset").fetchall()
-            entities = conn.execute("SELECT dataset,entity_id FROM warehouse_row WHERE entity_id IN (?, ?)", (ITEM, "100")).fetchall()
+            entities = conn.execute(
+                "SELECT dataset,entity_id FROM warehouse_row WHERE dataset IN ('sycm.daily_items','alimama.campaigns') "
+                "AND entity_id IN (?, ?)", (ITEM, "100"),
+            ).fetchall()
         value = {"mode": mode, "calls": calls, "filled": filled, "batches": batches, "tail": entities,
                  "still_missing": [m for m in missing if m[0] == DAY]}
         save(folder / (mode + ".json"), value)
         tail_expected = {("sycm.daily_items", ITEM), ("alimama.campaigns", "100")}
+        batch = {dataset: (rows, count, status) for dataset, rows, count, status in batches}
+        pages = [c["page"] for c in calls if c["args"][0] == "item-list"]
+        offsets = [c["offset"] for c in calls if c["args"][0] == "report-campaign"]
         if mode == "turn":
             ok = (set(entities) == tail_expected and DAY in filled["filled_dates"]
-                  and all(any(c["args"][0] == name and c["page"] > 1 for c in calls)
-                          for name in ("item-list", "report-campaign"))
-                  and [c["offset"] for c in calls if c["platform"] == "alimama"] == [0, 100]
+                  and not value["still_missing"] and pages == [1, 2, 3] and offsets == [0, 100]
+                  and batch.get("sycm.daily_items") == (51, 51, "matched_count")
+                  and batch.get("alimama.campaigns") == (101, 101, "matched_count")
                   and all(c["args"][c["args"].index("--window") + 1] == "15"
                           for c in calls if c["platform"] == "alimama"))
-            check("P-turn", value, "both page-2 tail rows stored; date complete", ok)
+            check("P-turn", value, "51 items and 101 campaigns including both tail rows; date complete", ok)
         elif mode == "empty":
+            # The separate market rank batch can still contain the watched item.
             check("P-empty", value, "explicit empty datasets complete and persisted as empty",
                   DAY in filled["filled_dates"] and not value["still_missing"]
-                  and all(row[1:] == (0, 0, "empty") for row in batches))
+                  and pages == [1] and offsets == [0] and not entities
+                  and all(batch.get(ds) == (0, 0, "empty")
+                          for ds in ("sycm.daily_items", "alimama.campaigns", "sycm.daily_item_flow")))
         else:
-            check("P-" + mode, value, "short or repeating source never reported complete; bounded requests",
-                  DAY not in filled["filled_dates"] and bool(value["still_missing"]) and len(calls) <= 16)
+            status = "error" if mode == "truncated" else "partial"
+            expected_pages = [1, 2, 3] if mode == "undeclared" else [1, 2]
+            check("P-" + mode, value, "incomplete sources remain pending; bounded requests",
+                  DAY not in filled["filled_dates"] and value["still_missing"] == [(DAY, True, True, [])]
+                  and pages == expected_pages and offsets == [0, 100] and len(calls) <= 16
+                  and all(batch.get(ds, (None,))[-1] == status for ds in ("sycm.daily_items", "alimama.campaigns")))
 
 
 def main(out, selection):

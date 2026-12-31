@@ -8,7 +8,7 @@
 - macOS（依赖系统 `/usr/bin/sandbox-exec` 做断网与目录隔离）；
 - Google Chrome（仅独立回归的 `all` 和 `reports` 需要，使用独立临时配置）；
 - Python **3.12+**（3.9 跑不动 `tests/` 里的 `TestCase.enterContext`）；
-- Node（跑 `tests/test_report_frontend.cjs`）；
+- Node（运行 `tests/test_*.cjs`、千牛书签脚本回归及独立浏览器测试）；
 - 无第三方依赖，不需要 `pip install` / `npm install`。
 
 解释器默认先探测 `/opt/homebrew/bin/python3.12`、`/opt/homebrew/bin/node`，找不到再回退 `PATH`；也可显式覆写：
@@ -70,7 +70,7 @@ python3.12 qa/verify-final-messages.py qa/evidence/<标签>-<HEAD>-<时间戳>
 | 并发 | `schedule-contention` 两个独立进程共用一库，父进程持真实 SQLite `BEGIN IMMEDIATE`，两子进程分别证明即时写锁争用并记录锁释放后的尝试，同日同渠道期待至多成功一次。 |
 | 小时消息路由 | `reports/backend.json` 从实际小时查询构造有无异动，验证简报、异动、双订阅，经通知钩子捕获虚拟收件，额外验证仅计划模式手动不发。 |
 | 指标与展示 | `reports/backend.json`、`browser.json`、CSV、PNG 同源。浏览器访问实际 Miao HTTP handler，点击应用原生导出并记录 Chrome 下载事件，读取真实落盘文件。日报和小时样本均为同一合成商品和业务日期；标准样本当天末次小时快照之后没有额外活动，因此该快照累计与已结算日报输入一致。另各测 250/80、零花费、显式零归因、缺整源、缺全字段和部分缺字段、单双源区间、负修订、重复映射、订单标记、计划共享、固定窗口及七款（各支付 1,000 至 1,600 元，总计 9,100 元）。 |
-| 分页 | `pagination/*.json` 包含采集命令参数、来源条数、存档状态、尾页记录和恰当的完整性检查。50/51 单品、100/101 计划分别提供可翻页、上游截断不可翻页、继续返回同页三种合成响应。 |
+| 分页 | `pagination/*.json` 记录请求参数、来源条数、存档状态、尾页记录和待补日期。按请求的页大小返回 51 件商品（20、20、11）和 101 个计划（100、1），覆盖正常翻页、上游截断、重复页、未声明总数、明确为空五种情况。测试时钟固定在样本日后两天，避免样本滑出检查范围。 |
 | 历史输入 | 基线/候选报告引用的 `evidence/item-{18,19,20}.json` 与 `item-19-original.zip` 属运行期证据，未随本次入库（体积原因），结论以 `qa/reports/` 报告为准。 |
 
 ## 运行边界

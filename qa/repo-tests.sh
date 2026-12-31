@@ -48,7 +48,7 @@ run_suite() {
   local result=0
   /usr/bin/env -i PATH=/usr/bin:/bin HOME="$area/home" CFFIXED_USER_HOME="$area/home" \
     TMPDIR="$area/tmp" XDG_CONFIG_HOME="$area/config" XDG_CACHE_HOME="$area/tmp" TZ=Asia/Shanghai \
-    MIAO_DB="$area/unused.sqlite" MIAO_SYCM_ROOT="$area/empty-sycm" \
+    QA_NODE="$qa_node" MIAO_DB="$area/unused.sqlite" MIAO_SYCM_ROOT="$area/empty-sycm" \
     MIAO_ALIMAMA_ROOT="$area/empty-alimama" PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1 \
     /usr/bin/sandbox-exec -f "$qa_dir/loopback.sb" -D "QA_REPO=$repo_dir" -D "QA_HOST_HOME=$host_home" "$@" \
     > "$area/test.log" 2>&1 || result=$?
@@ -59,7 +59,7 @@ run_suite() {
 
 run_suite python "$qa_python" -B -m unittest discover -s tests -v &
 python_pid=$!
-run_suite node "$qa_node" --test tests/test_report_frontend.cjs tests/test_supplement_ui.cjs tests/test_market_rank_frontend.cjs &
+run_suite node "$qa_node" --test tests/test_*.cjs &
 node_pid=$!
 rc=0
 wait "$python_pid" || rc=1

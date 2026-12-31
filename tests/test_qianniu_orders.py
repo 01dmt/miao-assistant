@@ -2282,7 +2282,7 @@ class PageImportTests(unittest.TestCase):
         self.assertEqual(bookmarklet.count("redirect: \"error\""), 3)
 
     def test_bookmarklet_rejects_seller_conflict_and_unbound_snapshots(self):
-        node = shutil.which("node")
+        node = os.environ.get("QA_NODE") or shutil.which("node")
         if not node:
             self.skipTest("node is required to execute bookmarklet regression")
         bookmarklet = qpi.bookmarklet()
