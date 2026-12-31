@@ -1644,6 +1644,46 @@ def _resolve_targets(conn: sqlite3.Connection, shop: str, target_mode: str, cust
     return [(str(r[0]), str(r[1])) for r in rows]
 
 
+def _fetch_live_item_trend(db_path, iid, day, on_retry):
+    endpoint = "/cc/live/item/sale/trend.json"
+    payload = _call_json_cli(
+        "sycm",
+        ["api", endpoint, "--param", "type=1", "--param", "dateType=today",
+         "--param", f"dateRange={day}|{day}", "--param", "indexCode=payAmt",
+         "--param", "device=0", "--param", f"itemId={iid}"],
+        on_retry=on_retry, db_path=db_path,
+    )
+    outer = payload.get("data") if isinstance(payload, dict) else None
+    if (not isinstance(outer, dict) or str(payload.get("code")) != "0" or payload.get("success") is False
+            or outer.get("success") is False or str(outer.get("code", 0)) != "0"
+            or not isinstance(outer.get("data"), dict)):
+        raise CollectionError("sycm", "response", endpoint, "分时趋势返回格式异常")
+    today = outer["data"].get("today")
+    if not isinstance(today, dict) or not isinstance(today.get("statDate"), list):
+        raise CollectionError("sycm", "response", endpoint, "分时趋势缺少 statDate")
+    dates = today["statDate"]
+    series = [values for key, values in today.items() if key != "statDate"]
+    if dates and (not series or any(not isinstance(v, list) or len(v) != len(dates) for v in series)):
+        raise CollectionError("sycm", "response", endpoint, "分时趋势各指标长度与时点不一致")
+    return outer.get("updateTime", ""), today
+
+
+def _zero_traffic_metrics(today, day, observed):
+    """Only a complete, all-zero, all-device series proves a zero cumulative value."""
+    midnight = observed.replace(hour=0, minute=0, second=0, microsecond=0)
+    expected = [int((midnight + timedelta(hours=h)).timestamp() * 1000) for h in range(observed.hour + 1)]
+    if observed.date().isoformat() != day or today["statDate"] != expected:
+        return None
+    if not {"itmUv", "itmPv", "payByrCnt", "payAmt"}.issubset(today):
+        return None
+    if any(_num(v) != 0 for key, values in today.items() if key != "statDate" for v in values):
+        return None
+    # Do not infer rates or sum hourly unique visitors. Preserve only verified counts and amounts.
+    fields = ("itmUv", "itmPv", "payByrCnt", "payAmt", "payItmCnt", "netPaymentAmount",
+              "itemCartByrCnt", "itemCartCnt", "itemCltByrCnt")
+    return {key: 0 for key in fields if key in today}
+
+
 def _flatten_flow_rows(item_id: str, item_title: str, payload: dict) -> list[tuple[str, str, dict, dict[str, Any]]]:
     if payload.get("code") != 0:
         raise RuntimeError(f"流量来源返回 code={payload.get('code')}")
@@ -1795,6 +1835,7 @@ def run_sync_job(
         with write_connection(db_path, background=True) as conn:
             ensure_miao_schema(conn)
 
+            checked_trends = {}
             # 1. sycm.item_overview
             if "sycm.item_overview" in caps and targets:
                 ov_rows = []
@@ -1811,17 +1852,44 @@ def run_sync_job(
                         )
                         if not isinstance(payload, dict):
                             raise CollectionError("sycm", "response", "/cc/live/item/sale/overview.json", "预期返回对象")
-                        if payload.get("code") != 0:
+                        if type(payload.get("code")) is not int or payload["code"] != 0 or payload.get("success") is False:
                             code = payload.get("code")
                             raise CollectionError("sycm", "platform", "/cc/live/item/sale/overview.json", f"平台返回 code={code}")
                         dobj = payload.get("data")
-                        if not isinstance(dobj, dict) or not isinstance(dobj.get("data"), dict) or not dobj["data"]:
+                        if (not isinstance(dobj, dict) or not isinstance(dobj.get("data"), dict)
+                                or dobj.get("success") is False or str(dobj.get("code", 0)) != "0"):
                             raise CollectionError("sycm", "response", "/cc/live/item/sale/overview.json", "data 字段格式异常")
-                        observed_at = datetime.now(CN).isoformat(timespec="seconds")
-                        attrs = {"item_id": iid, "updateTime": dobj.get("updateTime", ""), "observed_at": observed_at}
-                        ov_rows.append((iid, title, attrs, dobj.get("data") or {}))
+                        metrics = dobj["data"]
+                        attrs = {"item_id": iid, "updateTime": dobj.get("updateTime", "")}
+                        observed = datetime.now(CN)
+                        if not metrics:
+                            # Wireless flow alone cannot rule out desktop visitors.
+                            prior = conn.execute(
+                                "SELECT 1 FROM warehouse_metric WHERE shop=? AND dataset='sycm.live_item_overview' "
+                                "AND report_date=? AND entity_id=? AND value<>0 LIMIT 1",
+                                (active_shop, day, iid),
+                            ).fetchone()
+                            if prior:
+                                raise CollectionError("sycm", "response", "/cc/live/item/sale/overview.json",
+                                                      "总览为空，与当日已有数据冲突")
+                            emit(f"正在核对：[全端分时访客] {title} ({iid})")
+                            interruptible_wait(delay)
+                            updated, today = _fetch_live_item_trend(
+                                db_path, iid, day, make_retry_cb(f"[全端分时访客] {iid}"),
+                            )
+                            if "sycm.item_trend" in caps:
+                                checked_trends[iid] = updated, today
+                            observed = datetime.now(CN)
+                            metrics = _zero_traffic_metrics(today, day, observed)
+                            if not metrics:
+                                raise CollectionError("sycm", "response", "/cc/live/item/sale/overview.json",
+                                                      "总览为空，今日全端分时数据未能确认零流量")
+                            attrs.update(updateTime=updated, zero_traffic_source="sycm.live_item_trend")
+                        attrs["observed_at"] = observed.isoformat(timespec="seconds")
+                        ov_rows.append((iid, title, attrs, metrics))
                         emit(done_delta=1)
-                        log(f"[单品实时总览] {iid} 成功")
+                        note = "（全端分时确认今日零流量）" if "zero_traffic_source" in attrs else ""
+                        log(f"[单品实时总览] {iid} 成功{note}")
                     except TaskCancelled:
                         raise
                     except Exception as exc:
@@ -1894,28 +1962,16 @@ def run_sync_job(
                     check_cancel()
                     emit(f"正在采集：[官方24h分时] {title} ({iid})")
                     try:
-                        payload = _call_json_cli(
-                            "sycm",
-                            ["api", "/cc/live/item/sale/trend.json", "--param", "type=1", "--param", "dateType=today", "--param", f"dateRange={day}|{day}", "--param", "indexCode=payAmt", "--param", "device=0", "--param", f"itemId={iid}"],
-                            on_retry=make_retry_cb(f"[官方24h分时] {iid}"),
-                            db_path=db_path,
+                        updated, today_obj = checked_trends.pop(iid, None) or _fetch_live_item_trend(
+                            db_path, iid, day, make_retry_cb(f"[官方24h分时] {iid}"),
                         )
-                        dobj = (payload.get("data") or {}) if isinstance(payload, dict) else {}
-                        if payload.get("code") not in (0, "0") or not isinstance(dobj.get("data"), dict):
-                            raise RuntimeError("分时趋势返回格式异常")
-                        today_obj = dobj["data"].get("today")
-                        if not isinstance(today_obj, dict) or not isinstance(today_obj.get("statDate"), list):
-                            raise RuntimeError("分时趋势缺少 statDate")
                         dates = today_obj["statDate"]
-                        series = {key: values for key, values in today_obj.items() if key != "statDate"}
-                        if dates and (not series or any(not isinstance(values, list) or len(values) != len(dates) for values in series.values())):
-                            raise RuntimeError("分时趋势各指标长度与时点不一致")
                         item_rows = []
                         for i, ts_ms in enumerate(dates):
                             hh = datetime.fromtimestamp(ts_ms / 1000, CN).strftime("%H:00")
                             metrics = {k: today_obj[k][i] for k in today_obj if k != "statDate" and i < len(today_obj[k]) and today_obj[k][i] is not None}
                             if metrics:
-                                item_rows.append((f"{iid}:{hh}", f"{title} ({hh})", {"item_id": iid, "hour": hh, "updateTime": dobj.get("updateTime", "")}, metrics))
+                                item_rows.append((f"{iid}:{hh}", f"{title} ({hh})", {"item_id": iid, "hour": hh, "updateTime": updated}, metrics))
                         tr_rows.extend(item_rows)
                         emit(done_delta=1)
                         log(f"[官方24h分时] {iid} 成功")

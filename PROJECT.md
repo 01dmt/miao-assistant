@@ -21,6 +21,7 @@
   - 本机常驻看板启动必须携带 `MIAO_ENABLE_HOURLY_SCHEDULER=0` 与 `MIAO_ENABLE_DAILY_SCHEDULER=0`（见 `~/Library/LaunchAgents/com.miao.assistant.server.plist`），且本机 `sync_jobs` 应关闭整点计划勾选（`schedule_hourly=0`）；
   - 开发调试采集功能时仅按需手动触发单次采集，不启用无人值守定时跑数。
 - **Unraid NAS（`codex-unraid` / `10.10.10.3`）**：作为 24 小时生产端，目录 `/mnt/user/appdata/miao-assistant`，运行 `miao-chromium`（`:4321` HTTPS）+ `miao-assistant`（`:4320`），承担整点采集、09:05/12:05 自动日结与 Bark 推送。
+  - 生意参谋单品实时总览返回成功但指标为 `{}` 时，核对同商品当日全端分时数据。仅当零点至当前小时逐时齐全，访客、浏览量、实付人数和金额均有值，全部指标均为零，且当日此前总览没有非零记录时，才按零流量正常采集。只写入经核实的计数和金额，不填比率。无线来源为空不能单独证明全端无流量。
 - **发布流程**：新功能先在 Mac 本地测试验证通过后，再通过 `./scripts/publish.sh <版本> "<说明>" --push` 发布给共享朋友，并通过 `./scripts/deploy_nas.sh`（或在 NAS 网页点「一键更新」）上线到 NAS 生产端（严格不覆盖 NAS `data/`）。`deploy_nas.sh` 同时把 `../alimama/extension/unpacked` 同步到 NAS 的取数桥扩展目录，扩展升级后需在 NAS Chrome 里重新加载取数桥。
 
 ## SQLite 与采集账号绑定
